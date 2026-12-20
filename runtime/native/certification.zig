@@ -4066,16 +4066,42 @@ pub const Owner = struct {
             return found;
         }
 
+        const Revisions = struct {
+            first: u64,
+            last: u64,
+
+            fn size(self: Revisions) u64 {
+                if (self.last < self.first) return 0;
+                return (self.last - self.first) +| 1;
+            }
+
+            fn within(self: Revisions, interval: Unchecked) u64 {
+                const common: Revisions = .{
+                    .first = @max(self.first, interval.first),
+                    .last = @min(self.last, interval.last),
+                };
+                return common.size();
+            }
+
+            fn excludes(self: Revisions, revision: u64) bool {
+                return revision < self.first or self.last < revision;
+            }
+        };
+
         const Slots = struct {
             offline: bool,
             fixed: Unchecked,
+            peer: ?Revisions,
             available: u64,
+            occupied: u64 = 0,
+            competing: u64 = 0,
 
-            fn reserve(self: *Slots, revision: u64) void {
-                if (revision < self.fixed.first or revision > self.fixed.last) return;
+            fn reserve(self: *Slots, revision: u64) u64 {
+                if (revision < self.fixed.first or revision > self.fixed.last) return 0;
                 if (revision == self.fixed.first or revision == self.fixed.last) {
                     self.available = 0;
                 } else self.available -|= 1;
+                return 1;
             }
 
             fn reserveJobs(
@@ -4083,32 +4109,50 @@ pub const Owner = struct {
                 store: *Store,
                 value: Exposure,
                 window: *const ExposureWindow,
-            ) !bool {
+            ) !?u64 {
                 var possible_creator = false;
+                var own: u64 = 0;
                 for (&window.pending) |entry| {
                     if (entry.key.empty()) continue;
-                    const job = try recorded(store, value, entry) orelse {
+                    if (try recorded(store, value, entry)) |job| {
+                        if (!exposureMatches(value, job.subject())) continue;
+                    } else {
                         possible_creator = true;
-                        continue;
-                    };
-                    if (!exposureMatches(value, job.subject())) continue;
+                        const peer = self.peer orelse continue;
+                        if (!peer.excludes(entry.revision)) continue;
+                    }
                     possible_creator = true;
-                    self.reserve(entry.revision);
+                    own += 1;
+                    _ = self.reserve(entry.revision);
                 }
-                return possible_creator;
+                return if (possible_creator) own else null;
             }
 
-            fn reserveCreator(
+            fn reserveFixed(
                 self: *Slots,
                 publisher: Publisher,
-                other: Exposure,
                 fixed: Unchecked,
-            ) void {
-                if (other.uses != other.unchecked or other.uses == std.math.maxInt(u64)) return;
-                if (fixed.count == 0 or fixed.first > publisher.revision) return;
-                if (fixed.first == fixed.last or fixed.first == publisher.revision or
-                    (fixed.count == 2 and fixed.last > publisher.revision))
-                    self.reserve(fixed.first);
+                creator: bool,
+            ) u64 {
+                if (fixed.count == 0 or fixed.first > fixed.last) return 0;
+                const first_only = creator and fixed.first <= publisher.revision and
+                    (fixed.first == fixed.last or fixed.first == publisher.revision or
+                        (fixed.count == 2 and fixed.last > publisher.revision));
+                const peer = self.peer orelse {
+                    if (first_only) _ = self.reserve(fixed.first);
+                    return 0;
+                };
+                const first = first_only or peer.excludes(fixed.first);
+                const last = fixed.last != fixed.first and peer.excludes(fixed.last);
+                var pinned: u64 = 0;
+                if (first) pinned += self.reserve(fixed.first);
+                if (last) pinned += self.reserve(fixed.last);
+                const endpoints = @as(u64, @intFromBool(first)) + @intFromBool(last);
+                const required = @max(endpoints, fixed.count -| peer.within(fixed));
+                const span: Revisions = .{ .first = fixed.first, .last = fixed.last };
+                const outside = span.size() - span.within(self.fixed);
+                self.available -|= required -| outside -| pinned;
+                return required;
             }
 
             fn reserveOthers(
@@ -4136,19 +4180,25 @@ pub const Owner = struct {
                         (!self.offline or other.inherited != other.unchecked)) continue;
                     if (publisher.realization == 0 and
                         !contracts.eql(other.pair.artifact, value.pair.artifact)) continue;
-                    if (other.uses == 1 and other.unchecked == 1) {
-                        if (publisher.epoch != 0 and other.first != 0 and
-                            try bootCopies(store, other, other.range(), publisher.epoch)) continue;
-                        self.reserve(other.first);
-                        continue;
-                    }
+                    if (other.uses == 0) continue;
                     const id = try query.bytes(1);
                     const saved = try read(store, ExposureWindow, .exposure_window, id);
-                    if (saved) |window| {
-                        if (try self.reserveJobs(store, other, &window)) continue;
-                        self.reserveCreator(publisher, other, window.fixed);
-                    } else self.reserveCreator(publisher, other, other.range());
+                    const pending_uses = if (saved) |*window|
+                        try self.reserveJobs(store, other, window)
+                    else
+                        null;
+                    const fixed = if (saved) |*window| window.fixed else other.range();
+                    const creator = pending_uses == null and other.uses == other.unchecked and
+                        other.uses != std.math.maxInt(u64);
+                    const copied = creator and publisher.epoch != 0 and fixed.count != 0 and
+                        fixed.first != 0 and
+                        try bootCopies(store, other, fixed, publisher.epoch, 0);
+                    const settled = self.reserveFixed(publisher, fixed, creator and !copied);
+                    self.occupied +|= @max(1, (pending_uses orelse 0) +| settled);
+                    self.competing +|= other.uses;
                 }
+                if (self.peer) |peer|
+                    self.occupied = @max(self.occupied, self.competing -| peer.size());
             }
         };
 
@@ -4158,18 +4208,20 @@ pub const Owner = struct {
             window: *const ExposureWindow,
             publisher: Publisher,
             offline: bool,
+            peer: ?Revisions,
         ) !bool {
             const fixed = window.fixed;
             const capacity = publisher.revision +| @intFromBool(value.has_work == 0);
             if (value.uses > capacity or fixed.first < value.has_work) return false;
             var slots: Slots = .{
                 .offline = offline,
+                .peer = peer,
                 .fixed = fixed,
                 .available = (fixed.last - fixed.first) +| 1,
             };
             _ = try slots.reserveJobs(store, value, window);
             if (value.uses > 1) try slots.reserveOthers(store, value, publisher);
-            return fixed.count <= slots.available;
+            return slots.occupied <= capacity - value.uses and fixed.count <= slots.available;
         }
 
         fn reachesPeer(fixed: Unchecked, root_peer: bool, clock: u64) bool {
@@ -4211,14 +4263,20 @@ pub const Owner = struct {
             }
             if (crowded) return true;
             if (fixed.last > tagged.revision) {
-                if (value.has_work == 0 and root.arrival == .local and root.publisher.epoch != 0 and
-                    (try omissions(store, value, fixed)).count == 0 and
-                    try bootCopies(store, value, fixed, root.publisher.epoch)) return false;
-                return true;
+                if (value.has_work != 0 or root.arrival != .local or tagged.epoch == 0 or
+                    (try omissions(store, value, fixed)).count != 0 or
+                    !try bootCopies(store, value, fixed, tagged.epoch, tagged.revision))
+                    return true;
+                return !try fitsPublisher(store, value, window, tagged, false, null);
             }
             if (writing or !reachesPeer(fixed, value.has_work != 0, peer.revision)) return false;
             const offline = root.arrival == .offline and root.publisher.epoch == 0 and boot == null;
-            return !try fitsPublisher(store, value, window, tagged, offline) or
+            const ordinary = root.arrival == .local and root.publisher.epoch == 0 and boot == null;
+            const limits: ?Revisions = if (ordinary)
+                .{ .first = 1 - value.has_work, .last = peer.revision }
+            else
+                null;
+            return !try fitsPublisher(store, value, window, tagged, offline, limits) or
                 (try omissions(store, value, fixed)).count != 0;
         }
 
@@ -4349,13 +4407,34 @@ pub const Owner = struct {
             return .{ .limit = boundary.execution, .later = try omissions(store, copy, later) };
         }
 
+        fn settledPrefix(
+            store: *Store,
+            shared: *LegacyCoverage,
+            boundary: Activation,
+        ) !bool {
+            const root = &shared.rows[0];
+            const copy = &shared.rows[1];
+            const fixed = copy.window.fixed;
+            if (fixed.count <= copy.value.inherited or boundary.residual != boundary.execution or
+                fixed.last > boundary.execution or root.value.uses < copy.value.uses or
+                !covers(root.window.fixed, fixed)) return false;
+            const task = copy.value.task;
+            if (try workClock(store, task) != null or try bootClock(store, task) != null or
+                try arrivalSince(store, task, 0) != .local) return false;
+            for (copy.window.pending) |entry| {
+                if (!entry.key.empty() and
+                    !try root.window.contains(entry.key, entry.revision)) return false;
+            }
+            shared.common_fixed = fixed.count;
+            return true;
+        }
+
         fn overwrittenPrefix(
             store: *Store,
             copy: Exposure,
             window: ExposureWindow,
         ) !?LegacyCoverage {
-            if (copy.has_work != 1 or copy.inherited == 0 or
-                !contracts.eql(copy.range(), window.range())) return null;
+            if (copy.has_work != 1 or !contracts.eql(copy.range(), window.range())) return null;
             const subject: Subject = .{ .task = copy.task };
             const id = exposureId(subject, copy.pair.toPair());
             const stored = try read(store, Exposure, .exposure, &id);
@@ -4372,6 +4451,8 @@ pub const Owner = struct {
                 },
                 .promoted = true,
             };
+            if (try settledPrefix(store, &shared, boundary)) return shared;
+            if (copy.inherited == 0) return null;
             if (try arrivalSince(store, copy.task, boundary.task) != .local)
                 return shared.importedPrefix(store, cut, stored == null);
             var carried = ExposureWindow{ .fixed = .{} };
@@ -4809,16 +4890,21 @@ pub const Owner = struct {
             return child;
         }
 
-        fn bootCopies(store: *Store, value: Exposure, fixed: Unchecked, epoch: u64) !bool {
+        fn bootCopies(
+            store: *Store,
+            value: Exposure,
+            fixed: Unchecked,
+            epoch: u64,
+            execution: u64,
+        ) !bool {
             var copies: Unchecked = .{};
-            if (fixed.first == 0) copies.add(0);
             var rows = try separatePublishers(store, &value.task, .controller_succession);
             defer rows.deinit();
             while (try rows.step() == .row) {
                 const boot = try childExposure(store, value, try rows.bytes(0)) orelse continue;
                 if (boot.uses != 1 or boot.unchecked != 1 or boot.inherited != 0 or
                     boot.first != boot.last or boot.first < fixed.first or
-                    boot.last > fixed.last) continue;
+                    boot.first <= execution or boot.last > fixed.last) continue;
                 const old = legacyExposureId(boot.subject(), boot.pair.toPair());
                 if (try read(store, ExposureWindow, .exposure_window, &old)) |window| {
                     if (window.active()) continue;
@@ -4840,7 +4926,10 @@ pub const Owner = struct {
                 const activated = change.activated_epoch orelse continue;
                 if (activated <= epoch) copies.add(boot.first);
             }
-            return contracts.eql(copies, fixed);
+            if (fixed.first > execution) return contracts.eql(copies, fixed);
+            const ordinary = (execution - fixed.first) +| 1;
+            return copies.count != 0 and copies.last == fixed.last and
+                fixed.count -| copies.count <= ordinary;
         }
 
         fn earlierWitness(store: *Store, value: Exposure, boundary: Activation) !bool {

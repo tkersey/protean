@@ -17814,3 +17814,74 @@ test "T-m6 reaped endActive outside refuseCut fences namespace storage" {
     try reaper.drain();
     try std.testing.expect(reaper.empty());
 }
+
+const RootRelease = struct {
+    placement: bool = false,
+    progress: bool = false,
+    oom: bool = false,
+    inspect: bool = false,
+};
+
+fn releaseResidentRoot(plan: RootRelease) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(1);
+    fixture.submitted = try service.submit(frame, "resident-root", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(&fixture, id);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    for (0..cut_refusals_limit - 1) |n| {
+        const revision = (try service.task(frame, id)).value.revision;
+        const operation = try std.fmt.allocPrint(frame, "resident-{d}", .{n});
+        _ = try service.resumeTask(frame, operation, id, revision);
+    }
+    if (plan.progress) {
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expect(service.active.?.advanced);
+    } else {
+        const revision = (try service.task(frame, id)).value.revision;
+        try std.testing.expectError(
+            error.PublicationRefused,
+            service.resumeTask(frame, "resident-limit", id, revision),
+        );
+    }
+    const task = (try service.task(frame, id)).value;
+    const before = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expect(before.pending.?.attempt != null);
+    try std.testing.expectEqual(0, before.cut.?.refusals);
+    if (plan.inspect) try service.validateWorkspace(frame, id);
+    const fault: kosmos.Error = if (plan.oom) error.OutOfMemory else error.Busy;
+    const times: u32 = if (plan.oom) 2 else 1;
+    evaluator.kosmos_refusals = .{ .err = fault, .site = .retain, .times = times };
+    if (plan.placement) {
+        _ = try service.placementCut(frame, .{ .task = id });
+    } else try service.park(frame);
+    const fired = evaluator.kosmos_refusals.fired;
+    clearInjections();
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const after = try rootRow(&fixture.namespace, frame, id);
+    if (plan.progress) {
+        try std.testing.expectEqual(times, fired);
+        try std.testing.expectEqual(1, after.cut.?.refusals);
+        try std.testing.expectEqual(.transient, after.cut.?.class.?);
+        try std.testing.expectEqualStrings(@errorName(fault), try after.cut.?.@"error".text());
+        try std.testing.expect(contracts.eql(before.pending, after.pending));
+    } else {
+        try std.testing.expectEqual(.publication_refused, task.blocker.?);
+        try std.testing.expectEqual(.unclassified, before.cut.?.class.?);
+        try std.testing.expectEqualStrings("ReopenLimit", try before.cut.?.@"error".text());
+        try std.testing.expectEqual(cut_refusals_limit, before.cut.?.reopens);
+        try std.testing.expect(contracts.eql(before, after));
+        try std.testing.expect(contracts.eql(task, (try service.task(frame, id)).value));
+    }
+    try service.validateWorkspace(frame, id);
+}
+
+test "root cut refusal: releasing a resident after the eighth resume preserves the turn" {
+    try releaseResidentRoot(.{});
+    try releaseResidentRoot(.{ .progress = true, .placement = true, .oom = true });
+}

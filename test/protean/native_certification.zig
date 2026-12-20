@@ -18802,7 +18802,17 @@ test "native_certification. start retirement preserves a superseded residual sta
     try abandonedResidual(true, false, false, 3);
 }
 
-const PublisherTrace = enum { copied_twice, coincident, pending, switched, fixed, offline };
+const PublisherTrace = enum {
+    copied_twice,
+    coincident,
+    settled,
+    pending,
+    switched,
+    crossed,
+    ordinary,
+    fixed,
+    offline,
+};
 
 fn putBootHistory(
     owner: *certification.Owner,
@@ -18881,7 +18891,7 @@ fn publishHistory(
 ) !void {
     const store = &owner.namespace.store;
     if (trace == .coincident or trace == .pending) try missedZero(owner, row);
-    const switched = trace == .switched or trace == .fixed;
+    const switched = trace == .switched or trace == .fixed or trace == .crossed;
     var second = row;
     if (switched) {
         var parent = try store.decodedTask(owner.allocator, row.task);
@@ -18891,21 +18901,26 @@ fn publishHistory(
         try store.putTask(parent.value, parent.value.revision - 1);
         second.pair.artifact = @splat(0x78);
         second.pair.code = @splat(0x79);
-        second.uses = 1;
+        second.uses = if (trace == .crossed) 2 else 1;
         second.inherited = @intFromBool(trace == .fixed);
+        if (trace == .crossed) {
+            second.unchecked = 2;
+            second.last = row.first + 3;
+            try putBootHistory(owner, second, 1, row.first, false);
+        }
         try writeTaggedFork(owner, second, null);
         const key = row.task ++ std.mem.asBytes(&second.pair).*;
         const kind = @backingInt(certification.Kind.exposure_overlap);
         try store.putCertification(kind, &key, &@as([8]u8, @splat(0)));
     }
     if (trace == .copied_twice) try putBootHistory(owner, row, 1, row.first, false);
-    const index: u8 = if (trace == .copied_twice) 2 else 1;
-    if (reverse) try putBootHistory(owner, second, index, row.last, trace == .pending);
+    const index: u8 = if (trace == .copied_twice or trace == .crossed) 2 else 1;
+    if (reverse) try putBootHistory(owner, second, index, second.last, trace == .pending);
     if (trace == .offline) {
         try receivePublication(owner, row);
         try recordArrival(owner, row.task, null);
     } else try owner.putExposure(.{ .task = row.task }, row.pair.toPair(), row);
-    if (!reverse) try putBootHistory(owner, second, index, row.last, trace == .pending);
+    if (!reverse) try putBootHistory(owner, second, index, second.last, trace == .pending);
 }
 
 fn checkPublisher(owner: *certification.Owner, row: certification.Exposure, shared: bool) !void {
@@ -18924,6 +18939,14 @@ fn checkPublisher(owner: *certification.Owner, row: certification.Exposure, shar
     try std.testing.expectEqual(shared and row.suspect != 0, try owner.suspected(zero));
 }
 
+fn creditedAdmission(held: *VerifierFixture) !certification.Code {
+    const owner = held.service.certifier.?;
+    const job = try onlyJob(owner);
+    try std.testing.expectEqual(1, try drain(&held.service));
+    try std.testing.expectEqual(1, (try owner.statistics(std.testing.allocator)).agreements);
+    return job.pair;
+}
+
 fn publicationOwners(trace: PublisherTrace, revision: u64, reverse: bool, inspect: bool) !void {
     var held: VerifierFixture = undefined;
     try held.init("publication-owners");
@@ -18933,22 +18956,32 @@ fn publicationOwners(trace: PublisherTrace, revision: u64, reverse: bool, inspec
     const store = &held.namespace.store;
     var ledger: ForkHistory.Publications = .{};
     var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
-    const mixed = trace == .coincident or trace == .pending;
-    const switched = trace == .switched or trace == .fixed;
+    const mixed = trace == .coincident or trace == .pending or trace == .settled;
+    const switched = trace == .switched or trace == .fixed or trace == .crossed;
     const twice = trace == .copied_twice;
-    const execution: u64 = if (switched) revision else 4;
-    const uses: u64 = if (mixed) revision + 1 else if (twice) 5 else if (switched) revision else 2;
+    const crossed = trace == .crossed;
+    const execution: u64 = if (crossed) revision - 2 else if (switched) revision else 4;
+    const uses: u64 = switch (trace) {
+        .coincident, .pending, .settled => revision + 1,
+        .copied_twice, .ordinary => 5,
+        .crossed => execution - 1,
+        .switched, .fixed => revision,
+        .offline => 2,
+    };
     const fixed: []const u64 = if (twice)
         &.{ revision - 3, revision }
-    else if (trace == .offline) &.{ 0, revision } else &.{revision};
+    else if (trace == .offline) &.{ 0, revision } else if (crossed)
+        &.{revision - 3}
+    else if (trace == .ordinary) &.{ 1, revision } else &.{revision};
     var row = writer.row(false, uses, fixed);
+    if (switched) row.pair = try creditedAdmission(&held);
     if (mixed or trace == .offline) {
         row.suspect = 1;
         row.witness = .{ .issuer = 4, .sequence = 9 };
     }
     try store.begin();
     defer store.rollback();
-    try rootAt(owner, task, if (twice) 2 else 1, execution);
+    try rootAt(owner, task, if (twice or crossed) 2 else 1, execution);
     try zeroWorkAt(owner, task, revision);
     if (!mixed) {
         var other = writer.row(true, revision, &.{ 1, revision });
@@ -19161,31 +19194,16 @@ fn auditSuspension(comptime site: SuspensionSite, trace: bool, quantum: u64) !vo
     const image = held.fixture.application.image_identity;
     const current = try store.auditRetention(handlers, image);
     const full = (try store.recordBytes(a, kind, id, task)).?;
-    const turn = try contracts.encodeOwned(State.OuterOperation, a, pending);
-    const pair = try contracts.encodeOwned(?State.CutPair, a, pending.pair);
-    const old = try std.mem.replaceOwned(u8, a, full, turn, turn[0 .. turn.len - pair.len]);
-    try std.testing.expectEqual(full.len, old.len + pair.len);
-    const original = try store.putObject(old);
-    const source = native.testing.digest(full);
-    try store.database.run(
-        "INSERT INTO dependencies SELECT ?,?,child,child_bytes FROM dependencies WHERE parent=?",
-        &.{
-            .{ .blob = &original.digest },
-            .{ .integer = @intCast(original.bytes) },
-            .{ .blob = &source },
-        },
-    );
-    try store.database.run("UPDATE records SET body=? WHERE body=?", &.{
-        .{ .blob = &original.digest }, .{ .blob = &source },
-    });
-    try std.testing.expectEqual(1, try store.database.changes());
+    const old = try priorOperationBytes(a, full, pending);
+    try savePriorOperation(a, store, kind, id, task, pending);
+    const original = native.testing.digest(old);
     const prior = try store.auditRetention(handlers, image);
     try std.testing.expectEqual(current.edges, prior.edges);
     try std.testing.expectEqual(current.objects, prior.objects);
     if (site == .residual) try suspensionWitness(owner, task);
     try std.testing.expectEqualSlices(u8, old, (try store.recordBytes(a, kind, id, task)).?);
     try store.database.run("DELETE FROM dependencies WHERE parent=? AND child=?", &.{
-        .{ .blob = &original.digest }, .{ .blob = &child.digest },
+        .{ .blob = &original }, .{ .blob = &child.digest },
     });
     try std.testing.expectEqual(1, try store.database.changes());
     try std.testing.expectError(error.CorruptState, store.auditRetention(handlers, image));
@@ -19202,4 +19220,857 @@ test "native_certification. an old suspended residual preserves the credited roo
 test "native_certification. retention reads old workspace and guard suspensions" {
     try auditSuspension(.work, true, 1);
     try auditSuspension(.guard, false, 1);
+}
+
+fn priorOperationBytes(
+    a: std.mem.Allocator,
+    full: []const u8,
+    pending: native.testing.state.OuterOperation,
+) ![]u8 {
+    const State = native.testing.state;
+    const turn = try contracts.encodeOwned(State.OuterOperation, a, pending);
+    defer a.free(turn);
+    const pair = try contracts.encodeOwned(?State.CutPair, a, pending.pair);
+    defer a.free(pair);
+    const old = try std.mem.replaceOwned(u8, a, full, turn, turn[0 .. turn.len - pair.len]);
+    errdefer a.free(old);
+    try std.testing.expectEqual(full.len, old.len + pair.len);
+    return old;
+}
+
+fn priorObject(
+    a: std.mem.Allocator,
+    store: *Store,
+    full: []const u8,
+    pending: native.testing.state.OuterOperation,
+) !native.testing.state.Reference {
+    const old = try priorOperationBytes(a, full, pending);
+    defer a.free(old);
+    const original = try store.putObject(old);
+    const source = native.testing.digest(full);
+    try store.database.run(
+        "INSERT INTO dependencies SELECT ?,?,child,child_bytes FROM dependencies WHERE parent=?",
+        &.{
+            .{ .blob = &original.digest },
+            .{ .integer = @intCast(original.bytes) },
+            .{ .blob = &source },
+        },
+    );
+    return original;
+}
+
+fn savePriorOperation(
+    a: std.mem.Allocator,
+    store: *Store,
+    comptime kind: []const u8,
+    id: [32]u8,
+    task: [16]u8,
+    pending: native.testing.state.OuterOperation,
+) !void {
+    const full = (try store.recordBytes(a, kind, id, task)).?;
+    defer a.free(full);
+    const original = try priorObject(a, store, full, pending);
+    const source = native.testing.digest(full);
+    try store.database.run("UPDATE records SET body=? WHERE body=?", &.{
+        .{ .blob = &original.digest }, .{ .blob = &source },
+    });
+    try std.testing.expectEqual(1, try store.database.changes());
+}
+
+test "native_certification. settled work remains visible beside an unrelated boot" {
+    try publicationOwners(.settled, 9, false, true);
+}
+
+test "native_certification. copied boots across the root clock leave execution slots free" {
+    try publicationOwners(.crossed, 10, true, false);
+}
+
+test "native_certification. an execution and a copied boot can share the root range" {
+    try publicationOwners(.ordinary, 9, true, true);
+}
+
+const SecondPair = enum { pending, settled, credited, repeated, partially_pending, mixed };
+
+fn sharedAdmission(disposition: SecondPair, revision: u64, shared: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("shared-admission");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "slots", text("slots"));
+    const owner = held.service.certifier.?;
+    const admitted = try creditedAdmission(&held);
+    const store = &owner.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const repeated = disposition == .repeated or disposition == .partially_pending;
+    const last = revision + @intFromBool(repeated);
+    try rootAt(owner, task, 0, last);
+    try zeroWorkAt(owner, task, 1);
+    var parent = try store.decodedTask(owner.allocator, task);
+    defer parent.deinit();
+    parent.value.realization_revision = 1;
+    parent.value.revision += 1;
+    try store.putTask(parent.value, parent.value.revision - 1);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var first = writer.row(false, revision + @intFromBool(shared), &.{1});
+    first.pair = admitted;
+    first.suspect = 1;
+    first.witness = .{ .issuer = 4, .sequence = 9 };
+    const unresolved: []const u64 = switch (disposition) {
+        .credited => &.{},
+        .mixed => &.{1},
+        .repeated, .partially_pending => &.{ revision, last },
+        .settled, .pending => &.{revision},
+    };
+    var second = writer.row(false, if (repeated or disposition == .mixed) 2 else 1, unresolved);
+    second.pair.artifact = @splat(0x78);
+    second.pair.code = @splat(0x79);
+    try ForkHistory.writeOld(owner, second);
+    if (disposition == .pending or disposition == .partially_pending) {
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        if (repeated) window.fixed.add(revision);
+        var job = ForkHistory.jobAt(task, last, false);
+        job.pair = second.pair;
+        try retainForkJob(owner, &window, job);
+        try oldWindow(owner, job, window);
+    }
+    try owner.putExposure(.{ .task = task }, first.pair.toPair(), first);
+    try held.namespace.commit("test.shared-admission");
+    if (inspect) try checkPublisher(owner, first, shared);
+    try reopenCoverage(owner);
+    try checkPublisher(owner, first, shared);
+}
+
+test "native_certification. another runtime occupies a slot outside the unresolved range" {
+    try sharedAdmission(.settled, 2, true, true);
+    try sharedAdmission(.pending, 3, true, false);
+}
+
+test "native_certification. a credited runtime still occupies a publication slot" {
+    try sharedAdmission(.credited, 2, false, true);
+    try sharedAdmission(.credited, 2, true, false);
+}
+
+test "native_certification. a second runtime can occupy multiple later revisions" {
+    try sharedAdmission(.mixed, 2, false, true);
+    try sharedAdmission(.repeated, 2, false, true);
+    try sharedAdmission(.repeated, 2, true, false);
+    try sharedAdmission(.partially_pending, 3, false, false);
+    try sharedAdmission(.partially_pending, 3, true, true);
+}
+
+fn sparsePublications(shared: bool, reverse: bool, tail: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("sparse-publications");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "range", text("range"));
+    const owner = held.service.certifier.?;
+    const admitted = try creditedAdmission(&held);
+    const store = &owner.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 0, tail);
+    try zeroWorkAt(owner, task, 1);
+    var parent = try store.decodedTask(owner.allocator, task);
+    defer parent.deinit();
+    parent.value.realization_revision = 3;
+    parent.value.revision += 1;
+    try store.putTask(parent.value, parent.value.revision - 1);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var first = writer.row(false, 4, if (shared) &.{ 1, 1, 4 } else &.{ 1, 3, 4 });
+    first.pair = admitted;
+    first.suspect = 1;
+    first.witness = .{ .issuer = 4, .sequence = 9 };
+    const later = tail - 3 + @as(u64, @intFromBool(shared));
+    const second = writer.row(false, later, if (shared) &.{ 2, 3, 5 } else &.{ 2, 5 });
+    if (reverse) try ForkHistory.writeOld(owner, second);
+    try owner.putExposure(.{ .task = task }, first.pair.toPair(), first);
+    if (!reverse) try ForkHistory.writeOld(owner, second);
+    try held.namespace.commit("test.sparse-publications");
+    try checkHistoricalCoverage(owner, first, shared, false);
+}
+
+test "native_certification. settled revisions still occupy the interior of a sparse range" {
+    try sparsePublications(false, true, 6);
+    try sparsePublications(true, false, 6);
+}
+
+fn settledActivation(inherited: u64, still_pending: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("settled-activation");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &owner.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 1, 4);
+    try recordForkClocks(owner, task, 3, 3);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const root = writer.row(false, 3, &.{ 1, 2, 3 });
+    var child = writer.row(true, 3, &.{ 1, 2, 3 });
+    child.inherited = inherited;
+    var window: certification.ExposureWindow = .{ .fixed = .{} };
+    window.fixed.add(1);
+    window.fixed.add(2);
+    const job = ForkHistory.jobAt(task, 3, false);
+    if (still_pending) try retainForkJob(owner, &window, job);
+    try writeTaggedFork(owner, root, if (still_pending) window else null);
+    try writeTaggedFork(owner, child, if (still_pending) window else null);
+    try held.namespace.commit("test.settled-activation");
+    if (inspect) try expectCopied(owner, root, 3);
+    try reopenCoverage(owner);
+    try expectCopied(owner, root, 3);
+    if (still_pending) {
+        try store.begin();
+        try owner.releaseExposure(job, false);
+        try held.namespace.commit("test.late-comparison");
+        try expectCopied(owner, root, 3);
+    }
+}
+
+test "native_certification. incomplete residual comparisons remain shared after settling" {
+    try settledActivation(2, true, true);
+    try settledActivation(2, false, true);
+}
+
+test "native_certification. a residual can inherit only pending comparisons" {
+    try settledActivation(0, false, false);
+}
+
+fn saveStatusTurn(
+    held: *VerifierFixture,
+    task: [16]u8,
+    comptime site: SuspensionSite,
+    prior: bool,
+) !void {
+    const State = native.testing.state;
+    const kind = switch (site) {
+        .root => "root_operation",
+        .residual => "controller_residual",
+        .work, .guard => "workspace_work",
+    };
+    const id: [32]u8 = if (site == .root) State.controllerExecutionIdentity(task) else @splat(0);
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    const a = held.fixture.arena.allocator();
+    try store.begin();
+    defer store.rollback();
+    const pending: State.OuterOperation = .{
+        .capsule = try store.putObject("capsule"),
+        .control = try store.putObject("control"),
+        .dependencies = .{ .items = &.{} },
+        .guest_quantum = 256,
+    };
+    var saved = try store.decodedTask(a, task);
+    defer saved.deinit();
+    var value = saved.value;
+    switch (site) {
+        .root => {
+            value.revision += 1;
+            value.blocker = .publication_refused;
+            try store.putTask(value, saved.value.revision);
+            try store.createRecord(State.RootOperation, kind, id, task, .{
+                .id = id,
+                .task = task,
+                .execution_revision = value.execution_revision,
+                .pending = pending,
+                .cut = .{
+                    .premises = @splat(7),
+                    .executable = value.runtime_identity,
+                    .class = .transient,
+                    .refusals = 3,
+                    .@"error" = .of("Busy"),
+                    .at = .{ .capsule = pending.capsule, .revision = 1 },
+                },
+            });
+        },
+        .residual => try store.createRecord(State.ControllerResidual, kind, id, task, .{
+            .id = id,
+            .task = task,
+            .controller = @splat(9),
+            .succession = @splat(1),
+            .initial_checkpoint = value.checkpoint,
+            .checkpoint = value.checkpoint,
+            .outcome = value.outcome,
+            .outcome_kind = value.outcome_kind,
+            .current_occurrence = null,
+            .execution_revision = 1,
+            .cancellation_applied = true,
+            .outer_operation = pending,
+        }),
+        .work, .guard => try saveSuspension(site, kind, owner, task, id, pending),
+    }
+    if (prior) try savePriorOperation(a, store, kind, id, task, pending);
+    try held.namespace.commit("test.status-turn");
+}
+
+fn retryStatusCancel(
+    a: std.mem.Allocator,
+    client: *native.client.Client(Types),
+    task: [16]u8,
+) !void {
+    var params = native.json.object();
+    const hex = std.fmt.bytesToHex(task, .lower);
+    try native.json.put(a, &params, "task_id", native.json.string(&hex));
+    try native.json.put(a, &params, "client_operation_id", native.json.string("stop"));
+    try native.json.put(a, &params, "reason", native.json.string("retire"));
+    const first = try client.call(a, .@"task.cancel", params);
+    const retry = try client.call(a, .@"task.cancel", params);
+    try std.testing.expect(!first.object.get("replayed").?.bool);
+    try std.testing.expect(retry.object.get("replayed").?.bool);
+    for ([_][]const u8{ "receipt_id", "revision" }) |field|
+        try std.testing.expectEqualStrings(
+            first.object.get(field).?.string,
+            retry.object.get(field).?.string,
+        );
+    try std.testing.expectEqualStrings("retire", retry.object.get("cancellation").?.string);
+    const blocker = retry.object.get("blocker").?.string;
+    try std.testing.expectEqualStrings("incompatible_profile", blocker);
+    try std.testing.expect(!retry.object.get("associated_work_disposed").?.bool);
+    try std.testing.expectEqual(.idle, try client.service.pump(a));
+}
+
+fn statusSuspension(
+    comptime site: SuspensionSite,
+    prior: bool,
+    result_first: bool,
+    terminal: bool,
+) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("status-turn");
+    defer held.deinit();
+    const service = &held.service;
+    const a = held.fixture.arena.allocator();
+    const task = try submit(service, std.testing.allocator, "old", text("old"));
+    if (terminal) try finish(service, std.testing.allocator, task);
+    try service.park(a);
+    try saveStatusTurn(&held, task, site, prior);
+    service.profile.runtime_identity = @splat(43);
+    var client: native.client.Client(Types) = .{ .service = service };
+    const hex = std.fmt.bytesToHex(task, .lower);
+    var params = native.json.object();
+    try native.json.put(a, &params, "task_id", native.json.string(&hex));
+    service.profile.authority.disclosure = false;
+    try std.testing.expectError(error.Denied, client.call(a, .@"task.status", params));
+    service.profile.authority.disclosure = true;
+    var saved = try service.task(a, task);
+    defer saved.deinit();
+    try std.testing.expectError(
+        error.IncompatibleProfile,
+        service.resumeTask(a, "resume", task, saved.value.revision),
+    );
+    if (terminal) try retryStatusCancel(a, &client, task);
+    for ([_]bool{ result_first, !result_first }) |result| {
+        const method: native.protocol.Method = if (result) .@"task.result" else .@"task.status";
+        const residual = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
+        if (site == .residual and !result)
+            try native.json.put(a, &params, "residual_id", native.json.string(&residual));
+        const response = try client.call(a, method, params);
+        const get = native.json.get;
+        const disposed = get(response, "associated_work_disposed").?.bool;
+        try std.testing.expectEqual(site == .root, disposed);
+        if (result) try std.testing.expectEqual(terminal, get(response, "ready").?.bool);
+        if (site == .root) {
+            try std.testing.expectEqualStrings("blocked", get(response, "status").?.string);
+            const refusal = get(response, "refusal") orelse return error.MissingRefusal;
+            try std.testing.expectEqualStrings("Busy", get(refusal, "error").?.string);
+            try std.testing.expectEqualStrings("transient", get(refusal, "class").?.string);
+            try std.testing.expectEqualStrings("3", get(refusal, "count").?.string);
+        }
+        if (site == .residual and !result) {
+            try std.testing.expectEqualStrings(&residual, get(response, "residual_id").?.string);
+            try std.testing.expect(get(response, "recovery").? == .null);
+            _ = params.object.swapRemove("residual_id");
+        }
+    }
+    if (!terminal and (site == .work or site == .guard)) try retryStatusCancel(a, &client, task);
+}
+
+test "native_certification. status preserves a pre-pair blocked root refusal" {
+    try statusSuspension(.root, true, false, false);
+}
+
+test "native_certification. status and recovery read a selected pre-pair residual" {
+    try statusSuspension(.residual, true, false, false);
+}
+
+test "native_certification. status and cancellation preserve a pre-pair guard" {
+    try statusSuspension(.guard, true, false, false);
+}
+
+test "native_certification. terminal cancellation checks a pre-pair guard before retry" {
+    try statusSuspension(.guard, true, true, true);
+}
+
+fn embeddedWork(
+    held: *VerifierFixture,
+    comptime site: SuspensionSite,
+    queued: bool,
+    quantum: u64,
+) !contracts.Decoded(native.workspace.Work) {
+    const a = held.fixture.arena.allocator();
+    const task = try submit(&held.service, std.testing.allocator, "embedded", text("embedded"));
+    const store = &held.namespace.store;
+    try store.begin();
+    errdefer store.rollback();
+    const id: [32]u8 = @splat(0);
+    const owner = held.service.certifier.?;
+    try saveSuspension(site, "workspace_work", owner, task, id, .{
+        .capsule = try store.putObject("capsule"),
+        .control = try store.putObject("control"),
+        .dependencies = .{ .items = &.{try store.putObject("embedded dependency")} },
+        .guest_quantum = quantum,
+    });
+    const bytes = (try store.recordBytes(a, "workspace_work", id, task)).?;
+    var row = try contracts.decodeOwned(native.workspace.Work, a, bytes);
+    errdefer row.deinit();
+    row.value.schedule = if (queued) .queued else .parked;
+    row.value.runtime = try store.putObject("runtime");
+    if (site == .guard) row.value.event_watermark = 2;
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", id, task, row.value);
+    return row;
+}
+
+fn checkEmbeddedEdges(held: *VerifierFixture, parent: [32]u8, child: [32]u8, edges: u64) !void {
+    const store = &held.namespace.store;
+    const handlers = held.fixture.handlers;
+    const image = held.fixture.application.image_identity;
+    const retained = try store.auditRetention(handlers, image);
+    try std.testing.expectEqual(edges, retained.edges);
+    try store.database.run("DELETE FROM dependencies WHERE parent=? AND child=?", &.{
+        .{ .blob = &parent }, .{ .blob = &child },
+    });
+    try std.testing.expectEqual(1, try store.database.changes());
+    try std.testing.expectError(error.CorruptState, store.auditRetention(handlers, image));
+}
+
+fn embeddedValue(semantic: bool, queued: bool, quantum: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("embedded-value");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const store = &held.namespace.store;
+    var row = try embeddedWork(&held, .work, queued, quantum);
+    defer row.deinit();
+    defer store.rollback();
+    const work = row.value;
+    const observed: native.workspace.WorkObservation = .{ .work = work, .occurrence = null };
+    const pending = work.outer_operation.?;
+    const works = [_]?native.workspace.WorkObservation{observed};
+    var origin: native.workspace.Derivation = .{
+        .kind = .inspection,
+        .sources = .{ .items = &.{} },
+    };
+    if (semantic) {
+        const ref = try @import("workspace_test_support.zig").workspaceRef(a, .work, work.id);
+        origin.semantic_source = .{
+            .selection = .{
+                .subject = .{ .work = .{
+                    .expected = .{
+                        .work = ref,
+                        .execution_revision = work.execution_revision,
+                        .control_revision = work.control_revision,
+                    },
+                    .realization_revision = work.realization_revision,
+                } },
+                .module = .{ .selected = .{} },
+            },
+            .basis = .{ .works = .{
+                .works = .{ .items = &works },
+                .event_watermark = work.event_watermark,
+            } },
+            .guest = try store.putObject("guest"),
+            .runtime = work.runtime.?,
+        };
+    } else origin.inspection = .{
+        .level = .outer_execution,
+        .nodes = .{ .all = .{} },
+        .observation = observed,
+        .runtime_code = work.runtime.?,
+    };
+    const provenance = try contracts.encodeOwned(native.workspace.Derivation, a, origin);
+    const desc: native.workspace.ValueArtifact = .{
+        .schema = try store.putObject("schema"),
+        .value = try store.putObject("value"),
+        .provenance = try store.putObject(try priorOperationBytes(a, provenance, pending)),
+    };
+    const bytes = try contracts.encodeOwned(native.workspace.ValueArtifact, a, desc);
+    const artifact = try store.putObject(bytes);
+    const id = try native.workspace.custodyId(a, work.task, artifact.digest);
+    try store.createRecord(native.workspace.Value, "workspace_value", id, work.task, .{
+        .id = id,
+        .task = work.task,
+        .artifact = artifact,
+        .description = desc,
+        .derivation = origin,
+    });
+    const image = held.fixture.application.image_identity;
+    const before = try store.auditRetention(held.fixture.handlers, image);
+    try savePriorOperation(a, store, "workspace_value", id, work.task, pending);
+    const old = (try store.recordBytes(a, "workspace_value", id, work.task)).?;
+    const child = pending.dependencies.items[0];
+    try checkEmbeddedEdges(&held, native.testing.digest(old), child.digest, before.edges);
+}
+
+fn priorGuardEvent(
+    a: std.mem.Allocator,
+    store: *Store,
+    event: native.testing.state.Event,
+    snapshot: []const u8,
+) ![32]u8 {
+    const State = native.testing.state;
+    const publication = event.workspace_publications.items[0];
+    const pending = publication.guard.?.reference_operation.?;
+    const original = try priorObject(a, store, snapshot, pending);
+    const current = native.testing.digest(try contracts.encodeOwned(State.Event, a, event));
+    var old = event;
+    var prior = publication;
+    prior.observation = original.digest;
+    old.workspace_publications.items = &.{prior};
+    const bytes = try contracts.encodeOwned(State.Event, a, old);
+    const ref = try store.putObject(try priorOperationBytes(a, bytes, pending));
+    try store.database.run(
+        "INSERT INTO dependencies SELECT ?,?,child,child_bytes FROM dependencies WHERE parent=?",
+        &.{
+            .{ .blob = &ref.digest },
+            .{ .integer = @intCast(ref.bytes) },
+            .{ .blob = &current },
+        },
+    );
+    try store.database.run(
+        "UPDATE dependencies SET child=?,child_bytes=? WHERE parent=? AND child=?",
+        &.{
+            .{ .blob = &original.digest },
+            .{ .integer = @intCast(original.bytes) },
+            .{ .blob = &ref.digest },
+            .{ .blob = &publication.observation },
+        },
+    );
+    try std.testing.expectEqual(1, try store.database.changes());
+    try store.database.run("UPDATE events SET body=? WHERE body=?", &.{
+        .{ .blob = &ref.digest }, .{ .blob = &current },
+    });
+    try std.testing.expectEqual(1, try store.database.changes());
+    return ref.digest;
+}
+
+fn embeddedEvent(page: bool, queued: bool, quantum: u64, after: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("embedded-guard");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const store = &held.namespace.store;
+    var row = try embeddedWork(&held, .guard, queued, quantum);
+    defer row.deinit();
+    defer store.rollback();
+    const work = row.value;
+    const observed: native.workspace.WorkObservation = .{ .work = work, .occurrence = null };
+    const snapshot = try contracts.encodeOwned(native.workspace.WorkObservation, a, observed);
+    const frozen = try store.putObject(snapshot);
+    var root = try store.decodedTask(a, work.task);
+    defer root.deinit();
+    var next = root.value;
+    next.revision += 1;
+    next.event_high += 1;
+    try std.testing.expectEqual(work.event_watermark, next.event_high);
+    const data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
+        std.fmt.bytesToHex(work.id, .lower),
+    });
+    const event: native.testing.state.Event = .{
+        .task = work.task,
+        .seq = next.event_high,
+        .revision = next.revision,
+        .kind = .workspace_progress,
+        .data = .{ .bytes = data },
+        .workspace_publications = .{ .items = &.{.{
+            .work = work.id,
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+            .runtime = work.runtime,
+            .checkpoint = work.checkpoint,
+            .observation = frozen.digest,
+            .control = .from(observed),
+            .guard = work.guard,
+        }} },
+    };
+    try store.putEvent(event);
+    try store.putTask(next, root.value.revision);
+    try held.namespace.commit("test.guard-publication");
+    var client: native.client.Client(Types) = .{ .service = &held.service };
+    const current = try client.events(a, work.task, after, 2);
+    const items = current.object.get("events").?.array.items;
+    try std.testing.expectEqual(2 - after, items.len);
+    const last = items[items.len - 1].object;
+    try std.testing.expectEqualStrings("workspace_progress", last.get("type").?.string);
+    try std.testing.expectEqualStrings(data, try native.json.canonical(a, last.get("data").?));
+    try std.testing.expectEqualStrings("2", current.object.get("next_after_seq").?.string);
+    const image = held.fixture.application.image_identity;
+    const before = try store.auditRetention(held.fixture.handlers, image);
+    try store.begin();
+    const old = try priorGuardEvent(a, store, event, snapshot);
+    if (page) {
+        try held.namespace.commit("test.prior-guard-publication");
+        const prior = try client.events(a, work.task, after, 2);
+        try std.testing.expectEqualStrings(
+            try native.json.canonical(a, current),
+            try native.json.canonical(a, prior),
+        );
+        return;
+    }
+    const child = work.guard.?.reference_operation.?.dependencies.items[0];
+    try checkEmbeddedEdges(&held, old, child.digest, before.edges);
+}
+
+test "native_certification. retention reads a suspended outer inspection before pair attribution" {
+    try embeddedValue(false, false, 1);
+}
+
+test "native_certification. retention reads a suspended semantic source before pair attribution" {
+    try embeddedValue(true, true, 129);
+}
+
+test "native_certification. retention checks guarded event dependencies before pair attribution" {
+    try embeddedEvent(false, true, 1, 0);
+}
+
+test "native_certification. event pages expose guarded progress before pair attribution" {
+    try embeddedEvent(true, false, 129, 1);
+}
+
+const StageHistory = enum { work, view, both, current, tagged };
+
+fn saveBootStage(held: *VerifierFixture, task: [16]u8, tagged: bool) ![]const u8 {
+    const a = held.fixture.arena.allocator();
+    const store = &held.namespace.store;
+    const owner = held.service.certifier.?;
+    const id: [32]u8 = @splat(0);
+    const snapshot = (try held.service.workspaceWork(a, task, id)).value;
+    try successionWithWork(owner, task, 0, .preparing, null, 1, @splat(8), snapshot);
+    const Succession = native.testing.state.ControllerSuccession;
+    const raw = (try store.recordBytes(a, "controller_succession", id, task)).?;
+    var change = try contracts.decodeBorrowed(Succession, a, raw);
+    defer change.deinit();
+    const image = try store.putObject("boot image");
+    const program = try native.workspace.custodyId(a, task, image.digest);
+    try store.createRecord(native.workspace.Program, "workspace_program", program, task, .{
+        .id = program,
+        .task = task,
+        .artifact = image,
+        .description = .{
+            .source = image,
+            .source_kind = .source_records,
+            .construction_contract = .{ .bytes = "legacy" },
+            .authoring_identity = @splat(3),
+            .image = image,
+            .input_schema = image,
+            .result_schema = image,
+            .failure_schema = image,
+        },
+    });
+    change.value.successor = image.digest;
+    try store.putRecord(Succession, "controller_succession", id, task, change.value);
+    var parent = try store.decodedTask(a, task);
+    defer parent.deinit();
+    var root = parent.value;
+    root.controller_succession = id;
+    root.execution_revision = 2;
+    root.revision += 1;
+    root.schedule = .parked;
+    root.blocker = .certification_incomplete;
+    try store.putTask(root, parent.value.revision);
+    const Stage = certification.RequestStage;
+    const request = try savedRequest(a, task, 0, root.execution_revision);
+    var saved = try contracts.decodeBorrowed(Stage, a, request);
+    defer saved.deinit();
+    saved.value.control = id;
+    saved.value.control_revision = parent.value.revision;
+    saved.value.image = image.digest;
+    const body = try contracts.encodeOwned(Stage, a, saved.value);
+    const legacy = task ++ id;
+    const boot = legacy ++ [1]u8{2};
+    const kind = @backingInt(certification.Kind.request_stage);
+    try store.putCertification(kind, if (tagged) &boot else &legacy, body);
+    return body;
+}
+
+fn cancelBootStage(comptime site: SuspensionSite, history: StageHistory, quantum: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("boot-stage");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const task = try submit(&held.service, std.testing.allocator, "boot", text("boot"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    const id: [32]u8 = @splat(0);
+    try store.begin();
+    defer store.rollback();
+    try owner.adoptHold(task);
+    const pending: native.testing.state.OuterOperation = .{
+        .capsule = try store.putObject("capsule"),
+        .control = try store.putObject("control"),
+        .dependencies = .{ .items = &.{} },
+        .guest_quantum = quantum,
+    };
+    try saveSuspension(site, "workspace_work", owner, task, id, pending);
+    const body = try saveBootStage(&held, task, history == .tagged);
+    if (history != .current and history != .view)
+        try savePriorOperation(a, store, "workspace_work", id, task, pending);
+    if (history != .current and history != .work)
+        try savePriorOperation(a, store, "controller_succession", id, task, pending);
+    try held.namespace.commit("test.boot-stage");
+    const work = (try store.recordBytes(a, "workspace_work", id, task)).?;
+    const view = (try store.recordBytes(a, "controller_succession", id, task)).?;
+    held.service.profile.runtime_identity = @splat(43);
+    _ = try held.service.requestCancel(a, "stop", task, "stop");
+    var after = try held.service.task(a, task);
+    defer after.deinit();
+    try std.testing.expectEqual(.incompatible_profile, after.value.blocker.?);
+    try std.testing.expectEqual(.parked, after.value.schedule);
+    try std.testing.expectEqualStrings("stop", after.value.cancellation.?.bytes);
+    const stages = certification.request_stage;
+    const subject: certification.Subject = .{ .task = task, .work = id };
+    const boot = try stages.bytesFor(a, store, .of(subject, .boot));
+    try std.testing.expectEqualSlices(u8, body, boot orelse return error.LostBootStage);
+    try std.testing.expectEqual(null, try stages.bytes(a, store, subject));
+    const kind = @backingInt(certification.Kind.request_stage);
+    try std.testing.expectEqual(null, try store.certification(a, kind, &(task ++ id)));
+    const retained = (try store.recordBytes(a, "workspace_work", id, task)).?;
+    const saved = (try store.recordBytes(a, "controller_succession", id, task)).?;
+    try std.testing.expectEqualSlices(u8, work, retained);
+    try std.testing.expectEqualSlices(u8, view, saved);
+}
+
+test "native_certification. incompatible cancellation preserves a boot stage sharing a work id" {
+    try cancelBootStage(.guard, .both, 1);
+    try cancelBootStage(.work, .view, 1);
+}
+
+const ReportHistory = enum { prior, current, observed };
+
+fn storedReport(
+    a: std.mem.Allocator,
+    store: *Store,
+    record: native.placement.ControlRecord,
+    key: std.crypto.sign.Ed25519.KeyPair,
+    prior: bool,
+) !void {
+    const p = native.placement;
+    var saved = record;
+    const encoded = try contracts.encodeOwned(p.Report, a, record.report.?.value);
+    defer a.free(encoded);
+    const original = encoded[0 .. encoded.len - 1];
+    if (prior) {
+        try std.testing.expectEqual(0, encoded[original.len]);
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("protean-placement/1/report\x00");
+        hash.update(original);
+        saved.report.?.signature = (try key.sign(&hash.finalResult(), null)).toBytes();
+    }
+    const kind = "placement_control";
+    try store.createRecord(p.ControlRecord, kind, saved.id, saved.task, saved);
+    if (!prior) return;
+    const full = try contracts.encodeOwned(p.ControlRecord, a, saved);
+    defer a.free(full);
+    const old = try std.mem.replaceOwned(u8, a, full, encoded, original);
+    defer a.free(old);
+    try std.testing.expectEqual(full.len, old.len + 1);
+    const ref = try store.putObject(old);
+    try store.database.run("UPDATE records SET body=? WHERE kind=? AND id=?", &.{
+        .{ .blob = &ref.digest }, .{ .text = kind }, .{ .blob = &saved.id },
+    });
+    try std.testing.expectEqual(1, try store.database.changes());
+}
+
+fn disposalReport(
+    history: ReportHistory,
+    active: bool,
+    audit_first: bool,
+) !void {
+    const p = native.placement;
+    const Key = std.crypto.sign.Ed25519.KeyPair;
+    const config: p.Configuration = .{
+        .signing_key = try Key.generateDeterministic(@splat(31)),
+        .peers = &.{},
+    };
+    const key = try Key.generateDeterministic(@splat(32));
+    var held: VerifierFixture = undefined;
+    try held.init("disposal-report");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const task = try submit(&held.service, std.testing.allocator, "report", text("report"));
+    held.service.profile.placement = &config;
+    defer held.service.profile.placement = null;
+    const home: p.Site = .{
+        .key = config.signing_key.public_key.toBytes(),
+        .namespace = held.namespace.identity,
+    };
+    const remote: p.Site = .{ .key = key.public_key.toBytes(), .namespace = @splat(14) };
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try zeroWorkAt(held.service.certifier.?, task, 1);
+    const subject: p.Subject = .{ .task = task, .work = @splat(0) };
+    const controller = p.Custody.initial(.{ .task = task }, home);
+    var away = p.Custody.initial(subject, remote);
+    away.phase = .away;
+    away.epoch = 1;
+    for ([_]p.Custody{ controller, away }) |row|
+        try store.createRecord(p.Custody, "placement_custody", row.id, task, row);
+    const work_id: [64]u8 = @splat('0');
+    const control: p.Control = .{
+        .subject = subject,
+        .controller = home,
+        .controller_epoch = 0,
+        .executor = remote,
+        .custody_epoch = 1,
+        .operation = .{ .bytes = "inspect" },
+        .command = .{ .inspect = .{ .work = .{ .kind = .work, .id = .{ .bytes = &work_id } } } },
+    };
+    const report: p.Report = .{
+        .control = try p.digest(p.Control, a, control),
+        .executor = remote,
+        .custody_epoch = 1,
+        .reply = .{ .disposition = .observed, .observation_json = .{ .bytes = "{}" } },
+        .work_state = .{
+            .observed_at = 2,
+            .execution_revision = 1,
+            .control_revision = 1,
+            .outcome = .completed,
+            .cleanup_complete = true,
+            .cancellation = null,
+            .observer_active = active,
+            .observed_attempt = if (history == .observed) .none else null,
+        },
+    };
+    try storedReport(a, store, .{
+        .id = p.controlId(control),
+        .task = task,
+        .control = try p.sign(p.Control, a, config.signing_key, control),
+        .report = try p.sign(p.Report, a, key, report),
+    }, key, history == .prior);
+    try checkDisposalReport(&held, task, active, audit_first);
+}
+
+fn checkDisposalReport(
+    held: *VerifierFixture,
+    task: [16]u8,
+    active: bool,
+    audit_first: bool,
+) !void {
+    const a = held.fixture.arena.allocator();
+    const store = &held.namespace.store;
+    const image = held.fixture.application.image_identity;
+    if (audit_first) _ = try store.auditRetention(held.fixture.handlers, image);
+    try std.testing.expectEqual(!active, try held.service.associatedWorkDisposed(a, task));
+    if (!audit_first) _ = try store.auditRetention(held.fixture.handlers, image);
+}
+
+test "native_certification. disposal reads reports signed before observed attempts" {
+    try disposalReport(.current, true, false);
+    try disposalReport(.observed, false, true);
+    try disposalReport(.prior, true, false);
+    try disposalReport(.prior, false, true);
 }

@@ -1982,6 +1982,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
             try apply(value, turn, .reopen, v, next, null, floor);
             if (v != .blocks) return true;
+            if (turn == .root) try Lifecycle.dropTurn(self, turn.subject(parent.id));
             _ = try commit(self, a, parent, value, turn, .reopen, v, next, .none, .{});
             return raise(self, scoped, next);
         }
@@ -2104,7 +2105,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
             try apply(parent, turn, .reopen, v, next, null, floor);
             if (v == .abandons) try discardRequest(self, turn.subject(parent.id));
-            if (v.blocked()) |held| try blockedEvent(self, a, parent, held);
+            if (v.blocked()) |held| {
+                try Lifecycle.dropTurn(self, subject);
+                try blockedEvent(self, a, parent, held);
+            }
             try Controller.putResidual(self, row.*);
             try Residuals.residualProgressEvent(self, a, parent, row.*);
             return v != .blocks;

@@ -240,6 +240,16 @@ pub fn matchReport(
     route: []const Succession,
     report: Signed(Report),
 ) !void {
+    try matchReportRoute(a, control, route, report);
+    try verify(Report, a, report, report.value.executor);
+}
+
+fn matchReportRoute(
+    a: std.mem.Allocator,
+    control: Control,
+    route: []const Succession,
+    report: Signed(Report),
+) !void {
     var current: Executor = .{ .site = control.executor, .epoch = control.custody_epoch };
     var matches = std.meta.eql(
         current.site,
@@ -256,8 +266,41 @@ pub fn matchReport(
         report.value.control,
         try digest(Control, a, control),
     )) return error.InvalidRemoteCommand;
-    try verify(Report, a, report, report.value.executor);
 }
+
+pub const RetainedControl = struct {
+    decoded: contracts.Decoded(ControlRecord),
+    format: enum { current, before_attempts },
+
+    pub fn read(a: std.mem.Allocator, bytes: []const u8) !RetainedControl {
+        const current = contracts.decodeOwned(ControlRecord, a, bytes) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            const previous = contracts.decodeBeforeTrailingOptional(
+                ControlRecord,
+                WorkState,
+                "observed_attempt",
+                a,
+                bytes,
+            ) catch |prior| return if (prior == error.OutOfMemory) prior else err;
+            return .{ .decoded = previous, .format = .before_attempts };
+        };
+        return .{ .decoded = current, .format = .current };
+    }
+
+    pub fn match(self: *const RetainedControl, a: std.mem.Allocator) !void {
+        const row = &self.decoded.value;
+        const report = row.report orelse return error.InvalidRemoteCommand;
+        if (self.format == .current)
+            return matchReport(a, row.control.value, row.route.items, report);
+        try matchReportRoute(a, row.control.value, row.route.items, report);
+        const work = report.value.work_state orelse return error.InvalidRemoteCommand;
+        if (work.observed_attempt != null) return error.InvalidRemoteCommand;
+        const encoded = try contracts.encodeOwned(Report, a, report.value);
+        defer a.free(encoded);
+        const original = encoded[0 .. encoded.len - 1];
+        try verifySignature(report.value.executor, report.signature, digestBytes(Report, original));
+    }
+};
 /// Source-local retained export. It is never part of another transfer's
 /// archive: copied custody cannot acquire the source's publication obligation.
 pub const Snapshot = SnapshotFormat(state.Archive);
@@ -463,6 +506,9 @@ pub fn operationId(site: Site, task: state.TaskId, operation_name: []const u8, k
 pub fn digest(comptime T: type, a: std.mem.Allocator, value: T) !Digest {
     const bytes = try contracts.encodeOwned(T, a, value);
     defer a.free(bytes);
+    return digestBytes(T, bytes);
+}
+fn digestBytes(comptime T: type, bytes: []const u8) Digest {
     var hash = Sha256.init(.{});
     hash.update(domain(T));
     hash.update(bytes);
@@ -479,11 +525,11 @@ pub fn sign(comptime T: type, a: std.mem.Allocator, key: Ed25519.KeyPair, value:
 pub fn verify(comptime T: type, a: std.mem.Allocator, signed: Signed(T), expected: Site) !void {
     const signer = signerOf(T, signed.value);
     if (!std.meta.eql(signer, expected)) return error.KeyOwnerMismatch;
+    try verifySignature(expected, signed.signature, try digest(T, a, signed.value));
+}
+fn verifySignature(expected: Site, signature: [64]u8, message: Digest) !void {
     const public = try Ed25519.PublicKey.fromBytes(expected.key);
-    try Ed25519.Signature.fromBytes(signed.signature).verifyStrict(
-        &try digest(T, a, signed.value),
-        public,
-    );
+    try Ed25519.Signature.fromBytes(signature).verifyStrict(&message, public);
 }
 pub fn subjectId(subject: Subject) Digest {
     var hash = Sha256.init(.{});

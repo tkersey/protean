@@ -145,7 +145,7 @@ fn legacyRecord(
     const a = store.allocator;
     const raw = try store.recordBytes(a, kind, id, task) orelse return error.CorruptState;
     defer a.free(raw);
-    return contracts.decodeOwned(storage.Record(kind), a, raw);
+    return state.decodeRetained(storage.Record(kind), a, raw);
 }
 
 fn programImage(store: *storage.Store, task: state.TaskId, program: state.Digest) !state.Digest {
@@ -755,7 +755,7 @@ fn parked(
 ) !bool {
     const raw = try store.recordBytes(a, name, id, task) orelse return false;
     defer a.free(raw);
-    var decoded = try contracts.decodeOwned(storage.Record(name), a, raw);
+    var decoded = try state.decodeRetained(storage.Record(name), a, raw);
     defer decoded.deinit();
     return decoded.value.schedule == .parked and state.Blocker.certification(decoded.value.blocker);
 }

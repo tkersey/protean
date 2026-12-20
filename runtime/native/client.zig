@@ -413,7 +413,7 @@ pub fn Client(comptime Types: type) type {
             // data is at most 48 KiB; reserve room for the page/RPC envelopes.
             var encoded_bytes: usize = 1024;
             for (records) |bytes| {
-                var saved = try contracts.decodeOwned(state.Event, a, bytes);
+                var saved = try state.decodeRetained(state.Event, a, bytes);
                 defer saved.deinit();
                 const event = saved.value;
                 if (event.seq != next + 1 or !std.mem.eql(
@@ -575,7 +575,7 @@ pub fn Client(comptime Types: type) type {
                 const kind = "controller_succession";
                 const bytes = try store.recordBytes(a, kind, boot, task.id) orelse return null;
                 defer a.free(bytes);
-                var saved = try contracts.decodeOwned(state.ControllerSuccession, a, bytes);
+                var saved = try state.decodeRetained(state.ControllerSuccession, a, bytes);
                 defer saved.deinit();
                 const record = saved.value.cut orelse return null;
                 if (record.class != null) return try refusalJson(a, record);
@@ -585,7 +585,7 @@ pub fn Client(comptime Types: type) type {
             const bytes = try store.recordBytes(a, "root_operation", identity, id) orelse
                 return null;
             defer a.free(bytes);
-            var saved = try contracts.decodeOwned(state.RootOperation, a, bytes);
+            var saved = try state.decodeRetained(state.RootOperation, a, bytes);
             defer saved.deinit();
             const record = saved.value.cut orelse return null;
             if (record.class == null) return null;

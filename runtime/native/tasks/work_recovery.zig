@@ -2,6 +2,7 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
+const storage = @import("../store.zig");
 const occurrence = @import("../occurrence.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
@@ -82,14 +83,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ids = try controllerResidualIds(self, a, task_id);
             defer a.free(ids);
             for (ids) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    task_id,
-                );
+                var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
                 defer residual.deinit();
                 const bytes = try store(self).object(a, residual.value.outcome, null);
                 defer a.free(bytes);
@@ -152,7 +146,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             }
         }
-        fn recoveryRecord(
+        pub fn recoveryRecord(
             self: *Self,
             comptime T: type,
             a: std.mem.Allocator,
@@ -160,6 +154,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
         ) !contracts.Decoded(T) {
             const kind = if (T == workspace.Work) "workspace_work" else "controller_residual";
+            if (T != storage.Record(kind)) @compileError("native record type/kind mismatch");
             const bytes = try store(self).recordBytes(a, kind, id, task) orelse
                 return if (T == workspace.Work) error.ArtifactUnavailable else error.CorruptState;
             defer a.free(bytes);

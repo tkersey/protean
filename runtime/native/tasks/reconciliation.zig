@@ -30,6 +30,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const prepareProjection = Worker.prepareProjection;
         const record = Records.record;
         const recoveryReceipt = Records.recoveryReceipt;
+        const recoveryRecord = Recovery.recoveryRecord;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const runnableRemove = Scheduling.runnableRemove;
@@ -38,6 +39,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -61,14 +63,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             const value = decoded.value;
             const id = if (residual_id) |residual| blk: {
-                var saved = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    residual,
-                    task_id,
-                );
+                var saved =
+                    try recoveryRecord(self, state.ControllerResidual, a, task_id, residual);
                 defer saved.deinit();
                 break :blk saved.value.current_occurrence orelse return null;
             } else value.current_occurrence orelse return null;

@@ -25,9 +25,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const occurrenceImage = Root.occurrenceImage;
         const record = Records.record;
+        const recoveryRecord = Recovery.recoveryRecord;
         const remoteDisposed = RemoteWork.remoteDisposed;
         const remoteWorkState = RemoteWork.remoteWorkState;
-        const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const stopLocalWorkspaceObserver = Recovery.stopLocalWorkspaceObserver;
         const store = Lifecycle.store;
         const workspaceIds = Recovery.workspaceIds;
@@ -39,7 +39,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Control = @import("workspace_control.zig").Operations(Types, Self);
-        const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn task(
             self: *Self,
             a: std.mem.Allocator,
@@ -440,7 +439,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!try hasLocalCustody(self, temporary, task_id, id)) {
                     if (try hasFrozenCustody(self, temporary, task_id, id)) {
                         var frozen =
-                            try retainedWorkspaceWork(self, temporary, task_id, id);
+                            try recoveryRecord(self, workspace.Work, temporary, task_id, id);
                         defer frozen.deinit();
                         if (require_disposal or require_park or frozen.value.cancellation != null)
                             return false;
@@ -468,7 +467,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     continue;
                 }
-                var child = try retainedWorkspaceWork(self, temporary, task_id, id);
+                var child = try recoveryRecord(self, workspace.Work, temporary, task_id, id);
                 defer child.deinit();
                 if (!try workspaceWorkSettled(
                     self,
@@ -516,7 +515,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             work_id: state.Digest,
         ) !bool {
-            var child = try retainedWorkspaceWork(self, a, task_id, work_id);
+            var child = try recoveryRecord(self, workspace.Work, a, task_id, work_id);
             defer child.deinit();
             return child.value.terminal() and
                 try workspaceWorkSettled(self, a, child.value, true, false);

@@ -26353,6 +26353,7 @@ fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !v
     if (control.value != .cancel) return;
     const id = active.subject.residual;
     const service = fixture.service;
+    if (resident_residual) |plan| return releaseResidentResidual(fixture, frame, id, plan);
     if (fixture.scenario == .residual_retain_published)
         _ = try service.placementCut(frame, .{ .task = fixture.task });
     const refusals = native.evaluator.kosmosRefusals();
@@ -29485,4 +29486,88 @@ fn movedProgress(build: u8, inspect: bool) !void {
 
 test "T-m6 park after placement carries the residual refusal from its original executable" {
     try movedProgress(43, true);
+}
+
+const ResidualRelease = struct {
+    placement: bool = false,
+    progress: bool = false,
+    oom: bool = false,
+    inspect: bool = false,
+};
+
+var resident_residual: ?ResidualRelease = null;
+
+fn residentResidualCase(plan: ResidualRelease) !void {
+    resident_residual = plan;
+    defer resident_residual = null;
+    try reconstructionContinuity(null, .residual_retain_refused);
+    try std.testing.expectEqual(null, resident_residual);
+}
+
+fn releaseResidentResidual(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    plan: ResidualRelease,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    const limit = native.testing.turn_verdict.limit;
+    const resumes: usize = if (plan.progress) limit - 1 else limit;
+    for (0..resumes) |n| {
+        const revision = (try service.task(frame, task)).value.revision;
+        const operation = try std.fmt.allocPrint(frame, "resident-residual-{d}", .{n});
+        _ = try service.resumeTask(frame, operation, task, revision);
+    }
+    if (plan.progress) {
+        service.roots.pace(1);
+        const at = service.runnable.find(.{ .task = task, .residual = id }, 0);
+        service.runnable_cursor = at orelse return error.MissingRetry;
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expect(service.active.?.advanced);
+        try std.testing.expectEqual(id, service.active.?.subject.residual);
+    }
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    const before = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    try std.testing.expect(before.outer_operation.?.attempt != null);
+    try std.testing.expectEqual(0, before.cut.?.refusals);
+    try std.testing.expectEqual(resumes, before.cut.?.reopens);
+    const parent = (try service.task(frame, task)).value;
+    if (plan.inspect) try service.validateWorkspace(frame, task);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    const fault: kosmos.Error = if (plan.oom) error.OutOfMemory else error.Busy;
+    const times: u32 = if (plan.oom) 2 else 1;
+    refusals.* = .{ .err = fault, .site = .retain, .times = times };
+    if (plan.placement) {
+        _ = try service.placementCut(frame, .{ .task = task });
+    } else try service.park(frame);
+    const fired = refusals.fired;
+    refusals.* = .{};
+    try std.testing.expect(!service.namespace.store.fenced);
+    const after = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    if (plan.progress) {
+        try std.testing.expectEqual(times, fired);
+        try std.testing.expectEqual(1, after.cut.?.refusals);
+        try std.testing.expectEqual(.transient, after.cut.?.class.?);
+        try std.testing.expectEqualStrings(@errorName(fault), try after.cut.?.@"error".text());
+        try std.testing.expect(contracts.eql(before.outer_operation, after.outer_operation));
+    } else {
+        try std.testing.expectEqual(.publication_refused, before.blocker.?);
+        try std.testing.expectEqual(.unclassified, before.cut.?.class.?);
+        try std.testing.expectEqualStrings("ReopenLimit", try before.cut.?.@"error".text());
+        try std.testing.expect(before.cut.?.cancel and !before.cancellation_applied);
+        try std.testing.expect(contracts.eql(before, after));
+        const revision = parent.revision + @as(u64, @intFromBool(!plan.placement));
+        try std.testing.expectEqual(revision, (try service.task(frame, task)).value.revision);
+    }
+    try service.validateWorkspace(frame, task);
+    fixture.progress.residual_refused = true;
+    resident_residual = null;
+}
+
+test "T-m6 releasing a resident residual after the eighth resume preserves the turn" {
+    try residentResidualCase(.{ .placement = true, .oom = true });
+    try residentResidualCase(.{ .progress = true });
 }

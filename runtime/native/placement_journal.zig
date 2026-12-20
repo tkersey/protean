@@ -192,9 +192,13 @@ pub fn control(
     defer a.free(bytes);
     var result = try contracts.decodeOwned(p.ControlRecord, a, bytes);
     errdefer result.deinit();
-    if (!std.meta.eql(result.value.id, id) or !std.meta.eql(result.value.task, task) or
-        !std.meta.eql(p.controlId(result.value.control.value), id)) return error.CorruptState;
+    try checkControl(&result.value, task, id);
     return result;
+}
+
+fn checkControl(row: *const p.ControlRecord, task: state.TaskId, id: p.Digest) !void {
+    if (!contracts.eql(row.id, id) or !contracts.eql(row.task, task) or
+        !contracts.eql(p.controlId(row.control.value), id)) return error.CorruptState;
 }
 
 pub fn nextExecutor(
@@ -405,8 +409,13 @@ fn observeRemoteControl(
     controller_custody: p.Custody,
     result: *RemoteWorkState,
 ) !void {
-    var saved = try control(store, a, task_id, id) orelse return error.CorruptState;
+    const bytes = try store.recordBytes(a, "placement_control", id, task_id) orelse
+        return error.CorruptState;
+    defer a.free(bytes);
+    const retained = try p.RetainedControl.read(a, bytes);
+    var saved = retained.decoded;
     errdefer saved.deinit();
+    try checkControl(&saved.value, task_id, id);
     const command = saved.value.control.value;
     if (!contracts.eql(command.subject.task, task_id) or
         !contracts.eql(command.subject.work, work_id) or !contracts.eql(
@@ -424,12 +433,7 @@ fn observeRemoteControl(
             return;
         }
         if (report.value.work_state) |observed| {
-            try p.matchReport(a, command, saved.value.route.items, report);
-            if (!contracts.eql(report.value.control, try p.digest(p.Control, a, command)) or
-                report.value.custody_epoch != executor.epoch)
-            {
-                return error.InvalidRemoteCommand;
-            }
+            try retained.match(a);
             if (result.latest == null or
                 observed.observed_at >=
                     result.latest.?.value.report.?.value.work_state.?.observed_at)

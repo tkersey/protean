@@ -216,6 +216,8 @@ const Audit = struct {
                     const bytes = try self.body(ref);
                     var decoded = if (T == placement.Snapshot)
                         try placement.decodeSnapshot(self.store.allocator, bytes)
+                    else if (T == placement.ControlRecord)
+                        (try placement.RetainedControl.read(self.store.allocator, bytes)).decoded
                     else
                         try decodeRetained(T, self.store.allocator, bytes);
                     defer decoded.deinit();
@@ -278,7 +280,7 @@ const Audit = struct {
             const task = try fixed(16, try rows.bytes(0));
             const owner = self.tasks.get(task) orelse return error.CorruptState;
             const ref = try self.indexed(try rows.bytes(3));
-            var decoded = try contracts.decodeOwned(
+            var decoded = try decodeRetained(
                 state.Event,
                 self.store.allocator,
                 try self.body(ref),

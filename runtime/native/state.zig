@@ -116,7 +116,7 @@ pub fn decodeRetained(
         if (err == error.OutOfMemory) return err;
         if (T != RootOperation and T != ControllerResidual and T != ControllerSuccession and
             T != w.Work and T != w.WorkObservation and T != w.Trial and
-            T != w.ReplyObservation) return err;
+            T != w.ReplyObservation and T != w.Value and T != Event) return err;
         const old = contracts.decodeBeforeTrailingOptional(T, OuterOperation, "pair", a, bytes);
         return old catch |prior|
             return if (prior == error.OutOfMemory) prior else err;
