@@ -11979,6 +11979,57 @@ test "native_certification. a fenced capsule cannot renew the restarted turn's r
     }
 }
 
+test "native_certification. a reused work resident stamps a refused advance from its checkpoint" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const started = try startWorkspace(service, &fixture.owned, a);
+    const initial = try fixture.work(started);
+    const resident = service.active orelse return error.MissingResident;
+    try std.testing.expectEqual(started.work, resident.subject.work);
+    const opens = service.scheduling.resident_opens;
+    try advanceListWork(service, a, started);
+    const published = try fixture.work(started);
+    try std.testing.expectEqual(initial.execution_revision + 1, published.execution_revision);
+    try std.testing.expect(!published.terminal());
+    try std.testing.expectEqual(null, published.outer_operation);
+    try std.testing.expectEqual(null, published.cut);
+    try std.testing.expectEqual(resident.driver.work, service.active.?.driver.work);
+
+    evaluator.kosmos_refusals = .{ .site = .advance, .err = error.Busy, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try s6cPumpQuantum(service, a, published, 1);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expectEqual(opens, service.scheduling.resident_opens);
+    const refused = try fixture.work(started);
+    try std.testing.expectEqual(published.execution_revision, refused.execution_revision);
+    try std.testing.expectEqual(published.checkpoint, refused.checkpoint);
+    try std.testing.expectEqual(null, refused.outer_operation);
+    const cut = refused.cut orelse return error.MissingRefusal;
+    try std.testing.expectEqual(.transient, cut.class.?);
+    try std.testing.expectEqualStrings("Busy", try cut.@"error".text());
+    const stamp = cut.at orelse return error.MissingPosition;
+    try std.testing.expectEqual(null, stamp.capsule);
+    try std.testing.expectEqual(1, stamp.revision);
+
+    try service.park(a);
+    const task = (try service.task(a, started.task)).value;
+    _ = try service.resumeTask(a, "resume-work", started.task, task.revision);
+    const resumed = try fixture.work(started);
+    try std.testing.expectEqual(1, resumed.cut.?.reopens);
+    try std.testing.expectEqual(stamp, resumed.cut.?.at.?);
+    try waitForWork(service, resumed);
+    try pumpOneSlice(service, a, resumed, "progress-work");
+    const progressed = try fixture.work(started);
+    const pending = progressed.outer_operation orelse return error.TurnNotParked;
+    try std.testing.expectEqual(pending.capsule, progressed.cut.?.at.?.capsule.?);
+    try std.testing.expect(progressed.cut.?.at.?.revision > stamp.revision);
+    try std.testing.expectEqual(0, progressed.cut.?.reopens);
+    try service.validateWorkspace(a, started.task);
+}
+
 test "native_certification. T-N2 a sliced work's transient plan makes no Kosmos call" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;

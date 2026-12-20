@@ -587,9 +587,9 @@ const Storage = struct {
     segment_origin: ?SegmentOrigin,
     advance: union(enum) {
         ready: u64,
-        advancing,
+        advancing: u64,
         published: u64,
-        published_advance,
+        published_advance: u64,
     } = .{ .ready = 0 },
     producer: kosmos.ProducingRoot,
     owned: ?Owned = null,
@@ -926,7 +926,7 @@ pub const Driver = opaque {
             return error.InvalidArchive;
         const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
         const owner = driver.storage();
-        owner.advance = .advancing;
+        owner.advance = .{ .advancing = 0 };
         if (execution.owned() != null) {
             if (omitted) |saved| owner.attempt = .of(saved);
         }
@@ -997,6 +997,13 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
         return owner.host().residentRevision(owner.resident);
+    }
+    pub fn turnRevision(self: *Driver) !u64 {
+        const revision = try self.outerRevision();
+        return switch (self.storage().advance) {
+            .ready, .published => |floor| @max(1, floor),
+            .advancing, .published_advance => |offset| std.math.sub(u64, revision, offset),
+        };
     }
     fn checkpointFloor(self: *Driver) !u64 {
         return switch (self.storage().advance) {
@@ -1237,13 +1244,15 @@ pub const Driver = opaque {
     ) !Outcome(void) {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
+        const baseline = @max(1, try self.checkpointFloor());
+        const offset = try std.math.sub(u64, try self.outerRevision(), baseline);
         if (try self.arm()) |refused| return .{ .refused = refused };
         switch (try self.call(advanceCall, .{ control, guest_quantum })) {
             .ok => {},
             .refused => |refused| return .{ .refused = refused },
         }
         try self.clearReceipt();
-        owner.advance = .advancing;
+        owner.advance = .{ .advancing = offset };
         if (owner.segment_origin) |*origin| origin.begun = .{
             .control = recordDigest(data.invocation.Control, control),
             .quantum = guest_quantum,
@@ -1607,7 +1616,7 @@ pub const Driver = opaque {
         const closes = self.advancing();
         owner.advance = switch (owner.advance) {
             .ready => |floor| .{ .published = floor },
-            .advancing => .published_advance,
+            .advancing => |offset| .{ .published_advance = offset },
             .published, .published_advance => .{ .published = 0 },
         };
         self.handoff(.{ .publish = .{
@@ -2270,6 +2279,7 @@ pub const Driver = opaque {
         owner.attempt = .of(carried);
     }
     pub fn revise(self: *Driver, revision: u64) void {
+        self.acceptPublication();
         if (self.storage().owned) |*owned| owned.revision = revision;
     }
     pub fn attemptOpen(self: *Driver) bool {
@@ -2809,13 +2819,7 @@ pub const Root = opaque {
         return self.storage().driver.settling();
     }
     pub fn outerRevision(self: *Root) !u64 {
-        const owner = self.storage();
-        const revision = try owner.driver.outerRevision();
-        if (owner.origin != .program) return revision;
-        return switch (owner.driver.storage().advance) {
-            .ready, .published => |floor| @max(1, floor),
-            .advancing, .published_advance => revision,
-        };
+        return self.storage().driver.turnRevision();
     }
     pub fn progressPair(self: *Root) !?Certification.Pair {
         return self.storage().driver.progressPair();
@@ -2953,7 +2957,6 @@ pub const Root = opaque {
     pub fn revise(self: *Root, revision: u64) void {
         const owner = self.storage();
         if (owner.owned) |*owned| owned.revision = revision;
-        owner.driver.acceptPublication();
         owner.driver.revise(revision);
     }
     pub fn attemptOpen(self: *Root) bool {
@@ -5255,7 +5258,7 @@ test "E4 driver deferred adopt reports open slot and root realize rejects armed 
         .key = key,
         .bytes = 128,
     };
-    d_owner.advance = .advancing;
+    d_owner.advance = .{ .advancing = 0 };
     try std.testing.expect(root.storage().driver.attemptOpen());
     try std.testing.expect(root.storage().driver.hasActiveAttempt());
     try std.testing.expectEqual(key, root.storage().driver.slotKey().?);

@@ -306,17 +306,22 @@ status, the tests and PAREDROS read the realization, the fallback count and the
 observer through the witness their launch returned.
 
 `tools/check_kosmos_calls.sh` allows `Driver.outerRevision` to read the
-resident revision under a Kosmos lease. The read allocates no memory. A
-refusal uses it after the failed call returns. A root changing evaluators
+resident revision under a Kosmos lease. The read allocates no memory.
+The driver reads it before handing off an advance and after a refusal.
+A root changing evaluators
 passes the turn's checkpoint floor to its replacement driver. For a ready
 driver this is the stored floor. An advancing driver reads the resident revision.
 
-`Root.outerRevision` checks the live resident on every read. An unhanded
-program turn reports its checkpoint floor, at least one, across all executor
-forms. Once handed to the core, the turn reports actual resident progress.
-Publication preserves that position through a possible scheduler refusal.
-The next accepted begin or revision acknowledgment clears the published
-position. A replacement after publication starts at the new checkpoint.
+`Driver.turnRevision` measures progress from the checkpoint the turn would
+restart from. Roots, work and controller residuals use it for a refusal
+without a pending capsule. Before handoff the position is the checkpoint
+floor, at least one. At handoff the driver records how far the live resident
+is already above that starting position. Subtracting this offset on later
+reads counts progress made in the turn even when the resident served earlier
+turns. Publication preserves that position through a possible scheduler
+refusal. The next accepted begin or revision acknowledgment clears it.
+A pending capsule supplies its own position and provenance. A driver restored
+from a capsule keeps that revision history with zero offset.
 
 The other calls permitted outside the driver's refusal wrapper have specific
 owners and timing.

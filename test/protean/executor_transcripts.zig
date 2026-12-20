@@ -1540,3 +1540,70 @@ test "executor transcripts agree on certified outcomes across core direct and lo
         try std.testing.expect(view.certified2);
     }
 }
+
+test "executor transcripts agree on selected refusal progress after checkpoint replay" {
+    for (0..4) |stop| try selectedRefusal(true, 0, stop);
+}
+
+fn selectedRefusal(reuse: bool, floor: u64, stop: usize) !void {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const foreign = try Env.foreignRuntime(scratch);
+    var lane: Lane = undefined;
+    try lane.open(a, .core, foreign);
+    defer lane.close();
+    const roots = lane.launched.roots;
+    const prior = try roots.startSelected(
+        a,
+        @splat(1),
+        .of(&yielding_image),
+        .{ .initial_args = start_args },
+        lane.foreign,
+        .reference,
+    );
+    defer discardFlooredRoot(prior);
+    const first = try prior.complete(scratch, req(.none, 0).value());
+    prior.revise(1);
+    const saved = try scratch.dupe(u8, first.checkpoint);
+    roots.pace(1);
+    const active = if (reuse) prior else try restartSelected(&lane, saved, floor);
+    defer if (!reuse) discardFlooredRoot(active);
+    const turn = req(.none, 256).value();
+    try active.begin(turn);
+    const slices = stop -| 1;
+    for (0..slices) |_| try std.testing.expect(try active.step(scratch) == null);
+    evaluator.kosmos_refusals = .{
+        .err = error.Busy,
+        .site = if (stop == 0) .advance else .pump,
+        .times = 1,
+    };
+    defer evaluator.kosmos_refusals = .{};
+    try std.testing.expectError(error.Busy, active.step(scratch));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const stamp = try active.outerRevision();
+    const replay = try restartSelected(&lane, saved, floor);
+    defer discardFlooredRoot(replay);
+    try replay.begin(turn);
+    for (1..slices + 2) |index| {
+        try std.testing.expect(try replay.step(scratch) == null);
+        const held = try retainedTurn(replay, scratch, provenance);
+        defer held.deinit(scratch);
+        const capsule = try kosmos.Capsule.read(scratch, held.capsule);
+        try std.testing.expectEqual(index > slices, capsule.record.outer_revision > stamp);
+    }
+    try std.testing.expectEqual(@max(1, floor) + stop, stamp);
+}
+
+fn restartSelected(lane: *Lane, state: []const u8, floor: u64) !*evaluator.Root {
+    return lane.launched.roots.startSelectedFloored(
+        std.testing.allocator,
+        @splat(1),
+        .of(&yielding_image),
+        .{ .state = state },
+        lane.foreign,
+        .reference,
+        floor,
+    );
+}

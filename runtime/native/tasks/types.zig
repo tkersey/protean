@@ -613,7 +613,7 @@ pub const Resident = union(enum) {
     pub fn outerRevision(self: Resident) !u64 {
         return switch (self) {
             .root => |root| root.outerRevision(),
-            .work => |driver| driver.outerRevision(),
+            .work => |driver| driver.turnRevision(),
         };
     }
     pub fn progressPair(self: Resident) !?kosmos.Diagnostics.Certification.Pair {
