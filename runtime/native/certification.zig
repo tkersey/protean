@@ -3907,7 +3907,10 @@ pub const Owner = struct {
             return contracts.eql(current, prior) or current.extendsRange(prior);
         }
 
-        fn importedSince(store: *Store, task: state.TaskId, revision: u64) !bool {
+        const ImportKind = enum { local, offline, placement };
+
+        fn arrivalSince(store: *Store, task: state.TaskId, revision: u64) !ImportKind {
+            var result: ImportKind = .local;
             var query = try store.database.prepare(
                 "SELECT id FROM records WHERE task=? AND kind='origin'",
                 &.{.{ .blob = &task }},
@@ -3928,12 +3931,19 @@ pub const Owner = struct {
                 defer origin.deinit();
                 if (!contracts.eql(origin.value.task, task) or !contracts.eql(origin.value.id, id))
                     return error.CorruptState;
-                if (origin.value.source_revision >= revision) return true;
+                if (origin.value.source_revision < revision) continue;
+                if (origin.value.transfer != null) return .placement;
+                result = .offline;
             }
-            return false;
+            return result;
         }
 
-        fn workClock(store: *Store, task: state.TaskId) !?u64 {
+        const Publisher = struct {
+            revision: u64,
+            realization: u64,
+        };
+
+        fn workClock(store: *Store, task: state.TaskId) !?Publisher {
             const Work = @import("workspace_state.zig").Work;
             var workspace_record = try parkRecord(
                 Work,
@@ -3946,10 +3956,18 @@ pub const Owner = struct {
             defer workspace_record.deinit();
             if (!contracts.eql(workspace_record.value.task, task) or
                 !std.mem.allEqual(u8, &workspace_record.value.id, 0)) return error.CorruptState;
-            return workspace_record.value.execution_revision;
+            return .{
+                .revision = workspace_record.value.execution_revision,
+                .realization = workspace_record.value.realization_revision,
+            };
         }
 
-        fn publishedBoot(store: *Store, task: state.TaskId) !bool {
+        const Boot = struct {
+            epoch: ?u64,
+            earliest: u64,
+        };
+
+        fn bootClock(store: *Store, task: state.TaskId) !?Boot {
             var change = try parkRecord(
                 state.ControllerSuccession,
                 "controller_succession",
@@ -3957,34 +3975,47 @@ pub const Owner = struct {
                 store.allocator,
                 @splat(0),
                 task,
-            ) orelse return false;
+            ) orelse return null;
             defer change.deinit();
-            if (!contracts.eql(change.value.task, task) or
-                !std.mem.allEqual(u8, &change.value.id, 0)) return error.CorruptState;
-            return change.value.boot != null;
+            const value = change.value;
+            if (!contracts.eql(value.task, task) or !std.mem.allEqual(u8, &value.id, 0))
+                return error.CorruptState;
+            const activated = value.phase == .activated;
+            if (!activated and value.boot == null) return null;
+            return .{
+                .epoch = if (activated) value.activated_epoch else null,
+                .earliest = if (value.operator_admission) |prior| prior.revision +| 2 else 1,
+            };
         }
 
-        fn otherClock(store: *Store, task: state.TaskId, first: u64) !bool {
-            if (try workClock(store, task)) |clock| if (clock >= @max(1, first)) return true;
-            return publishedBoot(store, task);
+        fn otherClock(store: *Store, task: state.TaskId, fixed: Unchecked) !bool {
+            if (try workClock(store, task)) |clock| {
+                if (clock.revision >= @max(1, fixed.first)) return true;
+            }
+            const boot = try bootClock(store, task) orelse return false;
+            return boot.earliest <= fixed.last;
         }
 
-        fn rootClock(
-            store: *Store,
-            task: state.TaskId,
+        const RootClock = struct {
+            publisher: Publisher,
             epoch: u64,
-            match: enum { exact, at_least },
-        ) !?u64 {
+            arrival: ImportKind,
+        };
+
+        fn rootClock(store: *Store, task: state.TaskId) !?RootClock {
             var parent = store.decodedTask(store.allocator, task) catch |err| switch (err) {
                 error.UnknownTask => return null,
                 else => return err,
             };
             defer parent.deinit();
-            const current = parent.value.controller_epoch;
-            if (current < epoch or (match == .exact and current != epoch) or
-                try importedSince(store, task, 0))
-                return null;
-            return parent.value.execution_revision;
+            return .{
+                .publisher = .{
+                    .revision = parent.value.execution_revision,
+                    .realization = parent.value.realization_revision,
+                },
+                .epoch = parent.value.controller_epoch,
+                .arrival = try arrivalSince(store, task, 0),
+            };
         }
 
         fn omittedPeer(store: *Store, value: Exposure, fixed: Unchecked) !bool {
@@ -4035,15 +4066,40 @@ pub const Owner = struct {
                 store: *Store,
                 value: Exposure,
                 window: *const ExposureWindow,
-            ) !void {
+            ) !bool {
+                var possible_creator = false;
                 for (&window.pending) |entry| {
                     if (entry.key.empty()) continue;
-                    const job = try recorded(store, value, entry) orelse continue;
-                    if (exposureMatches(value, job.subject())) self.reserve(entry.revision);
+                    const job = try recorded(store, value, entry) orelse {
+                        possible_creator = true;
+                        continue;
+                    };
+                    if (!exposureMatches(value, job.subject())) continue;
+                    possible_creator = true;
+                    self.reserve(entry.revision);
                 }
+                return possible_creator;
             }
 
-            fn reserveOthers(self: *Slots, store: *Store, value: Exposure) !void {
+            fn reserveCreator(
+                self: *Slots,
+                publisher: Publisher,
+                other: Exposure,
+                fixed: Unchecked,
+            ) void {
+                if (other.uses != other.unchecked or other.uses == std.math.maxInt(u64)) return;
+                if (fixed.count == 0 or fixed.first > publisher.revision) return;
+                if (fixed.first == fixed.last or fixed.first == publisher.revision or
+                    (fixed.count == 2 and fixed.last > publisher.revision))
+                    self.reserve(fixed.first);
+            }
+
+            fn reserveOthers(
+                self: *Slots,
+                store: *Store,
+                value: Exposure,
+                publisher: Publisher,
+            ) !void {
                 const task = value.task;
                 const last = task ++ @as([1 + 32 + @sizeOf(Code)]u8, @splat(0xff));
                 var query = try store.database.prepare(
@@ -4058,16 +4114,19 @@ pub const Owner = struct {
                 while (try query.step() == .row) {
                     const other = try decode(Exposure, try query.bytes(0));
                     if (!exposureMatches(other, value.subject()) or other.inherited != 0 or
-                        !contracts.eql(other.pair.artifact, value.pair.artifact) or
                         contracts.eql(other.pair, value.pair)) continue;
+                    if (publisher.realization == 0 and
+                        !contracts.eql(other.pair.artifact, value.pair.artifact)) continue;
                     if (other.uses == 1 and other.unchecked == 1) {
                         self.reserve(other.first);
                         continue;
                     }
                     const id = try query.bytes(1);
-                    const saved = try read(store, ExposureWindow, .exposure_window, id) orelse
-                        continue;
-                    try self.reserveJobs(store, other, &saved);
+                    const saved = try read(store, ExposureWindow, .exposure_window, id);
+                    if (saved) |window| {
+                        if (try self.reserveJobs(store, other, &window)) continue;
+                        self.reserveCreator(publisher, other, window.fixed);
+                    } else self.reserveCreator(publisher, other, other.range());
                 }
             }
         };
@@ -4076,17 +4135,17 @@ pub const Owner = struct {
             store: *Store,
             value: Exposure,
             window: *const ExposureWindow,
-            clock: u64,
+            publisher: Publisher,
         ) !bool {
             const fixed = window.fixed;
-            const capacity = if (value.has_work == 0) clock +| 1 else clock;
+            const capacity = publisher.revision +| @intFromBool(value.has_work == 0);
             if (value.uses > capacity or fixed.first < value.has_work) return false;
             var slots: Slots = .{
                 .fixed = fixed,
                 .available = (fixed.last - fixed.first) +| 1,
             };
-            try slots.reserveJobs(store, value, window);
-            if (value.uses > 1) try slots.reserveOthers(store, value);
+            _ = try slots.reserveJobs(store, value, window);
+            if (value.uses > 1) try slots.reserveOthers(store, value, publisher);
             return fixed.count <= slots.available;
         }
 
@@ -4098,24 +4157,38 @@ pub const Owner = struct {
 
         fn mixedWorkspace(store: *Store, value: Exposure, window: *const ExposureWindow) !bool {
             const fixed = window.fixed;
-            if (value.inherited != 0 or fixed.count == 0 or fixed.first > fixed.last) return false;
+            if (fixed.count == 0 or fixed.first > fixed.last) return false;
             const crowded = fixed.count > (fixed.last - fixed.first) +| 1;
             const writing = store.transaction and !store.read_only;
             if (!crowded and value.suspect == 0 and writing) return false;
-            const other = try workClock(store, value.task) orelse return false;
-            const root = try rootClock(store, value.task, 0, .exact) orelse return false;
-            if (fixed.last > @max(root, other)) return false;
-            if (fixed.first > @min(root, other) and (crowded or value.uses <= fixed.count))
-                return false;
-            const tagged = if (value.has_work == 0) root else other;
-            if (!crowded and fixed.last <= tagged) {
-                const peer = if (value.has_work == 0) other else root;
-                if (writing or !reachesPeer(fixed, value.has_work != 0, peer)) return false;
-                if (try fitsPublisher(store, value, window, tagged) and
-                    !try omittedPeer(store, value, fixed)) return false;
+            const workspace = try workClock(store, value.task) orelse return false;
+            const root = try rootClock(store, value.task) orelse return false;
+            switch (root.arrival) {
+                .local => if (value.inherited != 0) return false,
+                .offline => if (value.inherited != value.unchecked) return false,
+                .placement => return false,
             }
-            if (value.has_work != 0 and try publishedBoot(store, value.task)) return false;
-            return true;
+            const tagged = if (value.has_work == 0) root.publisher else workspace;
+            const peer = if (value.has_work == 0) workspace else root.publisher;
+            if (fixed.last > @max(tagged.revision, peer.revision)) return false;
+            if (fixed.first > @min(tagged.revision, peer.revision) and
+                (crowded or value.uses <= fixed.count)) return false;
+            if (try bootClock(store, value.task)) |boot| {
+                if (value.has_work != 0 and boot.earliest <= fixed.last) return false;
+            }
+            if (root.epoch != 0) {
+                var zero = value;
+                zero.has_work = 1;
+                if (try activationBoundary(store, zero)) |boundary| {
+                    if (boundary.residual > boundary.execution and
+                        fixed.last > boundary.execution and fixed.first <= boundary.residual)
+                        return false;
+                }
+            }
+            if (crowded or fixed.last > tagged.revision) return true;
+            if (writing or !reachesPeer(fixed, value.has_work != 0, peer.revision)) return false;
+            return !try fitsPublisher(store, value, window, tagged) or
+                try omittedPeer(store, value, fixed);
         }
 
         fn retiredPrefix(
@@ -4136,7 +4209,7 @@ pub const Owner = struct {
                 if (fixed.last > cut) {
                     fixed.count = @min(available, fixed.count - 1);
                     const span = (cut - fixed.first) +| 1;
-                    if (fixed.count > span and !try otherClock(store, copy.value.task, fixed.first))
+                    if (fixed.count > span and !try otherClock(store, copy.value.task, fixed))
                         fixed.count = span;
                     fixed.last = if (fixed.count == 1) fixed.first else cut;
                 } else fixed.count = @min(available, fixed.count);
@@ -4216,7 +4289,7 @@ pub const Owner = struct {
             const fixed = shared.rows[1].window.fixed;
             if (fixed.count == 0 or fixed.first > cut or root.uses != root.unchecked or
                 root.uses == std.math.maxInt(u64) or (root.unchecked != 0 and root.first <= cut) or
-                try otherClock(store, root.task, fixed.first)) return null;
+                try otherClock(store, root.task, fixed)) return null;
             return shared.retiredPrefix(store, cut, missing, .{ .fixed = .{} });
         }
 
@@ -4226,8 +4299,10 @@ pub const Owner = struct {
             fixed: Unchecked,
             boundary: Activation,
         ) !?u64 {
-            if (fixed.last > boundary.residual and !try otherClock(store, task, fixed.first) and
-                fixed.last <= (try rootClock(store, task, 1, .exact) orelse 0)) return null;
+            const root = try rootClock(store, task) orelse return boundary.execution;
+            if (root.arrival == .local and root.epoch != 0 and
+                fixed.last > boundary.residual and fixed.last <= root.publisher.revision and
+                !try otherClock(store, task, fixed)) return null;
             return boundary.execution;
         }
 
@@ -4254,7 +4329,7 @@ pub const Owner = struct {
                 },
                 .promoted = true,
             };
-            if (try importedSince(store, copy.task, boundary.task))
+            if (try arrivalSince(store, copy.task, boundary.task) != .local)
                 return shared.importedPrefix(store, cut, stored == null);
             var carried = ExposureWindow{ .fixed = .{} };
             for (window.pending) |entry| {
@@ -4300,34 +4375,27 @@ pub const Owner = struct {
             return shared;
         }
 
-        fn copiedBoot(store: *Store, root: Row, boot: Row) !bool {
-            if (boot.value.uses != 1 or boot.value.inherited != 0 or boot.window.active())
-                return false;
-            const fixed = root.window.fixed;
-            const revision = boot.window.fixed.first;
-            if (boot.window.fixed.count != 1 or fixed.count == 0 or
-                revision < fixed.first or revision > fixed.last) return false;
+        fn copiedBoot(store: *Store, root: Row, source: Row) !u64 {
+            const fixed = source.window.fixed;
+            const target = root.window.fixed;
+            if (fixed.count == 0 or source.value.inherited != 0 or target.count == 0 or
+                fixed.last < target.first or fixed.first > target.last) return 0;
             const task = root.value.task;
-            var change = try parkRecord(
-                state.ControllerSuccession,
-                "controller_succession",
-                store,
-                store.allocator,
-                @splat(0),
-                task,
-            ) orelse return false;
-            defer change.deinit();
-            if (change.value.phase != .activated) return false;
-            const epoch = change.value.activated_epoch orelse return false;
-            const clock = try rootClock(store, task, epoch, .at_least) orelse return false;
-            if (root.value.inherited == 0 and revision <= clock) return false;
-            var query = try store.database.prepare(
-                "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
-                    "kind IN ('workspace_work','controller_residual') LIMIT 1",
-                &.{.{ .blob = &task }},
-            );
-            defer query.deinit();
-            return try query.step() != .row;
+            const boot = try bootClock(store, task) orelse return 0;
+            const epoch = boot.epoch orelse return 0;
+            const parent = try rootClock(store, task) orelse return 0;
+            if (parent.arrival != .local or parent.epoch < epoch) return 0;
+            const workspace = try workClock(store, task);
+            const limit = if (workspace) |clock| clock.revision else 0;
+            if (try activationBoundary(store, source.value) != null) return 0;
+            const inherited = root.value.inherited;
+            const sole_activation = epoch == 1 and parent.epoch == epoch;
+            const requires_boot = fixed.last >= boot.earliest and fixed.last > limit;
+            if (inherited != 0 and (sole_activation or requires_boot) and covers(target, fixed))
+                return @min(inherited, fixed.count);
+            if (!requires_boot or fixed.last > target.last) return 0;
+            if (inherited == 0 and fixed.last <= parent.publisher.revision) return 0;
+            return 1;
         }
 
         fn relocated(store: *Store, task: state.TaskId, pair: Pair) !?LegacyCoverage {
@@ -4352,10 +4420,11 @@ pub const Owner = struct {
                     if (item == null) {
                         root_row = row;
                     } else if (root_row) |root| {
-                        if (try copiedBoot(store, root, row)) return .{
+                        const common = try copiedBoot(store, root, row);
+                        if (common != 0) return .{
                             .rows = .{ root, row },
                             .promoted = true,
-                            .common_fixed = 1,
+                            .common_fixed = common,
                         };
                     }
                 }
@@ -4686,6 +4755,21 @@ pub const Owner = struct {
             }
             if (value.uses >= 2 or value.inherited != 0) {
                 if (try split(store, value, window, false)) |shared| return shared;
+            } else if (value.has_work == 1 and value.unchecked == 0 and value.suspect != 0) {
+                if (try activationBoundary(store, value)) |boundary| {
+                    if (boundary.execution == boundary.residual and
+                        try workClock(store, value.task) == null and
+                        try bootClock(store, value.task) == null and
+                        try arrivalSince(store, value.task, 0) == .local)
+                    {
+                        var root = value;
+                        root.has_work = 0;
+                        return .{ .rows = .{
+                            .{ .value = value, .window = window },
+                            .{ .value = root, .window = window },
+                        } };
+                    }
+                }
             }
             return .{
                 .rows = .{ .{ .value = value, .window = window }, undefined },

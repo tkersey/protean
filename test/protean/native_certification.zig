@@ -16370,6 +16370,14 @@ test "native_certification. reciprocal zero subjects retain distinct fixed uses 
 }
 
 fn recordForkImport(owner: *certification.Owner, task: [16]u8) !void {
+    return recordArrival(owner, task, @splat(23));
+}
+
+fn recordArrival(
+    owner: *certification.Owner,
+    task: [16]u8,
+    transfer: ?[32]u8,
+) !void {
     const store = &owner.namespace.store;
     const State = native.testing.state;
     const origin = State.Origin{
@@ -16378,7 +16386,7 @@ fn recordForkImport(owner: *certification.Owner, task: [16]u8) !void {
         .build = try store.putObject("previous build"),
         .native_identity = @splat(22),
         .source_revision = 10,
-        .transfer = @splat(23),
+        .transfer = transfer,
     };
     try store.createRecord(State.Origin, "origin", origin.id, task, origin);
 }
@@ -17433,6 +17441,15 @@ fn rootAt(owner: *certification.Owner, task: [16]u8, epoch: u64, revision: u64) 
 }
 
 fn zeroWorkAt(owner: *certification.Owner, task: [16]u8, revision: u64) !void {
+    return zeroWorkHistory(owner, task, revision, 0);
+}
+
+fn zeroWorkHistory(
+    owner: *certification.Owner,
+    task: [16]u8,
+    revision: u64,
+    realization: u64,
+) !void {
     const store = &owner.namespace.store;
     const ref = try store.putObject("work");
     const work: native.workspace.Work = .{
@@ -17444,6 +17461,7 @@ fn zeroWorkAt(owner: *certification.Owner, task: [16]u8, revision: u64) !void {
         .outcome = ref,
         .outcome_kind = .requested,
         .execution_revision = revision,
+        .realization_revision = realization,
         .control_revision = 1,
         .schedule = .parked,
         .event_watermark = 1,
@@ -17907,6 +17925,17 @@ fn historicalSuccession(
     phase: @FieldType(native.testing.state.ControllerSuccession, "phase"),
     epoch: ?u64,
 ) !void {
+    return admittedSuccession(owner, task, id, phase, epoch, null);
+}
+
+fn admittedSuccession(
+    owner: *certification.Owner,
+    task: [16]u8,
+    id: u8,
+    phase: @FieldType(native.testing.state.ControllerSuccession, "phase"),
+    epoch: ?u64,
+    admission: ?u64,
+) !void {
     const State = native.testing.state;
     const store = &owner.namespace.store;
     const ref = try store.putObject("succession");
@@ -17922,6 +17951,16 @@ fn historicalSuccession(
         .next_message = 1,
         .policy = ref,
         .phase = phase,
+        .operator_admission = if (admission) |revision| .{
+            .revision = revision,
+            .event = 2,
+            .occurrence = .{
+                .id = @splat(8),
+                .task = task,
+                .request = @splat(4),
+                .request_object = ref,
+            },
+        } else null,
         .boot = if (phase == .activated or phase == .ready)
             .{ .checkpoint = ref, .outcome = ref }
         else
@@ -18153,4 +18192,227 @@ test "native_certification. a second boot copy survives recovery and export" {
 test "native_certification. separate boot histories stay distinct after two activations" {
     try laterBoot(.separate, true, false);
     try laterBoot(.separate, false, true);
+}
+
+const PublisherHistory = enum { earlier, activated, offline, independent };
+
+fn publicationOrder(mode: PublisherHistory, work: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("publication-order");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, @intFromBool(mode == .activated), 5);
+    try zeroWorkAt(owner, task, 5);
+    switch (mode) {
+        .earlier => try admittedSuccession(owner, task, 0, .ready, null, 6),
+        .activated => try historicalSuccession(owner, task, 2, .activated, 1),
+        .offline => try recordArrival(owner, task, null),
+        .independent => try admittedSuccession(owner, task, 0, .ready, null, 2),
+    }
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(work, 2, &.{ 5, 5 });
+    row.inherited = if (mode == .offline) 2 else 0;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 2, .sequence = 8 };
+    try owner.putExposure(ForkHistory.jobAt(task, 5, work).subject(), row.pair.toPair(), row);
+    try held.namespace.commit("test.publication-order");
+    try checkHistoricalCoverage(owner, row, mode != .independent, inspect);
+}
+
+test "native_certification. later adoption cannot account for earlier coincident uses" {
+    try publicationOrder(.earlier, true, true);
+    try publicationOrder(.independent, true, true);
+}
+
+test "native_certification. nonzero activation preserves earlier shared coverage" {
+    try publicationOrder(.activated, true, false);
+    try publicationOrder(.activated, false, true);
+}
+
+test "native_certification. offline inheritance preserves coincident publications" {
+    try publicationOrder(.offline, false, true);
+    try publicationOrder(.offline, true, false);
+}
+
+fn dormantResidual(credited: bool, advanced: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("dormant-residual");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 2, 7);
+    try recordForkClocks(owner, task, 3, if (advanced) 6 else 3);
+    try historicalSuccession(owner, task, 2, .activated, 2);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = if (credited) writer.row(true, 1, &.{}) else writer.row(true, 2, &.{6});
+    row.suspect = 1;
+    row.witness = .{ .issuer = 3, .sequence = 7 };
+    if (credited) {
+        try ForkHistory.writeOld(owner, row);
+        const id = task ++ row.work ++ std.mem.asBytes(&row.pair).*;
+        const suspect = @backingInt(certification.Kind.suspect);
+        try store.putCertification(suspect, &id, std.mem.asBytes(&row));
+    } else {
+        const peer = ForkHistory.jobAt(task, 6, true).subject();
+        try owner.putExposure(peer, row.pair.toPair(), row);
+    }
+    try held.namespace.commit("test.dormant-residual");
+    if (inspect) try expectWitness(owner, row, !advanced);
+    try reopenCoverage(owner);
+    try expectWitness(owner, row, !advanced);
+    try store.begin();
+    const work = ForkHistory.jobAt(task, 6, true).subject();
+    try owner.putExposure(work, row.pair.toPair(), (try owner.exposure(work, row.pair.toPair())).?);
+    try held.namespace.commit("test.migrated-residual");
+    try expectWitness(owner, row, !advanced);
+}
+
+fn expectWitness(owner: *certification.Owner, row: certification.Exposure, shared: bool) !void {
+    const rows = try owner.suspects(owner.allocator);
+    defer owner.allocator.free(rows);
+    var seen = [_]bool{ false, false };
+    for (rows) |value| {
+        if (!contracts.eql(value.task, row.task) or !contracts.eql(value.pair, row.pair)) continue;
+        try std.testing.expect(!seen[value.has_work]);
+        seen[value.has_work] = true;
+        try std.testing.expectEqualDeep(row.witness, value.witness);
+        try std.testing.expectEqual(row.unchecked, value.unchecked);
+    }
+    try std.testing.expectEqual(shared, seen[0]);
+    try std.testing.expect(seen[1]);
+    try inspectClocks(owner, row, shared);
+}
+
+test "native_certification. later activations retain the stationary residual source" {
+    try dormantResidual(false, false, true);
+    try dormantResidual(false, true, false);
+}
+
+test "native_certification. credit before activation preserves suspicion without debt" {
+    try dormantResidual(true, false, false);
+    try dormantResidual(true, true, true);
+}
+
+const JointHistory = enum { fixed, pending, work_first, switched, unbound };
+
+fn jointPublication(mode: JointHistory, reverse: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("joint-publication");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const switched = mode == .switched or mode == .unbound;
+    try rootAt(owner, task, 0, if (switched) 2 else 1);
+    try zeroWorkHistory(owner, task, 2, @intFromBool(mode == .switched));
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = if (switched) writer.row(true, 2, &.{ 1, 2 }) else writer.row(false, 2, &.{1});
+    row.inherited = 0;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 4, .sequence = 5 };
+    const subject = ForkHistory.jobAt(task, 1, switched).subject();
+    if (reverse) try owner.putExposure(subject, row.pair.toPair(), row);
+    var other = if (switched)
+        writer.row(true, 1, &.{2})
+    else
+        writer.row(mode == .work_first, 2, &.{ 1, 2 });
+    other.inherited = 0;
+    other.pair.compiler = @splat(0x7a);
+    other.pair.code = @splat(0x7b);
+    if (switched) other.pair.artifact = @splat(0x7c);
+    try ForkHistory.writeOld(owner, other);
+    if (mode == .pending) {
+        var window: certification.ExposureWindow = .{
+            .fixed = .{ .count = 1, .first = 1, .last = 1 },
+        };
+        var job = ForkHistory.jobAt(task, 2, true);
+        job.pair = other.pair;
+        try retainForkJob(owner, &window, job);
+        try oldWindow(owner, job, window);
+    }
+    if (!reverse) try owner.putExposure(subject, row.pair.toPair(), row);
+    try held.namespace.commit("test.joint-publication");
+    const shared = mode != .work_first and mode != .unbound;
+    try checkHistoricalCoverage(owner, row, shared, inspect);
+}
+
+test "native_certification. a creator with a shorter clock occupies the only possible slot" {
+    try jointPublication(.fixed, false, true);
+    try jointPublication(.pending, true, false);
+}
+
+test "native_certification. realized work cannot publish twice at one execution revision" {
+    try jointPublication(.switched, true, true);
+}
+
+test "native_certification. independent publishers do not occupy the competing slot" {
+    try jointPublication(.work_first, true, false);
+    try jointPublication(.unbound, false, true);
+}
+
+const CoexistingBoot = enum { distinct, covered, converted, agreed, released };
+
+fn coexistingBoot(mode: CoexistingBoot, reverse: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("coexisting-boot");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "fork", text("fork"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const distinct = mode == .distinct;
+    try rootAt(owner, task, if (distinct) 2 else 1, 4);
+    if (distinct) try historicalSuccession(owner, task, 2, .activated, 1);
+    try historicalSuccession(owner, task, 0, .activated, if (distinct) 2 else 1);
+    try zeroWorkAt(owner, task, 1);
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const uses: u64 = if (mode == .converted or mode == .agreed) 2 else 1;
+    var work = writer.row(true, uses, switch (mode) {
+        .converted => &.{ 1, 9 },
+        .distinct => &.{1},
+        else => &.{9},
+    });
+    work.inherited = 0;
+    var root = writer.row(false, 1 + uses, if (mode == .converted) &.{ 0, 1, 9 } else &.{ 1, 9 });
+    root.inherited = if (mode == .released) 0 else if (mode == .converted) 2 else 1;
+    if (reverse) try writeTaggedFork(owner, work, null);
+    try writeTaggedFork(owner, root, null);
+    if (!reverse) try writeTaggedFork(owner, work, null);
+    try held.namespace.commit("test.coexisting-boot");
+    const expected: u64 = if (distinct) 0 else work.unchecked;
+    if (inspect) {
+        const overlap = try certification.Owner.archiveOverlap(store, root);
+        try std.testing.expectEqual(expected, overlap);
+    }
+    try reopenCoverage(owner);
+    const head = store.head;
+    try reopenCoverage(owner);
+    try std.testing.expectEqualDeep(head, store.head);
+    const common = try certification.Owner.archiveOverlap(store, root);
+    try std.testing.expectEqual(expected, common);
+}
+
+test "native_certification. a zero boot copies contributing work without double counting" {
+    try coexistingBoot(.converted, false, true);
+    try coexistingBoot(.agreed, true, false);
+    try coexistingBoot(.covered, false, false);
+    try coexistingBoot(.released, true, true);
+}
+
+test "native_certification. a later workspace can coincide with an independent root" {
+    try coexistingBoot(.distinct, false, true);
 }
