@@ -3933,26 +3933,144 @@ pub const Owner = struct {
             return false;
         }
 
-        fn otherClock(store: *Store, task: state.TaskId) !bool {
-            var query = try store.database.prepare(
-                "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
-                    "kind IN ('workspace_work','controller_succession') LIMIT 1",
-                &.{.{ .blob = &task }},
-            );
-            defer query.deinit();
-            return try query.step() == .row;
+        fn workClock(store: *Store, task: state.TaskId) !?u64 {
+            const Work = @import("workspace_state.zig").Work;
+            var workspace_record = try parkRecord(
+                Work,
+                "workspace_work",
+                store,
+                store.allocator,
+                @splat(0),
+                task,
+            ) orelse return null;
+            defer workspace_record.deinit();
+            if (!contracts.eql(workspace_record.value.task, task) or
+                !std.mem.allEqual(u8, &workspace_record.value.id, 0)) return error.CorruptState;
+            return workspace_record.value.execution_revision;
         }
 
-        fn rootClock(store: *Store, task: state.TaskId, epoch: u64) !?u64 {
+        fn publishedBoot(store: *Store, task: state.TaskId) !bool {
+            var change = try parkRecord(
+                state.ControllerSuccession,
+                "controller_succession",
+                store,
+                store.allocator,
+                @splat(0),
+                task,
+            ) orelse return false;
+            defer change.deinit();
+            if (!contracts.eql(change.value.task, task) or
+                !std.mem.allEqual(u8, &change.value.id, 0)) return error.CorruptState;
+            return change.value.boot != null;
+        }
+
+        fn otherClock(store: *Store, task: state.TaskId, first: u64) !bool {
+            if (try workClock(store, task)) |clock| if (clock >= @max(1, first)) return true;
+            return publishedBoot(store, task);
+        }
+
+        fn rootClock(
+            store: *Store,
+            task: state.TaskId,
+            epoch: u64,
+            match: enum { exact, at_least },
+        ) !?u64 {
             var parent = store.decodedTask(store.allocator, task) catch |err| switch (err) {
                 error.UnknownTask => return null,
                 else => return err,
             };
             defer parent.deinit();
-            if (parent.value.controller_epoch != epoch or try importedSince(store, task, 0))
+            const current = parent.value.controller_epoch;
+            if (current < epoch or (match == .exact and current != epoch) or
+                try importedSince(store, task, 0))
                 return null;
             return parent.value.execution_revision;
         }
+
+        fn omittedPeer(store: *Store, value: Exposure, fixed: Unchecked) !bool {
+            if (value.uses < 2) return false;
+            const code = value.pair;
+            const first = Overflow.id(code, 0);
+            const last = Overflow.id(code, std.math.maxInt(u64));
+            var query = try store.database.prepare(
+                "SELECT body FROM certification WHERE kind=? AND id BETWEEN ? AND ?",
+                &.{
+                    .{ .integer = @backingInt(Kind.overflow) },
+                    .{ .blob = &first },
+                    .{ .blob = &last },
+                },
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                const miss = try decode(Overflow, try query.bytes(0));
+                if (miss.outcome != .publication or !contracts.eql(miss.task, value.task) or
+                    miss.has_work == value.has_work or !std.mem.allEqual(u8, &miss.work, 0) or
+                    miss.revision < fixed.first or miss.revision > fixed.last) continue;
+                const peer: Subject = .{
+                    .task = value.task,
+                    .work = if (miss.has_work == 0) null else miss.work,
+                };
+                const id = exposureId(peer, code.toPair());
+                const row = try read(store, Exposure, .exposure, &id) orelse return true;
+                const other = (try targetWindow(store, row)).fixed;
+                if (other.count == 0 or miss.revision < other.first or
+                    miss.revision > other.last) return true;
+            }
+            return false;
+        }
+
+        const Slots = struct {
+            fixed: Unchecked,
+            available: u64,
+
+            fn reserve(self: *Slots, revision: u64) void {
+                if (revision < self.fixed.first or revision > self.fixed.last) return;
+                if (revision == self.fixed.first or revision == self.fixed.last) {
+                    self.available = 0;
+                } else self.available -|= 1;
+            }
+
+            fn reserveJobs(
+                self: *Slots,
+                store: *Store,
+                value: Exposure,
+                window: *const ExposureWindow,
+            ) !void {
+                for (&window.pending) |entry| {
+                    if (entry.key.empty()) continue;
+                    const job = try recorded(store, value, entry) orelse continue;
+                    if (exposureMatches(value, job.subject())) self.reserve(entry.revision);
+                }
+            }
+
+            fn reserveOthers(self: *Slots, store: *Store, value: Exposure) !void {
+                const task = value.task;
+                const last = task ++ @as([1 + 32 + @sizeOf(Code)]u8, @splat(0xff));
+                var query = try store.database.prepare(
+                    "SELECT body,id FROM certification WHERE kind=? AND id BETWEEN ? AND ?",
+                    &.{
+                        .{ .integer = @backingInt(Kind.exposure) },
+                        .{ .blob = &task },
+                        .{ .blob = &last },
+                    },
+                );
+                defer query.deinit();
+                while (try query.step() == .row) {
+                    const other = try decode(Exposure, try query.bytes(0));
+                    if (!exposureMatches(other, value.subject()) or other.inherited != 0 or
+                        !contracts.eql(other.pair.artifact, value.pair.artifact) or
+                        contracts.eql(other.pair, value.pair)) continue;
+                    if (other.uses == 1 and other.unchecked == 1) {
+                        self.reserve(other.first);
+                        continue;
+                    }
+                    const id = try query.bytes(1);
+                    const saved = try read(store, ExposureWindow, .exposure_window, id) orelse
+                        continue;
+                    try self.reserveJobs(store, other, &saved);
+                }
+            }
+        };
 
         fn fitsPublisher(
             store: *Store,
@@ -3963,16 +4081,13 @@ pub const Owner = struct {
             const fixed = window.fixed;
             const capacity = if (value.has_work == 0) clock +| 1 else clock;
             if (value.uses > capacity or fixed.first < value.has_work) return false;
-            var available_slots = (fixed.last - fixed.first) +| 1;
-            for (&window.pending) |entry| {
-                if (entry.key.empty()) continue;
-                if (entry.revision < fixed.first or entry.revision > fixed.last) continue;
-                const job = try recorded(store, value, entry) orelse continue;
-                if (!exposureMatches(value, job.subject())) continue;
-                if (entry.revision == fixed.first or entry.revision == fixed.last) return false;
-                available_slots -|= 1;
-            }
-            return fixed.count <= available_slots;
+            var slots: Slots = .{
+                .fixed = fixed,
+                .available = (fixed.last - fixed.first) +| 1,
+            };
+            try slots.reserveJobs(store, value, window);
+            if (value.uses > 1) try slots.reserveOthers(store, value);
+            return fixed.count <= slots.available;
         }
 
         fn reachesPeer(fixed: Unchecked, root_peer: bool, clock: u64) bool {
@@ -3987,20 +4102,8 @@ pub const Owner = struct {
             const crowded = fixed.count > (fixed.last - fixed.first) +| 1;
             const writing = store.transaction and !store.read_only;
             if (!crowded and value.suspect == 0 and writing) return false;
-            const Work = @import("workspace_state.zig").Work;
-            var workspace = try parkRecord(
-                Work,
-                "workspace_work",
-                store,
-                store.allocator,
-                @splat(0),
-                value.task,
-            ) orelse return false;
-            defer workspace.deinit();
-            if (!contracts.eql(workspace.value.task, value.task) or
-                !std.mem.allEqual(u8, &workspace.value.id, 0)) return error.CorruptState;
-            const root = try rootClock(store, value.task, 0) orelse return false;
-            const other = workspace.value.execution_revision;
+            const other = try workClock(store, value.task) orelse return false;
+            const root = try rootClock(store, value.task, 0, .exact) orelse return false;
             if (fixed.last > @max(root, other)) return false;
             if (fixed.first > @min(root, other) and (crowded or value.uses <= fixed.count))
                 return false;
@@ -4008,15 +4111,11 @@ pub const Owner = struct {
             if (!crowded and fixed.last <= tagged) {
                 const peer = if (value.has_work == 0) other else root;
                 if (writing or !reachesPeer(fixed, value.has_work != 0, peer)) return false;
-                if (try fitsPublisher(store, value, window, tagged)) return false;
+                if (try fitsPublisher(store, value, window, tagged) and
+                    !try omittedPeer(store, value, fixed)) return false;
             }
-            var query = try store.database.prepare(
-                "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
-                    "kind IN ('controller_residual','controller_succession') LIMIT 1",
-                &.{.{ .blob = &value.task }},
-            );
-            defer query.deinit();
-            return try query.step() != .row;
+            if (value.has_work != 0 and try publishedBoot(store, value.task)) return false;
+            return true;
         }
 
         fn retiredPrefix(
@@ -4037,7 +4136,7 @@ pub const Owner = struct {
                 if (fixed.last > cut) {
                     fixed.count = @min(available, fixed.count - 1);
                     const span = (cut - fixed.first) +| 1;
-                    if (fixed.count > span and !try otherClock(store, copy.value.task))
+                    if (fixed.count > span and !try otherClock(store, copy.value.task, fixed.first))
                         fixed.count = span;
                     fixed.last = if (fixed.count == 1) fixed.first else cut;
                 } else fixed.count = @min(available, fixed.count);
@@ -4117,7 +4216,7 @@ pub const Owner = struct {
             const fixed = shared.rows[1].window.fixed;
             if (fixed.count == 0 or fixed.first > cut or root.uses != root.unchecked or
                 root.uses == std.math.maxInt(u64) or (root.unchecked != 0 and root.first <= cut) or
-                try otherClock(store, root.task)) return null;
+                try otherClock(store, root.task, fixed.first)) return null;
             return shared.retiredPrefix(store, cut, missing, .{ .fixed = .{} });
         }
 
@@ -4127,8 +4226,8 @@ pub const Owner = struct {
             fixed: Unchecked,
             boundary: Activation,
         ) !?u64 {
-            if (fixed.last > boundary.residual and !try otherClock(store, task) and
-                fixed.last <= (try rootClock(store, task, 1) orelse 0)) return null;
+            if (fixed.last > boundary.residual and !try otherClock(store, task, fixed.first) and
+                fixed.last <= (try rootClock(store, task, 1, .exact) orelse 0)) return null;
             return boundary.execution;
         }
 
@@ -4218,9 +4317,9 @@ pub const Owner = struct {
                 task,
             ) orelse return false;
             defer change.deinit();
-            if (change.value.phase != .activated or change.value.activated_epoch != 1)
-                return false;
-            const clock = try rootClock(store, task, 1) orelse return false;
+            if (change.value.phase != .activated) return false;
+            const epoch = change.value.activated_epoch orelse return false;
+            const clock = try rootClock(store, task, epoch, .at_least) orelse return false;
             if (root.value.inherited == 0 and revision <= clock) return false;
             var query = try store.database.prepare(
                 "SELECT 1 FROM records WHERE task=? AND id=zeroblob(32) AND " ++
