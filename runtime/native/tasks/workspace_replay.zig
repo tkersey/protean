@@ -420,7 +420,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .controller_residual,
                             item.value.id,
                         );
-                        try ResidualValidation.validateResidualPublication(
+                        const writer = try ResidualValidation.validateResidualPublication(
                             validation.service,
                             validation.a,
                             validation.parent,
@@ -434,12 +434,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             const id = try eventSubjectId(validation.a, event_value, .residual);
                             if (!contracts.eql(id, item.value.id)) return error.InvalidArchive;
                         }
-                        const prior = validation.residuals.get(item.value.id);
-                        const last = if (prior) |row| row.cut else null;
-                        if (item.cut) |cut| {
-                            if (!contracts.eql(last, item.cut))
-                                try validation.recorded(cut.executable);
-                        }
+                        if (writer) |executable| try validation.recorded(executable);
                         try validation.residuals.put(item.value.id, item);
                     }
                 }

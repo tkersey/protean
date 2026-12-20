@@ -24082,7 +24082,8 @@ fn reconstructionNamespaceOwner(source_owner: anytype) !void {
     const path = if (process) |p| p.path else try std.fmt.allocPrint(scratch, "{s}/state", .{
         path_buffer[0..length],
     });
-    const destination_identity: ?[32]u8 = if (scenario == .model_mobility) identity: {
+    const prepare_destination = scenario == .model_mobility or residual_move != null;
+    const destination_identity: ?[32]u8 = if (prepare_destination) identity: {
         var destination = try native.Namespace.open(
             a,
             io,
@@ -26433,6 +26434,12 @@ fn s6bPublishedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
     if (!contracts.eql(snapshot, pending.capsule)) return;
     try std.testing.expectEqual(0, residual.cut.?.reopens);
     try s6bExport(fixture, frame, "progressed");
+    if (residual_move) |route| {
+        try moveProgressedResidual(fixture, frame, residual, route);
+        s6b_residual_published = true;
+        fixture.progress.residual_refused = true;
+        return;
+    }
     try parkProgressedResidual(fixture, frame, residual);
     s6b_residual_progressed = true;
 }
@@ -29393,4 +29400,89 @@ test "workspace commands replay controller cuts by record kind and id" {
         try ControllerCutReplay.run(order, false);
         try ControllerCutReplay.run(order, true);
     }
+}
+
+const ResidualMove = struct { build: u8, inspect: bool };
+var residual_move: ?ResidualMove = null;
+
+fn moveProgressedResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+    route: ResidualMove,
+) !void {
+    const p = native.placement;
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const path = try std.fmt.allocPrint(a, "{s}/model-destination", .{root});
+    const bundle = try std.fmt.allocPrint(a, "{s}/residual.par", .{root});
+    const sender = fixture.service;
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(82));
+    var disclosure: u8 = 0;
+    var remote = try reconstructionDestinationPeer(
+        sender,
+        a,
+        row.task,
+        fixture.destination_identity.?,
+        key,
+        &disclosure,
+    );
+    var local = remote;
+    local.name = "source";
+    local.site = .{
+        .key = fixture.placement.signing_key.public_key.toBytes(),
+        .namespace = sender.namespace.identity,
+    };
+    remote.native_build = @splat(route.build);
+    var sending = fixture.placement.*;
+    sending.peers = &.{remote};
+    const prior = sender.profile.placement;
+    defer if (fixture.service_open.*) {
+        sender.profile.placement = prior;
+    };
+    sender.profile.placement = &sending;
+    const subject: p.Subject = .{ .task = row.task };
+    const cut = try sender.placementCut(a, subject);
+    _ = try sender.placementFreeze(a, subject, remote.name, cut, @splat(85));
+    const offer = try sender.placementOffer(a, subject, remote.name, bundle);
+    try sender.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, path);
+    defer support.expectCleanup(namespace.close());
+    const receiving: p.Configuration = .{ .signing_key = key, .peers = &.{local} };
+    var profile = fixture.profile;
+    profile.placement = &receiving;
+    profile.runtime_identity = remote.native_build;
+    var destination = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        profile,
+    );
+    defer support.expectCleanup(destination.close(fixture.a));
+    const arrived = try destination.placementAccept(a, "move", local.name, offer, bundle);
+    try std.testing.expectEqual(.accepted, arrived.value.verdict);
+    if (route.inspect) try destination.validateWorkspace(a, row.task);
+    const receiver = .{ .service = &destination, .namespace = &namespace, .task = row.task };
+    try parkProgressedResidual(receiver, a, row);
+    const archive = try std.fmt.allocPrint(a, "{s}/after-progress.par", .{root});
+    _ = try destination.exportCheckpoint(a, row.task, archive);
+}
+
+fn movedProgress(build: u8, inspect: bool) !void {
+    residual_move = .{ .build = build, .inspect = inspect };
+    defer residual_move = null;
+    s6b_refused_residual = null;
+    s6b_residual_progressed = false;
+    s6b_residual_published = false;
+    try reconstructionContinuity(null, .residual_retain_published);
+    try std.testing.expect(s6b_residual_published);
+}
+
+test "T-m6 park after placement carries the residual refusal from its original executable" {
+    try movedProgress(43, true);
 }

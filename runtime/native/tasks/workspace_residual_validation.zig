@@ -360,7 +360,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             prior: ?state.ResidualPublication,
             command: ?workspace.PublicationCommand,
             admission: ?WorkspaceAdmission,
-        ) !void {
+        ) !?state.Digest {
             var validation = ResidualPublicationValidation{
                 .self = self,
                 .a = a,
@@ -373,7 +373,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = item.value,
                 .expected = undefined,
             };
-            return validation.run();
+            try validation.run();
+            return validation.recording;
         }
         const ResidualPublicationValidation = residualPublicationValidationType();
         fn residualPublicationValidationType() type {
@@ -388,6 +389,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admission: ?WorkspaceAdmission,
                 value: state.ControllerResidualObservation,
                 expected: state.ControllerResidualObservation,
+                recording: ?state.Digest = null,
                 fn run(ctx: *@This()) !void {
                     if (!std.meta.eql(ctx.value.task, ctx.parent.id)) return error.InvalidArchive;
                     try ctx.occurrenceIdentity();
@@ -542,6 +544,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const parent = ctx.parent;
                     const last = before.cut;
                     _ = try Refusals.cutAdmitted(ctx.self, ctx.a, parent, turn, last, after, true);
+                    ctx.recording = after.executable;
                 }
 
                 fn selectedCommand(
@@ -694,6 +697,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
                     const blocks = turn_verdict.Verdict.validate(after, facts, moment) == .blocks;
                     if (held != blocks) return error.InvalidArchive;
+                    ctx.recording = after.executable;
                     return true;
                 }
 

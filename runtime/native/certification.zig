@@ -2514,7 +2514,7 @@ pub const Owner = struct {
     ) !?@import("protean_contracts").Decoded(T) {
         const bytes = try store.recordBytes(a, kind, id, task) orelse return null;
         defer a.free(bytes);
-        return try @import("protean_contracts").decodeOwned(T, a, bytes);
+        return try state.decodeRetained(T, a, bytes);
     }
 
     fn opens(self: *Owner, operation: ?state.OuterOperation, key: Id) !bool {
@@ -3941,6 +3941,7 @@ pub const Owner = struct {
         const Publisher = struct {
             revision: u64,
             realization: u64,
+            epoch: u64 = 0,
         };
 
         fn workClock(store: *Store, task: state.TaskId) !?Publisher {
@@ -4010,7 +4011,6 @@ pub const Owner = struct {
 
         const RootClock = struct {
             publisher: Publisher,
-            epoch: u64,
             arrival: ImportKind,
         };
 
@@ -4024,8 +4024,8 @@ pub const Owner = struct {
                 .publisher = .{
                     .revision = parent.value.execution_revision,
                     .realization = parent.value.realization_revision,
+                    .epoch = parent.value.controller_epoch,
                 },
-                .epoch = parent.value.controller_epoch,
                 .arrival = try arrivalSince(store, task, 0),
             };
         }
@@ -4137,6 +4137,8 @@ pub const Owner = struct {
                     if (publisher.realization == 0 and
                         !contracts.eql(other.pair.artifact, value.pair.artifact)) continue;
                     if (other.uses == 1 and other.unchecked == 1) {
+                        if (publisher.epoch != 0 and other.first != 0 and
+                            try bootCopies(store, other, other.range(), publisher.epoch)) continue;
                         self.reserve(other.first);
                         continue;
                     }
@@ -4198,7 +4200,7 @@ pub const Owner = struct {
             if (boot) |change| {
                 if (value.has_work != 0 and change.earliest <= fixed.last) return false;
             }
-            if (root.epoch != 0) {
+            if (root.publisher.epoch != 0) {
                 var zero = value;
                 zero.has_work = 1;
                 if (try activationBoundary(store, zero)) |boundary| {
@@ -4209,13 +4211,13 @@ pub const Owner = struct {
             }
             if (crowded) return true;
             if (fixed.last > tagged.revision) {
-                if (value.has_work == 0 and root.arrival == .local and root.epoch != 0 and
-                    (fixed.count == 1 or (fixed.count == 2 and fixed.first == 0)) and
-                    try activeBoot(store, value, fixed.last, root.epoch)) return false;
+                if (value.has_work == 0 and root.arrival == .local and root.publisher.epoch != 0 and
+                    (try omissions(store, value, fixed)).count == 0 and
+                    try bootCopies(store, value, fixed, root.publisher.epoch)) return false;
                 return true;
             }
             if (writing or !reachesPeer(fixed, value.has_work != 0, peer.revision)) return false;
-            const offline = root.arrival == .offline and root.epoch == 0 and boot == null;
+            const offline = root.arrival == .offline and root.publisher.epoch == 0 and boot == null;
             return !try fitsPublisher(store, value, window, tagged, offline) or
                 (try omissions(store, value, fixed)).count != 0;
         }
@@ -4338,7 +4340,7 @@ pub const Owner = struct {
             const prior = Prefix{ .limit = boundary.execution };
             if (fixed.count == 0 or fixed.last <= boundary.execution) return prior;
             const root = try rootClock(store, copy.task) orelse return prior;
-            if (root.arrival != .local or root.epoch == 0) return prior;
+            if (root.arrival != .local or root.publisher.epoch == 0) return prior;
             if (fixed.last > boundary.residual and fixed.last <= root.publisher.revision and
                 !try otherClock(store, copy.task, fixed)) return .{ .limit = null };
             var later = fixed;
@@ -4425,12 +4427,12 @@ pub const Owner = struct {
             const boot = try bootClock(store, task) orelse return 0;
             const epoch = boot.epoch orelse return 0;
             const parent = try rootClock(store, task) orelse return 0;
-            if (parent.arrival != .local or parent.epoch < epoch) return 0;
+            if (parent.arrival != .local or parent.publisher.epoch < epoch) return 0;
             const workspace = try workClock(store, task);
             const limit = if (workspace) |clock| clock.revision else 0;
             if (try activationBoundary(store, source.value) != null) return 0;
             const inherited = root.value.inherited;
-            const sole_activation = epoch == 1 and parent.epoch == epoch;
+            const sole_activation = epoch == 1 and parent.publisher.epoch == epoch;
             const requires_boot = fixed.last >= boot.earliest and fixed.last > limit;
             const covered = covers(target, fixed);
             switch (boot.work) {
@@ -4807,13 +4809,20 @@ pub const Owner = struct {
             return child;
         }
 
-        fn activeBoot(store: *Store, value: Exposure, revision: u64, epoch: u64) !bool {
+        fn bootCopies(store: *Store, value: Exposure, fixed: Unchecked, epoch: u64) !bool {
+            var copies: Unchecked = .{};
+            if (fixed.first == 0) copies.add(0);
             var rows = try separatePublishers(store, &value.task, .controller_succession);
             defer rows.deinit();
             while (try rows.step() == .row) {
                 const boot = try childExposure(store, value, try rows.bytes(0)) orelse continue;
                 if (boot.uses != 1 or boot.unchecked != 1 or boot.inherited != 0 or
-                    boot.first != revision or boot.last != revision) continue;
+                    boot.first != boot.last or boot.first < fixed.first or
+                    boot.last > fixed.last) continue;
+                const old = legacyExposureId(boot.subject(), boot.pair.toPair());
+                if (try read(store, ExposureWindow, .exposure_window, &old)) |window| {
+                    if (window.active()) continue;
+                }
                 if ((try taggedWindow(store, boot)).fixed.count != 1) continue;
                 var saved = try parkRecord(
                     state.ControllerSuccession,
@@ -4829,9 +4838,9 @@ pub const Owner = struct {
                     return error.CorruptState;
                 if (change.phase != .activated or change.boot == null) continue;
                 const activated = change.activated_epoch orelse continue;
-                if (activated <= epoch) return true;
+                if (activated <= epoch) copies.add(boot.first);
             }
-            return false;
+            return contracts.eql(copies, fixed);
         }
 
         fn earlierWitness(store: *Store, value: Exposure, boundary: Activation) !bool {
@@ -5080,7 +5089,8 @@ pub const Owner = struct {
                         const pair = value.pair.toPair();
                         const shared = try resolveCoverage(store, value.subject(), pair) orelse
                             continue;
-                        if (!shared.single) try pending.append(owner.allocator, shared);
+                        if (shared.promoted and !shared.single)
+                            try pending.append(owner.allocator, shared);
                     }
                 }
             }
@@ -5654,8 +5664,7 @@ pub const Owner = struct {
             try self.trackExposure(value.*, &window, job.key, job.revision);
         value.inherited +|= carried.count;
         try self.storeWindowedExposure(value, window);
-        if (subject.work != null or adopted != null)
-            try LegacyCoverage.preserveOverlap(self, subject, value.pair);
+        try LegacyCoverage.preserveOverlap(self, subject, value.pair);
     }
 
     pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {

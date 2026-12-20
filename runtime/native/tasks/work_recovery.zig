@@ -21,7 +21,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const pendingRecovery = reconciliation_ops.pendingRecovery;
         const persist = Records.persist;
         const record = Records.record;
-        const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const settleRemoteWork = RemoteWork.settleRemoteWork;
         const stopRemoteObserverOne = RemoteWork.stopRemoteObserverOne;
         const store = Lifecycle.store;
@@ -37,7 +36,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
         const Observers = @import("workspace_observers.zig").Operations(Types, Self);
-        const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn workspaceIds(
             self: *Self,
             a: std.mem.Allocator,
@@ -154,14 +152,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             }
         }
+        fn recoveryRecord(
+            self: *Self,
+            comptime T: type,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            id: state.Digest,
+        ) !contracts.Decoded(T) {
+            const kind = if (T == workspace.Work) "workspace_work" else "controller_residual";
+            const bytes = try store(self).recordBytes(a, kind, id, task) orelse
+                return if (T == workspace.Work) error.ArtifactUnavailable else error.CorruptState;
+            defer a.free(bytes);
+            var saved = try state.decodeRetained(T, a, bytes);
+            errdefer saved.deinit();
+            if (T == workspace.Work and saved.value.version != 3) return error.CorruptState;
+            if (!contracts.eql(saved.value.id, id) or !contracts.eql(saved.value.task, task))
+                return error.CorruptState;
+            return saved;
+        }
         fn recoverControllerResidual(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
             id: state.Digest,
         ) !void {
-            var residual =
-                try record(self, state.ControllerResidual, a, "controller_residual", id, task_id);
+            var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
             defer residual.deinit();
             const current = residual.value.current_occurrence orelse return;
             var pending =
@@ -291,7 +306,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     // Reopening classifies lost delivery before the launch
                     // profile is selected. This transition uses retained task
                     // custody, and grants no new execution authority.
-                    var child = try retainedWorkspaceWork(self, a, task_id, id);
+                    var child = try recoveryRecord(self, workspace.Work, a, task_id, id);
                     defer child.deinit();
                     const current = child.value.current_occurrence orelse continue;
                     var pending =

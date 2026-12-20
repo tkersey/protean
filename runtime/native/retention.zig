@@ -23,6 +23,7 @@ fn fixed(comptime size: usize, bytes: []const u8) ![size]u8 {
     return bytes[0..size].*;
 }
 const Audit = struct {
+    pub const decodeRetained = state.decodeRetained;
     a: std.mem.Allocator,
     store: *storage.Store,
     handlers: registry.Registry,
@@ -216,7 +217,7 @@ const Audit = struct {
                     var decoded = if (T == placement.Snapshot)
                         try placement.decodeSnapshot(self.store.allocator, bytes)
                     else
-                        try contracts.decodeOwned(T, self.store.allocator, bytes);
+                        try decodeRetained(T, self.store.allocator, bytes);
                     defer decoded.deinit();
                     const item = decoded.value;
                     const bound_task = if (T == state.Artifact)
@@ -352,7 +353,7 @@ const Audit = struct {
             .task = task,
             .id = id,
         }) orelse return error.CorruptState;
-        return contracts.decodeOwned(
+        return decodeRetained(
             storage.Record(@tagName(kind)),
             self.store.allocator,
             try self.body(ref),

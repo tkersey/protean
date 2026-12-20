@@ -106,6 +106,34 @@ fn referencing(comptime T: type, comptime Ref: type) bool {
     };
 }
 
+pub fn decodeRetained(
+    comptime T: type,
+    a: std.mem.Allocator,
+    bytes: []const u8,
+) contracts.Error!contracts.Decoded(T) {
+    const w = @import("workspace_state.zig");
+    return contracts.decodeOwned(T, a, bytes) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        if (T != RootOperation and T != ControllerResidual and T != ControllerSuccession and
+            T != w.Work and T != w.WorkObservation and T != w.Trial and
+            T != w.ReplyObservation) return err;
+        const old = contracts.decodeBeforeTrailingOptional(T, OuterOperation, "pair", a, bytes);
+        return old catch |prior|
+            return if (prior == error.OutOfMemory) prior else err;
+    };
+}
+
+fn decodeObservation(
+    comptime T: type,
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    collector: anytype,
+) contracts.Error!contracts.Decoded(T) {
+    const Collector = @TypeOf(collector.*);
+    if (@hasDecl(Collector, "decodeRetained")) return Collector.decodeRetained(T, a, bytes);
+    return contracts.decodeOwned(T, a, bytes);
+}
+
 pub fn visitObserverSource(
     a: std.mem.Allocator,
     store: anytype,
@@ -115,7 +143,7 @@ pub fn visitObserverSource(
     const bytes = try store.object(a, ref, null);
     defer a.free(bytes);
     const T = @import("workspace_state.zig").WorkObservation;
-    var decoded = try contracts.decodeOwned(T, a, bytes);
+    var decoded = try decodeObservation(T, a, bytes, collector);
     defer decoded.deinit();
     try collector.typed(T, ref, decoded.value);
 }
@@ -1047,7 +1075,7 @@ pub fn visitWorkspaceReceipt(
     }) |entry| {
         if (kind == entry[0]) {
             const T = entry[1];
-            var decoded = try contracts.decodeOwned(T, a, bytes);
+            var decoded = try decodeObservation(T, a, bytes, collector);
             defer decoded.deinit();
             try validateWorkspaceReceiptValue(T, a, decoded.value, id, receipt, ref);
             try collector.typed(T, ref, decoded.value);
@@ -1070,7 +1098,7 @@ pub fn visitWorkspaceEvent(
             const T = if (kind == .root) RootOperation else ControllerSuccession;
             const bytes = try store.object(a, cut.observation, null);
             defer a.free(bytes);
-            var snapshot = try contracts.decodeOwned(T, a, bytes);
+            var snapshot = try decodeObservation(T, a, bytes, collector);
             defer snapshot.deinit();
             if (!contracts.eql(snapshot.value.task, event.task) or
                 !contracts.eql(snapshot.value.id, cut.id)) return error.CorruptState;
@@ -1082,7 +1110,7 @@ pub fn visitWorkspaceEvent(
         const bytes = try store.object(a, ref, null);
         defer a.free(bytes);
         const T = @import("workspace_state.zig").WorkObservation;
-        var decoded = try contracts.decodeOwned(T, a, bytes);
+        var decoded = try decodeObservation(T, a, bytes, collector);
         defer decoded.deinit();
         if (!std.meta.eql(decoded.value.work.task, event.task) or
             !std.meta.eql(decoded.value.work.id, publication.work)) return error.CorruptState;
@@ -1093,7 +1121,7 @@ pub fn visitWorkspaceEvent(
     const bytes = try store.object(a, ref, null);
     defer a.free(bytes);
     const T = @import("workspace_state.zig").PublicationCommand;
-    var decoded = try contracts.decodeOwned(T, a, bytes);
+    var decoded = try decodeObservation(T, a, bytes, collector);
     defer decoded.deinit();
     try collector.typed(T, ref, decoded.value);
 }

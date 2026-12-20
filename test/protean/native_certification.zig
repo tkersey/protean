@@ -18801,3 +18801,405 @@ test "native_certification. start retirement preserves a superseded residual sta
     try abandonedResidual(false, true, true, 2);
     try abandonedResidual(true, false, false, 3);
 }
+
+const PublisherTrace = enum { copied_twice, coincident, pending, switched, fixed, offline };
+
+fn putBootHistory(
+    owner: *certification.Owner,
+    row: certification.Exposure,
+    index: u8,
+    revision: u64,
+    pending: bool,
+) !void {
+    try historicalSuccession(owner, row.task, index, .activated, index);
+    var job = ForkHistory.jobAt(row.task, revision, true);
+    job.work = @splat(index);
+    job.pair = row.pair;
+    var child = row;
+    child.has_work = 1;
+    child.work = job.work;
+    child.first = revision;
+    child.last = revision;
+    child.unchecked = 1;
+    child.uses = 1;
+    child.inherited = row.inherited;
+    try writeTaggedFork(owner, child, null);
+    if (pending) {
+        var window: certification.ExposureWindow = .{ .fixed = .{} };
+        try retainForkJob(owner, &window, job);
+        try oldWindow(owner, job, window);
+    }
+}
+
+fn missedZero(owner: *certification.Owner, row: certification.Exposure) !void {
+    const miss: certification.Overflow = .{
+        .key = .{},
+        .pair = row.pair,
+        .task = row.task,
+        .ordinal = row.uses + 1,
+        .bytes = 0,
+        .estimate = 1,
+        .obligation = .probation,
+        .outcome = .publication,
+        .has_work = 1,
+        .work = @splat(0),
+        .revision = row.last,
+        .boundary = .evidence_unavailable,
+    };
+    const id = certification.Overflow.id(row.pair, miss.ordinal);
+    const kind = @backingInt(certification.Kind.overflow);
+    try owner.namespace.store.putCertification(kind, &id, std.mem.asBytes(&miss));
+}
+
+fn receivePublication(owner: *certification.Owner, row: certification.Exposure) !void {
+    const subject: certification.Subject = .{
+        .task = row.task,
+        .work = if (row.has_work != 0) row.work else null,
+    };
+    const pair = row.pair.toPair();
+    var saved = (try owner.exposure(subject, pair)) orelse certification.Exposure{
+        .task = row.task,
+        .has_work = row.has_work,
+        .work = row.work,
+        .pair = row.pair,
+    };
+    saved.uses +|= row.uses;
+    saved.suspect = row.suspect;
+    saved.witness = row.witness;
+    try owner.inheritExposure(subject, pair, &saved, .{
+        .first = row.first,
+        .last = row.last,
+        .count = row.unchecked,
+    }, null);
+}
+
+fn publishHistory(
+    owner: *certification.Owner,
+    row: certification.Exposure,
+    trace: PublisherTrace,
+    reverse: bool,
+) !void {
+    const store = &owner.namespace.store;
+    if (trace == .coincident or trace == .pending) try missedZero(owner, row);
+    const switched = trace == .switched or trace == .fixed;
+    var second = row;
+    if (switched) {
+        var parent = try store.decodedTask(owner.allocator, row.task);
+        defer parent.deinit();
+        parent.value.realization_revision = 1;
+        parent.value.revision += 1;
+        try store.putTask(parent.value, parent.value.revision - 1);
+        second.pair.artifact = @splat(0x78);
+        second.pair.code = @splat(0x79);
+        second.uses = 1;
+        second.inherited = @intFromBool(trace == .fixed);
+        try writeTaggedFork(owner, second, null);
+        const key = row.task ++ std.mem.asBytes(&second.pair).*;
+        const kind = @backingInt(certification.Kind.exposure_overlap);
+        try store.putCertification(kind, &key, &@as([8]u8, @splat(0)));
+    }
+    if (trace == .copied_twice) try putBootHistory(owner, row, 1, row.first, false);
+    const index: u8 = if (trace == .copied_twice) 2 else 1;
+    if (reverse) try putBootHistory(owner, second, index, row.last, trace == .pending);
+    if (trace == .offline) {
+        try receivePublication(owner, row);
+        try recordArrival(owner, row.task, null);
+    } else try owner.putExposure(.{ .task = row.task }, row.pair.toPair(), row);
+    if (!reverse) try putBootHistory(owner, second, index, row.last, trace == .pending);
+}
+
+fn checkPublisher(owner: *certification.Owner, row: certification.Exposure, shared: bool) !void {
+    const pair = row.pair.toPair();
+    const root = (try owner.exposure(.{ .task = row.task }, pair)).?;
+    const zero: certification.Subject = .{ .task = row.task, .work = @splat(0) };
+    const value = try owner.exposure(zero, pair);
+    try std.testing.expectEqual(shared, value != null);
+    if (value) |work| {
+        try std.testing.expectEqual(row.last, work.last);
+        try std.testing.expectEqual(1, work.unchecked);
+        try std.testing.expectEqualDeep(row.witness, work.witness);
+    }
+    try std.testing.expectEqual(row.unchecked, root.unchecked);
+    try expectCopied(owner, root, if (shared) 1 else 0);
+    try std.testing.expectEqual(shared and row.suspect != 0, try owner.suspected(zero));
+}
+
+fn publicationOwners(trace: PublisherTrace, revision: u64, reverse: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("publication-owners");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "owner", text("owner"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    const mixed = trace == .coincident or trace == .pending;
+    const switched = trace == .switched or trace == .fixed;
+    const twice = trace == .copied_twice;
+    const execution: u64 = if (switched) revision else 4;
+    const uses: u64 = if (mixed) revision + 1 else if (twice) 5 else if (switched) revision else 2;
+    const fixed: []const u64 = if (twice)
+        &.{ revision - 3, revision }
+    else if (trace == .offline) &.{ 0, revision } else &.{revision};
+    var row = writer.row(false, uses, fixed);
+    if (mixed or trace == .offline) {
+        row.suspect = 1;
+        row.witness = .{ .issuer = 4, .sequence = 9 };
+    }
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, if (twice) 2 else 1, execution);
+    try zeroWorkAt(owner, task, revision);
+    if (!mixed) {
+        var other = writer.row(true, revision, &.{ 1, revision });
+        other.inherited = 0;
+        other.pair.artifact = @splat(0x66);
+        other.pair.code = @splat(0x67);
+        try writeTaggedFork(owner, other, null);
+    }
+    try publishHistory(owner, row, trace, reverse);
+    try held.namespace.commit("test.publication-owners");
+    if (inspect) try checkPublisher(owner, row, mixed);
+    try reopenCoverage(owner);
+    try checkPublisher(owner, row, mixed);
+}
+
+test "native_certification. distinct activated boots keep both copied publications" {
+    try publicationOwners(.copied_twice, 10, false, true);
+}
+
+test "native_certification. a missed work publication outlives a coincident boot" {
+    try publicationOwners(.coincident, 9, true, false);
+}
+
+test "native_certification. a pending boot cannot erase a missed work publication" {
+    try publicationOwners(.pending, 9, false, true);
+}
+
+test "native_certification. an activated boot does not occupy a root execution slot" {
+    try publicationOwners(.fixed, 9, true, true);
+    try publicationOwners(.switched, 9, true, true);
+}
+
+test "native_certification. carrying a boot offline preserves independent work" {
+    try publicationOwners(.offline, 9, false, true);
+}
+
+fn carriedOverlap(revision: u64, reverse: bool, fenced: bool, placement: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("carried-overlap");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "copy", text("copy"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(false, 2, &.{ 0, revision });
+    row.inherited = 2;
+    if (fenced) {
+        row.suspect = 1;
+        row.witness = .{ .issuer = 4, .sequence = 9 };
+    }
+    var peer = row;
+    peer.has_work = 1;
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 1, 4);
+    try zeroWorkAt(owner, task, revision);
+    try recordArrival(owner, task, if (placement) @splat(23) else null);
+    if (reverse) try receivePublication(owner, peer);
+    try receivePublication(owner, row);
+    if (!reverse) try receivePublication(owner, peer);
+    try owner.inheritOverlap(task, row.pair, 2);
+    try held.namespace.commit("test.carried-overlap");
+    try expectCopied(owner, row, 2);
+    try inspectClocks(owner, row, true);
+    try reopenCoverage(owner);
+    try inspectClocks(owner, row, true);
+}
+
+test "native_certification. a second offline copy applies the stated overlap once" {
+    try carriedOverlap(9, true, true, false);
+    try carriedOverlap(9, false, false, false);
+    try carriedOverlap(9, false, true, true);
+    try carriedOverlap(9, false, true, false);
+}
+
+fn inspectOldKeys(work: bool, checked: bool, inspect: bool) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("original-keys");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "history", text("history"));
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    var ledger: ForkHistory.Publications = .{};
+    var writer = ForkHistory.Writer{ .owner = owner, .task = task, .ledger = &ledger };
+    var row = writer.row(work, 2, if (checked) &.{2} else &.{ 1, 2 });
+    row.inherited = 0;
+    row.suspect = 1;
+    row.witness = .{ .issuer = 6, .sequence = 7 };
+    try store.begin();
+    defer store.rollback();
+    try rootAt(owner, task, 0, 2);
+    try zeroWorkAt(owner, task, 2);
+    try oldWitness(owner, row);
+    try held.namespace.commit("test.original-keys");
+    if (inspect) try inspectClocks(owner, row, true);
+    try reopenCoverage(owner);
+    try inspectClocks(owner, row, true);
+    const id = task ++ row.work ++ std.mem.asBytes(&row.pair).*;
+    for ([_]certification.Kind{ .suspect, .exposure }) |kind| {
+        const bytes = try store.certification(owner.allocator, @backingInt(kind), &id);
+        defer if (bytes) |value| owner.allocator.free(value);
+        try std.testing.expect(bytes != null);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&row), bytes.?);
+    }
+}
+
+test "native_certification. inspecting coverage leaves the original keys readable" {
+    try inspectOldKeys(true, false, true);
+    try inspectOldKeys(false, true, false);
+}
+
+const SuspensionSite = enum { root, residual, work, guard };
+
+fn saveSuspension(
+    comptime site: SuspensionSite,
+    comptime kind: []const u8,
+    owner: *certification.Owner,
+    task: [16]u8,
+    id: [32]u8,
+    pending: native.testing.state.OuterOperation,
+) !void {
+    const State = native.testing.state;
+    const store = &owner.namespace.store;
+    if (site == .root) return store.createRecord(State.RootOperation, kind, id, task, .{
+        .id = id,
+        .task = task,
+        .execution_revision = 0,
+        .pending = pending,
+    });
+    const T = if (site == .residual) State.ControllerResidual else native.workspace.Work;
+    if (site == .residual) {
+        try rootAt(owner, task, 2, 2);
+        try recordForkAt(owner, task, 1, 1, .{ .event = 2 });
+    } else try zeroWorkAt(owner, task, 1);
+    const a = owner.allocator;
+    const bytes = (try store.recordBytes(a, kind, id, task)).?;
+    defer a.free(bytes);
+    var row = try contracts.decodeOwned(T, a, bytes);
+    defer row.deinit();
+    if (site == .guard) {
+        row.value.guard = .{
+            .candidate = try store.putObject("candidate"),
+            .code = try store.putObject("code"),
+            .revision = 2,
+            .initialized = true,
+            .guest_quantum = pending.guest_quantum,
+            .pending_control = pending.control,
+            .candidate_segment = .{
+                .checkpoint = try store.putObject("segment"),
+                .observation = try store.putObject("observation"),
+                .guest_work = 1,
+            },
+            .reference_operation = pending,
+        };
+    } else row.value.outer_operation = pending;
+    try store.putTurnRecord(T, kind, id, task, row.value);
+}
+
+fn suspensionWitness(owner: *certification.Owner, task: [16]u8) !void {
+    const row: certification.Exposure = .{
+        .task = task,
+        .has_work = 1,
+        .pair = ForkHistory.jobAt(task, 1, true).pair,
+        .uses = 1,
+        .suspect = 1,
+        .witness = .{ .issuer = 3, .sequence = 7 },
+    };
+    try ForkHistory.writeOld(owner, row);
+    const id = task ++ row.work ++ std.mem.asBytes(&row.pair).*;
+    const kind = @backingInt(certification.Kind.suspect);
+    try owner.namespace.store.putCertification(kind, &id, std.mem.asBytes(&row));
+    const root = try owner.exposure(.{ .task = task }, row.pair.toPair());
+    try std.testing.expectEqualDeep(row.witness, (root orelse return error.MissingRoot).witness);
+    try std.testing.expectEqual(0, root.?.unchecked);
+}
+
+fn auditSuspension(comptime site: SuspensionSite, trace: bool, quantum: u64) !void {
+    const State = native.testing.state;
+    const kind = switch (site) {
+        .root => "root_operation",
+        .residual => "controller_residual",
+        .work, .guard => "workspace_work",
+    };
+    var held: VerifierFixture = undefined;
+    try held.init("suspension-layout");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const task = try submit(&held.service, std.testing.allocator, "layout", text("layout"));
+    const id: [32]u8 = if (site == .root) State.controllerExecutionIdentity(task) else @splat(0);
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const child = try store.putObject("capsule dependency");
+    var sample = "attempt".*;
+    const pending: State.OuterOperation = .{
+        .capsule = try store.putObject("capsule"),
+        .control = try store.putObject("control"),
+        .dependencies = .{ .items = &.{child} },
+        .guest_quantum = quantum,
+        .attempt = if (trace) try owner.retain(.{
+            .key = .{ .issuer = 5, .sequence = 8 },
+            .pair = ForkHistory.jobAt(task, 2, true).pair.toPair(),
+            .record = &sample,
+        }) else null,
+    };
+    try saveSuspension(site, kind, owner, task, id, pending);
+    const handlers = held.fixture.handlers;
+    const image = held.fixture.application.image_identity;
+    const current = try store.auditRetention(handlers, image);
+    const full = (try store.recordBytes(a, kind, id, task)).?;
+    const turn = try contracts.encodeOwned(State.OuterOperation, a, pending);
+    const pair = try contracts.encodeOwned(?State.CutPair, a, pending.pair);
+    const old = try std.mem.replaceOwned(u8, a, full, turn, turn[0 .. turn.len - pair.len]);
+    try std.testing.expectEqual(full.len, old.len + pair.len);
+    const original = try store.putObject(old);
+    const source = native.testing.digest(full);
+    try store.database.run(
+        "INSERT INTO dependencies SELECT ?,?,child,child_bytes FROM dependencies WHERE parent=?",
+        &.{
+            .{ .blob = &original.digest },
+            .{ .integer = @intCast(original.bytes) },
+            .{ .blob = &source },
+        },
+    );
+    try store.database.run("UPDATE records SET body=? WHERE body=?", &.{
+        .{ .blob = &original.digest }, .{ .blob = &source },
+    });
+    try std.testing.expectEqual(1, try store.database.changes());
+    const prior = try store.auditRetention(handlers, image);
+    try std.testing.expectEqual(current.edges, prior.edges);
+    try std.testing.expectEqual(current.objects, prior.objects);
+    if (site == .residual) try suspensionWitness(owner, task);
+    try std.testing.expectEqualSlices(u8, old, (try store.recordBytes(a, kind, id, task)).?);
+    try store.database.run("DELETE FROM dependencies WHERE parent=? AND child=?", &.{
+        .{ .blob = &original.digest }, .{ .blob = &child.digest },
+    });
+    try std.testing.expectEqual(1, try store.database.changes());
+    try std.testing.expectError(error.CorruptState, store.auditRetention(handlers, image));
+}
+
+test "native_certification. retention reads root suspensions saved before pair attribution" {
+    try auditSuspension(.root, false, 1);
+}
+
+test "native_certification. an old suspended residual preserves the credited root witness" {
+    try auditSuspension(.residual, false, 1);
+}
+
+test "native_certification. retention reads old workspace and guard suspensions" {
+    try auditSuspension(.work, true, 1);
+    try auditSuspension(.guard, false, 1);
+}

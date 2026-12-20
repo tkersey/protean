@@ -180,6 +180,7 @@ git reset --quiet --hard "$valid"
 printf 'fn bad() void { fail() catch unreachable; }\n' >> existing.zig
 commit_fixture added-line
 expect_failure 'tiger-style/error-handling' "$base" HEAD
+GIT_LITERAL_PATHSPECS=1 expect_failure 'tiger-style/error-handling' "$base" HEAD
 git reset --quiet --hard "$valid"
 
 printf 'fn recurse() void {\n    recurse();\n}\n' > new.zig
