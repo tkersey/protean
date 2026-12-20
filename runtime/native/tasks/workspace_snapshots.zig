@@ -705,6 +705,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: anytype,
         ) !void {
             if (pending_operation) |pending| {
+                try pending.validateOrigin(record_value.outer_revision);
                 if (trace != null or
                     record_value.operation != .advance or
                     record_value.kind != .outer_execution or

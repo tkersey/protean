@@ -610,11 +610,15 @@ pub const Resident = union(enum) {
             .work => |driver| driver.settling(),
         };
     }
-    pub fn outerRevision(self: Resident) !u64 {
-        return switch (self) {
-            .root => |root| root.outerRevision(),
-            .work => |driver| driver.turnRevision(),
+    pub fn position(self: Resident) !state.CutAt {
+        const revision = switch (self) {
+            .root => |root| try root.outerRevision(),
+            .work => |driver| try driver.turnRevision(),
         };
+        const origin = switch (self) {
+            inline else => |driver| driver.turnBaseline(),
+        };
+        return .{ .revision = revision, .origin = origin };
     }
     pub fn progressPair(self: Resident) !?kosmos.Diagnostics.Certification.Pair {
         return switch (self) {

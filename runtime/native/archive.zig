@@ -1730,13 +1730,13 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
     };
 }
 
-test "archive admits only version eight with explicit publishers and shared exposure" {
+test "archive admits only version nine with explicit publishers and shared exposure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
     var manifest: state.Archive = .{
-        .version = 8,
+        .version = 9,
         .classification = .private,
         .profile = .offline_copy,
         .task = ref,
@@ -1806,7 +1806,7 @@ fn expectManifest(a: std.mem.Allocator, manifest: state.Archive) !EncodedManifes
         error.InvalidArchive,
         decodeManifest(a, encoded.schema, encoded.bytes[0 .. encoded.bytes.len - 1]),
     );
-    for ([_]u32{ 2, 3, 4, 5, 6, 7, 9 }) |version| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 10 }) |version| {
         var unsupported = manifest;
         unsupported.version = version;
         try std.testing.expectError(error.NonPortable, encodeManifest(a, unsupported));
@@ -1839,7 +1839,7 @@ test "archive requires a complete current grant even without a replay" {
     }
     const changed = try a.dupe(u8, wire);
     defer a.free(changed);
-    for ([_]u32{ 6, 7, 9 }) |version| {
+    for ([_]u32{ 6, 7, 8, 10 }) |version| {
         grant.version = version;
         try std.testing.expectError(error.InvalidTransfer, encodeGrant(a, grant));
         const wrong = try contracts.encodeOwned(Grant, a, grant);

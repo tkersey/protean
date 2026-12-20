@@ -738,7 +738,7 @@ test "placement snapshots preserve current held publishers and reject obsolete m
         .task = intent.subject.task,
         .work = intent.subject.work,
         .frozen = .{ .intent = intent, .manifest = .{
-            .version = 8,
+            .version = 9,
             .classification = .private,
             .profile = .offline_copy,
             .task = ref,
@@ -783,7 +783,7 @@ fn expectSnapshot(snapshot: Snapshot) !void {
         decodeSnapshot(a, encoded[0 .. encoded.len - 1]),
     );
     if (snapshot.frozen == null) return;
-    for ([_]u32{ 2, 3, 4, 5, 6, 7, 9 }) |version| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 10 }) |version| {
         var invalid = snapshot;
         invalid.frozen.?.manifest.version = version;
         try expectInvalidSnapshot(invalid);

@@ -16263,6 +16263,11 @@ fn s6bDeniedRoot(fixture: *ControllerMicroprogressFixture) !S6bDenied {
     } else return error.UnrefusedRoot;
     const refused = (try rootRow(&fixture.namespace, frame, id)).cut.?;
     try std.testing.expectEqual(1, refused.refusals);
+    return s6bDeny(fixture, id);
+}
+
+fn s6bDeny(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6bDenied {
+    const frame = fixture.frame;
     const certification = native.certification;
     const task = (try fixture.service.task(frame, id)).value;
     try certification.request_stage.save(fixture.service.certifier.?, .{ .task = id }, .{
@@ -16546,14 +16551,16 @@ test "T-m6 root a refusal after dropped progress keeps the progressed at and pas
     try std.testing.expect(z.guest_revision < c.guest_revision);
     try std.testing.expect(!S6bWalk.turns.follows(z, y));
     const last = try walk.refused(lives.before[1], 2);
-    const capsule = lives.before[2];
+    var capsule = lives.after;
+    capsule.capsule = lives.before[2];
+    capsule.origin = 1;
     const service = walk.service;
     const moved = (try S6bWalk.Refusals.progressedAt(service, walk.frame, last, capsule, null)).?;
     try std.testing.expectEqual(0, moved.reopens);
     try std.testing.expect(contracts.eql(moved.at, @as(?S6bWalk.At, try walk.at(lives.before[2]))));
     var after = moved;
     after.refusals += 1;
-    after.at = try S6bWalk.Refusals.stampTurn(service, walk.frame, moved.at, lives.after, 0);
+    after.at = try S6bWalk.Refusals.stampTurn(service, walk.frame, moved.at, lives.after);
     try std.testing.expect(contracts.eql(after.at, moved.at));
     try std.testing.expectEqual(.refusal, (try walk.admitted(last, after, false)).?);
     try walk.carried(last, moved);
@@ -16582,14 +16589,16 @@ test "T-m6 root seven reopens survive until a later comparable suspension" {
     };
     try std.testing.expectError(error.InvalidArchive, walk.admitted(debt, first, false));
     try std.testing.expectError(error.InvalidArchive, walk.carried(debt, null));
-    const later = lives.before[2];
+    var later = lives.after;
+    later.capsule = lives.before[2];
+    later.origin = 1;
     const replay = S6bWalk.Refusals;
     const moved = (try replay.progressedAt(walk.service, walk.frame, debt, later, null)).?;
     try std.testing.expectEqual(0, moved.reopens);
     try std.testing.expectEqual(null, moved.class);
-    try std.testing.expectEqualDeep(try walk.at(later), moved.at.?);
+    try std.testing.expectEqualDeep(try walk.at(later.capsule), moved.at.?);
     try walk.carried(debt, moved);
-    const accepted = try walk.refused(later, 0);
+    const accepted = try walk.refused(later.capsule, 0);
     try std.testing.expectEqual(.refusal, (try walk.admitted(debt, accepted, false)).?);
     const eighth = try replay.reopenedTurn(walk.service, walk.frame, debt, lives.after);
     try std.testing.expectEqual(.unclassified, eighth.class.?);
@@ -16761,6 +16770,79 @@ test "T-m6 root a stamp with nothing pending holds until a capsule passes its re
     return error.NoLaterCapsule;
 }
 
+fn s6bPumps(fixture: *ControllerMicroprogressFixture, steps: usize) !void {
+    for (0..steps) |_| {
+        for (fixture.service.runnable.items(.until)) |*until| until.* = 0;
+        try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    }
+}
+
+fn s6bReplay(origin: usize, early: ?usize, deny: bool, stride: usize) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try s6bOwner(&fixture);
+    const service = &fixture.service;
+    const frame = fixture.frame;
+    const id = (try service.submit(frame, "replay-count", 10)).receipt.task;
+    try s6bBeginSlices(&fixture, id);
+    try s6bPumps(&fixture, origin);
+    if (early) |prefix| {
+        evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .retain };
+        try service.park(frame);
+        try std.testing.expectEqual(1, injectedFired());
+        clearInjections();
+        const refused = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(null, refused.cut.?.at.?.capsule);
+        try s6bResume(&fixture, id);
+        try s6bBeginSlices(&fixture, id);
+        try s6bPumps(&fixture, prefix);
+    }
+    try service.park(frame);
+    try s6bResume(&fixture, id);
+    const kept = try rootRow(&fixture.namespace, frame, id);
+    const anchor = kept.cut.?.at.?;
+    try std.testing.expectEqual(early == null, anchor.capsule != null);
+    if (deny) {
+        _ = try s6bDeny(&fixture, id);
+        try s6bResume(&fixture, id);
+    } else {
+        try s6bFencePending(&fixture, id);
+    }
+    _ = try s6bOpenedRoot(&fixture, id);
+    const restarted = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expect(restarted.floor.? > 1);
+    try std.testing.expect(contracts.eql(anchor, restarted.cut.?.at.?));
+    var replayed: usize = 0;
+    while (replayed <= origin) {
+        try s6bResume(&fixture, id);
+        const before = try rootRow(&fixture.namespace, frame, id);
+        const lifting = replayed == 0 and !deny;
+        const debt = if (lifting) 0 else before.cut.?.reopens;
+        if (replayed != 0) try std.testing.expect(debt != 0);
+        if (before.pending == null) try s6bBeginSlices(&fixture, id);
+        const next = if (replayed == origin) 1 else @min(stride, origin - replayed);
+        try s6bPumps(&fixture, next);
+        replayed += next;
+        try service.park(frame);
+        const row = try rootRow(&fixture.namespace, frame, id);
+        const later = replayed > origin;
+        const cut = row.cut.?;
+        try std.testing.expectEqual(later, !contracts.eql(anchor, cut.at.?));
+        try std.testing.expectEqual(if (later) 0 else debt, cut.reopens);
+        if (lifting) try std.testing.expectEqual(null, cut.pair);
+        if (replayed == origin) try std.testing.expect(cut.reopens != 0);
+        if (later) try std.testing.expect(contracts.eql(row.pending.?.capsule, cut.at.?.capsule.?));
+    }
+    try service.validateWorkspace(frame, id);
+}
+
+test "T-m6 root a raised restart floor cannot promote earlier or equal replay" {
+    try s6bReplay(4, 1, false, 1);
+    try s6bReplay(3, null, false, 1);
+    try s6bReplay(3, 2, true, 1);
+}
+
 test "T-m6 sizes: an unset at or floor costs one byte" {
     const State = native.testing.state;
     try std.testing.expectEqual(1, try s6bEncoded(?State.CutAt, null));
@@ -16770,9 +16852,9 @@ test "T-m6 sizes: an unset at or floor costs one byte" {
     try std.testing.expectEqual(206, base);
     var stamped = cut;
     stamped.at = .{ .capsule = .{ .digest = @splat(2), .bytes = 3 }, .revision = 4 };
-    try std.testing.expectEqual(base + 49, try s6bEncoded(State.CutRecord, stamped));
+    try std.testing.expectEqual(base + 57, try s6bEncoded(State.CutRecord, stamped));
     stamped.at = .{ .revision = 4 };
-    try std.testing.expectEqual(base + 9, try s6bEncoded(State.CutRecord, stamped));
+    try std.testing.expectEqual(base + 17, try s6bEncoded(State.CutRecord, stamped));
     const root: State.RootOperation = .{
         .id = @splat(5),
         .task = @splat(6),

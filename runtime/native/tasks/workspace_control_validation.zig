@@ -96,6 +96,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var saved = try contracts.decodeOwned(workspace.WorkObservation, a, bytes);
             errdefer saved.deinit();
+            try saved.value.work.validateGuardExclusion();
             if (saved.value.work.cut) |*cut| try cut.validateNames();
             return saved;
         }
@@ -968,7 +969,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const pending = current orelse return error.InvalidArchive;
                     if (contracts.eql(current, pendingCapsule(before)))
                         return error.InvalidArchive;
-                    const next = try Refusals.progressedAt(ctx.self, ctx.a, prior, pending, null);
+                    const turn: turn_verdict.Turn = .{ .work = &ctx.observed.work };
+                    const operation = turn.pending() orelse return error.InvalidArchive;
+                    if (!contracts.eql(operation.capsule, pending)) return error.InvalidArchive;
+                    const next = try Refusals.progressedAt(ctx.self, ctx.a, prior, operation, null);
                     if (contracts.eql(after, next)) return;
                     return error.InvalidArchive;
                 }

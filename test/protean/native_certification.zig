@@ -9903,6 +9903,108 @@ fn fundSlice(owner: *certification.Owner) !bool {
     return true;
 }
 
+const AdaptiveTurns = struct {
+    operational: bool = true,
+    foreground: bool = false,
+    due: bool = false,
+    retained: bool = false,
+};
+
+fn adaptiveTurns(turns: AdaptiveTurns) !void {
+    var run: SliceRun = undefined;
+    try run.init("adaptive-turns");
+    defer run.deinit();
+    const service = &run.held.service;
+    const owner = service.certifier.?;
+    const a = run.held.fixture.arena.allocator();
+    if (turns.retained) {
+        try run.issue();
+        try std.testing.expect(!try run.settled());
+    }
+    try std.testing.expect(try fundSlice(owner));
+    owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+    for ([_][]const u8{ "peer-one", "peer-two" }) |name| {
+        try std.testing.expectEqual(.progressed, try run.session.advance(a));
+        owner.verifier.join();
+        const index = owner.verifier.completed() orelse return error.MissingResult;
+        const worker = owner.verifier.active()[index].?;
+        const issued = try onlyJob(owner);
+        const right = try owner.slice(issued);
+        try std.testing.expectEqual(run.job.key, issued.key);
+        try std.testing.expectEqual(turns.retained, right.cursor_bytes != 0);
+        const output = &worker.result.finished.output;
+        try std.testing.expect(output.* == .cursor);
+        const digest = output.cursor.digest;
+        if (turns.operational) {
+            native.testing.verification.allocator.free(output.cursor.bytes);
+            output.* = .{ .retry = .operational };
+        }
+        if (turns.due) {
+            const repay = owner.floor.overrun + right.nanoseconds + certification.floor_burst;
+            owner.frozen = owner.now() + 10 * repay;
+        }
+        const peer = if (turns.foreground) try submit(service, a, name, text(name)) else null;
+        const progress = try run.session.advance(a);
+        if (turns.due) try std.testing.expectEqual(certification.floor_burst, owner.floor.owed);
+        if (peer) |task| {
+            const state = (try service.task(a, task)).value;
+            try std.testing.expectEqual(turns.operational or !turns.due, state.revision > 1);
+        }
+        if (turns.operational and !turns.foreground) {
+            try std.testing.expectEqual(.idle, progress);
+        } else try std.testing.expectEqual(.progressed, progress);
+        const after = try onlyJob(owner);
+        const next = try owner.slice(after);
+        const paid = try owner.ledger(after.task);
+        try std.testing.expectEqual(issued.key, after.key);
+        try std.testing.expectEqual(issued.key, paid.outstanding);
+        try std.testing.expect(after.spent > issued.spent);
+        try std.testing.expectEqual(after.spent + after.charged, paid.consumed());
+        try std.testing.expect(try hasEvidence(owner, after.key));
+        if (!turns.operational) {
+            try std.testing.expectEqual(digest, next.authorized_cursor);
+            try std.testing.expectEqual(turns.due or !turns.foreground, after.phase == .running);
+            return;
+        }
+        try std.testing.expectEqual(.pending, after.phase);
+        try std.testing.expectEqual(right, next);
+        try std.testing.expectEqual(0, after.charged);
+        try std.testing.expectEqual(0, paid.lost);
+        try std.testing.expect(paid.available() >= right.nanoseconds);
+    }
+}
+
+test "native_certification. adaptive operational retries yield to foreground work and parking" {
+    try adaptiveTurns(.{ .foreground = true, .due = true, .retained = true });
+    try adaptiveTurns(.{});
+}
+
+test "native_certification. synchronous adaptive retries return idle and keep the next turn" {
+    var run: SliceRun = undefined;
+    try run.init("synchronous-retries");
+    defer run.deinit();
+    const owner = run.held.service.certifier.?;
+    const a = run.held.fixture.arena.allocator();
+    owner.verifier.attach(null);
+    defer owner.verifier.attach(run.session.mailbox);
+    _ = owner.due();
+    owner.frozen = owner.now() + 10 * (owner.floor.overrun + 3 * slice_charge);
+    for (1..3) |attempt| {
+        const parent = std.testing.allocator;
+        var failing = std.testing.FailingAllocator.init(parent, .{ .fail_index = 0 });
+        owner.probe.response_allocator = failing.allocator();
+        defer owner.probe.response_allocator = null;
+        try std.testing.expectEqual(.idle, try run.session.advance(a));
+        try std.testing.expect(failing.has_induced_failure);
+        const pending = try onlyJob(owner);
+        try std.testing.expectEqual(.pending, pending.phase);
+        try std.testing.expectEqual(attempt, pending.runs);
+        try std.testing.expectEqual(run.job.key, pending.key);
+    }
+    try std.testing.expectEqual(.progressed, try run.session.advance(a));
+    try std.testing.expect((try owner.slice(try onlyJob(owner))).cursor_bytes != 0);
+}
+
 fn sliceVerified(refused: bool) !SliceVerified {
     const parent = std.testing.allocator;
     var run: SliceRun = undefined;

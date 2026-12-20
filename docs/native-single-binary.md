@@ -491,7 +491,7 @@ the probation evidence.
 A held request belongs to the turn that produced it. A root or controller boot
 uses the task revision. A workspace work or controller residual uses its own
 control revision. A boot, work and residual with the same identifier keep
-separate stages. Archive version 8 records the exact child and role for each
+separate stages. Archive version 9 records the exact child and role for each
 non-root stage and the attempt key, when present. An imported marker carries
 no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
@@ -623,8 +623,11 @@ replay leaves the history unchanged.
 The owner reconciles the child's user and system CPU from `wait4` together with
 the parent thread CPU used to load the replay inputs, exchange the result and
 store the cursor. An operational failure keeps the evidence and last settled
-cursor for another slice. Losing settlement burns the entire grant. Probation
-and request holds draw on separate mandatory allocations.
+cursor for another slice. When an adaptive replay returns an operational
+failure, the session gives foreground work its turn and can park if idle.
+It can retry the slice on the next advance. Losing settlement burns the
+entire grant. Probation and request holds draw on separate mandatory
+allocations.
 
 The worker starts with the launching thread's signal mask and with default
 actions for the signals the daemon catches, so an interrupt, hang-up or
@@ -896,10 +899,13 @@ and each cancel of a root turn in flight, counts a reopen. A preparing boot
 starts counting resumes only once it carries a refusal. The eighth
 blocks it with class `unclassified`. A suspension resets the count only when
 its capsule advances beyond the turn's recorded position. The outer revision
-must increase. If the position names a capsule, the provenance must also
-match and the guest revision must not decrease. Replaying earlier slices
-after a restart keeps the count. A refused boot restarts from scratch, so
-each subsequent reopen counts until the boot ends. A cancel
+and its distance from the start of the turn must both increase. A pending
+operation keeps that starting revision across suspension and reopening.
+If the position names a capsule, the provenance must also match and the
+guest revision must not decrease. Replaying earlier or equal slices keeps
+the count even when a restart raises the revision floor. A refused boot
+restarts from scratch, so each subsequent reopen counts until the boot
+ends. A cancel
 ends a root, residual or work turn that carries a refusal, including the cancel
 the owner issues to a residual when its task is cancelled. Its attempt key is
 decided, its commit advances the turn's execution revision, and the
@@ -1002,10 +1008,10 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 37, adaptive
+Application 9.0.0 starts in a new namespace with state format 38, adaptive
 invocation v13, context v8, and output v5. This executable refuses older
-namespaces, including format 22 and development formats through 36, before
-opening the database. Archive manifests and placement grants require version 8.
+namespaces, including format 22 and development formats through 37, before
+opening the database. Archive manifests and placement grants require version 9.
 Placement reports use signing domain `protean-placement/3/report`.
 Keep each existing task's original namespace, image and exact executable.
 Continue the task with that executable. Do not migrate its continuation

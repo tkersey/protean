@@ -346,6 +346,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtime,
                 bytes,
                 .{ .context = &owner, .claim = Owner.claim },
+                pending.origin,
                 attempt,
                 pending.omission,
                 self.execution(.{ .task = value.task, .work = value.id }, revision),
@@ -1273,6 +1274,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = initial;
             value.outer_operation = .{
                 .capsule = reference,
+                .origin = retained.origin,
                 .dependencies = .{ .items = dependencies },
                 .control = if (control_bytes) |bytes|
                     try store(self).putObject(bytes)
@@ -1288,7 +1290,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
             value.floor = null;
-            try Refusals.progressTurn(self, a, .{ .work = &value }, reference, capsule);
+            try Refusals.progressTurn(self, a, .{ .work = &value }, capsule);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,

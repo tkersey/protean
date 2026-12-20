@@ -635,6 +635,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             _ = try store(self).putObject(retained.code);
             saved.value.outer_operation = .{
                 .capsule = try store(self).putObject(capsule),
+                .origin = retained.origin,
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(active.root_control.?),
                 .guest_quantum = active.root_quantum,
@@ -643,8 +644,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             saved.value.floor = null;
             const turn: turn_verdict.Turn = .{ .residual = &saved.value };
-            const capsule_ref = saved.value.outer_operation.?.capsule;
-            if (active.advanced) try Refusals.progressTurn(self, a, turn, capsule_ref, capsule);
+            if (active.advanced) try Refusals.progressTurn(self, a, turn, capsule);
             try ControllerState.putResidual(self, saved.value);
             try self.namespace.commit("controller.residual-suspend");
             driver.slotCommitted(attempt != null);
@@ -731,6 +731,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtime,
                 capsule,
                 .{ .context = &owner, .claim = Owner.claim },
+                pending.origin,
                 attempt,
                 pending.omission,
                 self.execution(.{ .task = parent.id, .work = value.id }, revision),

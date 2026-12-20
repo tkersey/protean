@@ -1075,10 +1075,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             before: ?state.CutAt,
         ) !bool {
             const held = before orelse return true;
-            if (contracts.eql(after, held)) return false;
-            const moved = record orelse return held.capsule == null and
-                after.revision > held.revision;
-            if (held.capsule == null) return after.revision > held.revision;
+            if (!try after.advances(held)) return false;
+            if (held.capsule == null) return true;
+            const moved = record orelse return false;
             var prior = try position(self, a, held.capsule, held.revision);
             defer prior.deinit();
             return follows(moved, prior.record().?);
@@ -1094,15 +1093,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (contracts.eql(held, now) or try later(self, a, now, record, at)) return now;
             return at;
         }
+        fn retainedPosition(
+            self: *Self,
+            a: std.mem.Allocator,
+            pending: state.OuterOperation,
+            bytes: ?[]const u8,
+        ) !Position {
+            var now = if (bytes) |content|
+                try Position.fromCapsule(a, pending.capsule, content)
+            else
+                try position(self, a, pending.capsule, 0);
+            errdefer now.deinit();
+            try pending.validateOrigin(now.at.revision);
+            now.at.origin = pending.origin;
+            return now;
+        }
         pub fn stampTurn(
             self: *Self,
             a: std.mem.Allocator,
             at: ?state.CutAt,
-            pending: ?state.OuterOperation,
-            revision_now: u64,
+            pending: state.OuterOperation,
         ) !?state.CutAt {
-            const capsule = if (pending) |held| held.capsule else null;
-            var now = try position(self, a, capsule, revision_now);
+            var now = try retainedPosition(self, a, pending, null);
             defer now.deinit();
             return stamp(self, a, at, now.at, now.record());
         }
@@ -1110,14 +1122,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             stored: ?state.CutRecord,
-            capsule: state.Reference,
+            pending: state.OuterOperation,
             bytes: ?[]const u8,
         ) !?state.CutRecord {
             const held = stored orelse return null;
-            var now = if (bytes) |content|
-                try Position.fromCapsule(a, capsule, content)
-            else
-                try position(self, a, capsule, 0);
+            var now = try retainedPosition(self, a, pending, bytes);
             defer now.deinit();
             if (!try later(self, a, now.at, now.record(), held.at)) return stored;
             return progressed(held, now.at);
@@ -1178,9 +1187,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             at: state.CutAt,
             exact: bool,
         ) !Position {
+            try at.validate();
             var held = try position(self, a, at.capsule, at.revision);
             errdefer held.deinit();
+            held.at.origin = at.origin;
             const record = held.record() orelse return held;
+            if (turn.pending()) |pending| {
+                if (contracts.eql(at.capsule.?, pending.capsule) and at.origin != pending.origin)
+                    return error.InvalidArchive;
+            }
             const provenance = provenanceOf(parent, turn) orelse return error.InvalidArchive;
             const owner = contracts.eql(record.provenance.execution, provenance.execution) and
                 contracts.eql(record.provenance.custody, provenance.custody) and
@@ -1287,12 +1302,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             turn: Turn,
-            capsule: state.Reference,
             bytes: ?[]const u8,
         ) !void {
+            const pending = turn.pending() orelse return error.CorruptState;
             switch (turn) {
                 .succession => return error.CorruptState,
-                inline else => |row| row.cut = try progressedAt(self, a, row.cut, capsule, bytes),
+                inline else => |row| row.cut = try progressedAt(self, a, row.cut, pending, bytes),
             }
         }
 
@@ -1545,7 +1560,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     self.scheduling.refusal_epoch +%= 1;
             }
-            const revision_now = try resident.outerRevision();
+            const revision_now = try resident.position();
             {
                 var lifted = try self.task(a, subject.task);
                 defer lifted.deinit();
@@ -1608,7 +1623,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             std.debug.assert(!value.settles() and value.settlement == null);
             errdefer self.scheduling.refusal_epoch +%= 1;
-            return (try refuse(self, a, task, turn, value, false, .none, .{}, 0)).step;
+            return (try refuse(self, a, task, turn, value, false, .none, .{}, null)).step;
         }
 
         fn refuse(
@@ -1620,7 +1635,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             staged: Staged,
             command: Command,
-            revision_now: u64,
+            revision_now: ?state.CutAt,
         ) !Outcome {
             var prior = try current(self, a, parent, turn, .{});
             const request = command.kind() == .request_cut;
@@ -1631,16 +1646,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 cancel;
             const v, var record = Verdict.refusal(prior, value, refused_cancel);
-            var kept = pending_turn;
             if (record.class == .transient and record.pair == null)
-                record.pair = try livePair(self, kept);
-            const retire = record.class != .transient and !keepDropped(kept, value);
-            if (kept) |pending| if (retire and try fencedOperation(self, pending)) {
+                record.pair = try livePair(self, pending_turn);
+            if (turn != .succession) record.at = if (pending_turn) |pending|
+                try stampTurn(self, a, record.at, pending)
+            else
+                try stamp(self, a, record.at, revision_now orelse return error.CorruptState, null);
+            const retire = record.class != .transient and !keepDropped(pending_turn, value);
+            if (pending_turn) |pending| if (retire and try fencedOperation(self, pending)) {
                 try clearPending(turn, try floorOf(self, a, floorOfTurn(turn), pending));
-                kept = null;
             };
-            if (turn != .succession)
-                record.at = try stampTurn(self, a, record.at, kept, revision_now);
             if (retire) settle(turn, value.settlement, request);
             var task = parent;
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
@@ -1922,7 +1937,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.CutRecord {
             const pair = if (record.pair == null) try livePair(self, turn) else record.pair;
             var next = reopened(record, pair);
-            if (turn) |held| next.at = try stampTurn(self, a, record.at, held, 0);
+            if (turn) |held| next.at = try stampTurn(self, a, record.at, held);
             if (next.class == .unclassified and record.class == null) {
                 const pending = turn orelse return next;
                 next.cancel = try pendingCancel(store(self), a, pending);

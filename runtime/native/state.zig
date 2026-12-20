@@ -217,12 +217,17 @@ pub const OpenAttempt = struct {
 };
 pub const OuterOperation = struct {
     capsule: Reference,
+    origin: u64 = 1,
     dependencies: contracts.Vector(Reference, null),
     control: Reference,
     guest_quantum: u64,
     attempt: ?OpenAttempt = null,
     omission: ?@import("protean_evaluator").Omission = null,
     pair: ?CutPair = null,
+
+    pub fn validateOrigin(self: *const OuterOperation, revision: u64) error{InvalidArchive}!void {
+        if (self.origin == 0 or self.origin >= revision) return error.InvalidArchive;
+    }
 };
 pub const CutClass = enum { transient, deterministic, unclassified };
 pub const CutName = struct {
@@ -255,11 +260,27 @@ pub const CutRecord = struct {
     at: ?CutAt = null,
 
     pub fn validateNames(self: *const CutRecord) error{InvalidArchive}!void {
+        if (self.at) |position| try position.validate();
         _ = try self.@"error".text();
         _ = try self.reason.text();
     }
 };
-pub const CutAt = struct { capsule: ?Reference = null, revision: u64 = 0 };
+pub const CutAt = struct {
+    capsule: ?Reference = null,
+    revision: u64,
+    origin: u64 = 1,
+
+    pub fn validate(self: CutAt) error{InvalidArchive}!void {
+        if (self.origin == 0 or self.origin > self.revision) return error.InvalidArchive;
+    }
+
+    pub fn advances(self: CutAt, before: CutAt) error{InvalidArchive}!bool {
+        try self.validate();
+        try before.validate();
+        return self.revision > before.revision and
+            self.revision - self.origin > before.revision - before.origin;
+    }
+};
 pub const RootOperation = struct {
     id: Digest,
     task: TaskId,
@@ -1139,7 +1160,7 @@ pub const ArchiveCertification = struct {
 };
 
 pub const Archive = struct {
-    pub const wire_version: u32 = 8;
+    pub const wire_version: u32 = 9;
 
     version: u32,
     classification: enum { private },

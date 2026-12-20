@@ -216,6 +216,7 @@ fn openParked(
         claim.verifier(),
         null,
         null,
+        null,
         .parked,
     );
 }

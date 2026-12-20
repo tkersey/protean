@@ -985,6 +985,8 @@ fn auditSnapshot(a: std.mem.Allocator, path: []const u8) ![32]u8 {
         "creating",
         "identity.36",
         "creating.36",
+        "identity.37",
+        "creating.37",
         "seal.next",
     }) |name| {
         hash.update(name);
@@ -1118,7 +1120,7 @@ test "namespace refuses retired identities and creation markers before modifying
     defer temporary.cleanup();
     var buffer: [4096]u8 = undefined;
     const length = try temporary.dir.realPath(io, &buffer);
-    for ([_]u32{ 22, 35, 36 }) |version| {
+    for ([_]u32{ 22, 35, 36, 37 }) |version| {
         const path = try std.fmt.allocPrint(a, "{s}/retired-{d}", .{ buffer[0..length], version });
         defer a.free(path);
         var owner = try Namespace.open(a, io, path);
@@ -1135,8 +1137,12 @@ test "namespace refuses retired identities and creation markers before modifying
             (try dir.createFile(io, "owner.lock", .{})).close(io);
             try expectRefusal(path, error.CorruptState);
         }
-        const retired: [:0]const u8 = if (version == 36) "identity.36" else "identity";
-        const marker: [:0]const u8 = if (version == 36) "creating.36" else "creating";
+        const names: [2][:0]const u8 = switch (version) {
+            37 => .{ "identity.37", "creating.37" },
+            36 => .{ "identity.36", "creating.36" },
+            else => .{ "identity", "creating" },
+        };
+        const retired, const marker = names;
         try dir.rename(identity_name, dir, retired, io);
         if (version == 22) {
             try createHotJournal(a, io, path);

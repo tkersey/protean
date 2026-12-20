@@ -535,6 +535,8 @@ const Run = struct {
             const revision = try root.outerRevision();
             const text = try std.fmt.bufPrint(&buffer, "outerRevision={d}", .{revision});
             try self.transcript.text(self.a, index, text);
+            const baseline = try std.fmt.bufPrint(&buffer, "baseline={d}", .{root.turnBaseline()});
+            try self.transcript.text(self.a, index, baseline);
         }
         try self.dispose(ops.len);
     }
@@ -850,6 +852,7 @@ const Run = struct {
             .bytes = try self.a.dupe(u8, suspension.capsule),
             .pending = .{
                 .control = try ownedControl(self.a, suspension.control),
+                .origin = suspension.origin,
                 .quantum = suspension.quantum,
                 .cut_ready = root.awaitingPublication(),
             },
@@ -1495,6 +1498,7 @@ fn runCertifiedForm(
         .{ .context = &ctx, .claim = Accept.claim },
         .{
             .control = kept.control,
+            .origin = kept.origin,
             .quantum = kept.quantum,
             .cut_ready = false,
             .attempt = kept.attempt,

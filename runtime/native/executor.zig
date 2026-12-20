@@ -90,6 +90,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "slotCommitted", .payload = void },
     .{ .name = "settling", .payload = ?Settling, .pending = true },
     .{ .name = "outerRevision", .payload = u64 },
+    .{ .name = "turnBaseline", .payload = u64 },
     .{ .name = "progressPair", .payload = ?launch.Certification.Pair, .pending = true },
     .{ .name = "failed", .payload = anyerror },
     .{ .name = "carryDropped", .payload = void },

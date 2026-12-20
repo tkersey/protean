@@ -450,6 +450,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .context = &owner, .claim = Owner.claim },
                     .{
                         .control = control.value,
+                        .origin = operation_value.origin,
                         .quantum = operation_value.guest_quantum,
                         .cut_ready = cut_ready,
                         .omission = operation_value.omission,

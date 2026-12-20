@@ -4,6 +4,7 @@ const worker_api = @import("worker.zig");
 const Worker = worker_api.Worker;
 const Mailbox = worker_api.Mailbox;
 const jobs = @import("protean_jobs");
+const VerificationTurn = @import("certification.zig").VerificationTurn;
 
 pub const Progress = enum { idle, progressed, waiting };
 pub const Completion = enum { none, completed, unknown };
@@ -157,27 +158,34 @@ pub fn Session(comptime Types: type) type {
         pub fn advance(self: *Self, frame: std.mem.Allocator) !Progress {
             const prepared = try self.service.preparations.advance();
             const switched = self.service.serveRealizations(frame);
-            const verified = self.service.serveVerifications() catch |err| {
+            var verified = self.service.collectVerifications() catch |err| {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
-            const progress = self.advanceRunnable(frame) catch |err| {
+            const progress = self.advanceRunnable(frame, &verified) catch |err| {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
             if (progress == .progressed) return progress;
             try self.barrier();
             const started = try self.service.preparations.startQueued();
-            const served = prepared or switched or verified or started;
+            const served = prepared or switched or verified.progressed or started;
             return if (served and progress == .idle) .progressed else progress;
         }
 
-        fn advanceRunnable(self: *Self, frame: std.mem.Allocator) !Progress {
+        fn advanceRunnable(
+            self: *Self,
+            frame: std.mem.Allocator,
+            verified: *VerificationTurn,
+        ) !Progress {
             for (self.slots) |*slot| if (slot.publication != .none) return error.Busy;
-            if (try self.service.certifyDue()) return .progressed;
+            if (try self.service.scheduleCertification(.due, verified)) return .progressed;
             const reserved = try reserveSlot(self.service, self.slots);
             return switch (try self.service.pump(frame)) {
-                .idle => if (try self.service.certify()) .progressed else .idle,
+                .idle => if (try self.service.scheduleCertification(.idle, verified))
+                    .progressed
+                else
+                    .idle,
                 .waiting => .waiting,
                 .progressed => .progressed,
                 .work => |work| blk: {

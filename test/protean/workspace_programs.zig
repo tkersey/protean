@@ -6263,6 +6263,7 @@ fn queuedWorkReopens(fixture: anytype) !void {
     const ready = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(ready.outer_operation == null and ready.cut == null);
     try std.testing.expect(ready.guard.?.reference_operation != null);
+    try expectGuardExclusion(ready);
     const probe = native.evaluator.kosmosRefusals();
     defer probe.* = .{};
     probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
@@ -6271,6 +6272,20 @@ fn queuedWorkReopens(fixture: anytype) !void {
     try std.testing.expectEqual(1, probe.fired);
     try std.testing.expect(busy.outer_operation == null and busy.cut.?.class == .transient);
     try checkWorkReopens(service, a, ready, busy, idle);
+}
+
+fn expectGuardExclusion(ready: native.workspace.Work) !void {
+    try ready.validateGuardExclusion();
+    var mixed = ready;
+    mixed.outer_operation = ready.guard.?.reference_operation;
+    try std.testing.expectError(error.InvalidArchive, mixed.validateGuardExclusion());
+    mixed.cancellation = .{ .bytes = "stop" };
+    try std.testing.expectError(error.InvalidArchive, mixed.validateGuardExclusion());
+    mixed.guard = null;
+    try mixed.validateGuardExclusion();
+    mixed.outer_operation = null;
+    mixed.guard = ready.guard;
+    try std.testing.expectError(error.InvalidArchive, mixed.validateGuardExclusion());
 }
 
 fn checkWorkReopens(

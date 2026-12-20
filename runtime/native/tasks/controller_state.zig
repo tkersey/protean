@@ -447,6 +447,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const capsule_ref = try store(self).putObject(capsule);
             const pending: state.OuterOperation = .{
                 .capsule = capsule_ref,
+                .origin = retained.origin,
                 .dependencies = .{ .items = dependencies },
                 .control = try store(self).putObject(active.root_control.?),
                 .guest_quantum = active.root_quantum,
@@ -463,7 +464,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .pending = pending,
                 .cut = if (kept) |row|
                     if (active.advanced)
-                        try Refusals.progressedAt(self, a, row.cut, capsule_ref, capsule)
+                        try Refusals.progressedAt(self, a, row.cut, pending, capsule)
                     else
                         row.cut
                 else
@@ -521,6 +522,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var envelope = try task_types.readCapsule(a, bytes);
             defer envelope.deinit();
             const record_value = envelope.value.record;
+            try pending.validateOrigin(record_value.outer_revision);
             const effective_image = try validateControllerCapsule(
                 self,
                 a,

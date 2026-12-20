@@ -67,7 +67,7 @@ class PowerCuts(unittest.TestCase):
                     CREATE TABLE meta(singleton, format, namespace, generation, parent, head);
                     CREATE TABLE records(kind, id, task);
                     CREATE TABLE objects(digest, body);
-                    INSERT INTO meta VALUES(1,37,zeroblob(32),0,zeroblob(32),zeroblob(32));
+                    INSERT INTO meta VALUES(1,38,zeroblob(32),0,zeroblob(32),zeroblob(32));
                 """)
                 _, parent, head, _, digest = dbstate(root)
                 reference = {0: (parent, head, digest)}

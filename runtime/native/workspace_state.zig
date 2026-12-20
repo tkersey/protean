@@ -360,6 +360,11 @@ pub const Work = struct {
     guest_work: u64 = 0,
     outer_cursor: OuterCursor = .{},
 
+    pub fn validateGuardExclusion(self: *const Work) error{InvalidArchive}!void {
+        if (self.guard != null and (self.outer_operation != null or self.cancellation != null))
+            return error.InvalidArchive;
+    }
+
     pub fn terminal(self: Work) bool {
         return switch (self.outcome_kind) {
             .completed, .failed, .cancelled => true,

@@ -576,6 +576,8 @@ const DeferredAdopt = struct {
     bytes: u64,
 };
 
+const TurnStart = struct { origin: u64, baseline: u64 };
+
 const Storage = struct {
     parent: std.mem.Allocator,
     program: *Program,
@@ -587,9 +589,9 @@ const Storage = struct {
     segment_origin: ?SegmentOrigin,
     advance: union(enum) {
         ready: u64,
-        advancing: u64,
+        advancing: TurnStart,
         published: u64,
-        published_advance: u64,
+        published_advance: TurnStart,
     } = .{ .ready = 0 },
     producer: kosmos.ProducingRoot,
     owned: ?Owned = null,
@@ -916,17 +918,19 @@ pub const Driver = opaque {
         runtime: ?kosmos.RuntimeArtifact,
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
+        origin: ?u64,
         attempt: ?Attempt,
         omitted: ?Omission,
         execution: Execution,
     ) !*Driver {
+        if ((origin == null) != (execution == .parked)) return error.InvalidArchive;
         if (attempt != null and (omitted != null or execution.owned() == null))
             return error.InvalidArchive;
         if (attempt) |held| if (!matchAttemptRecord(held.record, held.key, held.pair))
             return error.InvalidArchive;
         const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
         const owner = driver.storage();
-        owner.advance = .{ .advancing = 0 };
+        if (origin) |at| owner.advance = .{ .advancing = .{ .origin = at, .baseline = at } };
         if (execution.owned() != null) {
             if (omitted) |saved| owner.attempt = .of(saved);
         }
@@ -1002,7 +1006,23 @@ pub const Driver = opaque {
         const revision = try self.outerRevision();
         return switch (self.storage().advance) {
             .ready, .published => |floor| @max(1, floor),
-            .advancing, .published_advance => |offset| std.math.sub(u64, revision, offset),
+            .advancing, .published_advance => |begun| std.math.sub(
+                u64,
+                revision,
+                begun.origin - begun.baseline,
+            ),
+        };
+    }
+    pub fn turnBaseline(self: *Driver) u64 {
+        return switch (self.storage().advance) {
+            .ready, .published => |floor| @max(1, floor),
+            .advancing, .published_advance => |begun| begun.baseline,
+        };
+    }
+    fn turnOrigin(self: *Driver) !u64 {
+        return switch (self.storage().advance) {
+            .advancing, .published_advance => |begun| begun.origin,
+            .ready, .published => error.InvalidState,
         };
     }
     fn checkpointFloor(self: *Driver) !u64 {
@@ -1245,14 +1265,15 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
         const baseline = @max(1, try self.checkpointFloor());
-        const offset = try std.math.sub(u64, try self.outerRevision(), baseline);
+        const origin_revision = try self.outerRevision();
+        if (origin_revision < baseline) return error.Overflow;
         if (try self.arm()) |refused| return .{ .refused = refused };
         switch (try self.call(advanceCall, .{ control, guest_quantum })) {
             .ok => {},
             .refused => |refused| return .{ .refused = refused },
         }
         try self.clearReceipt();
-        owner.advance = .{ .advancing = offset };
+        owner.advance = .{ .advancing = .{ .origin = origin_revision, .baseline = baseline } };
         if (owner.segment_origin) |*origin| origin.begun = .{
             .control = recordDigest(data.invocation.Control, control),
             .quantum = guest_quantum,
@@ -1352,6 +1373,7 @@ pub const Driver = opaque {
     }
     pub const Retained = struct {
         capsule: []const u8,
+        origin: u64,
         code: []u8,
         evidence: ?Capture,
 
@@ -1391,6 +1413,7 @@ pub const Driver = opaque {
             .refused => |why| return .{ .refused = why },
         };
         errdefer a.free(code);
+        const started = try self.turnOrigin();
         const copied = switch (try self.copyAttempt(a)) {
             .ok => |attempt| attempt,
             .refused => |why| {
@@ -1400,6 +1423,7 @@ pub const Driver = opaque {
         };
         return .{ .ok = .{
             .capsule = capsule,
+            .origin = started,
             .code = code,
             .evidence = if (copied) |held|
                 .{ .captured = held }
@@ -1616,7 +1640,7 @@ pub const Driver = opaque {
         const closes = self.advancing();
         owner.advance = switch (owner.advance) {
             .ready => |floor| .{ .published = floor },
-            .advancing => |offset| .{ .published_advance = offset },
+            .advancing => |begun| .{ .published_advance = begun },
             .published, .published_advance => .{ .published = 0 },
         };
         self.handoff(.{ .publish = .{
@@ -2491,6 +2515,7 @@ pub fn launch(
 pub const Origin = enum { program, selected };
 pub const Pending = struct {
     control: data.invocation.Control,
+    origin: u64 = 1,
     quantum: u64,
     cut_ready: bool,
     attempt: ?Attempt = null,
@@ -2504,6 +2529,7 @@ pub const Turned = struct {
 };
 pub const Suspension = struct {
     capsule: []const u8,
+    origin: u64,
     control: data.invocation.Control,
     quantum: u64,
     attempt: ?Attempt = null,
@@ -2698,6 +2724,7 @@ pub const Roots = opaque {
             runtime,
             bytes,
             verifier,
+            pending.origin,
             pending.attempt,
             pending.omission,
             execution,
@@ -2821,6 +2848,9 @@ pub const Root = opaque {
     pub fn outerRevision(self: *Root) !u64 {
         return self.storage().driver.turnRevision();
     }
+    pub fn turnBaseline(self: *Root) u64 {
+        return self.storage().driver.turnBaseline();
+    }
     pub fn progressPair(self: *Root) !?Certification.Pair {
         return self.storage().driver.progressPair();
     }
@@ -2932,6 +2962,7 @@ pub const Root = opaque {
         if (try self.prepareRetention()) |refused| return .{ .refused = refused };
         const owner = self.storage();
         const current = owner.turn.?;
+        const started = try owner.driver.turnOrigin();
         const capsule = switch (try owner.driver.retainCapsule(provenance)) {
             .ok => |bytes| bytes,
             .refused => |refused| return .{ .refused = refused },
@@ -2942,6 +2973,7 @@ pub const Root = opaque {
         };
         return .{ .ok = .{
             .capsule = capsule,
+            .origin = started,
             .control = current.control,
             .quantum = current.quantum,
             .attempt = attempt,
@@ -4304,6 +4336,7 @@ fn constructedDriver(
             null,
             capsule,
             verifier,
+            1,
             null,
             null,
             .reference,
@@ -4766,6 +4799,7 @@ test "R13.6 R14.5 R15.7 openCapsule rejects ownerless and mismatched attempt rec
         null,
         saved.capsule,
         verifier,
+        1,
         saved.attempt,
         null,
         .reference,
@@ -4779,6 +4813,7 @@ test "R13.6 R14.5 R15.7 openCapsule rejects ownerless and mismatched attempt rec
         null,
         saved.capsule,
         verifier,
+        1,
         bad_key,
         null,
         owned,
@@ -4792,6 +4827,7 @@ test "R13.6 R14.5 R15.7 openCapsule rejects ownerless and mismatched attempt rec
         null,
         saved.capsule,
         verifier,
+        1,
         bad_pair,
         null,
         owned,
@@ -4835,6 +4871,7 @@ test "R13.5 openCapsule preserves adopt refusal key, bytes, and transient pair" 
             null,
             saved.capsule,
             verifier,
+            1,
             saved.attempt,
             null,
             owned,
@@ -5147,6 +5184,7 @@ test "E4 driver openCapsule reference ignores omission and end preserves discard
         null,
         capsule,
         verifier,
+        1,
         null,
         omitted,
         .reference,
@@ -5258,7 +5296,7 @@ test "E4 driver deferred adopt reports open slot and root realize rejects armed 
         .key = key,
         .bytes = 128,
     };
-    d_owner.advance = .{ .advancing = 0 };
+    d_owner.advance = .{ .advancing = .{ .origin = 1, .baseline = 1 } };
     try std.testing.expect(root.storage().driver.attemptOpen());
     try std.testing.expect(root.storage().driver.hasActiveAttempt());
     try std.testing.expectEqual(key, root.storage().driver.slotKey().?);

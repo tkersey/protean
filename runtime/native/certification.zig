@@ -1394,6 +1394,21 @@ pub const Ticket = struct {
 
 pub const Verifier = verification.Verifications(Ticket);
 
+pub const VerificationTurn = struct {
+    progressed: bool = false,
+    yield_adaptive: bool = false,
+};
+
+const SliceProgress = enum {
+    launched,
+    settled,
+    yielded,
+
+    fn of(output: runner.Output) SliceProgress {
+        return if (output == .retry and output.retry == .operational) .yielded else .settled;
+    }
+};
+
 pub const RequestHolds = struct {
     stages: std.AutoHashMapUnmanaged(request_stage.Publisher, Progress) = .empty,
     retired: std.ArrayList(request_stage.Publisher) = .empty,
@@ -2922,8 +2937,13 @@ pub const Owner = struct {
     }
 
     pub fn serveVerifications(self: *Owner) !bool {
-        if (!self.quiescent()) return false;
-        var served = false;
+        const turn = try self.collectVerifications();
+        return turn.progressed or turn.yield_adaptive;
+    }
+
+    pub fn collectVerifications(self: *Owner) !VerificationTurn {
+        var turn: VerificationTurn = .{};
+        if (!self.quiescent()) return turn;
         while (self.verifier.completed()) |index| {
             const job = self.verifier.active()[index].?;
             if (job.ticket.run == .hold) {
@@ -2931,11 +2951,15 @@ pub const Owner = struct {
                 try self.rejectMismatch(pending.key, pending.pair, job.result.finished.output);
             }
             try self.settleRun(job.ticket, job.result);
+            if (job.ticket.run == .adaptive and
+                SliceProgress.of(job.result.finished.output) == .yielded)
+            {
+                turn.yield_adaptive = true;
+            } else turn.progressed = true;
             self.verifier.release(index);
             self.wakeWaiting();
-            served = true;
         }
-        return served;
+        return turn;
     }
 
     pub fn drainVerifications(self: *Owner) !void {
@@ -3849,6 +3873,11 @@ pub const Owner = struct {
     pub const Turn = enum { idle, due };
 
     pub fn work(self: *Owner, turn: Turn) !bool {
+        var verification_turn: VerificationTurn = .{};
+        return try self.schedule(turn, &verification_turn) or verification_turn.yield_adaptive;
+    }
+
+    pub fn schedule(self: *Owner, turn: Turn, completed: *VerificationTurn) !bool {
         if (!self.quiescent()) return false;
         try self.reclaimClosed();
         if (self.verifier.asynchronous() and !self.backgroundVacant()) return false;
@@ -3859,8 +3888,11 @@ pub const Owner = struct {
         for (pending) |job| {
             if (job.phase == .residual) continue;
             if (job.obligation == .adaptive) {
-                if (try self.advanceAdaptive(job)) return true;
-                continue;
+                if (completed.yield_adaptive) continue;
+                const progress = try self.advanceAdaptive(job) orelse continue;
+                if (progress != .yielded) return true;
+                completed.yield_adaptive = true;
+                return false;
             }
             const replays = &self.namespace.replays;
             if (replays.live(job.key) or (turn == .idle and replays.paced(job.key))) continue;
@@ -4072,28 +4104,29 @@ pub const Owner = struct {
         return .{ .issued = .{ .closed = value.closed, .started = started, .launch = launch } };
     }
 
-    fn advanceAdaptive(self: *Owner, selected: Job) !bool {
+    fn advanceAdaptive(self: *Owner, selected: Job) !?SliceProgress {
         const asynchronous = self.verifier.asynchronous();
-        if (asynchronous and !self.backgroundVacant()) return false;
+        if (asynchronous and !self.backgroundVacant()) return null;
         const active = &self.namespace.replay_active;
-        if (!active.claim(selected.key)) return false;
+        if (!active.claim(selected.key)) return null;
         var issued = false;
         defer if (!issued) active.vacate();
         var job = selected;
         var right = try self.slice(job);
         var grant = switch (try self.reserve(&job, &right)) {
-            .waiting => return false,
-            .recorded => return true,
+            .waiting => return null,
+            .recorded => return .settled,
             .issued => |grant| grant,
         };
         defer grant.launch.deinit();
         if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
         const run: Adaptive = .{ .job = job, .right = right, .closed = grant.closed };
-        issued = try self.issueSlice(run, grant.started, &grant.launch);
-        return true;
+        const progress = try self.issueSlice(run, grant.started, &grant.launch);
+        issued = progress == .launched;
+        return progress;
     }
 
-    fn sliceOnOwner(self: *Owner, run: Adaptive, started: u64) !void {
+    fn sliceOnOwner(self: *Owner, run: Adaptive, started: u64) !SliceProgress {
         var job = run.job;
         var right = run.right;
         const receiver = if (builtin.is_test)
@@ -4116,6 +4149,7 @@ pub const Owner = struct {
             if (self.probe.crash == .verdict and result.output != .retry) return error.Crash;
         }
         self.serve(try self.reconcile(&job, &right, result, self.cpu() -| started, run.closed));
+        return .of(result.output);
     }
 
     fn runSlice(
@@ -4149,26 +4183,23 @@ pub const Owner = struct {
         };
     }
 
-    fn issueSlice(self: *Owner, run: Adaptive, started: u64, launch: *Launch) !bool {
+    fn issueSlice(self: *Owner, run: Adaptive, started: u64, launch: *Launch) !SliceProgress {
         const done = switch (launch.*) {
-            .local => {
-                try self.sliceOnOwner(run, self.cpu());
-                return false;
-            },
+            .local => return self.sliceOnOwner(run, self.cpu()),
             .finished => |finished| finished,
             .ready => |*prepared| if (prepared.launch(.{
                 .setup = 0,
                 .run = .{ .adaptive = run },
             })) |launched| {
                 launched.ticket.setup = self.cpu() -| started;
-                return true;
+                return .launched;
             } else operational,
         };
         var job = run.job;
         var right = run.right;
         const parent = self.cpu() -| started;
         self.serve(try self.reconcile(&job, &right, done, parent, run.closed));
-        return false;
+        return .settled;
     }
 
     const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };

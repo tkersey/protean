@@ -394,8 +394,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (guard.failure) |failure| failure.bytes else null,
                 guard.reason != null,
             );
-            if (work.outer_operation != null or work.cancellation != null)
-                return error.InvalidArchive;
+            try work.validateGuardExclusion();
             const target = try savedGuardTarget(self, a, work, .validate);
             try requireArchiveRecord(records, target.kind, target.row);
             if (guard.initialized and guard.continuation == null) return error.InvalidArchive;
@@ -768,18 +767,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 _ = try store(self).putObject(image.code);
                 const capsule = try store(self).putObject(image.capsule);
                 work.floor = null;
-                try Refusals.progressTurn(self, a, .{ .work = &work }, capsule, image.capsule);
                 const attempt = image.attempt();
                 const dependencies = try capsuleDependencies(a, image.capsule);
                 errdefer a.free(dependencies);
                 guard.reference_operation = .{
                     .capsule = capsule,
+                    .origin = image.origin,
                     .dependencies = .{ .items = dependencies },
                     .control = guard.pending_control.?,
                     .guest_quantum = guard.guest_quantum,
                     .omission = image.omission(),
                     .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
                 };
+                try Refusals.progressTurn(self, a, .{ .work = &work }, image.capsule);
             }
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,

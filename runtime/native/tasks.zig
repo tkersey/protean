@@ -449,6 +449,11 @@ pub fn Service(comptime Types: type) type {
             if (self.namespace.store.fenced) return false;
             return owner.serveVerifications();
         }
+        pub fn collectVerifications(self: *Self) !certification.VerificationTurn {
+            const owner = self.certifier orelse return .{};
+            if (self.namespace.store.fenced) return .{};
+            return owner.collectVerifications();
+        }
         pub fn verifying(self: *const Self, subject: workspace.Subject) bool {
             const owner = self.certifier orelse return false;
             if (subject.work != null or subject.residual != null) return false;
@@ -461,15 +466,23 @@ pub fn Service(comptime Types: type) type {
             return .{ .certified = owned };
         }
         pub fn certifyDue(self: *Self) !bool {
+            var completed: certification.VerificationTurn = .{};
+            return try self.scheduleCertification(.due, &completed) or completed.yield_adaptive;
+        }
+        pub fn scheduleCertification(
+            self: *Self,
+            turn: certification.Owner.Turn,
+            completed: *certification.VerificationTurn,
+        ) !bool {
             const owner = self.certifier orelse return false;
             const store = &self.namespace.store;
             if (store.fenced) return false;
-            switch (owner.due()) {
+            if (turn == .due) switch (owner.due()) {
                 .none => return false,
                 .boundary => if (store.batch != null) return false,
                 .starved => {},
-            }
-            return owner.work(.due);
+            };
+            return owner.schedule(turn, completed);
         }
         pub fn adoptController(
             self: *Self,

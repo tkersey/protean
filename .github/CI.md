@@ -320,8 +320,12 @@ is already above that starting position. Subtracting this offset on later
 reads counts progress made in the turn even when the resident served earlier
 turns. Publication preserves that position through a possible scheduler
 refusal. The next accepted begin or revision acknowledgment clears it.
-A pending capsule supplies its own position and provenance. A driver restored
-from a capsule keeps that revision history with zero offset.
+A pending capsule supplies its own revision and provenance. Its operation
+stores the resident revision at handoff. A driver restored from the capsule
+keeps that origin and the absolute revision history with zero offset.
+Each refusal stamp records both a revision and its origin in the same frame.
+A later suspension must increase both the revision and the distance from
+the origin. Raising the restart floor cannot earn progress by itself.
 
 The other calls permitted outside the driver's refusal wrapper have specific
 owners and timing.
