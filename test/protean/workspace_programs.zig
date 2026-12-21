@@ -22020,8 +22020,88 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
         .{ .occurrence = @splat(0), .attempt = @splat(0), .value = .{ .bytes = "" } },
     ));
     refusals.* = .{};
-    try fixture.service.validateWorkspace(frame, fixture.task);
+    try checkParkedFloor(fixture, frame, residual);
     fixture.progress.residual_refused = true;
+}
+
+fn checkParkedFloor(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+) !void {
+    const at = row.cut.?.at.?;
+    try std.testing.expectEqual(null, at.capsule);
+    try std.testing.expectEqual(null, row.outer_operation);
+    try std.testing.expectEqual(@max(1, row.floor orelse 0), at.origin);
+    try fixture.service.validateWorkspace(a, row.task);
+    var changed = row;
+    changed.floor = (row.floor orelse 0) + 3;
+    try std.testing.expectError(error.InvalidArchive, replayResidual(fixture, a, changed, null));
+    try fixture.service.validateWorkspace(a, row.task);
+}
+
+fn replayResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+    receipt: ?native.testing.state.ControllerResidual,
+) !void {
+    const service = fixture.service;
+    var facts = try service.prepareWorkspaceValidation(row.task);
+    defer facts.deinit();
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    if (receipt) |actual| try replaceResidualResult(fixture, a, actual, row);
+    try store.putTurnRecord(@TypeOf(row), "controller_residual", row.id, row.task, row);
+    const manifest = service.assets.manifest;
+    const index = try store.archiveIndex(a, row.task, .{
+        .digest = native.testing.digest(manifest),
+        .bytes = manifest.len,
+    });
+    return service.validateWorkspaceRecordsPrepared(a, row.task, index.records.items, &facts);
+}
+
+fn replaceResidualResult(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    actual: native.testing.state.ControllerResidual,
+    next: native.testing.state.ControllerResidual,
+) !void {
+    const State = native.testing.state;
+    const store = &fixture.namespace.store;
+    const task = (try fixture.service.task(a, actual.task)).value;
+    const events = try store.eventsAfter(a, task.id, task.event_high - 1, 1);
+    var event = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    try std.testing.expectEqual(.workspace, event.kind);
+    const items = try a.dupe(State.SubjectPublication, event.subject_publications.items);
+    try std.testing.expectEqual(1, items.len);
+    const publication = &items[0].residual;
+    try std.testing.expectEqual(actual.id, publication.value.id);
+    publication.value = .from(next);
+    publication.cut = next.cut;
+    event.subject_publications.items = items;
+    const previous = native.testing.digest(try contracts.encodeOwned(@TypeOf(actual), a, actual));
+    const snapshot = try store.putObject(try contracts.encodeOwned(@TypeOf(next), a, next));
+    try replaceObservationReceipts(store, a, task.id, previous, snapshot);
+    const ref = try store.putObject(try contracts.encodeOwned(State.Event, a, event));
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &ref.digest }, .{ .blob = &task.id }, .{ .integer = @intCast(event.seq) },
+    });
+}
+
+fn checkResidualAbandonment(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    prior: anytype,
+    ended: anytype,
+) !void {
+    var carried = prior;
+    carried.control_revision = ended.control_revision;
+    carried.schedule = ended.schedule;
+    carried.blocker = ended.blocker;
+    try std.testing.expectError(error.InvalidArchive, replayResidual(fixture, a, carried, ended));
+    try fixture.service.validateWorkspace(a, fixture.task);
 }
 
 fn refusedCancelTurn(scenario: ReconstructionCase) bool {
@@ -22429,6 +22509,7 @@ fn cancelResidualRetry(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !
     try std.testing.expect(after.cut == null and after.outer_operation == null);
     try std.testing.expectEqualDeep(before.current_occurrence, after.current_occurrence);
     try service.validateWorkspace(frame, fixture.task);
+    try checkResidualAbandonment(fixture, frame, before, after);
     fixture.progress.residual_refused = true;
 }
 
@@ -22465,6 +22546,7 @@ fn reconstructionRefusedCancel(
     try std.testing.expectEqual(null, abandoned.blocker);
     try std.testing.expectEqual(refused.cancellation_applied, abandoned.cancellation_applied);
     try fixture.service.validateWorkspace(frame, fixture.task);
+    try checkResidualAbandonment(fixture, frame, refused, abandoned);
     fixture.stage.* = "refused residual abandon";
 
     for (0..256) |_| {

@@ -527,6 +527,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const prior = try validation.observeRoot(row);
                     const moment =
                         try Refusals.cutAdmitted(service, a, at, turn, prior, after, lift);
+                    if (moment) |action| {
+                        const verdict = turn_verdict.publicationVerdict(after, action);
+                        if (verdict == .blocks) validation.root_turn.setParked(true);
+                    }
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
                         validation.root_cancelled)
                     {

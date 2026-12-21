@@ -391,7 +391,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.TerminalTask;
             const turn: turn_verdict.Turn = .{ .residual = &value };
             const input: turn_verdict.Input = .{ .cancel_command = command == .cancel };
-            if (command != .park) _ = try Refusals.admit(self, a, &parent.value, turn, input);
+            const verdict: turn_verdict.Verdict = if (command == .park)
+                .runs
+            else
+                try Refusals.admit(self, a, &parent.value, turn, input);
             const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,
@@ -401,6 +404,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 value,
                 command,
+                verdict,
                 rearmed,
             );
         }
@@ -532,6 +536,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             initial: state.ControllerResidual,
             command: workspace.ResidualCommand,
+            verdict: turn_verdict.Verdict,
             rearmed: ?occurrence.Occurrence,
         ) !Admission {
             var value = initial;
@@ -545,10 +550,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = if (command == .park or refused) .parked else .queued;
             value.blocker = if (refused) .unavailable_environment else null;
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
-            var row = initial;
-            const input: turn_verdict.Input = .{ .cancel_command = true };
-            const decided = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
-            if (command == .cancel and turn_verdict.Verdict.plan(decided, .reopen) == .abandons) {
+            if (command == .cancel and verdict == .abandons) {
                 var task = parent;
                 const turn: turn_verdict.Turn = .{ .residual = &value };
                 try turn_verdict.abandon(&task, turn, try Refusals.abandonFloor(self, a, turn));

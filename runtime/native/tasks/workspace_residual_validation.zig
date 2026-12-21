@@ -378,7 +378,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = item.value,
                 .expected = undefined,
             };
+            const parked = history.turn == .parked;
             try validation.run();
+            if (parked) history.turn.setParked(item.value.schedule == .parked);
             history.publication = item;
             return validation.recording;
         }
@@ -580,12 +582,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.control_revision,
                         1,
                     ) catch return error.InvalidArchive;
-                    const abandoned = selected.residual.command == .cancel and
-                        ctx.value.execution_revision != before.value.execution_revision and
+                    const command = selected.residual.command;
+                    const verdict: turn_verdict.Verdict = if (command == .park)
+                        .runs
+                    else
                         turn_verdict.Verdict.validate(before.cut, .{
-                            .cancelling = true,
+                            .cancelling = command == .cancel or !before.value.cancellation_applied,
                             .cancel = false,
-                        }, .reopen) == .abandons;
+                        }, .reopen);
+                    if (verdict == .blocks) return error.InvalidArchive;
+                    const abandoned = command == .cancel and verdict == .abandons;
                     if (abandoned) {
                         ctx.expected.execution_revision = std.math.add(
                             u64,
@@ -713,6 +719,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
                     const blocks = turn_verdict.Verdict.validate(after, facts, moment) == .blocks;
                     if (held != blocks) return error.InvalidArchive;
+                    if (held and (last == null or !contracts.eql(last.?.at, after.at)))
+                        ctx.history.turn.setParked(true);
                     ctx.recording = after.executable;
                     return true;
                 }

@@ -475,6 +475,10 @@ fn decide(stored: ?state.CutRecord, facts: Facts, moment: Moment) Verdict {
     const held = if (stored) |record| record.class != null else false;
     if (facts.cancelling and !facts.cancel and (held or facts.in_flight)) return .abandons;
     const record = stored orelse return .runs;
+    return publicationVerdict(record, moment);
+}
+
+pub fn publicationVerdict(record: state.CutRecord, moment: Moment) Verdict {
     const class = record.class orelse return .runs;
     switch (moment) {
         .refusal => if (retried(record)) return .retries,
@@ -717,7 +721,17 @@ const CutCommand = struct {
 
 pub const TurnHistory = union(enum) {
     floor: u64,
+    parked: u64,
     pending: struct { origin: u64, revision: u64 },
+
+    pub fn setParked(history: *TurnHistory, parked: bool) void {
+        switch (history.*) {
+            .pending => {},
+            .floor, .parked => |floor| {
+                history.* = if (parked) .{ .parked = floor } else .{ .floor = floor };
+            },
+        }
+    }
 
     pub fn stamp(history: *TurnHistory, before: ?state.CutRecord, after: ?state.CutRecord) !void {
         const cut = after orelse return;
@@ -733,6 +747,7 @@ pub const TurnHistory = union(enum) {
     fn observe(history: *TurnHistory, at: state.CutAt) !void {
         try at.validate();
         switch (history.*) {
+            .parked => return error.InvalidArchive,
             .floor => |floor| if (at.origin < floor) return error.InvalidArchive,
             .pending => |last| {
                 if (at.revision < last.revision or
@@ -745,7 +760,9 @@ pub const TurnHistory = union(enum) {
 
     pub fn clear(history: *TurnHistory, next: ?u64) !void {
         const floor = next orelse 0;
+        if (next != null and floor < 3) return error.InvalidArchive;
         switch (history.*) {
+            .parked => |prior| if (floor != prior) return error.InvalidArchive,
             .floor => |prior| if (floor < prior) return error.InvalidArchive,
             .pending => |last| if (floor <= last.revision) return error.InvalidArchive,
         }

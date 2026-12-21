@@ -16709,7 +16709,11 @@ test "T-m6 root a fresh bare position cannot predate its known restart floor" {
     try restartStamp(1, .first);
 }
 
-const RestartStamp = enum { keep, first, previous };
+test "T-m6 root a parked bare refusal fixes the retained floor" {
+    try restartStamp(1, .drift);
+}
+
+const RestartStamp = enum { keep, first, previous, drift };
 
 fn restartStamp(steps: usize, change: RestartStamp) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
@@ -16752,6 +16756,13 @@ fn restartStamp(steps: usize, change: RestartStamp) !void {
         .keep => return,
         .first => 1,
         .previous => floor - 1,
+        .drift => {
+            var changed = refused;
+            try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+            changed.floor = floor + 1;
+            try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, changed));
+            return service.validateWorkspace(frame, id);
+        },
     };
     walk.row.cut = cut;
     try std.testing.expectError(
