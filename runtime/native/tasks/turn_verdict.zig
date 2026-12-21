@@ -719,24 +719,15 @@ const CutCommand = struct {
     }
 };
 
-pub const TurnHistory = union(enum) {
-    floor: u64,
-    parked: u64,
-    pending: struct { origin: u64, revision: u64 },
-
-    pub fn setParked(history: *TurnHistory, parked: bool) void {
-        switch (history.*) {
-            .pending => {},
-            .floor, .parked => |floor| {
-                history.* = if (parked) .{ .parked = floor } else .{ .floor = floor };
-            },
-        }
-    }
+pub const TurnHistory = struct {
+    position: union(enum) { floor: u64, pending: state.CutAt } = .{ .floor = 0 },
+    hold: enum { open, stamped, pending, fixed } = .open,
 
     pub fn stamp(history: *TurnHistory, before: ?state.CutRecord, after: ?state.CutRecord) !void {
         const cut = after orelse return;
         const at = cut.at orelse return;
         if (before) |prior| if (contracts.eql(prior.at, cut.at)) return;
+        if (history.hold != .open) return error.InvalidArchive;
         if (at.capsule == null) {
             try at.validate();
             return history.clear(if (at.origin == 1) null else at.origin);
@@ -744,29 +735,69 @@ pub const TurnHistory = union(enum) {
         try history.observe(at);
     }
 
+    pub fn blockResidual(
+        history: *TurnHistory,
+        before: ?state.CutRecord,
+        after: state.CutRecord,
+        moment: Moment,
+    ) void {
+        const prior = if (before) |cut| cut.at else null;
+        if (moment == .reopen and (before == null or before.?.class == null)) {
+            history.hold = .pending;
+        } else if (!contracts.eql(prior, after.at) and after.at.?.capsule == null) {
+            history.hold = .fixed;
+        } else if (history.hold == .open) {
+            history.hold = .stamped;
+        }
+    }
+
     fn observe(history: *TurnHistory, at: state.CutAt) !void {
         try at.validate();
-        switch (history.*) {
-            .parked => return error.InvalidArchive,
-            .floor => |floor| if (at.origin < floor) return error.InvalidArchive,
+        switch (history.position) {
+            .floor => |floor| {
+                if (history.hold == .fixed or at.origin < floor) return error.InvalidArchive;
+            },
             .pending => |last| {
+                if (history.hold == .fixed and !contracts.eql(last, at))
+                    return error.InvalidArchive;
                 if (at.revision < last.revision or
                     (at.origin != last.origin and at.origin <= last.revision))
                     return error.InvalidArchive;
             },
         }
-        history.* = .{ .pending = .{ .origin = at.origin, .revision = at.revision } };
+        history.position = .{ .pending = at };
+        if (history.hold != .open) history.hold = .fixed;
     }
 
-    pub fn clear(history: *TurnHistory, next: ?u64) !void {
+    fn clear(history: *TurnHistory, next: ?u64) !void {
         const floor = next orelse 0;
         if (next != null and floor < 3) return error.InvalidArchive;
-        switch (history.*) {
-            .parked => |prior| if (floor != prior) return error.InvalidArchive,
-            .floor => |prior| if (floor < prior) return error.InvalidArchive,
-            .pending => |last| if (floor <= last.revision) return error.InvalidArchive,
+        if (history.hold == .pending) return error.InvalidArchive;
+        switch (history.position) {
+            .floor => |prior| {
+                if (floor < prior or (history.hold == .fixed and floor != prior))
+                    return error.InvalidArchive;
+            },
+            .pending => |last| {
+                if (history.hold == .fixed or floor <= last.revision) return error.InvalidArchive;
+            },
         }
-        history.* = .{ .floor = floor };
+        history.position = .{ .floor = floor };
+        if (history.hold != .open) history.hold = .fixed;
+    }
+
+    pub fn abandon(history: *TurnHistory, next: ?u64) !void {
+        if (history.hold == .fixed) {
+            const expected = switch (history.position) {
+                .floor => |floor| floor,
+                .pending => |at| std.math.add(u64, at.revision, 1) catch
+                    return error.InvalidArchive,
+            };
+            if ((next orelse 0) != expected) return error.InvalidArchive;
+        }
+        if (history.hold == .pending and next == null) return error.InvalidArchive;
+        history.hold = .open;
+        try history.clear(next);
     }
 };
 
@@ -1292,12 +1323,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             history: *TurnHistory,
             turn: Turn,
         ) !void {
-            const pending = turn.pending() orelse return history.clear(floorOfTurn(turn));
+            const floor = floorOfTurn(turn);
+            const pending = turn.pending() orelse return history.clear(floor);
+            if (floor != null) return error.InvalidArchive;
             var now = try retainedPosition(self, a, pending, null);
             defer now.deinit();
             try history.observe(now.at);
             const cut = turn.stored() orelse return;
-            if (now.suspension() == .required and
+            if ((history.hold != .open or now.suspension() == .required) and
                 try later(self, a, now.at, now.record(), cut.at)) return error.InvalidArchive;
         }
 

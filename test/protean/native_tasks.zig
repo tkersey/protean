@@ -380,7 +380,7 @@ fn omitArchiveFact(
         a,
         bytes[start..][0..manifest_length],
     );
-    try std.testing.expectEqual(8, decoded.value.version);
+    try std.testing.expectEqual(native.testing.state.Archive.wire_version, decoded.value.version);
     var archive = decoded.value;
     const Reference = @TypeOf(archive.task);
     const Blob = struct { reference: Reference, bytes: []const u8 };
@@ -677,7 +677,7 @@ fn omitIncrementEvidence(
         bytes[start..][0..manifest_length],
     );
     defer decoded.deinit();
-    try std.testing.expectEqual(8, decoded.value.version);
+    try std.testing.expectEqual(native.testing.state.Archive.wire_version, decoded.value.version);
     var archive = decoded.value;
     var removed: std.ArrayList([32]u8) = .empty;
     for ([_][]const u8{ "increment:20", "raw-response:21" }) |raw| {
@@ -16711,6 +16711,65 @@ test "T-m6 root a fresh bare position cannot predate its known restart floor" {
 
 test "T-m6 root a parked bare refusal fixes the retained floor" {
     try restartStamp(1, .drift);
+}
+
+test "T-m6 root a pending turn excludes a restart floor" {
+    try pendingRootPosition(.parked, .mixed, 2);
+}
+
+test "T-m6 root a blocked pending turn cannot silently restart" {
+    try pendingRootPosition(.deterministic, .cancel, 1);
+    try pendingRootPosition(.deterministic, .drop, 2);
+    try pendingRootPosition(.transient, .drop, 1);
+}
+
+fn pendingRootPosition(
+    phase: enum { parked, deterministic, transient },
+    change: enum { keep, mixed, drop, cancel },
+    gap: u64,
+) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = switch (phase) {
+        .parked => blk: {
+            try legacyOwner(&fixture);
+            break :blk try legacyPark(&fixture);
+        },
+        .deterministic => try refusedOwner(&fixture, .{ .adopt = error.InvalidInput }, 1),
+        .transient => try refusedOwner(&fixture, .{ .kosmos = error.Busy }, 3),
+    };
+    if (phase != .parked) {
+        const blocked = try settleRefusal(&fixture, id);
+        try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+        try std.testing.expectEqual(if (phase == .transient) @as(u32, 3) else 1, injectedFired());
+        clearInjections();
+    }
+    var walk = try S6bWalk.of(&fixture, id);
+    const pending = walk.row.pending orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, walk.row.floor);
+    try std.testing.expectEqual(phase == .deterministic, pending.attempt == null);
+    const revision = (try walk.at(pending.capsule)).revision;
+    try s6bForgedRoot(&fixture, id, walk.row);
+    var changed = walk.row;
+    switch (change) {
+        .keep => return,
+        .mixed => {},
+        .drop => {
+            try std.testing.expect(phase != .parked);
+            changed.pending = null;
+        },
+        .cancel => {
+            _ = try walk.service.requestCancel(walk.frame, "pending-cancel", id, "stop");
+            const abandoned = try rootRow(&fixture.namespace, walk.frame, id);
+            try std.testing.expectEqual(null, abandoned.pending);
+            try std.testing.expectEqual(revision + 1, abandoned.floor.?);
+            return walk.service.validateWorkspace(walk.frame, id);
+        },
+    }
+    changed.floor = try std.math.add(u64, revision, gap);
+    try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, changed));
+    try walk.service.validateWorkspace(walk.frame, id);
 }
 
 const RestartStamp = enum { keep, first, previous, drift };

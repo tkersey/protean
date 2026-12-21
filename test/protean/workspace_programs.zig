@@ -29832,6 +29832,7 @@ const ResidualRelease = struct {
     progress: bool = false,
     oom: bool = false,
     inspect: bool = false,
+    position: ?ResidualPositionChange = null,
 };
 
 var resident_residual: ?ResidualRelease = null;
@@ -29902,6 +29903,7 @@ fn releaseResidentResidual(
         try std.testing.expectEqual(revision, (try service.task(frame, task)).value.revision);
     }
     try service.validateWorkspace(frame, task);
+    if (plan.position) |change| try change.check(fixture, frame, after);
     fixture.progress.residual_refused = true;
     resident_residual = null;
 }
@@ -29909,6 +29911,52 @@ fn releaseResidentResidual(
 test "T-m6 releasing a resident residual after the eighth resume preserves the turn" {
     try residentResidualCase(.{ .placement = true, .oom = true });
     try residentResidualCase(.{ .progress = true });
+}
+
+const ResidualPositionChange = struct {
+    drop: bool,
+    park: bool,
+    gap: u64,
+
+    fn check(
+        change: ResidualPositionChange,
+        fixture: anytype,
+        a: std.mem.Allocator,
+        blocked: native.testing.state.ControllerResidual,
+    ) !void {
+        var row = blocked;
+        if (change.park) {
+            try reconstructionParkCancelledResidual(fixture, a, &row, blocked.id);
+            row = try reconstructionRecord(@TypeOf(row), fixture, a, "controller_residual", row.id);
+            try std.testing.expectEqual(blocked.control_revision + 1, row.control_revision);
+            try std.testing.expectEqual(.parked, row.schedule);
+            try std.testing.expect(contracts.eql(blocked.outer_operation, row.outer_operation));
+        }
+        const at = blocked.cut.?.at.?;
+        try std.testing.expectEqualDeep(at.capsule.?, row.outer_operation.?.capsule);
+        try std.testing.expectEqual(null, row.floor);
+        try replayResidual(fixture, a, row, null);
+        row.floor = try std.math.add(u64, at.revision, change.gap);
+        if (change.drop) row.outer_operation = null;
+        try std.testing.expectError(error.InvalidArchive, replayResidual(fixture, a, row, null));
+        try fixture.service.validateWorkspace(a, blocked.task);
+    }
+};
+
+fn residualPositionCase(drop: bool, park: bool, gap: u64) !void {
+    try residentResidualCase(.{
+        .placement = true,
+        .position = .{ .drop = drop, .park = park, .gap = gap },
+    });
+}
+
+test "WORK-C07 residual pending excludes a restart floor" {
+    try residualPositionCase(false, false, 2);
+}
+
+test "WORK-C07 a blocked residual preserves its retained turn" {
+    try residualPositionCase(true, false, 1);
+    try residualPositionCase(true, true, 1);
 }
 
 fn cancelAfterFloor(fixture: anytype, suspended: native.workspace.Work) !void {

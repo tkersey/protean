@@ -156,7 +156,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 residuals: *std.AutoHashMap(state.Digest, ResidualValidation.History),
                 boots: *std.AutoHashMap(state.Digest, state.CutRecord),
                 root_record: ?state.CutRecord = null,
-                root_turn: turn_verdict.TurnHistory = .{ .floor = 0 },
+                root_turn: turn_verdict.TurnHistory = .{},
                 executable: ?state.Digest = null,
                 origins: []const state.Origin = &.{},
                 latest_build: ?state.Reference = null,
@@ -527,10 +527,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const prior = try validation.observeRoot(row);
                     const moment =
                         try Refusals.cutAdmitted(service, a, at, turn, prior, after, lift);
-                    if (moment) |action| {
-                        const verdict = turn_verdict.publicationVerdict(after, action);
-                        if (verdict == .blocks) validation.root_turn.setParked(true);
-                    }
+                    const blocks = if (moment) |action|
+                        turn_verdict.publicationVerdict(after, action) == .blocks
+                    else
+                        false;
+                    validation.root_turn.hold = if (blocks) .fixed else .open;
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
                         validation.root_cancelled)
                     {
@@ -654,11 +655,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (event_value.root_publication) |publication| {
                         validation.root_record = null;
                         switch (publication.outcome) {
-                            .committed => validation.root_turn = .{ .floor = 0 },
+                            .committed => validation.root_turn = .{},
                             .abandoned => |floor| {
                                 if (validation.parent.cancellation == null)
                                     return error.InvalidArchive;
-                                try validation.root_turn.clear(floor);
+                                try validation.root_turn.abandon(floor);
                             },
                         }
                     }

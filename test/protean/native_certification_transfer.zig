@@ -2400,6 +2400,63 @@ test "native_certification. moved work fences mismatches under the original atte
     try movedSettlement(true);
 }
 
+test "native_certification. work reports preserve a blocked root cancellation" {
+    try blockedCancellationReport(false, true);
+}
+
+fn blockedCancellationReport(settled_first: bool, replay: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const transfer = try offerWork(&fixture, &placed);
+    const decision = try acceptWork(&fixture, &placed, transfer);
+    const moving = transfer.moving;
+    const task = moving.subject.task;
+    const commands = try issueInspections(&fixture, &placed, moving, decision);
+    const reports = try settleMovedWork(&fixture, &placed, moving, commands, false);
+    var source: Site = undefined;
+    try reopen(&fixture, &source, "moving-source", &placed.source_config);
+    defer source.close(&fixture);
+    const service = &source.service;
+    service.dispatch_gate = .held;
+    _ = try service.requestCancel(a, "stop-moving", task, "stop");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 3 };
+    for (0..64) |_| {
+        for (service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try service.pump(a);
+        if (refusals.fired == 3) break;
+    } else return error.TurnNotRefused;
+    const blocked = (try service.task(a, task)).value;
+    try std.testing.expect(!blocked.terminal() and blocked.cancellation != null);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    try std.testing.expectEqual(0, service.runnable.len);
+    for ([_]usize{ @intFromBool(settled_first), @intFromBool(!settled_first) }) |index| {
+        const id = p.controlId(commands[index].value);
+        try service.placementApplyReport(a, task, id, reports[index]);
+        if (replay) try service.placementApplyReport(a, task, id, reports[index]);
+        for (0..4) |_| {
+            if (try service.pump(a) == .idle) break;
+        } else return error.ReportDidNotSettle;
+        const held = (try service.task(a, task)).value;
+        try std.testing.expectEqual(blocked.execution_revision, held.execution_revision);
+        try std.testing.expectEqual(blocked.revision, held.revision);
+        try std.testing.expectEqual(.publication_refused, held.blocker.?);
+        try std.testing.expectEqual(0, service.runnable.len);
+    }
+    try std.testing.expect((try source.owner().ledger(task)).outstanding.empty());
+    _ = try service.resumeTask(a, "resume-moving", task, blocked.revision);
+    try base.finish(service, fixture.parent, task);
+    const cancelled = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.cancelled, cancelled.outcome_kind);
+    try std.testing.expect(cancelled.cancellation_applied);
+    try service.validateWorkspace(a, task);
+}
+
 fn movedSettlement(mismatch: bool) !void {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

@@ -2972,8 +2972,9 @@ fn runtimeSelectionRejectAliasOrigin(capture: anytype) !void {
     const previous_artifact = service.runtime_cache.latest().?.artifact;
     const previous_root = try host.approvedRootIdentity(previous_artifact);
     const previous_epoch = namespace.store.integrity_epoch;
+    const previous_stamp = namespace.store.validation_epoch;
     namespace.store.invalidateIntegrity();
-    try std.testing.expectEqual(previous_epoch, service.runtime_cache.latest().?.epoch);
+    try std.testing.expectEqual(previous_stamp, service.runtime_cache.latest().?.epoch);
     try std.testing.expectEqual(previous_epoch + 1, namespace.store.integrity_epoch);
     const runtime = try workspaceRef(scratch, .runtime, specialized.receipt.workspace.?);
     semantic_roots.*[0] = previous_root;

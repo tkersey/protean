@@ -24,7 +24,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const record = Records.record;
         const requireCustody = Lifecycle.requireCustody;
         const store = Lifecycle.store;
-        const subjectAddAssumeCapacity = Scheduling.subjectAddAssumeCapacity;
         const workspaceExplicitlyParked = Recovery.workspaceExplicitlyParked;
         const workspaceWorkSettled = Tasks.workspaceWorkSettled;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -560,12 +559,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             saved.value.report = report;
             saved.value.last_error = null;
             saved.value.last_error_reason = null;
-            const wake = (parent.value.cancellation != null or parent.value.terminal()) and
+            const cleanup = (parent.value.cancellation != null or parent.value.terminal()) and
                 try hasLocalCustody(self, a, task_id, null);
-            if (wake) {
-                try ensureOwnershipCapacity(self, task_id);
-                try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            }
+            if (cleanup) try ensureOwnershipCapacity(self, task_id);
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, saved.value);
@@ -580,15 +576,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .work = control.subject.work,
             }, observed);
             try self.namespace.commit("placement.acknowledge-control");
-            if (wake) {
-                claim(self, task_id);
-                if (parent.value.cancellation != null) subjectAddAssumeCapacity(
-                    self,
-                    .{
-                        .task = task_id,
-                    },
-                );
-            }
+            if (cleanup) claim(self, task_id);
         }
         pub fn placementFollowBehavior(
             self: *Self,

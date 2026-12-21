@@ -353,7 +353,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub const History = struct {
             publication: ?state.ResidualPublication = null,
-            turn: turn_verdict.TurnHistory = .{ .floor = 0 },
+            turn: turn_verdict.TurnHistory = .{},
         };
 
         pub fn validateResidualPublication(
@@ -378,9 +378,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = item.value,
                 .expected = undefined,
             };
-            const parked = history.turn == .parked;
             try validation.run();
-            if (parked) history.turn.setParked(item.value.schedule == .parked);
+            if (item.value.schedule != .parked) history.turn.hold = .open;
             history.publication = item;
             return validation.recording;
         }
@@ -405,7 +404,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.value.execution_revision == before.value.execution_revision)
                             try ctx.history.turn.stamp(before.cut, ctx.item.cut)
                         else if (ctx.command == null)
-                            ctx.history.turn = .{ .floor = 0 };
+                            ctx.history.turn = .{};
                         if (before.value.outcome_kind == .completed or
                             before.value.outcome_kind == .failed or
                             before.value.outcome_kind == .cancelled)
@@ -526,12 +525,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     const Refusals = turn_verdict.Operations(Types, Self);
                     const turn: turn_verdict.Turn = .{ .residual = &observed.value };
-                    try Refusals.observeTurn(ctx.self, ctx.a, &ctx.history.turn, turn);
                     if (abandoned) {
                         if (observed.value.outer_operation != null or observed.value.cut != null)
                             return error.InvalidArchive;
-                        return;
+                        return ctx.history.turn.abandon(observed.value.floor);
                     }
+                    try Refusals.observeTurn(ctx.self, ctx.a, &ctx.history.turn, turn);
                     try Refusals.cutCarried(
                         ctx.self,
                         ctx.a,
@@ -719,8 +718,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
                     const blocks = turn_verdict.Verdict.validate(after, facts, moment) == .blocks;
                     if (held != blocks) return error.InvalidArchive;
-                    if (held and (last == null or !contracts.eql(last.?.at, after.at)))
-                        ctx.history.turn.setParked(true);
+                    if (held) ctx.history.turn.blockResidual(last, after, moment);
                     ctx.recording = after.executable;
                     return true;
                 }
