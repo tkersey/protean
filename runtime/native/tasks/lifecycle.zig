@@ -607,6 +607,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.checked_workspace_runtimes.deinit(self.allocator);
             self.runtime_cache.families.deinit(self.allocator);
             self.namespace.services.detach(self.residents);
+            self.residents.recoveries.deinit(self.allocator);
             self.attempts.deinit(self.allocator);
             self.allocator.destroy(self.residents);
             self.preparations.close();

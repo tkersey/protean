@@ -217,8 +217,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         fn liveRecovery(self: *Self, saved: state.Reconciliation) bool {
-            const epoch = saved.owner_epoch orelse return false;
-            return self.namespace.services.live(epoch);
+            return self.namespace.services.recoveryOwner(&saved) != null;
         }
         fn preserveDispatch(
             self: *Self,

@@ -267,6 +267,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (asynchronous) {
                 try ensureOwnershipCapacity(self, value.id);
                 try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+                try self.residents.recoveries.ensureUnusedCapacity(self.allocator, 1);
             }
             return asynchronous;
         }
@@ -390,6 +391,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 asynchronous,
             );
             if (asynchronous) {
+                self.residents.recoveries.putAssumeCapacityNoClobber(reconciliation_id, {});
                 claim(self, task_id);
             }
             return admitted;
@@ -490,10 +492,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn ownsRecovery(self: *Self, item: state.Reconciliation) !bool {
             if (item.outcome != .pending) return error.CorruptState;
-            const epoch = item.owner_epoch orelse return error.CorruptState;
-            if (same(&epoch, &self.owner_epoch)) return true;
-            if (self.namespace.services.live(epoch)) return false;
-            return error.CorruptState;
+            const owner = self.namespace.services.recoveryOwner(&item) orelse
+                return error.CorruptState;
+            return owner == self.residents;
         }
         pub fn recoveryWork(
             self: *Self,
@@ -710,6 +711,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending,
                 if (pending.residual != null) advancing else value.schedule == .queued,
             );
+            if (self.namespace.services.recoveryOwner(&original)) |owner|
+                _ = owner.recoveries.remove(original.id);
             if (pending.residual != null and !advancing)
                 Scheduling.withdraw(self, .{ .task = value.id, .residual = pending.residual });
         }

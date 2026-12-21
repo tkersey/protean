@@ -936,6 +936,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .preserve,
                 if (subject) |value| &.{value} else &.{},
             );
+            if (subject) |value| Scheduling.rejoinWorker(self, value, pending.id);
         }
         pub fn blockedOccurrence(
             self: *Self,

@@ -1287,7 +1287,7 @@ var active_on_settle: ?bool = null;
 fn failStartRefusal(_: *Store, transition: []const u8) anyerror!void {
     if (evaluator.refusals.fired == 0 or start_fault != 0) return;
     if (!std.mem.eql(u8, transition, "certification.refusal")) return;
-    active_on_settle = start_service.?.active != null;
+    active_on_settle = start_service.?.residents.active != null;
     start_fault += 1;
     return error.InjectedFault;
 }

@@ -202,7 +202,10 @@ pub const RunnableQueue = struct {
         self.appendAssumeCapacity(entry);
     }
     pub fn appendAssumeCapacity(self: *RunnableQueue, entry: Runnable) void {
-        if (self.len == self.rows.len) {
+        if (self.cursor != 0) {
+            self.rows.insertAssumeCapacity(self.cursor, entry);
+            self.cursor += 1;
+        } else if (self.len == self.rows.len) {
             self.rows.appendAssumeCapacity(entry);
         } else {
             self.rows.appendAssumeCapacity(self.rows.get(self.len));
@@ -215,6 +218,13 @@ pub const RunnableQueue = struct {
             if (contracts.eql(item, subject)) return i;
         }
         return null;
+    }
+    pub fn rejoin(self: *RunnableQueue, subject: workspace.Subject) void {
+        const index = self.find(subject, 0) orelse return;
+        if (index >= self.len or (index + 1) % self.len == self.cursor) return;
+        const entry = self.rows.get(index);
+        self.removeAt(index);
+        self.appendAssumeCapacity(entry);
     }
     pub fn suspendWait(
         self: *RunnableQueue,
@@ -570,12 +580,13 @@ pub const Services = struct {
         return false;
     }
 
-    pub fn live(self: Services, epoch: state.Digest) bool {
+    pub fn recoveryOwner(self: Services, item: *const state.Reconciliation) ?*Residents {
+        const epoch = item.owner_epoch orelse return null;
         var next = self.first;
         while (next) |pool| : (next = pool.next) {
-            if (same(&pool.epoch, &epoch)) return true;
+            if (same(&pool.epoch, &epoch) and pool.recoveries.contains(item.id)) return pool;
         }
-        return false;
+        return null;
     }
 
     pub fn find(self: Services, subject: workspace.Subject) ?*Work {
@@ -620,6 +631,7 @@ pub const Residents = struct {
     allocator: std.mem.Allocator,
     roots: *evaluator.Roots,
     attempts: Attempts = .{},
+    recoveries: std.AutoHashMapUnmanaged(state.Digest, void) = .empty,
     runnable: RunnableQueue = .{},
     active: ?Active = null,
     entries: [resident_capacity]Parked = undefined,

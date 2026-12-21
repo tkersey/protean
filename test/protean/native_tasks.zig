@@ -19147,7 +19147,72 @@ test "pure recovery survives park of the peer that requested prior cancellation"
     try queuedRecoveryRetirement(.{ .retire_peer = true, .park = true });
 }
 
+test "pure recovery survives peer close with an equal owner epoch" {
+    try queuedRecoveryRetirement(.{ .same_epoch = true, .retire_peer = true });
+}
+
+test "pure recovery survives peer park with an equal owner epoch" {
+    try queuedRecoveryRetirement(.{ .same_epoch = true, .retire_peer = true, .park = true });
+}
+
+test "pure recovery dispatch stays with the issuer despite an equal peer epoch" {
+    try queuedRecoveryRetirement(.{
+        .same_epoch = true,
+        .retire_peer = true,
+        .pump_first = true,
+    });
+}
+
+test "pure recovery interrupts on issuer retirement despite an equal peer epoch" {
+    try queuedRecoveryRetirement(.{ .same_epoch = true, .replay_first = true });
+}
+
+const RecoveryEpoch = struct {
+    table: std.Io.VTable = undefined,
+
+    threadlocal var next: ?[32]u8 = null;
+
+    fn draw(userdata: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+        if (next) |id| {
+            if (bytes.len == id.len) {
+                @memcpy(bytes, &id);
+                next = null;
+                return;
+            }
+        }
+        return std.testing.io.vtable.randomSecure(userdata, bytes);
+    }
+
+    fn open(
+        self: *RecoveryEpoch,
+        fixture: *PureRecoveryFixture,
+        epoch: [32]u8,
+        profile: native.tasks.Profile,
+    ) !native.tasks.Service(FairTypes) {
+        var io = fixture.io;
+        self.table = io.vtable.*;
+        io.vtable = &self.table;
+        self.table.randomSecure = draw;
+        defer self.table.randomSecure = fixture.io.vtable.randomSecure;
+        next = epoch;
+        defer next = null;
+        var service = try native.tasks.Service(FairTypes).init(
+            fixture.a,
+            io,
+            &fixture.namespace,
+            fixture.assets,
+            &fixture.application,
+            fixture.handlers,
+            profile,
+        );
+        errdefer expectCleanup(service.close(fixture.frame));
+        try std.testing.expect(next == null);
+        return service;
+    }
+};
+
 fn queuedRecoveryRetirement(options: struct {
+    same_epoch: bool = false,
     retire_peer: bool = false,
     park: bool = false,
     pump_first: bool = false,
@@ -19156,7 +19221,11 @@ fn queuedRecoveryRetirement(options: struct {
     var fixture: PureRecoveryFixture = .{ .scenario = .prior_cancel };
     defer fixture.deinit();
     try fixture.prepare();
-    var peer = try fixture.openService(false);
+    var epoch: RecoveryEpoch = .{};
+    var peer = if (options.same_epoch)
+        try epoch.open(&fixture, fixture.service.owner_epoch, fixture.profile)
+    else
+        try fixture.openService(false);
     var peer_live = true;
     defer if (peer_live) expectCleanup(peer.close(fixture.frame));
     const cancellation = try peer.requestCancel(
@@ -19349,3 +19418,221 @@ const QuestionOrder = struct {
         );
     }
 };
+
+test "round robin progresses the yielder before cancellation after a held worker scan" {
+    try HeldWorkerOrder.run(.{ .cancel = true, .scan = true });
+}
+
+test "round robin progresses the yielder before a capture from a retired peer" {
+    try HeldWorkerOrder.run(.{ .peer = true });
+}
+
+test "round robin progresses the yielder before an explicitly resumed capture" {
+    try HeldWorkerOrder.run(.{ .peer = true, .readmit = true });
+}
+
+test "round robin progresses held workers in settlement order" {
+    try HeldWorkerOrder.run(.{ .cancel = true });
+    try HeldWorkerOrder.run(.{});
+    try HeldWorkerOrder.run(.{ .peer = true, .late = true });
+}
+
+const HeldWorkerOrder = struct {
+    peer: bool = false,
+    cancel: bool = false,
+    scan: bool = false,
+    late: bool = false,
+    readmit: bool = false,
+
+    fn run(options: HeldWorkerOrder) !void {
+        var fixture: FairSchedulingFixture = .{};
+        defer fixture.deinit();
+        try fixture.initAssets();
+        try fixture.initHandlers();
+        try fixture.initOwner();
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        const id = (try service.submit(frame, "leaf", 1)).receipt.task;
+        const early = try options.settle(&fixture, id);
+        if (options.readmit) {
+            var current = try service.task(frame, id);
+            defer current.deinit();
+            _ = try service.resumeTask(frame, "resume", id, current.value.revision);
+        }
+        const admission = early orelse try service.submit(frame, "yielder", 0);
+        const y = admission.receipt.task;
+        const pending = try fairOccurrence(&fixture, id);
+        try std.testing.expect(if (options.cancel)
+            pending.state == .not_sent
+        else
+            pending.state == .captured);
+        const first: u64 = @intFromBool(!options.late);
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expectEqual(first, try QuestionOrder.execution(&fixture, y));
+        if (!options.late) {
+            const same = try fairOccurrenceRecord(&fixture, id, pending.id);
+            try std.testing.expectEqualDeep(pending, same);
+        }
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expectEqual(1, try QuestionOrder.execution(&fixture, y));
+        const next = try fairOccurrenceRecord(&fixture, id, pending.id);
+        if (options.cancel) {
+            try std.testing.expect(next.state == .admitted and next.state.admitted == .cancelled);
+        } else {
+            try std.testing.expect(next.state == .settled_reply);
+            for (0..2) |_| {
+                if ((try fairOccurrenceRecord(&fixture, id, pending.id)).state == .admitted) break;
+                try std.testing.expectEqual(.progressed, try service.pump(frame));
+            }
+            try expectConsumedReply(&fixture, id, next);
+        }
+        var done = try service.task(frame, id);
+        defer done.deinit();
+        try std.testing.expect(if (options.cancel)
+            done.value.outcome_kind == .cancelled
+        else
+            done.value.outcome_kind == .completed);
+    }
+
+    fn settle(
+        options: HeldWorkerOrder,
+        fixture: *FairSchedulingFixture,
+        id: [16]u8,
+    ) !?native.tasks.Admission {
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        var other = if (options.peer) try peerService(fixture) else null;
+        defer if (other) |*owner| expectCleanup(owner.close(frame));
+        const issuer = if (other) |*owner| owner else service;
+        if (options.peer) {
+            var current = try issuer.task(frame, id);
+            defer current.deinit();
+            _ = try issuer.resumeTask(frame, "peer", id, current.value.revision);
+        }
+        try std.testing.expectEqual(.progressed, try issuer.pump(frame));
+        const work = switch (try issuer.pump(frame)) {
+            .work => |held| held,
+            else => return error.DispatchNotReached,
+        };
+        errdefer if (issuer.holdsAttempt(work)) expectCleanup(issuer.notSent(frame, work));
+        try std.testing.expectEqual(id, work.task);
+        if (options.cancel) _ = try service.requestCancel(frame, "cancel", id, "stop");
+        if (options.scan) try std.testing.expectEqual(.idle, try service.pump(frame));
+        try std.testing.expectEqual(options.cancel, try issuer.shouldCancelWork(work));
+        const early = if (options.late) null else try service.submit(frame, "yielder", 0);
+        if (options.cancel) {
+            try issuer.notSent(frame, work);
+        } else {
+            const raw = try protean.contracts.encodeOwned(u32, frame, 99);
+            try issuer.acquire(frame, work, raw);
+        }
+        return early;
+    }
+};
+
+test "pure recovery rejoins behind work admitted before the reply" {
+    try recoveredTurnOrder(.{});
+    try recoveredTurnOrder(.{ .cancel = true, .scan = true, .replay = true });
+}
+
+test "pure recovery precedes work admitted after the reply" {
+    try recoveredTurnOrder(.{ .late = true });
+}
+
+fn recoveredTurnOrder(options: struct {
+    cancel: bool = false,
+    scan: bool = false,
+    late: bool = false,
+    replay: bool = false,
+}) !void {
+    var fixture: PureRecoveryFixture = .{
+        .scenario = if (options.cancel) .prior_cancel else .valid,
+    };
+    defer fixture.deinit();
+    try fixture.prepare();
+    try fixture.admit();
+    try fixture.startWorker();
+    try fixture.joinWorker();
+    const service = &fixture.service;
+    const a = fixture.frame;
+    if (options.scan) try std.testing.expectEqual(.idle, try service.pump(a));
+    if (options.late) try std.testing.expect(!try fixture.settle());
+    const id = (try service.submit(a, "recovery-yielder", 0)).receipt.task;
+    var before = try service.task(a, id);
+    defer before.deinit();
+    if (!options.late) try std.testing.expect(!try fixture.settle());
+    if (options.replay) try replayQueuedRecovery(&fixture, service);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    var after = try service.task(a, id);
+    defer after.deinit();
+    const expected = before.value.execution_revision + @as(u64, @intFromBool(!options.late));
+    try std.testing.expectEqual(expected, after.value.execution_revision);
+    try fixture.success();
+}
+
+test "pure recovery interrupts orphaned work despite reuse of its issuer epoch" {
+    try restartRecovery(.{ .repeat = true });
+}
+
+test "pure recovery permits a new attempt after the first opener leaves or differs" {
+    try restartRecovery(.{ .repeat = true, .close = true });
+    try restartRecovery(.{ .dispatch = true, .tenant = true });
+}
+
+fn restartRecovery(options: struct {
+    repeat: bool = false,
+    close: bool = false,
+    tenant: bool = false,
+    dispatch: bool = false,
+}) !void {
+    var replacement: RecoveryEpoch = .{};
+    var fixture: PureRecoveryFixture = .{ .scenario = .valid };
+    defer fixture.deinit();
+    try fixture.prepare();
+    try fixture.admit();
+    const a = fixture.frame;
+    const task = fixture.original.task;
+    const issuer = fixture.service.owner_epoch;
+    if (options.dispatch) {
+        const work = (try fixture.service.pump(a)).work;
+        try std.testing.expectError(
+            error.StorageUnavailable,
+            fixture.service.completeWork(a, work, .{ .failure = error.StorageUnavailable }),
+        );
+    } else fixture.namespace.fence();
+    try fixture.closeOwner();
+    fixture.namespace = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_live = true;
+    var profile = fixture.profile;
+    if (options.tenant) {
+        profile.authority.tenant = "other";
+    } else profile.authority.principal = "other";
+    var epoch = issuer;
+    if (!options.repeat) epoch[0] ^= 1;
+    var first: RecoveryEpoch = .{};
+    var peer = try first.open(&fixture, epoch, profile);
+    var live = true;
+    defer if (live) expectCleanup(peer.close(a));
+    try std.testing.expectError(error.Denied, peer.task(a, task));
+    if (options.close) {
+        try peer.close(a);
+        live = false;
+    }
+    epoch[0] ^= 2;
+    fixture.service = try replacement.open(&fixture, epoch, fixture.profile);
+    fixture.service_live = true;
+    try fixture.expectInterrupted();
+    var current = try fixture.service.task(a, task);
+    defer current.deinit();
+    fixture.admitted = try fixture.service.reconcile(
+        a,
+        "renew-recovery",
+        task,
+        current.value.revision,
+        fixture.original.occurrence,
+        fixture.original.attempt,
+        .rederive,
+    );
+    try std.testing.expect(!fixture.admitted.replayed);
+    try finishQueuedRecovery(&fixture);
+}

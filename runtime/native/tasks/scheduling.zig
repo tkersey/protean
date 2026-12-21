@@ -114,15 +114,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .subject = subject };
             entry.authored_wait = authored_wait;
             if (queue.find(subject, queue.len)) |i| queue.rows.swapRemove(i);
-            if (queue.cursor == 0) {
-                queue.appendAssumeCapacity(entry);
-            } else {
-                // Insert immediately before the logical head, preserving that
-                // head's position after insertion. New work is always last.
-                queue.rows.insertAssumeCapacity(queue.cursor, entry);
-                queue.len += 1;
-                queue.cursor += 1;
-            }
+            queue.appendAssumeCapacity(entry);
+        }
+        pub fn rejoinWorker(
+            self: *Self,
+            subject: workspace.Subject,
+            occurrence_id: state.Digest,
+        ) void {
+            const worker = self.attempts.find(subject) orelse return;
+            if (!same(&worker.occurrence, &occurrence_id)) return;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) pool.runnable.rejoin(subject);
         }
         pub fn ensureOwnershipCapacity(self: *Self, id: ?state.TaskId) !void {
             if (id) |existing| for (self.owned.items) |prior| {

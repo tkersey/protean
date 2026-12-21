@@ -235,9 +235,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer item.deinit();
                 if (item.value.outcome != .pending) continue;
                 if (cause != .cancel) {
-                    const epoch = item.value.owner_epoch orelse return error.CorruptState;
-                    if (!same(&epoch, &self.owner_epoch)) {
-                        if (cause == .park and !peer_root and self.namespace.services.live(epoch)) {
+                    if (item.value.owner_epoch == null) return error.CorruptState;
+                    const owner = self.namespace.services.recoveryOwner(&item.value);
+                    if (owner != self.residents) {
+                        if (cause == .park and !peer_root and owner != null) {
                             var parent = try task(self, a, task_id);
                             defer parent.deinit();
                             const root = parent.value.current_occurrence;
