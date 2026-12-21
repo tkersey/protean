@@ -32,7 +32,7 @@ function readGrant(frame) {
   const grant = decodeValue(decodeSchema(frame.subarray(4, 4 + size)), frame.subarray(4 + size));
   assert.equal(grant.length, 5);
   const [, ledger, selected, pending, version] = grant;
-  assert.equal(version, 9);
+  assert.equal(version, 10);
   assert.equal(ledger.length, 13);
   const [, earned, spent, reserved, lost, outstanding, closed, eligible,,, selections] = ledger;
   assert.equal(outstanding.length, 3);
@@ -70,7 +70,7 @@ export function readArchive(bytes) {
   const schema = decodeSchema(schemaBytes);
   const manifest = decodeValue(schema, bytes.subarray(32 + schemaLength, 32 + schemaLength + manifestLength));
   assert.equal(manifest.length, 11);
-  assert.deepEqual(manifest.slice(0, 3), [9, 0, 0]);
+  assert.deepEqual(manifest.slice(0, 3), [10, 0, 0]);
   const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
   assert.equal(certification.length, 4);
   const [hold, stages,, exposures] = certification;

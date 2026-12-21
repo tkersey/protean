@@ -17933,6 +17933,8 @@ pub const ReconstructionCase = enum {
     residual_refused_record,
     residual_refused_retire,
     residual_refused_blocked_cleanup,
+    residual_cleanup_alternate,
+    residual_cleanup_park,
     residual_retain_refused,
     residual_retain_published,
     late_placement,
@@ -17977,6 +17979,18 @@ test "WORK-C07 a task cancel cleans up a controller residual refused at its cut"
 
 test "WORK-C07 a blocked automatic residual cancel records one transition and idles" {
     try reconstructionContinuity(null, .residual_refused_blocked_cleanup);
+}
+
+test "WORK-C07 alternate cleanup spellings preserve a refused cancellation" {
+    try reconstructionContinuity(null, .residual_cleanup_alternate);
+}
+
+test "WORK-C07 ordinary blocks cannot suppress residual cleanup" {
+    try checkCleanupProjection(.{ .ordinary = true }, false);
+}
+
+test "WORK-C07 residual park barriers use the published subject" {
+    try reconstructionContinuity(null, .residual_cleanup_park);
 }
 
 test "WORK-C07 a residual's transient refusal that fails to record leaves storage open" {
@@ -21922,6 +21936,8 @@ fn refusedResidualTarget(fixture: anytype, frame: std.mem.Allocator) !?[32]u8 {
         .residual_retry_cancel,
         .residual_refused_cleanup,
         .residual_refused_blocked_cleanup,
+        .residual_cleanup_alternate,
+        .residual_cleanup_park,
         => {},
         else => return null,
     }
@@ -21981,7 +21997,7 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
         refusals.* = .{};
         if (fixture.scenario == .residual_refused_cancel)
             try reconstructionRefusedCancel(fixture, frame, id, expected)
-        else if (fixture.scenario == .residual_refused_blocked_cleanup)
+        else if (refusedCancelTurn(fixture.scenario))
             try reconstructionBlockedCleanup(fixture, frame, id)
         else
             try reconstructionRefusedCleanup(fixture, frame, id);
@@ -22009,7 +22025,14 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
 }
 
 fn refusedCancelTurn(scenario: ReconstructionCase) bool {
-    return scenario == .residual_refused or scenario == .residual_refused_blocked_cleanup;
+    return switch (scenario) {
+        .residual_refused,
+        .residual_refused_blocked_cleanup,
+        .residual_cleanup_alternate,
+        .residual_cleanup_park,
+        => true,
+        else => false,
+    };
 }
 
 fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
@@ -22057,16 +22080,197 @@ fn reconstructionBlockedCleanup(fixture: anytype, frame: std.mem.Allocator, id: 
     const held = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
     const recorded = (try blockedCleanups(service, fixture.task, frame, id))[2].?;
     const verdicts = native.testing.turn_verdict;
-    try std.testing.expect(try verdicts.cleanupRecorded(recorded, held, held.cut.?));
+    try std.testing.expect(try verdicts.cleanupRecorded(frame, recorded, held, held.cut.?));
     const lifted = verdicts.under(held.cut, held.cut.?.premises, true);
-    try std.testing.expect(!try verdicts.cleanupRecorded(recorded, held, lifted));
+    try std.testing.expect(!try verdicts.cleanupRecorded(frame, recorded, held, lifted));
     var moved = held.cut.?;
     moved.premises[0] +%= 1;
-    try std.testing.expect(!try verdicts.cleanupRecorded(recorded, held, moved));
+    try std.testing.expect(!try verdicts.cleanupRecorded(frame, recorded, held, moved));
     var controlled = held;
     controlled.control_revision += 1;
-    try std.testing.expect(!try verdicts.cleanupRecorded(recorded, controlled, held.cut.?));
+    try std.testing.expect(!try verdicts.cleanupRecorded(frame, recorded, controlled, held.cut.?));
+    var other_residual = held;
+    other_residual.id[0] +%= 1;
+    try std.testing.expect(!try verdicts.cleanupRecorded(
+        frame,
+        recorded,
+        other_residual,
+        held.cut.?,
+    ));
     try service.validateWorkspace(frame, fixture.task);
+    if (fixture.scenario != .residual_refused_blocked_cleanup)
+        try cleanupHistory(fixture, frame, held, recorded);
+}
+
+const CleanupSpelling = struct {
+    reverse: bool = false,
+    spaced: bool = false,
+    mixed: bool = false,
+    ordinary: bool = false,
+};
+
+fn cleanupHex(id: [32]u8, mixed: bool) [64]u8 {
+    var hex = std.fmt.bytesToHex(id, .lower);
+    if (mixed) {
+        var upper = true;
+        for (&hex) |*digit| {
+            if (!std.ascii.isAlphabetic(digit.*)) continue;
+            if (upper) digit.* = std.ascii.toUpper(digit.*);
+            upper = !upper;
+        }
+    }
+    return hex;
+}
+
+fn cleanupProjection(
+    frame: std.mem.Allocator,
+    held: native.testing.state.ControllerResidual,
+    detail: native.json.Value,
+    spelling: CleanupSpelling,
+) ![]const u8 {
+    const residual = cleanupHex(held.id, spelling.mixed);
+    const premises = cleanupHex(held.cut.?.premises, spelling.mixed);
+    const control = try std.fmt.allocPrint(frame, "{d}", .{held.control_revision});
+    var body = native.json.object();
+    if (!spelling.ordinary) {
+        for ([_][]const u8{ "error", "class", "count" }) |key| {
+            try native.json.put(frame, &body, key, detail.object.get(key).?);
+        }
+    }
+    const first = if (spelling.reverse) "premises" else "residual";
+    const last = if (spelling.reverse) "residual" else "premises";
+    const a = if (spelling.reverse) &premises else &residual;
+    const b = if (spelling.reverse) &residual else &premises;
+    try native.json.put(frame, &body, first, native.json.string(a));
+    try native.json.put(frame, &body, "control", native.json.string(control));
+    try native.json.put(frame, &body, last, native.json.string(b));
+    return std.json.Stringify.valueAlloc(frame, body, .{
+        .whitespace = if (spelling.spaced) .indent_2 else .minified,
+    });
+}
+
+fn checkCleanupProjection(spelling: CleanupSpelling, expected: bool) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const frame = arena.allocator();
+    const State = native.testing.state;
+    const ref: State.Reference = .{ .digest = @splat(0), .bytes = 0 };
+    const held: State.ControllerResidual = .{
+        .id = @splat(0xab),
+        .task = @splat(1),
+        .controller = @splat(2),
+        .succession = @splat(3),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .yielded,
+        .current_occurrence = null,
+        .execution_revision = 1,
+        .control_revision = std.math.maxInt(u64),
+        .schedule = .parked,
+        .blocker = .publication_refused,
+        .cut = .{
+            .premises = @splat(0xcd),
+            .class = .deterministic,
+            .cancel = true,
+            .refusals = 1,
+        },
+    };
+    var detail = try native.json.parse(
+        frame,
+        "{\"error\":\"InvalidInput\",\"class\":\"deterministic\",\"count\":\"1\"}",
+        .{},
+    );
+    defer detail.deinit();
+    var event: State.Event = .{
+        .kind = .blocked,
+        .task = held.task,
+        .seq = 1,
+        .revision = 1,
+        .data = .{ .bytes = try cleanupProjection(frame, held, detail.value, spelling) },
+    };
+    const verdicts = native.testing.turn_verdict;
+    try std.testing.expectEqual(
+        expected,
+        try verdicts.cleanupRecorded(frame, event, held, held.cut.?),
+    );
+    event.data.bytes = try native.json.canonical(frame, detail.value);
+    try std.testing.expect(!try verdicts.cleanupRecorded(frame, event, held, held.cut.?));
+}
+
+fn cleanupHistory(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    held: native.testing.state.ControllerResidual,
+    recorded: native.testing.state.Event,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    var event = recorded;
+    switch (fixture.scenario) {
+        .residual_cleanup_alternate => {
+            fixture.stage.* = "alternate cleanup projection";
+            var parsed = try native.json.parse(frame, recorded.data.bytes, .{});
+            defer parsed.deinit();
+            event.data.bytes = try cleanupProjection(frame, held, parsed.value, .{
+                .reverse = true,
+                .spaced = true,
+                .mixed = true,
+            });
+        },
+        .residual_cleanup_park => {
+            fixture.stage.* = "residual cleanup park barrier";
+            const parked = try service.workspaceCommand(frame, "cleanup-park", task, .{
+                .work = .{ .park = .{
+                    .work = try workspaceRef(frame, .residual, held.id),
+                    .execution_revision = held.execution_revision,
+                    .control_revision = held.control_revision,
+                } },
+            });
+            try std.testing.expectEqual(.observed, parked.disposition);
+            const current = (try service.task(frame, task)).value;
+            const store = &fixture.namespace.store;
+            const events = try store.eventsAfter(frame, task, current.event_high - 1, 1);
+            event = (try contracts.decodeOwned(native.testing.state.Event, frame, events[0])).value;
+            try std.testing.expectEqual(.workspace, event.kind);
+            try std.testing.expectEqual(.idle, try service.pump(frame));
+            event.data.bytes = try std.fmt.allocPrint(frame, "{{\"workspace_id\":\"{s}\"}}", .{
+                cleanupHex(held.id, true),
+            });
+        },
+        else => unreachable,
+    }
+    try std.testing.expect(!std.mem.eql(u8, event.data.bytes, recorded.data.bytes));
+    try replaceCleanupEvent(fixture, frame, event);
+    const before = (try service.task(frame, task)).value;
+    try pumpIdle(service, frame);
+    try std.testing.expectEqual(before.revision, (try service.task(frame, task)).value.revision);
+    try std.testing.expectEqual(1, (try blockedCleanups(service, task, frame, held.id))[0]);
+    _ = try service.requestCancel(frame, "cleanup-renewed", task, "Cancel it");
+    const renewed = (try service.task(frame, task)).value;
+    try pumpIdle(service, frame);
+    const added: u64 = @intFromBool(fixture.scenario == .residual_cleanup_park);
+    const after = (try service.task(frame, task)).value;
+    try std.testing.expectEqual(renewed.revision + added, after.revision);
+    try std.testing.expectEqual(1 + added, (try blockedCleanups(service, task, frame, held.id))[0]);
+    try service.validateWorkspace(frame, task);
+}
+
+fn replaceCleanupEvent(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    event: native.testing.state.Event,
+) !void {
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.database.run("DELETE FROM events WHERE task=? AND seq=?", &.{
+        .{ .blob = &event.task }, .{ .integer = @intCast(event.seq) },
+    });
+    try store.putEvent(event);
+    try fixture.namespace.commit("test.respell-cleanup");
+    _ = try native.testing.archive.prepare(frame, store, event.task, fixture.assets.manifest, null);
+    try fixture.service.validateWorkspace(frame, event.task);
 }
 
 fn pumpIdle(service: anytype, frame: std.mem.Allocator) !void {
@@ -22100,7 +22304,6 @@ fn blockedCleanups(
     );
     defer query.deinit();
     const hex = std.fmt.bytesToHex(id, .lower);
-    const marker = try std.fmt.allocPrint(frame, "\"residual\":\"{s}\"", .{&hex});
     var found: usize = 0;
     var revision: u64 = 0;
     var last: ?native.testing.state.Event = null;
@@ -22108,7 +22311,10 @@ fn blockedCleanups(
         const Event = native.testing.state.Event;
         const event = try contracts.decodeOwned(Event, frame, try query.bytes(0));
         if (event.value.kind != .blocked) continue;
-        if (std.mem.indexOf(u8, event.value.data.bytes, marker) == null) continue;
+        var parsed = try native.json.parse(frame, event.value.data.bytes, .{});
+        defer parsed.deinit();
+        const subject = parsed.value.object.get("residual") orelse continue;
+        if (!std.ascii.eqlIgnoreCase(try native.json.text(subject), &hex)) continue;
         found += 1;
         revision = @intCast(try query.integer(1));
         last = event.value;
@@ -22174,6 +22380,8 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
         .residual_refused_record,
         .residual_refused_retire,
         .residual_refused_blocked_cleanup,
+        .residual_cleanup_alternate,
+        .residual_cleanup_park,
         .residual_retain_refused,
         .residual_retain_published,
         => true,
@@ -28594,7 +28802,7 @@ fn verifyGuardedRestartFloor(
         try std.testing.expectEqual(before.execution_revision, after.execution_revision);
         const candidate = before.guard.?.candidate_segment;
         try std.testing.expectEqualDeep(candidate, after.guard.?.candidate_segment);
-        try std.testing.expect(after.floor.? >= prior_rev);
+        try std.testing.expect(after.floor.? > prior_rev);
         if (GuardRestartFence.transient) {
             try std.testing.expectEqual(.transient, after.cut.?.class.?);
             try std.testing.expectEqual(null, after.blocker);

@@ -21,15 +21,15 @@ function checkTransferGrants(bytes, transfer) {
   const prefix = Buffer.from(bytes.subarray(0, start + 4));
   const key = [33n, 4n, Array(32).fill(2)], none = {tag: 0, value: null};
   const ledger = [settled[1][0], 10n, 0n, 10n, 0n, key, 0n, 1n, 0n, 2n, 1n, 0n, 0n];
-  const pending = (selection, version = 9) => {
+  const pending = (selection, version = 10) => {
     const payload = encodeValue(schema, [transfer, ledger, none, selection, version]);
     prefix.writeUInt32LE(4 + descriptor.length + payload.length, 20);
     return readArchive(Buffer.concat([prefix, descriptor, payload, body])).grant;
   };
   for (const [hasWork, work] of [[0n, Array(32).fill(0)], [1n, Array(32).fill(9)]]) {
     const choice = {tag: 1, value: [key, hasWork, work]};
-    for (const version of [6, 7, 8, 10]) assert.throws(() => pending(choice, version), assert.AssertionError);
-    assert.deepEqual(pending(choice), [transfer, ledger, none, choice, 9]);
+    for (const version of [6, 7, 8, 9, 11]) assert.throws(() => pending(choice, version), assert.AssertionError);
+    assert.deepEqual(pending(choice), [transfer, ledger, none, choice, 10]);
   }
   assert.throws(() => pending(none), assert.AssertionError);
   for (const other of [[33n, 5n, key[2]], [33n, 4n, Array(32).fill(3)]]) {

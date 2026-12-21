@@ -508,22 +508,16 @@ fn supersedes(row: anytype, delivery: ?Delivery) bool {
 }
 
 pub fn cleanupRecorded(
+    a: std.mem.Allocator,
     event: state.Event,
     residual: state.ControllerResidual,
     record: state.CutRecord,
 ) !bool {
     if (!refuses(record)) return false;
-    var buffer: [256]u8 = undefined;
-    const marker = std.fmt.bufPrint(
-        &buffer,
-        "\"residual\":\"{s}\",\"control\":\"{d}\",\"premises\":\"{s}\"",
-        .{
-            std.fmt.bytesToHex(residual.id, .lower),
-            residual.control_revision,
-            std.fmt.bytesToHex(record.premises, .lower),
-        },
-    ) catch return error.CorruptState;
-    return std.mem.indexOf(u8, event.data.bytes, marker) != null;
+    const block = try event.block(a);
+    return block == .cleanup and block.cleanup.control == residual.control_revision and
+        contracts.eql(block.cleanup.residual, residual.id) and
+        contracts.eql(block.cleanup.premises, record.premises);
 }
 
 fn settledTurn(turn: ?state.OuterOperation) ?state.OuterOperation {
@@ -728,8 +722,11 @@ pub const TurnHistory = union(enum) {
     pub fn stamp(history: *TurnHistory, before: ?state.CutRecord, after: ?state.CutRecord) !void {
         const cut = after orelse return;
         const at = cut.at orelse return;
-        if (at.capsule == null) return;
         if (before) |prior| if (contracts.eql(prior.at, cut.at)) return;
+        if (at.capsule == null) {
+            try at.validate();
+            return history.clear(if (at.origin == 1) null else at.origin);
+        }
         try history.observe(at);
     }
 
@@ -1261,7 +1258,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (turn != .succession and after == null) return error.InvalidArchive;
             if (contracts.eql(base, after)) return;
             const held = after orelse return error.InvalidArchive;
-            if (held.capsule == null and turn.pending() != null) return error.InvalidArchive;
+            if (held.capsule == null) {
+                if (turn.pending() != null) return error.InvalidArchive;
+                if (turn != .residual and held.origin != @max(1, floorOfTurn(turn) orelse 0))
+                    return error.InvalidArchive;
+            }
             var now = try anchored(self, a, parent, turn, held, turn != .root);
             defer now.deinit();
             const next = try stamp(self, a, base, held, now.record());
@@ -1804,7 +1805,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             try putRow(self, a, task, turn);
             switch (turn) {
-                .root => if (v == .abandons) try abandonedEvent(self, task),
+                .root => |row| if (v == .abandons) try abandonedEvent(self, task, row.floor),
                 .succession => {},
                 .residual => |row| try Residuals.residualProgressEvent(self, a, task, row.*),
                 .work => |row| {
@@ -1835,7 +1836,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }, if (subject.residual != null) .residual else .work));
         }
 
-        fn abandonedEvent(self: *Self, task: *state.Task) !void {
+        fn abandonedEvent(self: *Self, task: *state.Task, floor: ?u64) !void {
             try discardRequest(self, .{ .task = task.id });
             const kept: state.RootCut = .from(task.*);
             try Records.subjectPublicationEvent(
@@ -1847,7 +1848,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 &.{},
                 null,
                 null,
-                .{ .before = kept, .after = kept },
+                .{ .before = kept, .outcome = .{ .abandoned = floor } },
             );
         }
 
@@ -1991,7 +1992,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             try putRoot(self, a, value, row, null);
             if (row.cut != null) return;
-            try abandonedEvent(self, value);
+            try abandonedEvent(self, value, row.floor);
         }
 
         pub fn reopenedTurn(

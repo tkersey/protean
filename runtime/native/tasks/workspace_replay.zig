@@ -18,13 +18,6 @@ const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
-const CutKey = struct { kind: state.RecordKind, id: state.Digest };
-const Published = struct {
-    cut: ?state.CutRecord = null,
-    execution: u64 = 0,
-    history: turn_verdict.TurnHistory = .{ .floor = 0 },
-};
-
 fn eventSubjectId(
     a: std.mem.Allocator,
     event_value: state.Event,
@@ -120,8 +113,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer replies.deinit();
             var residuals: std.AutoHashMap(state.Digest, ResidualValidation.History) = .init(a);
             defer residuals.deinit();
-            var cuts: std.AutoHashMap(CutKey, Published) = .init(a);
-            defer cuts.deinit();
+            var boots: std.AutoHashMap(state.Digest, state.CutRecord) = .init(a);
+            defer boots.deinit();
             var validation: PublicationValidation = .{
                 .service = self,
                 .a = a,
@@ -136,7 +129,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .admissions = &admissions,
                 .replies = &replies,
                 .residuals = &residuals,
-                .cuts = &cuts,
+                .boots = &boots,
             };
             try validation.admitReceipts();
             try validation.events();
@@ -161,7 +154,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, ResidualValidation.History),
-                cuts: *std.AutoHashMap(CutKey, Published),
+                boots: *std.AutoHashMap(state.Digest, state.CutRecord),
+                root_record: ?state.CutRecord = null,
+                root_turn: turn_verdict.TurnHistory = .{ .floor = 0 },
                 executable: ?state.Digest = null,
                 origins: []const state.Origin = &.{},
                 latest_build: ?state.Reference = null,
@@ -449,8 +444,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command: ?workspace.PublicationCommand,
                     item: state.CutPublication,
                 ) !void {
-                    const key: CutKey = .{ .kind = .controller_succession, .id = item.id };
-                    try requireArchiveRecord(validation.records, key.kind, key.id);
+                    try requireArchiveRecord(validation.records, .controller_succession, item.id);
                     if (!same(event_value.data.bytes, succession_cut)) return error.InvalidArchive;
                     const a = validation.a;
                     const bytes = try store(validation.service).object(a, item.observation, null);
@@ -461,7 +455,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
                     const after = row.cut orelse return error.InvalidArchive;
                     try validation.recorded(after.executable);
-                    const last = if (validation.cuts.get(key)) |held| held.cut else null;
+                    const last = validation.boots.get(item.id);
                     _ = try Refusals.cutPublished(
                         validation.service,
                         a,
@@ -472,10 +466,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try lifts(command),
                         null,
                     );
-                    try validation.cuts.put(key, .{ .cut = after });
+                    try validation.boots.put(item.id, after);
                 }
                 fn rootCheckpoint(validation: *@This(), seq: u64) !state.Digest {
-                    if (validation.root_history.cut) |held| return held.checkpoint;
+                    if (validation.root_history.current) |held| return held.checkpoint;
                     if (validation.initial_root_checkpoint) |known| return known;
                     var query = try store(validation.service).database.prepare(
                         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
@@ -507,8 +501,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command: ?workspace.PublicationCommand,
                     item: state.CutPublication,
                 ) !void {
-                    const key: CutKey = .{ .kind = .root_operation, .id = item.id };
-                    try requireArchiveRecord(validation.records, key.kind, key.id);
+                    try requireArchiveRecord(validation.records, .root_operation, item.id);
                     if (!same(event_value.data.bytes, root_cut)) return error.InvalidArchive;
                     const a = validation.a;
                     const bytes = try store(validation.service).object(a, item.observation, null);
@@ -531,9 +524,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     at.controller_runtime = runtime.runtime;
                     at.realization_revision = runtime.realization_revision;
                     const turn: turn_verdict.Turn = .{ .root = row };
-                    const prior = try validation.observeRoot(key, row);
+                    const prior = try validation.observeRoot(row);
                     const moment =
-                        try Refusals.cutAdmitted(service, a, at, turn, prior.cut, after, lift);
+                        try Refusals.cutAdmitted(service, a, at, turn, prior, after, lift);
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
                         validation.root_cancelled)
                     {
@@ -544,28 +537,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             after.cancel == parent.cancellation_applied)
                             return error.InvalidArchive;
                     }
-                    try validation.cuts.put(key, .{
-                        .execution = row.execution_revision,
-                        .cut = after,
-                        .history = prior.history,
-                    });
+                    validation.root_record = after;
                 }
                 fn observeRoot(
                     validation: *@This(),
-                    key: CutKey,
                     row: *state.RootOperation,
-                ) !Published {
-                    var prior = validation.cuts.get(key) orelse Published{};
-                    if (prior.execution != row.execution_revision)
-                        prior = .{ .execution = row.execution_revision };
-                    try prior.history.stamp(prior.cut, row.cut);
+                ) !?state.CutRecord {
+                    try validation.root_turn.stamp(validation.root_record, row.cut);
                     try Refusals.observeTurn(
                         validation.service,
                         validation.a,
-                        &prior.history,
+                        &validation.root_turn,
                         .{ .root = row },
                     );
-                    return prior;
+                    return validation.root_record;
                 }
                 fn lifts(command: ?workspace.PublicationCommand) !bool {
                     const issued = command orelse return false;
@@ -662,6 +647,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.captured_read += 1;
                     }
                     try validation.root_history.observe(event_value);
+                    if (event_value.root_publication) |publication| {
+                        validation.root_record = null;
+                        switch (publication.outcome) {
+                            .committed => validation.root_turn = .{ .floor = 0 },
+                            .abandoned => |floor| {
+                                if (validation.parent.cancellation == null)
+                                    return error.InvalidArchive;
+                                try validation.root_turn.clear(floor);
+                            },
+                        }
+                    }
                     if (event_value.kind == .cancellation_requested)
                         validation.root_cancelled = true;
                     if (event_value.kind == .imported) try validation.imported(event_value);
@@ -725,9 +721,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 validation.parent.id,
                             );
                             defer succession.deinit();
-                            const key: CutKey = .{ .kind = row.kind, .id = row.id };
-                            const published = validation.cuts.get(key);
-                            const last = if (published) |held| held.cut else null;
+                            const last = validation.boots.get(row.id);
                             if (!contracts.eql(succession.value.cut, last))
                                 return error.InvalidArchive;
                         }
@@ -742,13 +736,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             );
                             defer root.deinit();
                             const value = &root.value;
-                            const key: CutKey = .{ .kind = row.kind, .id = row.id };
-                            const prior = try validation.observeRoot(key, value);
+                            const prior = try validation.observeRoot(value);
                             const parent = validation.parent;
                             const turn: turn_verdict.Turn = .{ .root = value };
                             const service = validation.service;
                             const a = validation.a;
-                            try Refusals.cutCarried(service, a, parent, turn, prior.cut, value.cut);
+                            try Refusals.cutCarried(service, a, parent, turn, prior, value.cut);
                         }
                         if (row.kind == .workspace_port_reply and
                             !validation.replies.contains(row.id)) return error.InvalidArchive;

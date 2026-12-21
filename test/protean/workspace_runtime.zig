@@ -1027,7 +1027,10 @@ fn expectRootHistoryPrefixes(
             .revision = repeated.revision,
             .kind = .execution,
             .data = .{ .bytes = "{}" },
-            .root_publication = .{ .before = .from(parent), .after = .from(parent) },
+            .root_publication = .{
+                .before = .from(parent),
+                .outcome = .{ .committed = .from(parent) },
+            },
         });
     }
     try history.finish(repeated);
@@ -1048,18 +1051,19 @@ fn expectRootPublicationRejected(
         var event = try contracts.decodeOwned(S.Event, a, bytes);
         defer event.deinit();
         if (event.value.kind != .execution) continue;
-        for (0..4) |mutation| {
+        for (0..5) |mutation| {
             try service.namespace.store.begin();
             defer service.namespace.store.rollback();
             var changed = event.value;
             switch (mutation) {
                 0 => changed.root_publication = null,
-                1 => changed.root_publication.?.after.checkpoint[0] ^= 1,
-                2 => changed.root_publication.?.after.controller = @splat(1),
+                1 => changed.root_publication.?.outcome.committed.checkpoint[0] ^= 1,
+                2 => changed.root_publication.?.outcome.committed.controller = @splat(1),
                 3 => {
                     changed.kind = .blocked;
                     changed.root_publication = null;
                 },
+                4 => changed.root_publication.?.outcome = .{ .abandoned = null },
                 else => unreachable,
             }
             const encoded = try contracts.encodeOwned(S.Event, a, changed);

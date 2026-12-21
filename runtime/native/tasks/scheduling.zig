@@ -384,7 +384,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 &.{.{ .blob = &task_id }},
             );
             defer query.deinit();
-            const expected = std.fmt.bytesToHex(id, .lower);
             var renewed = false;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
@@ -394,7 +393,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     renewed = true;
                 }
                 if (saved.value.kind == .blocked and
-                    try turn_verdict.cleanupRecorded(saved.value, residual, scoped.record))
+                    try turn_verdict.cleanupRecorded(a, saved.value, residual, scoped.record))
                     return false;
                 if (saved.value.kind == .reconciled and
                     contracts.eql(try reconciledResidual(self, a, saved.value, task_id), id))
@@ -407,11 +406,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (command.value != .residual or (command.value.residual.command != .park and
                     command.value.residual.command != .cancel))
                     continue;
-                var event_data = try json.parse(a, saved.value.data.bytes, .{});
-                defer event_data.deinit();
-                const identity =
-                    json.get(event_data.value, "workspace_id") orelse return error.CorruptState;
-                if (identity == .string and same(identity.string, &expected)) return renewed;
+                const items = saved.value.subject_publications.items;
+                if (items.len != 1) return error.CorruptState;
+                const published = items[0].residualOf() orelse return error.CorruptState;
+                if (contracts.eql(published.value.id, id)) return renewed;
             }
             return renewed;
         }

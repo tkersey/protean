@@ -488,7 +488,8 @@ fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !
                 const detail = storage.digest(event.data.bytes);
                 if (!ChildBlock.matches(child, event.revision, detail)) return false;
             },
-            .cleanup => |id| {
+            .cleanup => |cleanup| {
+                const id = cleanup.residual;
                 const body = try store.recordBytes(a, "controller_residual", id, task) orelse
                     return false;
                 a.free(body);

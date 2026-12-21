@@ -313,7 +313,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{.{
                 .residual = try residualPublication(self, a, records.residual),
-            }}, null, null, .{ .before = .from(parent), .after = .from(value.*) });
+            }}, null, null, .{
+                .before = .from(parent),
+                .outcome = .{ .committed = .from(value.*) },
+            });
             try persistScheduled(
                 self,
                 a,

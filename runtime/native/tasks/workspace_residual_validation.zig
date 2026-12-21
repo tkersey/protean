@@ -490,11 +490,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const publication = ctx.event_value.root_publication orelse
                         return error.InvalidArchive;
                     const boot = original.boot orelse return error.InvalidArchive;
-                    if (!std.meta.eql(
-                        publication.after.controller,
-                        try controllerAt(ctx.self, ctx.a, ctx.parent, ctx.event_value.seq),
-                    ) or
-                        !std.meta.eql(publication.after.checkpoint, boot.checkpoint.digest))
+                    const controller = try controllerAt(
+                        ctx.self,
+                        ctx.a,
+                        ctx.parent,
+                        ctx.event_value.seq,
+                    );
+                    const after = publication.after();
+                    if (!contracts.eql(after.controller, controller) or
+                        !contracts.eql(after.checkpoint, boot.checkpoint.digest))
                         return error.InvalidArchive;
                     try validateResidualObservation(ctx.self, ctx.a, ctx.value);
                 }

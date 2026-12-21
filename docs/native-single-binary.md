@@ -491,7 +491,7 @@ the probation evidence.
 A held request belongs to the turn that produced it. A root or controller boot
 uses the task revision. A workspace work or controller residual uses its own
 control revision. A boot, work and residual with the same identifier keep
-separate stages. Archive version 9 records the exact child and role for each
+separate stages. Archive version 10 records the exact child and role for each
 non-root stage and the attempt key, when present. An imported marker carries
 no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
@@ -901,6 +901,9 @@ blocks it with class `unclassified`. A suspension resets the count only when
 its capsule advances beyond the turn's recorded position. The outer revision
 and its distance from the start of the turn must both increase. A pending
 operation keeps that starting revision across suspension and reopening.
+A fresh position without a capsule starts at the current revision floor
+(or one if the floor is absent). An unchanged position keeps its original
+start when the floor rises.
 If the position names a capsule, the provenance must also match and the
 guest revision must not decrease. Replaying earlier or equal slices keeps
 the count even when a restart raises the revision floor. A refused boot
@@ -912,7 +915,14 @@ decided, its commit advances the turn's execution revision, and the
 cancellation runs from the last committed checkpoint. A cancel is refused when
 the refused turn is itself a cancel; an owner-issued cancel refused this way is
 recorded once, as a task transition that advances the task's revision, and not
-retried until the residual or its premises change. Committing or abandoning
+retried until the residual or its premises change. Recovery compares the
+decoded residual, control revision and premises of the cleanup event.
+A later park or cancel identifies its residual by the published subject.
+
+Each root publication records the prior controller and checkpoint. A commit
+records the resulting pair, which can be identical after a yield. Abandonment
+keeps the prior pair and records the restart floor above any discarded
+capsule. Recovery carries that floor into the next turn. Committing or abandoning
 the turn clears its record, as does a cancel that ends it. A denial or restart
 that preserves the turn keeps its record. A change of premises or a fence can
 lift the refusal without ending the turn. A refusal of task
@@ -1008,10 +1018,10 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 38, adaptive
+Application 9.0.0 starts in a new namespace with state format 39, adaptive
 invocation v13, context v8, and output v5. This executable refuses older
-namespaces, including format 22 and development formats through 37, before
-opening the database. Archive manifests and placement grants require version 9.
+namespaces, including format 22 and development formats through 38, before
+opening the database. Archive manifests and placement grants require version 10.
 Placement reports use signing domain `protean-placement/3/report`.
 Keep each existing task's original namespace, image and exact executable.
 Continue the task with that executable. Do not migrate its continuation

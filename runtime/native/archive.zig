@@ -588,8 +588,7 @@ const EventFacts = struct {
             .execution => {
                 const admitted = self.admission orelse return null;
                 const publication = self.event.root_publication orelse return error.InvalidArchive;
-                if (admitted.method != .cancel or
-                    !contracts.eql(publication.before, publication.after))
+                if (admitted.method != .cancel or publication.outcome != .abandoned)
                     return error.InvalidArchive;
                 return null;
             },
@@ -1371,8 +1370,8 @@ const Inspection = struct {
             .blocked => switch (try event.block(self.store.allocator)) {
                 .root => try self.rootEvent(),
                 .refusal => self.pending_refusal = storage.digest(event.data.bytes),
-                .cleanup => |id| {
-                    if (record(self.archive, .controller_residual, id) == null)
+                .cleanup => |cleanup| {
+                    if (record(self.archive, .controller_residual, cleanup.residual) == null)
                         return error.InvalidArchive;
                 },
             },
@@ -1730,13 +1729,13 @@ fn finishArchive(a: std.mem.Allocator, path: []const u8, output: *Output, replay
     };
 }
 
-test "archive admits only version nine with explicit publishers and shared exposure" {
+test "archive admits only version ten with explicit publishers and shared exposure" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ref: state.Reference = .{ .digest = @splat(1), .bytes = 3 };
     var manifest: state.Archive = .{
-        .version = 9,
+        .version = 10,
         .classification = .private,
         .profile = .offline_copy,
         .task = ref,
@@ -1806,7 +1805,7 @@ fn expectManifest(a: std.mem.Allocator, manifest: state.Archive) !EncodedManifes
         error.InvalidArchive,
         decodeManifest(a, encoded.schema, encoded.bytes[0 .. encoded.bytes.len - 1]),
     );
-    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 10 }) |version| {
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 9, 11 }) |version| {
         var unsupported = manifest;
         unsupported.version = version;
         try std.testing.expectError(error.NonPortable, encodeManifest(a, unsupported));
@@ -1839,7 +1838,7 @@ test "archive requires a complete current grant even without a replay" {
     }
     const changed = try a.dupe(u8, wire);
     defer a.free(changed);
-    for ([_]u32{ 6, 7, 8, 10 }) |version| {
+    for ([_]u32{ 6, 7, 8, 9, 11 }) |version| {
         grant.version = version;
         try std.testing.expectError(error.InvalidTransfer, encodeGrant(a, grant));
         const wrong = try contracts.encodeOwned(Grant, a, grant);

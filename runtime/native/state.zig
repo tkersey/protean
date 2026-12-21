@@ -713,7 +713,11 @@ pub const Event = struct {
         return null;
     }
 
-    pub const Block = union(enum) { root, refusal, cleanup: Digest };
+    pub const Block = union(enum) {
+        root,
+        refusal,
+        cleanup: struct { residual: Digest, control: u64, premises: Digest },
+    };
 
     pub fn block(self: *const Event, a: std.mem.Allocator) !Block {
         std.debug.assert(self.kind == .blocked);
@@ -724,13 +728,22 @@ pub const Event = struct {
             json.get(data, "count") == null) return .root;
         if (data.object.count() == 3) return .refusal;
         const residual = json.get(data, "residual") orelse return .root;
-        if (data.object.count() != 6 or json.get(data, "control") == null or
-            json.get(data, "premises") == null) return .root;
-        const text = try json.text(residual);
+        if (data.object.count() != 6) return .root;
+        const control = json.get(data, "control") orelse return .root;
+        const premises = json.get(data, "premises") orelse return .root;
+        return .{ .cleanup = .{
+            .residual = try blockDigest(residual),
+            .control = json.decimal(u64, control) catch return error.InvalidArchive,
+            .premises = try blockDigest(premises),
+        } };
+    }
+
+    fn blockDigest(value: json.Value) !Digest {
+        const text = json.text(value) catch return error.InvalidArchive;
         var id: Digest = undefined;
         if (text.len != 2 * id.len) return error.InvalidArchive;
         _ = std.fmt.hexToBytes(&id, text) catch return error.InvalidArchive;
-        return .{ .cleanup = id };
+        return id;
     }
 };
 
@@ -750,14 +763,21 @@ pub const RootCut = struct {
 
 pub const RootPublication = struct {
     before: RootCut,
-    after: RootCut,
+    outcome: union(enum) { committed: RootCut, abandoned: ?u64 },
+
+    pub fn after(self: RootPublication) RootCut {
+        return switch (self.outcome) {
+            .committed => |cut| cut,
+            .abandoned => self.before,
+        };
+    }
 };
 
 pub const RootHistory = struct {
     advances: u64 = 0,
     origin: ?u64,
     event_watermark: u64,
-    cut: ?RootCut = null,
+    current: ?RootCut = null,
     advance_revision: u64 = 0,
     previous_revision: u64 = 0,
     abandoned: bool = false,
@@ -777,8 +797,8 @@ pub const RootHistory = struct {
     }
 
     pub fn observeCut(self: *RootHistory, cut: RootCut) !void {
-        if (self.cut) |expected| if (!std.meta.eql(expected, cut)) return error.InvalidArchive;
-        self.cut = cut;
+        if (self.current) |expected| if (!contracts.eql(expected, cut)) return error.InvalidArchive;
+        self.current = cut;
     }
 
     pub fn observeRead(self: *RootHistory, read: ControllerReadCut) !void {
@@ -803,7 +823,7 @@ pub const RootHistory = struct {
             if (event.revision <= self.previous_revision) return error.InvalidArchive;
             const same_controller = std.meta.eql(
                 publication.before.controller,
-                publication.after.controller,
+                publication.after().controller,
             );
             if (same_controller != (event.kind == .execution)) return error.InvalidArchive;
             if (event.kind == .execution and (event.workspace_command != null or
@@ -826,8 +846,8 @@ pub const RootHistory = struct {
                     return error.InvalidArchive;
             }
             try self.observeCut(publication.before);
-            self.cut = publication.after;
-            self.abandoned = contracts.eql(publication.before, publication.after);
+            self.current = publication.after();
+            self.abandoned = publication.outcome == .abandoned;
             self.advances = std.math.add(u64, self.advances, 1) catch
                 return error.InvalidArchive;
             self.advance_revision = event.revision;
@@ -1161,7 +1181,7 @@ pub const ArchiveCertification = struct {
 };
 
 pub const Archive = struct {
-    pub const wire_version: u32 = 9;
+    pub const wire_version: u32 = 10;
 
     version: u32,
     classification: enum { private },

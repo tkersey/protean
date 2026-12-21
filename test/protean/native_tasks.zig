@@ -504,10 +504,7 @@ fn ArchiveFactEvent(comptime Reference: type) type {
             null,
         ),
         controller_read: ?struct { event_watermark: u64, execution_revision: u64 },
-        root_publication: ?struct {
-            before: struct { controller: ?[32]u8, checkpoint: [32]u8 },
-            after: struct { controller: ?[32]u8, checkpoint: [32]u8 },
-        },
+        root_publication: ?native.testing.state.RootPublication,
         preparation_attempt: ?Reference,
         preparation_rejection: ?native.testing.state.PreparationRejection,
     };
@@ -4841,6 +4838,38 @@ fn launchRealizationLaw() !void {
     try std.testing.expectEqual(4, execution);
     const root = fixture.service.active.?.driver.root;
     try std.testing.expectEqual(.core, try fixture.launch.witness().rootRealization(root));
+}
+
+test "T-m6 root repeating a yield preserves a committed execution at the same checkpoint" {
+    try law(repeatedYield(0, 2, false, false));
+}
+
+fn repeatedYield(input: u32, turns: u64, park: bool, reopen: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const service = &fixture.service;
+    const frame = fixture.frame;
+    const id = (try service.submit(frame, "yield", input)).receipt.task;
+    try std.testing.expect(try service.pump(frame) == .progressed);
+    var first = try service.task(frame, id);
+    defer first.deinit();
+    try std.testing.expectEqual(1, first.value.execution_revision);
+    if (park) try service.park(frame);
+    if (park or reopen) {
+        var held = try service.task(frame, id);
+        defer held.deinit();
+        _ = try service.resumeTask(frame, "again", id, held.value.revision);
+    }
+    for (1..turns) |_| try std.testing.expect(try service.pump(frame) == .progressed);
+    var last = try service.task(frame, id);
+    defer last.deinit();
+    try std.testing.expectEqual(turns, last.value.execution_revision);
+    const repeated = contracts.eql(first.value.checkpoint, last.value.checkpoint);
+    try std.testing.expectEqual(input == 0, repeated);
+    try service.validateWorkspace(frame, id);
 }
 
 fn relaunchYielder(
@@ -14306,38 +14335,55 @@ test "root cut refusal: the resume that reaches the reopen limit is refused" {
 const cut_refusals_limit = 8;
 
 test "root cut refusal: cancelling before or at reopen eight publishes the abandonment" {
-    for ([_]usize{ 0, cut_refusals_limit - 1 }) |cancel| {
-        var fixture: ControllerMicroprogressFixture = .{ .moving = false };
-        defer fixture.deinit();
-        try legacyOwner(&fixture);
-        const id = try legacyPark(&fixture);
-        const frame = fixture.frame;
-        const service = &fixture.service;
-        for (0..cut_refusals_limit) |n| {
-            var saved = try service.task(frame, id);
-            defer saved.deinit();
-            try std.testing.expectEqual(0, saved.value.execution_revision);
-            const operation = try std.fmt.allocPrint(frame, "reopen-{d}", .{n});
-            if (n == cancel) {
-                _ = try service.requestCancel(frame, operation, id, "stop");
-            } else {
-                _ = try service.resumeTask(frame, operation, id, saved.value.revision);
-            }
-            if (n + 1 < cut_refusals_limit) try service.park(frame);
+    try abandonedRoot(0, false, .keep);
+    try abandonedRoot(cut_refusals_limit - 1, true, .keep);
+}
+
+test "T-m6 root cancellation cannot lose the prior capsule floor" {
+    try abandonedRoot(cut_refusals_limit - 1, false, .clear);
+}
+
+const AbandonmentFloor = enum { keep, clear, reuse };
+
+fn abandonedRoot(cancel: usize, transfer: bool, change: AbandonmentFloor) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    for (0..cut_refusals_limit) |n| {
+        var saved = try service.task(frame, id);
+        defer saved.deinit();
+        try std.testing.expectEqual(0, saved.value.execution_revision);
+        const operation = try std.fmt.allocPrint(frame, "reopen-{d}", .{n});
+        if (n == cancel) {
+            _ = try service.requestCancel(frame, operation, id, "stop");
+        } else {
+            _ = try service.resumeTask(frame, operation, id, saved.value.revision);
         }
-        var final = try service.task(frame, id);
-        defer final.deinit();
-        const row = try rootRow(&fixture.namespace, frame, id);
-        try std.testing.expectEqual(1, final.value.execution_revision);
-        try std.testing.expectEqual(final.value.execution_revision, row.execution_revision);
-        try std.testing.expect(row.pending == null and row.cut == null);
-        try service.validateWorkspace(frame, id);
-        if (cancel != 0) {
-            try fixture.exportOwner();
-            try fixture.importOwner();
-            _ = try fixture.imported.importCheckpoint(frame, "cleared-root", fixture.bundle);
-            try fixture.imported.validateWorkspace(frame, id);
-        }
+        if (n + 1 < cut_refusals_limit) try service.park(frame);
+    }
+    var final = try service.task(frame, id);
+    defer final.deinit();
+    const row = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(1, final.value.execution_revision);
+    try std.testing.expectEqual(final.value.execution_revision, row.execution_revision);
+    try std.testing.expect(row.pending == null and row.cut == null);
+    try service.validateWorkspace(frame, id);
+    const floor = row.floor orelse return error.MissingFloor;
+    if (change != .keep) {
+        var projected = row;
+        projected.floor = if (change == .clear) null else floor - 1;
+        try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, projected));
+    }
+    if (transfer) {
+        try fixture.exportOwner();
+        try fixture.importOwner();
+        _ = try fixture.imported.importCheckpoint(frame, "cleared-root", fixture.bundle);
+        try fixture.imported.validateWorkspace(frame, id);
+        const copy = try rootRow(&fixture.destination, frame, id);
+        try std.testing.expectEqual(floor, copy.floor.?);
     }
 }
 
@@ -16656,6 +16702,16 @@ test "T-m6 root a lift after a later-lifetime capsule above the stamp passes the
 }
 
 test "T-m6 root a refused publication stamps the restart floor before the next turn" {
+    try restartStamp(1, .keep);
+}
+
+test "T-m6 root a fresh bare position cannot predate its known restart floor" {
+    try restartStamp(1, .first);
+}
+
+const RestartStamp = enum { keep, first, previous };
+
+fn restartStamp(steps: usize, change: RestartStamp) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
@@ -16664,7 +16720,7 @@ test "T-m6 root a refused publication stamps the restart floor before the next t
     const frame = fixture.frame;
     const id = (try service.submit(frame, "refused-restart", 10)).receipt.task;
     try handRoot(&fixture, id);
-    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try s6bPumps(&fixture, steps);
     const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
     try Lifecycle.release(service, frame, .retire);
     try s6bFencePending(&fixture, id);
@@ -16685,6 +16741,23 @@ test "T-m6 root a refused publication stamps the restart floor before the next t
     try std.testing.expectEqual(null, stamp.capsule);
     try std.testing.expectEqual(floor, stamp.revision);
     try service.validateWorkspace(frame, id);
+    try std.testing.expectEqual(floor, stamp.origin);
+    var walk = try S6bWalk.of(&fixture, id);
+    const turn: S6bWalk.turns.Turn = .{ .root = &walk.row };
+    const admit = S6bWalk.Refusals.cutAdmitted;
+    var cut = refused.cut.?;
+    const moment = try admit(service, frame, walk.parent, turn, null, cut, false);
+    try std.testing.expectEqual(.refusal, moment.?);
+    cut.at.?.origin = switch (change) {
+        .keep => return,
+        .first => 1,
+        .previous => floor - 1,
+    };
+    walk.row.cut = cut;
+    try std.testing.expectError(
+        error.InvalidArchive,
+        admit(service, frame, walk.parent, turn, null, cut, false),
+    );
 }
 
 test "T-m6 root a fenced restart floors the next lifetime across a discarded driver" {

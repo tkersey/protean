@@ -419,7 +419,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
                 .{
                     .before = .from(initial),
-                    .after = .from(value),
+                    .outcome = .{ .committed = .from(value) },
                 },
             );
             try settleCertification(self, value, settled, endingOf(outcome) == .close);
