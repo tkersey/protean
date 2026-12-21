@@ -446,6 +446,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => .{ .durable = "world.advance" },
             };
             try persistTransition(self, a, value, initial.revision, transition, .preserve, &.{});
+            if (consumed) |prior| self.namespace.services.expireRootWait(self.runnable, &prior);
             if (self.residents.active) |*active| {
                 active.outer_operation = null;
                 active.execution_revision = value.execution_revision;

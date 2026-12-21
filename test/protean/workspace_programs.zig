@@ -9794,8 +9794,17 @@ const WaitTypes = struct {
     pub const Failure = void;
     pub const Message = @FieldType(contracts.workspace.Work, "wait");
 };
+const RepeatedWait = struct {
+    pub fn emit(c: @import("protean").Context) !source.Module {
+        return WaitApplication.build(c, true);
+    }
+};
+
 const WaitApplication = struct {
     pub fn emit(c: @import("protean").Context) !source.Module {
+        return build(c, false);
+    }
+    fn build(c: @import("protean").Context, repeat: bool) !source.Module {
         const interop = horos.authoring.interop;
         const b = c.builder;
         const unit = try b.scalar(void);
@@ -9821,6 +9830,7 @@ const WaitApplication = struct {
         const entry = try b.declare(&.{unit}, output, &.{ inbox, workspace }, &.{});
         return emitWaitBody(
             b,
+            repeat,
             unit,
             output,
             command,
@@ -20304,6 +20314,7 @@ fn materializeModelMoveSource(
 
 fn emitWaitBody(
     b: *source.Builder,
+    repeat: bool,
     unit: Id,
     output: Id,
     command: Id,
@@ -20335,10 +20346,14 @@ fn emitWaitBody(
     );
     const reply = try b.variable(output);
     const ignored = try b.variable(inbox_schema);
+    const last = if (repeat)
+        try b.term(.{ .perform = .{ .effect = workspace, .payload = selected_command } })
+    else
+        try b.pure(try b.reference(reply));
     const finish = try b.bind(
         ignored,
         try b.term(.{ .perform = .{ .effect = inbox, .payload = try b.constant(void, {}) } }),
-        try b.pure(try b.reference(reply)),
+        last,
     );
     const wait = try b.bind(
         reply,
@@ -20356,17 +20371,11 @@ fn emitWaitBody(
         .variable = empty,
         .body = try b.term(.{ .fail = try b.constant(void, {}) }),
     }, .{ .variable = message, .body = unpack } } } });
-    try b.define(
-        entry,
-        try b.bind(
-            received,
-            try b.term(.{ .perform = .{
-                .effect = inbox,
-                .payload = try b.constant(void, {}),
-            } }),
-            select,
-        ),
-    );
+    const receive = try b.term(.{ .perform = .{
+        .effect = inbox,
+        .payload = try b.constant(void, {}),
+    } });
+    try b.define(entry, try b.bind(received, receive, select));
     return b.module(entry, unit);
 }
 fn advanceDeriveDispatchSource(
@@ -30773,9 +30782,13 @@ const AuthoredWake = struct {
     foreign_profile: bool = false,
     replay: bool = false,
     close_peer: bool = false,
-    next: enum { wake, same_wait, inbox, answer } = .wake,
+    next: enum { wake, same_wait, inbox, answer, second_wait, cancel, status } = .wake,
     fresh: bool = true,
     scan_first: bool = false,
+
+    fn afterConsumption(self: AuthoredWake) bool {
+        return self.next == .second_wait or self.next == .cancel or self.next == .status;
+    }
 };
 
 fn amendAuthoredWait(
@@ -30903,6 +30916,7 @@ fn replaceAuthoredWake(selected: *AuthoredWaitCase, plan: AuthoredWake) !bool {
 
 fn checkAuthoredWake(plan: AuthoredWake) !void {
     if (plan.next == .answer) return runAuthoredWake(WaitQuestion, plan);
+    if (plan.next == .second_wait) return runAuthoredWake(RepeatedWait, plan);
     return runAuthoredWake(WaitApplication, plan);
 }
 
@@ -30932,7 +30946,7 @@ fn runAuthoredWake(comptime App: type, plan: AuthoredWake) !void {
     };
     defer selected.deinit();
     try selected.submit();
-    try selected.selectAndWait();
+    if (!plan.afterConsumption()) try selected.selectAndWait();
     var profile = fixture.profile;
     if (plan.foreign_profile) profile.bytes = "different-wait-launch";
     var peer = try native.tasks.Service(WaitTypes).init(
@@ -30947,6 +30961,7 @@ fn runAuthoredWake(comptime App: type, plan: AuthoredWake) !void {
     var peer_open = true;
     defer if (peer_open) support.expectCleanup(peer.close(fixture.a));
     const a = fixture.scratch;
+    if (plan.afterConsumption()) return checkConsumedWait(&selected, &peer, &peer_open, plan);
     try std.testing.expectEqual(.idle, try fixture.service.pump(a));
     if (plan.writer == .unclaimed) {
         try fixture.service.close(a);
@@ -30974,6 +30989,99 @@ fn runAuthoredWake(comptime App: type, plan: AuthoredWake) !void {
     try selected.observeCompletion();
     try selected.cancelChildren();
     try selected.observeDisposal();
+}
+
+fn parkAuthoredWait(
+    service: *native.tasks.Service(WaitTypes),
+    a: std.mem.Allocator,
+    task: [16]u8,
+) ![32]u8 {
+    for (0..30) |_| {
+        const step = try service.pump(a);
+        if (step == .waiting) {
+            try std.testing.expectEqual(.idle, try service.pump(a));
+            const value = (try service.task(a, task)).value;
+            try std.testing.expectEqual(.parked, value.schedule);
+            return value.current_occurrence orelse error.MissingAuthoredWait;
+        }
+        try std.testing.expectEqual(.progressed, step);
+    }
+    return error.MissingAuthoredWait;
+}
+
+fn checkConsumedWait(
+    selected: *AuthoredWaitCase,
+    peer: *native.tasks.Service(WaitTypes),
+    peer_open: *bool,
+    plan: AuthoredWake,
+) !void {
+    const owner = &selected.fixture.service;
+    const a = selected.fixture.scratch;
+    const task = selected.parent.receipt.task;
+    selected.selection = .{ .works = .{ .items = &.{} }, .after = std.math.maxInt(u64) };
+    _ = try owner.message(a, "first-selection", task, selected.selection);
+    const first = try parkAuthoredWait(owner, a, task);
+    try amendAuthoredWait(selected, peer, plan.replay);
+    try peerPastAuthoredWait(selected, peer, plan);
+    if (plan.fresh) {
+        try std.testing.expect(try replaceAuthoredWake(selected, plan));
+    } else if (plan.scan_first) {
+        try std.testing.expectEqual(.idle, try owner.pump(a));
+    }
+    if (plan.next == .second_wait) {
+        const second = try parkAuthoredWait(peer, a, task);
+        try std.testing.expect(!contracts.eql(first, second));
+        _ = try peer.message(a, "second-notice", task, selected.selection);
+    } else if (plan.next == .cancel) {
+        _ = try peer.requestCancel(a, "cancel-inbox", task, "stop");
+    }
+    if (plan.close_peer) {
+        try peer.close(a);
+        peer_open.* = false;
+    }
+    const before = (try owner.task(a, task)).value;
+    if (plan.next == .status) {
+        const status = try owner.status(a, before);
+        if (plan.fresh) {
+            try std.testing.expectEqual(.queued, status);
+        } else {
+            try std.testing.expectEqual(.parked, status);
+        }
+    }
+    const step = try owner.pump(a);
+    if (plan.next == .cancel) {
+        try std.testing.expectEqual(.progressed, step);
+    } else if (plan.fresh) {
+        try std.testing.expectEqual(.progressed, step);
+    } else {
+        try std.testing.expectEqual(.idle, step);
+        try std.testing.expect(contracts.eql(before, (try owner.task(a, task)).value));
+        if (peer_open.*) try std.testing.expectEqual(.progressed, try peer.pump(a));
+    }
+}
+
+test "AUT-07 a peer cannot inherit a second wait through an expired wake" {
+    try checkAuthoredWake(.{ .next = .second_wait, .fresh = false });
+}
+
+test "AUT-07 an idle scan between waits cannot change the recipient" {
+    try checkAuthoredWake(.{ .next = .second_wait, .fresh = false, .scan_first = true });
+}
+
+test "AUT-07 a fresh resume stays eligible when a peer parks a second wait" {
+    try checkAuthoredWake(.{ .next = .second_wait, .close_peer = true });
+}
+
+test "AUT-07 cancellation of a later request reaches its first eligible pump" {
+    try checkAuthoredWake(.{ .next = .cancel, .fresh = false, .close_peer = true });
+}
+
+test "AUT-07 a consumed wake alone does not report a running request" {
+    try checkAuthoredWake(.{ .next = .status, .fresh = false, .close_peer = true });
+}
+
+test "AUT-07 a fresh resume after a consumed wake reports queued" {
+    try checkAuthoredWake(.{ .next = .status, .replay = true, .scan_first = true });
 }
 
 test "AUT-07 authored wait wakes its live owner when an unclaimed peer sends a message" {

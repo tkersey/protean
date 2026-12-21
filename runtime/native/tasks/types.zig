@@ -570,6 +570,21 @@ pub const Services = struct {
         unreachable;
     }
 
+    pub fn expireRootWait(
+        self: Services,
+        publisher: *const RunnableQueue,
+        prior: *const occurrence.Occurrence,
+    ) void {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            const queue = &pool.runnable;
+            if (queue == publisher) continue;
+            const index = queue.find(.{ .task = prior.task }, 0) orelse continue;
+            const expected = queue.rows.items(.authored_wait)[index] orelse continue;
+            if (same(&expected, &prior.id)) queue.removeAt(index);
+        }
+    }
+
     pub fn holdsRoot(self: Services, id: state.TaskId) bool {
         var next = self.first;
         while (next) |pool| : (next = pool.next) {
