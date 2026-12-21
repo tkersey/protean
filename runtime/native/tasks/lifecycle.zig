@@ -355,6 +355,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (active.turn) |turn| self.residents.allocator.free(turn.control);
             self.residents.active = null;
         }
+        pub fn dropResidualTurn(self: *Self, task_id: state.TaskId, id: state.Digest) !void {
+            const local = self.residents;
+            defer self.residents = local;
+            const subject: workspace.Subject = .{ .task = task_id, .residual = id };
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                const active = pool.active orelse continue;
+                if (active.root_control == null or !task_types.owns(active, subject)) continue;
+                self.residents = pool;
+                try endActive(self, .discard);
+            }
+        }
         pub fn dropTurn(self: *Self, subject: workspace.Subject) !void {
             const held = if (self.residents.active) |active|
                 (active.turn != null or active.root_control != null) and

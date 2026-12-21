@@ -442,9 +442,10 @@ try {
       renameSync(stamp + '.partial', stamp);
       try { await checkLane(); } catch (error) { unlinkSync(stamp); throw error; }
     }
-    console.log('Passed lane', lane.name, seconds(performance.now() - laneOrigin));
+    console.log(mode === 'build' ? 'Build-only lane' : 'Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
-  console.log(selection ? 'Selected groups passed:' : laneName ? 'Qualified lane ' + laneName + ':' : 'Qualified',
+  if (mode === 'build') console.log('Build-only complete for', candidate);
+  else console.log(selection ? 'Selected groups passed:' : laneName ? 'Qualified lane ' + laneName + ':' : 'Qualified',
     selection?.join(', ') ?? candidate);
 } catch (error) {
   console.error(error.message);

@@ -554,7 +554,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var task = parent;
                 const turn: turn_verdict.Turn = .{ .residual = &value };
                 try turn_verdict.abandon(&task, turn, try Refusals.abandonFloor(self, a, turn));
-                try Lifecycle.dropTurn(self, subject);
+                try Lifecycle.dropResidualTurn(self, task_id, id);
             }
             try store(self).begin();
             defer store(self).rollback();

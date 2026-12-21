@@ -163,7 +163,7 @@ function checkDeadlines(repo, scratch, env, zig) {
     if (failure) {
       assert.notEqual(build.status, 0, log);
       assert.match(build.stderr, failure, log);
-      assert.doesNotMatch(build.stdout, /^(Passed lane|Selected groups passed)/m);
+      assert.doesNotMatch(build.stdout, /^(Passed lane|Selected groups passed|Qualified|Build-only complete)/m);
     } else assert.equal(build.status, 0, log);
     assert.equal(existsSync(join(artifacts, 'candidate')), !failure, log);
     if (release) assert(existsSync(join(artifacts, 'product/bin/protean')), log);
@@ -209,6 +209,13 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     for (const lane of assignments) mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
     writeFileSync(join(artifacts, 'candidate'), git('rev-parse', 'HEAD').toString().trimEnd());
     const linux = "Object.defineProperty(process,'platform',{value:'linux'});Object.defineProperty(process,'arch',{value:'x64'});";
+    const built = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
+      'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
+      '--build-only', join(scratch, 'owner-build'), '--group', 'owner-tasks'],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true'}});
+    assert.match(built, /^Passed owner-tasks-tests /m);
+    assert.doesNotMatch(built, /^(owner assignment|Selected groups passed|Qualified|Passed lane)/m);
+    assert(built.includes('Build-only complete for ' + git('rev-parse', 'HEAD').toString().trimEnd()));
     for (const [prebuilt, actions] of [[false, ''], [true, ''], [true, 'true']]) {
       const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
         'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',

@@ -67,6 +67,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (self.runnable.items(.subject)) |item| if (contracts.eql(item, subject)) return;
             subjectAppendAssumeCapacity(self, subject);
         }
+        pub fn admitPublished(
+            self: *Self,
+            subject: workspace.Subject,
+            current: ?state.Digest,
+        ) void {
+            const queue = self.runnable;
+            for (queue.items(.subject), 0..) |item, index| {
+                if (!contracts.eql(item, subject)) continue;
+                const expected = queue.items(.authored_wait)[index] orelse return;
+                if (subject.residual != null or contracts.eql(current, expected)) {
+                    queue.items(.authored_wait)[index] = null;
+                    return;
+                }
+                queue.remove(subject);
+                break;
+            }
+            subjectAppendAssumeCapacity(self, subject);
+        }
         pub fn runnableAppendAssumeCapacity(self: *Self, id: state.TaskId) void {
             subjectAppendAssumeCapacity(self, .{ .task = id });
         }

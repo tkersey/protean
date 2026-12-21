@@ -9899,7 +9899,8 @@ const AuthoredWaitFixture = struct {
     manifest: []u8 = undefined,
     assets: native.discovery.Assets = undefined,
     handlers: native.Registry = undefined,
-    grants: [2]native.registry.Grant = undefined,
+    with_question: bool = false,
+    grants: [3]native.registry.Grant = undefined,
     profile: native.tasks.Profile = undefined,
     temp: std.testing.TmpDir = undefined,
     path_buffer: [4096]u8 = undefined,
@@ -9959,16 +9960,24 @@ const AuthoredWaitFixture = struct {
         };
     }
     fn initHandlers(self: *AuthoredWaitFixture) !void {
-        self.handlers = try native.Registry.init(self.a, &.{ native.inbox.declaration(
-            WaitTypes.Message,
-        ), .{
-            .identity = "workspace-wait",
-            .resource_role = "workspace",
-            .kind = .workspace,
-            .workspace = WaitApplication.authorize,
-            .payload_schema = WaitApplication.schema,
-            .resume_schema = WaitApplication.result,
-        } });
+        const declarations = [_]native.registry.Declaration{
+            native.inbox.declaration(WaitTypes.Message),
+            .{
+                .identity = "workspace-wait",
+                .resource_role = "workspace",
+                .kind = .workspace,
+                .workspace = WaitApplication.authorize,
+                .payload_schema = WaitApplication.schema,
+                .resume_schema = WaitApplication.result,
+            },
+            native.question(void, bool, .{
+                .identity = WaitQuestion.identity,
+                .resource_role = "user",
+                .answer_schema_id = "wait-answer",
+            }, WaitQuestion.present),
+        };
+        const count: usize = if (self.with_question) 3 else 2;
+        self.handlers = try native.Registry.init(self.a, declarations[0..count]);
         self.handlers_live = true;
     }
     fn initProfile(self: *AuthoredWaitFixture) !void {
@@ -9980,15 +9989,20 @@ const AuthoredWaitFixture = struct {
             .identity = native.inbox.identity,
             .resource_role = "user",
             .resource_identity = undefined,
+        }, .{
+            .identity = WaitQuestion.identity,
+            .resource_role = "user",
+            .resource_identity = undefined,
         } };
+        const grants = self.grants[0..self.handlers.entries.len];
         self.profile = .{ .id = "offline", .runtime_identity = @splat(
             42,
         ), .bytes = "wait-test", .authority = .{
-            .grants = &self.grants,
+            .grants = grants,
             .principal = "test",
             .tenant = "test",
         } };
-        for (&self.grants) |*grant| grant.resource_identity = try self.profile.resourceIdentity(
+        for (grants) |*grant| grant.resource_identity = try self.profile.resourceIdentity(
             self.a,
             self.application.image_identity,
         );
@@ -20505,6 +20519,14 @@ pub fn reconstructionContinuity(
     process: ?ReconstructionProcess,
     scenario: ReconstructionCase,
 ) !void {
+    try runReconstruction(process, scenario, null);
+}
+
+fn runReconstruction(
+    process: ?ReconstructionProcess,
+    scenario: ReconstructionCase,
+    stop: ?*ResidualStop,
+) !void {
     const operator_failure = scenario == .operator_failure or scenario == .operator_failure_plain;
     const operator_unrearmed = scenario == .operator_unrearmed or
         scenario == .operator_unrearmed_cancel;
@@ -20534,6 +20556,7 @@ pub fn reconstructionContinuity(
     defer arena.deinit();
     const scratch = arena.allocator();
     try reconstructionRegistryOwner(.{
+        .residual_stop = stop,
         .operator_failure = &operator_failure,
         .operator_unrearmed = &operator_unrearmed,
         .operator = &operator,
@@ -22563,6 +22586,102 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
     };
 }
 
+const ResidualStop = struct {
+    peer_issuer: bool = false,
+    peer_reader: bool = false,
+    replay: bool = false,
+    quantum: u64 = 1,
+    fail_discard: bool = false,
+    reached: bool = false,
+
+    fn run(plan: ResidualStop) !void {
+        var stop = plan;
+        try runReconstruction(null, .residual_retry_cancel, &stop);
+        try std.testing.expect(stop.reached);
+    }
+};
+
+test "WORK-C07 a peer cancels a suspended residual retry before the owner takes a cut" {
+    try ResidualStop.run(.{ .peer_issuer = true });
+}
+
+test "WORK-C07 a peer reads the cut after local cancellation and replay preserves the next turn" {
+    try ResidualStop.run(.{ .peer_reader = true, .replay = true });
+}
+
+test "WORK-C07 a peer cancels and replays across a replacement residual turn" {
+    try ResidualStop.run(.{ .peer_issuer = true, .peer_reader = true, .replay = true });
+}
+
+test "WORK-C07 failed discard fences a peer cancellation before publishing the stop" {
+    try ResidualStop.run(.{ .peer_issuer = true, .fail_discard = true });
+}
+
+fn failResidualStop(
+    owner: anytype,
+    issuer: anytype,
+    frame: std.mem.Allocator,
+    before: anytype,
+) !void {
+    const faults = native.evaluator.teardownFaults();
+    faults.* = .{ .times = 1 };
+    defer faults.* = .{};
+    const generation = issuer.namespace.store.head.generation;
+    try std.testing.expectError(error.Busy, stopResidualReply(issuer, frame, before, false));
+    try std.testing.expectEqual(1, faults.fired);
+    try std.testing.expectEqual(.discard, faults.requested_teardown.?);
+    try std.testing.expect(issuer.namespace.store.fenced);
+    try std.testing.expectEqual(generation, issuer.namespace.store.head.generation);
+    const reaper = owner.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}
+
+fn suspendResidualReply(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+    quantum: u64,
+) !void {
+    const service = fixture.service;
+    service.roots.pace(quantum);
+    const at = service.runnable.find(.{ .task = row.task, .residual = row.id }, 0) orelse
+        return error.MissingRetry;
+    if (at >= service.runnable.len) return error.MissingRetry;
+    service.runnable.cursor = at;
+    service.runnable.items(.until)[at] = 0;
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    const retry = service.residents.active orelse return error.MissingRetry;
+    try std.testing.expect(retry.subject == .residual and retry.advanced);
+    try std.testing.expect(retry.root_control != null and retry.driver.work.advancing());
+    try std.testing.expect(contracts.eql(row.task, retry.task));
+    try std.testing.expect(contracts.eql(row.id, retry.subject.residual));
+    try std.testing.expectEqual(row.execution_revision, retry.execution_revision);
+}
+
+fn stopResidualReply(
+    issuer: anytype,
+    frame: std.mem.Allocator,
+    before: native.testing.state.ControllerResidual,
+    replay: bool,
+) !u64 {
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .residual, before.id),
+        .execution_revision = before.execution_revision,
+        .control_revision = before.control_revision,
+    };
+    const reply = try issuer.workspaceCommand(frame, "retry-stop", before.task, .{
+        .work = .{ .cancel = .{ .expected = expected, .reason = .{ .bytes = "stop" } } },
+    });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    var parsed = try native.json.parse(frame, reply.observation_json.bytes, .{});
+    defer parsed.deinit();
+    const observation = parsed.value.object;
+    try std.testing.expectEqual(replay, observation.get("replayed").?.bool);
+    return native.json.numberInteger(u64, observation.get("receipt_revision").?.number_string);
+}
+
 fn cancelResidualRetry(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
     const service = fixture.service;
     const refusals = native.evaluator.kosmosRefusals();
@@ -22576,37 +22695,59 @@ fn cancelResidualRetry(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !
     try std.testing.expect(!before.cut.?.cancel and before.current_occurrence != null);
     if (publicationCheck(.parked_reply)) |inject|
         return checkParkedReply(fixture, frame, before, inject);
-    service.roots.pace(1);
-    const subjects = service.runnable.items(.subject);
-    for (subjects, service.runnable.items(.until), 0..) |item, *until, index| {
-        if (item.residual == null or !contracts.eql(item.residual.?, id)) continue;
-        service.runnable.cursor = index;
-        until.* = 0;
-        break;
-    } else return error.MissingRetry;
-    try std.testing.expectEqual(.progressed, try service.pump(frame));
-    const retry = service.residents.active orelse return error.MissingRetry;
-    try std.testing.expect(retry.subject == .residual and retry.advanced);
-    try std.testing.expect(retry.root_control != null);
-    try std.testing.expectEqual(id, retry.subject.residual);
-    const expected: contracts.workspace.Expected = .{
-        .work = try workspaceRef(frame, .residual, id),
-        .execution_revision = before.execution_revision,
-        .control_revision = before.control_revision,
-    };
-    const reply = try service.workspaceCommand(frame, "retry-stop", fixture.task, .{
-        .work = .{ .cancel = .{ .expected = expected, .reason = .{ .bytes = "stop" } } },
-    });
-    try std.testing.expect(reply.disposition != .rejected);
-    _ = try service.placementCut(frame, .{ .task = fixture.task });
+    const plan = if (fixture.residual_stop) |stop| stop.* else ResidualStop{};
+    const Service = @TypeOf(service.*);
+    const Lifecycle = native.testing.lifecycle.Operations(Reconstruction.Types, Service);
+    var peer: ?Service = null;
+    if (plan.peer_issuer or plan.peer_reader) peer = try Service.init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        service.profile,
+    );
+    defer if (peer) |*other| support.expectCleanup(other.close(fixture.a));
+    const issuer = if (plan.peer_issuer) &peer.? else service;
+    const reader = if (plan.peer_reader) &peer.? else service;
+    const task = fixture.task;
+    errdefer support.expectCleanup(Lifecycle.dropTurn(service, .{ .task = task, .residual = id }));
+    try suspendResidualReply(fixture, frame, before, plan.quantum);
+    if (plan.fail_discard) {
+        try failResidualStop(service, issuer, frame, before);
+        fixture.progress.residual_refused = true;
+        fixture.residual_stop.?.reached = true;
+        return;
+    }
+    refusals.* = .{ .site = .retain, .times = 1 };
+    const revision = try stopResidualReply(issuer, frame, before, false);
+    try std.testing.expectEqual(0, refusals.fired);
+    refusals.* = .{};
+    const cut = try reader.placementCut(frame, .{ .task = task });
+    try std.testing.expectEqual(revision, cut.control);
     const after = try reconstructionRecord(Residual, fixture, frame, kind, id);
     try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
     try std.testing.expectEqual(before.control_revision + 1, after.control_revision);
     try std.testing.expect(after.cut == null and after.outer_operation == null);
-    try std.testing.expectEqualDeep(before.current_occurrence, after.current_occurrence);
-    try service.validateWorkspace(frame, fixture.task);
+    try std.testing.expect(contracts.eql(before.current_occurrence, after.current_occurrence));
+    try std.testing.expect(contracts.eql(before.checkpoint, after.checkpoint));
+    try std.testing.expect(before.cancellation_applied and after.cancellation_applied);
+    try service.validateWorkspace(frame, task);
     try checkResidualAbandonment(fixture, frame, before, after);
+    if (plan.replay) {
+        try suspendResidualReply(fixture, frame, after, plan.quantum);
+        try std.testing.expectEqual(revision, try stopResidualReply(issuer, frame, before, true));
+        const next = try reader.placementCut(frame, .{ .task = task });
+        try std.testing.expect(contracts.eql(cut, next));
+        const kept = try reconstructionRecord(Residual, fixture, frame, kind, id);
+        try std.testing.expectEqual(after.execution_revision, kept.execution_revision);
+        try std.testing.expectEqual(after.control_revision, kept.control_revision);
+        try std.testing.expect(kept.outer_operation != null);
+        try service.validateWorkspace(frame, task);
+    }
     fixture.progress.residual_refused = true;
+    if (fixture.residual_stop) |stop| stop.reached = true;
 }
 
 fn reconstructionRefusedCancel(
@@ -26184,6 +26325,7 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
     service_owner.stage.*.* = "execution";
     const fixture = .{
         .progress = &progress,
+        .residual_stop = service_owner.registry.*.environment.*.residual_stop,
         .operator_failure = service_owner.operator_failure.*,
         .operator_unrearmed = service_owner.operator_unrearmed.*,
         .operator = service_owner.operator.*,
@@ -30582,11 +30724,51 @@ test "workspace commands keep the origin of a retired cancellation in its refusa
     try withContextOwner(retiredCancelHistory);
 }
 
+const WaitQuestion = struct {
+    const identity = "workspace-wait-question";
+
+    fn present(_: native.Context, _: void) !native.json.Value {
+        return native.json.string("Continue after the amendment?");
+    }
+
+    pub fn emit(c: @import("protean").Context) !source.Module {
+        const original = try WaitApplication.emit(c);
+        const b = c.builder;
+        const ask = try horos.authoring.interop.operationId(
+            c.author,
+            try c.external(identity, try c.schema(void), try c.schema(bool), .read),
+        );
+        const body = b.functions.items[@intCast(original.entry)];
+        const effects = try std.mem.concat(b.allocator(), Id, &.{ body.effects, &.{ask} });
+        const entry = try b.declare(&.{original.failure}, body.result, effects, &.{});
+        const reply = try b.variable(body.result);
+        const answer = try b.variable(try b.scalar(bool));
+        const wait = try b.term(.{ .call = .{
+            .function = original.entry,
+            .arguments = &.{try b.reference(b.parameter(entry, 0))},
+        } });
+        const question = try b.term(.{ .perform = .{
+            .effect = ask,
+            .payload = try b.constant(void, {}),
+        } });
+        const finish = try b.term(.{ .conditional = .{
+            .condition = try b.reference(answer),
+            .when_true = try b.pure(try b.reference(reply)),
+            .when_false = try b.term(.{ .fail = try b.constant(void, {}) }),
+        } });
+        try b.define(entry, try b.bind(reply, wait, try b.bind(answer, question, finish)));
+        return b.module(entry, original.failure);
+    }
+};
+
 const AuthoredWake = struct {
     writer: enum { owner, peer, unclaimed } = .peer,
     foreign_profile: bool = false,
     replay: bool = false,
     close_peer: bool = false,
+    next: enum { wake, same_wait, inbox, answer } = .wake,
+    fresh: bool = true,
+    scan_first: bool = false,
 };
 
 fn amendAuthoredWait(
@@ -30615,7 +30797,109 @@ fn amendAuthoredWait(
     try std.testing.expectEqual(1, queued.value.messages.items.len);
 }
 
+fn peerPastAuthoredWait(
+    selected: *AuthoredWaitCase,
+    peer: *native.tasks.Service(WaitTypes),
+    plan: AuthoredWake,
+) !void {
+    const fixture = selected.fixture;
+    const a = fixture.scratch;
+    const task = selected.parent.receipt.task;
+    const before = (try peer.task(a, task)).value;
+    const wait = before.current_occurrence orelse return error.MissingAuthoredWait;
+    const id = "peer-resume-wait";
+    const first = try peer.resumeTask(a, id, task, before.revision);
+    try std.testing.expect(!first.replayed);
+    for (0..30) |_| {
+        const step = try peer.pump(a);
+        try std.testing.expect(step != .work);
+        const current = (try peer.task(a, task)).value;
+        const next = current.current_occurrence orelse continue;
+        if (contracts.eql(next, wait)) continue;
+        if (plan.next == .answer and step != .waiting) continue;
+        const store = &fixture.namespace.store;
+        const bytes = (try store.recordBytes(a, "occurrence", next, task)).?;
+        const pending = (try contracts.decodeOwned(
+            native.testing.occurrence.Occurrence,
+            a,
+            bytes,
+        )).value;
+        const raw = try store.object(a, pending.request_object, null);
+        const request = (try data.invocation.decode(data.invocation.Request, a, raw)).value;
+        try std.testing.expectEqualStrings(
+            if (plan.next == .answer) WaitQuestion.identity else native.inbox.identity,
+            request.binding.semantic_identity,
+        );
+        if (plan.next == .answer) {
+            try std.testing.expect(pending.state == .awaiting);
+            try std.testing.expectEqual(.idle, try peer.pump(a));
+        } else {
+            try std.testing.expect(pending.state == .ready);
+            try std.testing.expectEqual(1, current.messages.items.len);
+        }
+        break;
+    } else return error.MissingRequestAfterAuthoredWait;
+    if (plan.replay) {
+        const again = try fixture.service.resumeTask(a, id, task, before.revision);
+        try std.testing.expect(again.replayed and contracts.eql(first.receipt, again.receipt));
+    }
+}
+
+fn admitAfterWait(
+    service: *native.tasks.Service(WaitTypes),
+    a: std.mem.Allocator,
+    task: [16]u8,
+    question: ?native.testing.state.Question,
+    revision: u64,
+) !native.tasks.Admission {
+    if (question) |q| return service.respond(
+        a,
+        "answer-after-wait",
+        task,
+        q.id,
+        revision,
+        q.request_digest,
+        q.answer_schema_id.bytes,
+        .{ .bool = true },
+    );
+    return service.resumeTask(a, "resume-after-wait", task, revision);
+}
+
+fn replaceAuthoredWake(selected: *AuthoredWaitCase, plan: AuthoredWake) !bool {
+    const fixture = selected.fixture;
+    const owner = &fixture.service;
+    const a = fixture.scratch;
+    const task = selected.parent.receipt.task;
+    const current = (try owner.task(a, task)).value;
+    const question = if (try owner.pendingQuestion(a, task)) |q| q.value else null;
+    try std.testing.expectEqual(plan.next == .answer, question != null);
+    const revision = if (question) |q| q.revision else current.revision;
+    try std.testing.expectError(
+        if (question != null) error.StaleInteraction else error.StaleRevision,
+        admitAfterWait(owner, a, task, question, revision - 1),
+    );
+    if (plan.scan_first or !plan.fresh) {
+        try std.testing.expectEqual(.idle, try owner.pump(a));
+        try std.testing.expectEqual(.idle, try owner.pump(a));
+        try std.testing.expect(contracts.eql(current, (try owner.task(a, task)).value));
+        if (!plan.fresh) return false;
+    }
+    const first = try admitAfterWait(owner, a, task, question, revision);
+    try std.testing.expect(!first.replayed);
+    try std.testing.expectEqual(current.revision + 1, first.receipt.revision);
+    if (plan.replay) {
+        const again = try admitAfterWait(owner, a, task, question, revision);
+        try std.testing.expect(again.replayed and contracts.eql(first.receipt, again.receipt));
+    }
+    return true;
+}
+
 fn checkAuthoredWake(plan: AuthoredWake) !void {
+    if (plan.next == .answer) return runAuthoredWake(WaitQuestion, plan);
+    return runAuthoredWake(WaitApplication, plan);
+}
+
+fn runAuthoredWake(comptime App: type, plan: AuthoredWake) !void {
     const protean = @import("protean");
     var compiled = try protean.compile(
         std.testing.allocator,
@@ -30623,11 +30907,11 @@ fn checkAuthoredWake(plan: AuthoredWake) !void {
             .InitialArgs = void,
             .Result = WaitTypes.Output,
             .Failure = void,
-            .application = WaitApplication,
+            .application = App,
         }),
     );
     defer compiled.deinit();
-    var fixture: AuthoredWaitFixture = .{};
+    var fixture: AuthoredWaitFixture = .{ .with_question = App == WaitQuestion };
     defer fixture.deinit();
     try fixture.initImage(&compiled);
     try fixture.initHandlers();
@@ -30665,15 +30949,21 @@ fn checkAuthoredWake(plan: AuthoredWake) !void {
     try amendAuthoredWait(&selected, writer, plan.replay);
     try std.testing.expectEqual(.idle, try peer.pump(a));
     if (plan.writer == .unclaimed) return;
+    if (plan.next == .inbox or plan.next == .answer)
+        try peerPastAuthoredWait(&selected, &peer, plan);
     if (plan.close_peer) {
         try peer.close(a);
         peer_open = false;
     }
+    if (plan.next != .wake and !try replaceAuthoredWake(&selected, plan)) return;
     for (0..30) |_| {
         const step = try fixture.service.pump(a);
         try std.testing.expect(step != .work);
         if (step != .idle) break;
-    } else return error.LiveAuthoredWaitStayedIdle;
+    } else {
+        if (plan.next != .wake) return error.FreshAuthoredWakeStayedIdle;
+        return error.LiveAuthoredWaitStayedIdle;
+    }
     try selected.observeCompletion();
     try selected.cancelChildren();
     try selected.observeDisposal();
@@ -30690,6 +30980,24 @@ test "AUT-07 authored wait survives an incompatible writer replaying a message a
 test "AUT-07 authored wait input preserves a local claim and never replaces a closed one" {
     try checkAuthoredWake(.{ .writer = .owner });
     try checkAuthoredWake(.{ .writer = .unclaimed });
+}
+
+test "AUT-07 a fresh resume reaches the inbox after a peer advances the wait and closes" {
+    try checkAuthoredWake(.{ .next = .inbox, .close_peer = true });
+}
+
+test "AUT-07 a fresh answer reaches the question after a peer advances the wait" {
+    try checkAuthoredWake(.{ .next = .answer, .replay = true });
+}
+
+test "AUT-07 stale wakes and replayed resumes cannot run a later request" {
+    try checkAuthoredWake(.{ .next = .inbox, .fresh = false, .replay = true });
+    try checkAuthoredWake(.{ .next = .answer, .fresh = false, .close_peer = true });
+}
+
+test "AUT-07 resume at the original wait or after discarding a stale wake still runs" {
+    try checkAuthoredWake(.{ .next = .same_wait, .replay = true });
+    try checkAuthoredWake(.{ .next = .inbox, .scan_first = true, .replay = true });
 }
 
 const PeerRestart = struct {

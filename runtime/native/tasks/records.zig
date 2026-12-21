@@ -34,7 +34,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const claim = Scheduling.claim;
         const ensureOwnershipCapacity = Scheduling.ensureOwnershipCapacity;
         const store = Lifecycle.store;
-        const subjectAddAssumeCapacity = Scheduling.subjectAddAssumeCapacity;
         const workspaceWaitWakeups = Waits.workspaceWaitWakeups;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
@@ -280,7 +279,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 (successor.blocker != null or successor.terminal()))
                 Scheduling.removeRoot(self, successor.id);
             for (wake.items) |item| Scheduling.wakeWait(self, item);
-            for (scheduled) |subject| subjectAddAssumeCapacity(self, subject);
+            for (scheduled) |subject|
+                Scheduling.admitPublished(self, subject, successor.current_occurrence);
         }
         pub fn snapshotRecord(
             self: *Self,
