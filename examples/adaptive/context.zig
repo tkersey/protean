@@ -589,6 +589,7 @@ fn renderPreparation(
     defer input.deinit();
     var retry: ?anyerror = null;
     const product = evaluate(ctx, input.value) catch |err| product: {
+        if (ctx.objects.storeReported(err)) return err;
         const rejected = try preparationRejection(input.value, err);
         if (err == error.Capacity or (rejected.result == .projection_rejected and
             rejected.result.projection_rejected.code == .unavailable)) retry = err;

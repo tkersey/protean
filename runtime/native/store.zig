@@ -907,12 +907,15 @@ pub const Store = struct {
         };
     }
 
-    pub fn projectionError(source: ?*anyopaque, err: anyerror) anyerror {
-        const bit = projectionBit(err);
-        if (bit == 0) return err;
-        const pointer = source orelse return error.InvalidCapture;
+    pub fn projectionReported(source: ?*anyopaque, err: anyerror) bool {
+        const pointer = source orelse return false;
         const scope: *const ProjectionScope = @ptrCast(@alignCast(pointer));
-        if (scope.store.projection_failures & bit == 0) return error.InvalidCapture;
+        return scope.store.projection_failures & projectionBit(err) != 0;
+    }
+
+    pub fn projectionError(source: ?*anyopaque, err: anyerror) anyerror {
+        if (projectionBit(err) != 0 and !projectionReported(source, err))
+            return error.InvalidCapture;
         return err;
     }
 

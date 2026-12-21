@@ -1037,24 +1037,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     const adapter = entry.declaration.capture orelse return error.InvalidArchive;
                     const payload = try entry.payload(a, evidence.request.binding.payload);
-                    const prepared = store(self).project([]u8, a, self.handlers, binding, struct {
-                        adapter: registry.CaptureAdapter,
-                        payload: []const u8,
-                        pub fn run(this: @This(), context: registry.ProjectionContext) ![]u8 {
-                            return this.adapter.prepare(context, this.payload);
-                        }
-                    }{ .adapter = adapter, .payload = payload }) catch |err| {
-                        return try Worker.projectionRejection(
-                            self,
-                            a,
-                            binding,
-                            adapter,
-                            payload,
-                            err,
-                        ) orelse error.InvalidArchive;
+                    const result = try Worker.prepareAt(self, a, binding, adapter, payload);
+                    const failure = switch (result) {
+                        .prepared => |bytes| {
+                            a.free(bytes);
+                            return error.InvalidArchive;
+                        },
+                        .adapter_failure => |err| err,
                     };
-                    a.free(prepared);
-                    return error.InvalidArchive;
+                    return try Worker.projectionRejection(
+                        self,
+                        a,
+                        binding,
+                        adapter,
+                        payload,
+                        failure,
+                    ) orelse error.InvalidArchive;
                 }
                 fn unknownCancellation(
                     evidence: *@This(),

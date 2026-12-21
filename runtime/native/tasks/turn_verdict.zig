@@ -775,7 +775,8 @@ pub const TurnHistory = struct {
         if (history.hold == .pending) return error.InvalidArchive;
         switch (history.position) {
             .floor => |prior| {
-                if (floor < prior or (history.hold == .fixed and floor != prior))
+                if (floor < prior or floor - prior == 1 or
+                    (history.hold == .fixed and floor != prior))
                     return error.InvalidArchive;
             },
             .pending => |last| {

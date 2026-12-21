@@ -401,6 +401,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!std.meta.eql(ctx.value.task, ctx.parent.id)) return error.InvalidArchive;
                     try ctx.occurrenceIdentity();
                     if (ctx.history.publication) |before| {
+                        if (ctx.command == null and ctx.history.turn.hold != .open and
+                            (ctx.value.execution_revision != before.value.execution_revision or
+                                !contracts.eql(before.cut, ctx.item.cut)))
+                            return error.InvalidArchive;
                         if (ctx.value.execution_revision == before.value.execution_revision)
                             try ctx.history.turn.stamp(before.cut, ctx.item.cut)
                         else if (ctx.command == null)

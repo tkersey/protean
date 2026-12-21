@@ -5511,6 +5511,7 @@ fn forgedCutWork(fixture: anytype) !void {
         service.profile = profile;
     }
     const sliced = try authoredSliced(fixture, authored, "forged-cut");
+    if (publicationCheck(.floor)) |inject| return checkFreshWorkFloor(fixture, sliced, inject);
     try pumpSlice(service, a, sliced.task, sliced.work, "forged-cut-slice");
     const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
     try std.testing.expect(work.outer_operation != null and work.cut == null);
@@ -21495,6 +21496,7 @@ fn checkBootRefusal(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !boo
     try expectBlockedBoot(fixture, frame, "Busy", "transient", "3");
     try std.testing.expectEqual(null, runnableUntil(fixture.service, fixture.task));
     try std.testing.expect(!fixture.namespace.store.fenced);
+    if (publicationCheck(.boot)) |inject| try checkBlockedBoot(fixture, frame, id, inject);
     switch (fixture.scenario) {
         .boot_refused_reopen => try reconstructionBootReopens(fixture, frame, id),
         .boot_resumed_ready => try resumeReadyBoot(fixture, frame, id),
@@ -21955,8 +21957,14 @@ fn refusedResidualTarget(fixture: anytype, frame: std.mem.Allocator) !?[32]u8 {
 
 fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
     const id = try refusedResidualTarget(fixture, frame) orelse return;
+    if (publicationCheck(.residual)) |inject|
+        return checkBlockedResidual(fixture, frame, id, inject);
     if (fixture.scenario == .residual_retry_cancel)
         return cancelResidualRetry(fixture, frame, id);
+    try checkDeterministicResidual(fixture, frame, id);
+}
+
+fn checkDeterministicResidual(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
     const refusals = native.evaluator.refusals();
     defer refusals.* = .{};
     refusals.* = .{ .cause = .producer, .times = std.math.maxInt(u32) };
@@ -29261,6 +29269,11 @@ fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
     try std.testing.expectEqual(.parked, blocked.schedule);
     try std.testing.expectEqual(@as(u32, 3), blocked.cut.?.refusals);
+    if (publicationCheck(.delegated) != null) return delegateBlocked(service, a, blocked);
+    if (publicationCheck(.work)) |inject|
+        return checkBlockedPublication(service, a, blocked, inject, .retry);
+    if (publicationCheck(.abandon)) |inject|
+        return checkBlockedPublication(service, a, blocked, inject, .abandon);
     _ = try service.requestCancel(a, "e4-t3-parent-cancel", task, "stop");
     for (0..16) |_| _ = try service.pump(a);
     const still_blocked = (try service.workspaceWork(a, task, id)).value;
@@ -29272,6 +29285,197 @@ fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
 
 test "T-m6 automatic cleanup does not bypass third-attempt transient refusal block" {
     try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock);
+}
+
+fn delegateBlocked(service: anytype, a: std.mem.Allocator, blocked: native.workspace.Work) !void {
+    const task = blocked.task;
+    const id = blocked.id;
+    try controlWork(
+        service,
+        a,
+        task,
+        id,
+        .{ .delegate = .{ .continuation = .owner_scheduled, .stop = .terminal } },
+        "delegate-blocked",
+    );
+    const queued = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.queued, queued.schedule);
+    try std.testing.expectEqual(.publication_refused, queued.blocker.?);
+    try service.validateWorkspace(a, task);
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (after.event_watermark == queued.event_watermark) continue;
+        try std.testing.expectEqual(queued.execution_revision + 1, after.execution_revision);
+        try std.testing.expect(after.cancellation_applied);
+        try std.testing.expectEqual(null, after.cut);
+        try std.testing.expectEqual(null, after.blocker);
+        return service.validateWorkspace(a, task);
+    }
+    return error.MissingDelegatedRetry;
+}
+
+const PublicationCase = enum { residual, boot, work, abandon, delegated, floor };
+var publication_case: ?struct { subject: PublicationCase, inject: bool } = null;
+
+fn publicationCheck(subject: PublicationCase) ?bool {
+    const selected = publication_case orelse return null;
+    if (selected.subject != subject) return null;
+    publication_case = null;
+    return selected.inject;
+}
+
+fn blockedPublicationCase(subject: PublicationCase, inject: bool) !void {
+    publication_case = .{ .subject = subject, .inject = inject };
+    defer publication_case = null;
+    switch (subject) {
+        .residual => try reconstructionContinuity(null, .residual_refused),
+        .boot => try reconstructionContinuity(null, .boot_refused),
+        .work,
+        .abandon,
+        .delegated,
+        => try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock),
+        .floor => try withContextOwner(forgedCutWork),
+    }
+    try std.testing.expectEqual(null, publication_case);
+}
+
+fn checkBlockedResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8, inject: bool) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 3 };
+    try s6cPumpResidual(fixture, a, id, 3);
+    const Residual = native.testing.state.ControllerResidual;
+    const row = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(.publication_refused, row.blocker.?);
+    try std.testing.expectEqual(.parked, row.schedule);
+    try std.testing.expect(row.cut.?.cancel and row.outer_operation == null);
+    try checkBlockedPublication(fixture.service, a, row, inject, .retry);
+    fixture.progress.residual_refused = true;
+}
+
+fn checkBlockedBoot(fixture: anytype, a: std.mem.Allocator, id: [32]u8, inject: bool) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    const row = try reconstructionRecord(Succession, fixture, a, "controller_succession", id);
+    try std.testing.expectEqual(.preparing, row.phase);
+    try checkBlockedPublication(fixture.service, a, row, inject, .retry);
+}
+
+fn abandonBlockedWork(row: *native.workspace.Work) !void {
+    try std.testing.expect(row.cut.?.cancel and row.cancellation != null);
+    try std.testing.expect(row.outer_operation == null and row.guard == null);
+    row.execution_revision += 1;
+    row.cut = null;
+}
+
+fn checkBlockedPublication(
+    service: anytype,
+    a: std.mem.Allocator,
+    blocked: anytype,
+    inject: bool,
+    action: enum { retry, abandon },
+) !void {
+    const State = native.testing.state;
+    const T = @TypeOf(blocked);
+    const store = &service.namespace.store;
+    try std.testing.expectEqual(.transient, blocked.cut.?.class.?);
+    try std.testing.expectEqual(3, blocked.cut.?.refusals);
+    try service.validateWorkspace(a, blocked.task);
+    if (!inject) return;
+    var facts = try service.prepareWorkspaceValidation(blocked.task);
+    defer facts.deinit();
+    var task = (try service.task(a, blocked.task)).value;
+    const events = try store.eventsAfter(a, task.id, task.event_high - 1, 1);
+    var event = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    task.event_high += 1;
+    task.revision += 1;
+    event.seq = task.event_high;
+    event.revision = task.revision;
+    var row = blocked;
+    if (T == native.workspace.Work and action == .abandon) {
+        try abandonBlockedWork(&row);
+    } else row.cut.?.refusals += 1;
+    try store.begin();
+    defer store.rollback();
+    if (T == native.workspace.Work) {
+        const Publication = native.testing.workspace_publication.Operations(
+            ContextTypes,
+            @TypeOf(service.*),
+        );
+        row.event_watermark = event.seq;
+        row.blocker = null;
+        row.schedule = .queued;
+        try store.putTurnRecord(T, "workspace_work", row.id, row.task, row);
+        const items = try a.alloc(State.WorkPublication, 1);
+        _ = try Publication.publishObservation(service, a, task.id, row, &items[0]);
+        event.kind = .workspace_progress;
+        event.workspace_command = null;
+        event.workspace_publications.items = items;
+    } else {
+        const items = try a.dupe(State.SubjectPublication, event.subject_publications.items);
+        try std.testing.expectEqual(1, items.len);
+        if (T == State.ControllerResidual) {
+            row.blocker = null;
+            try store.putTurnRecord(T, "controller_residual", row.id, row.task, row);
+            items[0].residual.value = .from(row);
+            items[0].residual.cut = row.cut;
+        } else {
+            try store.putRecord(T, "controller_succession", row.id, row.task, row);
+            const bytes = try contracts.encodeOwned(T, a, row);
+            items[0].succession.observation = try store.putObject(bytes);
+        }
+        event.subject_publications.items = items;
+    }
+    try store.putEvent(event);
+    try store.putTask(task, task.revision - 1);
+    const manifest = service.assets.manifest;
+    const index = try store.archiveIndex(a, task.id, .{
+        .digest = native.testing.digest(manifest),
+        .bytes = manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, task.id, index.records.items, &facts),
+    );
+}
+
+fn checkFreshWorkFloor(fixture: anytype, sliced: AuthoredFixture, inject: bool) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    var row = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    try std.testing.expectEqual(1, row.execution_revision);
+    try std.testing.expect(row.outer_operation == null and row.floor == null);
+    var facts = try service.prepareWorkspaceValidation(sliced.task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, sliced.task);
+    if (!inject) return;
+    row.floor = std.math.maxInt(u64);
+    try rejectForgedWork(checks, row);
+}
+
+test "WORK-C07 blocked residual cannot publish another refusal" {
+    try blockedPublicationCase(.residual, true);
+}
+
+test "WORK-C07 blocked boot cannot publish another refusal" {
+    try blockedPublicationCase(.boot, true);
+}
+
+test "workspace commands blocked work cannot publish another refusal" {
+    try blockedPublicationCase(.work, true);
+}
+
+test "workspace commands blocked cancellation cannot abandon its own turn" {
+    try blockedPublicationCase(.abandon, true);
+}
+
+test "workspace commands delegating blocked work allows a retry" {
+    try blockedPublicationCase(.delegated, false);
+}
+
+test "workspace commands fresh work starts without a restart floor" {
+    try blockedPublicationCase(.floor, true);
 }
 
 test "workspace commands a fenced work restart preserves the dropped report after a guest cut" {

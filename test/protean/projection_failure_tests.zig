@@ -305,6 +305,171 @@ fn preparationEntry(f: *Fixture) !*native.registry.Entry {
     return error.PreparationHandlerMissing;
 }
 
+const ProjectionCapacity = struct {
+    const Phase = enum { study, inference };
+    var active: ?*ProjectionCapacity = null;
+
+    fixture: *Fixture,
+    phase: Phase,
+    original: native.registry.CaptureAdapter,
+    inject: bool,
+    view: ?ns.Digest = null,
+    failure: ?anyerror = null,
+
+    fn handler(f: *Fixture, phase: Phase) !*native.registry.Entry {
+        if (phase == .study) return preparationEntry(f);
+        for (@constCast(f.handlers.entries)) |*entry| {
+            if (std.mem.eql(u8, entry.declaration.identity, t.P.identity)) return entry;
+        }
+        return error.InferenceHandlerMissing;
+    }
+
+    fn prepare(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
+        const self = active orelse return error.MissingFaultFixture;
+        if (self.view != null) return self.original.prepare(ctx, bytes);
+        switch (self.phase) {
+            .study => {
+                var input = try contracts.decodeOwned(t.Preparation, ctx.allocator, bytes);
+                defer input.deinit();
+                const view = input.value.state.selected_view orelse
+                    return self.original.prepare(ctx, bytes);
+                self.view = try recovery.refId(view);
+            },
+            .inference => {
+                var input = try contracts.decodeOwned(t.P.AdaptiveRequest, ctx.allocator, bytes);
+                defer input.deinit();
+                const plan = input.value.plan.research orelse
+                    return self.original.prepare(ctx, bytes);
+                self.view = try recovery.refId(plan.view);
+            },
+        }
+        if (!self.inject) return self.original.prepare(ctx, bytes);
+        const store = &self.fixture.namespace.store;
+        try std.testing.expect(store.projecting);
+        const db = store.database;
+        const saved = try db.blobLimit();
+        try db.limitLength(1);
+        defer cleanup("restore SQLite capacity", db.limitLength(@intCast(saved)));
+        return self.original.prepare(ctx, bytes) catch |err| {
+            self.failure = err;
+            return err;
+        };
+    }
+
+    fn retry(self: *ProjectionCapacity, before: ns.Task, step: ?native.tasks.Step) !ns.Digest {
+        const f = self.fixture;
+        try std.testing.expect(self.failure != null and self.failure.? == error.Capacity);
+        try std.testing.expect(f.service.attempts.first() == null);
+        const after = (try f.service.task(f.permanent, f.task)).value;
+        const id = before.current_occurrence orelse return error.MissingPendingOccurrence;
+        try std.testing.expectEqualDeep(before.current_occurrence, after.current_occurrence);
+        try std.testing.expectEqual(before.inference_attempts, after.inference_attempts);
+        try std.testing.expectEqual(before.inference_request_bytes, after.inference_request_bytes);
+        const store = &f.namespace.store;
+        const saved = (try store.recordBytes(f.permanent, "occurrence", id, f.task)) orelse
+            return error.MissingPendingOccurrence;
+        const Occurrence = native.testing.occurrence.Occurrence;
+        const pending = try contracts.decodeOwned(Occurrence, f.permanent, saved);
+        try std.testing.expect(pending.value.state == .ready);
+        if (step) |result| {
+            try std.testing.expect(result == .waiting);
+            try std.testing.expect(after.blocker == .capacity and after.schedule == .parked);
+            try std.testing.expectEqual(before.event_high + 1, after.event_high);
+            const events = try store.eventsAfter(f.permanent, f.task, before.event_high, 1);
+            try std.testing.expectEqual(1, events.len);
+            const event = try contracts.decodeOwned(ns.Event, f.permanent, events[0]);
+            try std.testing.expectEqual(.blocked, event.value.kind);
+            _ = try f.service.resumeTask(f.permanent, "projection-retry", f.task, after.revision);
+        } else try std.testing.expectEqualDeep(before, after);
+        return id;
+    }
+};
+
+fn checkProjectionCapacity(phase: ProjectionCapacity.Phase, inject: bool) !void {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const selected = try completed(&f, 0);
+    try f.send(.{ .context = .{ .command = .{ .select = .{ .projected = selected.result } } } });
+    const entry = try ProjectionCapacity.handler(&f, phase);
+    var fault: ProjectionCapacity = .{
+        .fixture = &f,
+        .phase = phase,
+        .inject = inject,
+        .original = entry.declaration.capture.?,
+    };
+    ProjectionCapacity.active = &fault;
+    defer ProjectionCapacity.active = null;
+    entry.declaration.capture.?.prepare = ProjectionCapacity.prepare;
+    defer entry.declaration.capture = fault.original;
+    var pending: ?ns.Digest = null;
+    for (0..4096) |_| {
+        var scratch = std.heap.ArenaAllocator.init(f.a);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const before = (try f.service.task(a, f.task)).value;
+        const step: ?native.tasks.Step = f.service.pump(a) catch |err| switch (err) {
+            error.Capacity => null,
+            else => return err,
+        };
+        if (inject and fault.view != null and pending == null) {
+            pending = try fault.retry(before, step);
+            continue;
+        }
+        const result = step orelse return error.Capacity;
+        if (result != .work) continue;
+        const work = result.work;
+        if (fault.view == null) {
+            try std.testing.expect(!work.entry.declaration.inference);
+            try f.complete(work);
+            continue;
+        }
+        if (pending) |id| try std.testing.expectEqualDeep(id, work.occurrence);
+        if (phase == .study) {
+            try std.testing.expectEqualStrings(t.prepare_identity, work.entry.declaration.identity);
+            const product = try contracts.decodeOwned(t.PreparationProduct, a, work.prepared.?);
+            try std.testing.expect(product.value.result == .ready);
+            try std.testing.expect(product.value.result.ready.request.plan.research != null);
+            try f.complete(work);
+            try f.next();
+        } else {
+            try std.testing.expect(work.entry.declaration.inference);
+            f.pending = work;
+            f.prepared = (try contracts.decodeOwned(
+                t.P.AdaptivePrepared,
+                f.permanent,
+                work.prepared.?,
+            )).value;
+        }
+        const view = f.prepared.selected_view orelse return error.MissingProjectedRequest;
+        try std.testing.expectEqualDeep(fault.view.?, view.digest);
+        const after = (try f.service.task(a, f.task)).value;
+        try std.testing.expectEqual(before.inference_attempts + 1, after.inference_attempts);
+        try std.testing.expectEqual(
+            before.inference_request_bytes + f.pending.prepared.?.len,
+            after.inference_request_bytes,
+        );
+        return;
+    }
+    return error.ProjectedPreparationDidNotDispatch;
+}
+
+fn projectionPreparationCapacity(inject: bool) !void {
+    try checkProjectionCapacity(.study, inject);
+}
+
+fn projectionInferenceCapacity(inject: bool) !void {
+    try checkProjectionCapacity(.inference, inject);
+}
+
+test "projected study preparation retries after temporary store capacity" {
+    try projectionPreparationCapacity(true);
+}
+
+test "projected inference retries after temporary store capacity without rejection or charge" {
+    try projectionInferenceCapacity(true);
+}
+
 const PreparationModes = struct {
     const Adapter = native.adaptive_responses.Adapter(t.P);
     var active: ?*PreparationModes = null;

@@ -1555,9 +1555,24 @@ pub const Owner = struct {
     }
 
     pub fn certifier(self: *Owner) evaluator.Certifier {
+        return self.certifierFor(.work);
+    }
+
+    pub fn certifierFor(self: *Owner, comptime role: request_stage.Role) evaluator.Certifier {
+        const Selector = struct {
+            fn select(
+                context: *anyopaque,
+                subject: Subject,
+                pair: Pair,
+                source: Source,
+            ) anyerror!evaluator.CaptureSelection {
+                const owner: *Owner = @ptrCast(@alignCast(context));
+                return owner.selectAttempt(.of(subject, role), pair, source);
+            }
+        };
         return .{
             .context = self,
-            .select = selectAttempt,
+            .select = Selector.select,
             .surrender = surrender,
             .release = releaseCustody,
         };
@@ -1937,20 +1952,19 @@ pub const Owner = struct {
     }
 
     fn selectAttempt(
-        context: *anyopaque,
-        subject: Subject,
+        self: *Owner,
+        publisher: request_stage.Publisher,
         pair: Pair,
         source: Source,
     ) anyerror!evaluator.CaptureSelection {
-        const self: *Owner = @ptrCast(@alignCast(context));
         if (try self.fenced(pair)) return .skipped;
         const value = try self.pairState(pair);
         const registered = try self.register(pair.artifact, source);
         if (value.needsPublication() and registered) return self.selectMandatory();
-        const held = try self.currentHold(subject.task);
+        const held = try self.currentHold(publisher.task);
         if (!registered and !held) return .{ .omitted = .no_program_slot };
         if (held and value.probationary()) return self.selectMandatory();
-        if (try self.adaptive(subject, pair, value.estimate, self.now())) |key|
+        if (try self.adaptiveFor(publisher, pair, value.estimate, self.now())) |key|
             return .{ .selected = key };
         if (held) return self.selectMandatory();
         if (value.probationary()) return .{ .contingent = try self.lease() };
@@ -2217,9 +2231,19 @@ pub const Owner = struct {
         prediction: u64,
         instant: u64,
     ) !?Key {
+        return self.adaptiveFor(.of(subject, .work), pair, prediction, instant);
+    }
+
+    fn adaptiveFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        pair: Pair,
+        prediction: u64,
+        instant: u64,
+    ) !?Key {
         const estimate = @max(1, prediction);
-        if (!(try self.budgetAuthority(subject.task)).local()) return null;
-        const held = try self.refreshAccount(subject.task, instant) orelse return null;
+        if (!(try self.budgetAuthority(publisher.task)).local()) return null;
+        const held = try self.refreshAccount(publisher.task, instant) orelse return null;
         const value = &held.ledger;
         if (value.eligible == 0) {
             var seed: [8]u8 = undefined;
@@ -2242,17 +2266,18 @@ pub const Owner = struct {
         if (!self.quiescent()) return null;
         if (!active.prefers(window, instant)) return null;
         if ((try self.accessRight(active, window.row, estimate)) == .busy) return null;
-        return self.acquire(subject, pair, try self.lease(), estimate, instant);
+        return self.acquire(publisher, pair, try self.lease(), estimate, instant);
     }
 
     fn acquire(
         self: *Owner,
-        subject: Subject,
+        publisher: request_stage.Publisher,
         pair: Pair,
         key: Key,
         estimate: u64,
         instant: u64,
     ) !?Key {
+        const subject = publisher.subject();
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
@@ -2288,7 +2313,7 @@ pub const Owner = struct {
         const custody = &self.namespace.custody;
         try custody.ensureUnusedCapacity(self.namespace.allocator, 1);
         try self.namespace.commit("certification.selection");
-        custody.putAssumeCapacity(key, {});
+        custody.putAssumeCapacity(key, publisher.roleOf());
         const refreshed = self.namespace.accounts.tasks.getPtr(subject.task) orelse return key;
         if (access == .exchange) {
             const surrendered = access.exchange.stream;
@@ -2634,10 +2659,10 @@ pub const Owner = struct {
         if (!matches and publisher.child != null) {
             const role = publisher.roleOf();
             if (try self.controllerSelection(subject, chosen.key, role)) return null;
-            if (role != .work) {
-                if (self.namespace.custody.contains(chosen.key)) return null;
-                if (try self.workSelection(subject, chosen.key)) return null;
+            if (self.namespace.custody.get(chosen.key)) |resident| {
+                if (role != .work or resident != role) return null;
             }
+            if (role != .work and try self.workSelection(subject, chosen.key)) return null;
         }
         var value = try self.loadLedger(subject.task);
         if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;

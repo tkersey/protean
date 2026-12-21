@@ -13828,6 +13828,78 @@ test "native_certification. a checked root contributes no uses back to the boot"
     try checkedActivation(true, true, true, false);
 }
 
+fn residentPublication(comptime boot: bool, comptime work: bool) !void {
+    const a = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("resident-publication");
+    defer held.deinit();
+    const first = &held.service;
+    try warm(first, a, certification.probation);
+    _ = try drain(first);
+    var second = try held.fixture.open(&held.namespace, false);
+    defer expectCleanup(second.close(held.fixture.arena.allocator()));
+    const owner = first.certifier.?;
+    const task = try submit(first, a, "resident", text("resident"));
+    const subject = certification.Subject{ .task = task, .work = @splat(0) };
+    const pair = try rewrittenPair(a, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    const role: certification.request_stage.Role =
+        if (work) .work else if (boot) .boot else .residual;
+    const execution = if (@hasDecl(@TypeOf(first.*), "executionFor"))
+        first.executionFor(role, subject, 1)
+    else
+        first.execution(subject, 1);
+    const certifier = execution.certified.certifier;
+    const source = first.roots.source();
+    owner.frozen = owner.now();
+    const initial = try certifier.select(certifier.context, subject, pair, source);
+    try std.testing.expect(initial == .skipped);
+    owner.frozen = owner.now() + 10 * @max(estimate, slice_charge);
+    const selected = try certifier.select(certifier.context, subject, pair, source);
+    try std.testing.expect(selected == .selected);
+    const key = selected.selected;
+    try std.testing.expectEqual(key, (try owner.ledger(task)).outstanding);
+    const peer = second.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try peer.settle(subject, 1, null, second.roots.source(), null);
+    store.rollback();
+    try std.testing.expectEqual(key, (try owner.ledger(task)).outstanding);
+    try std.testing.expectEqual(estimate, (try owner.ledger(task)).reserved);
+    try store.begin();
+    try peer.settle(subject, 1, null, second.roots.source(), null);
+    try held.namespace.commit("test.resident-publication");
+    const after = try owner.ledger(task);
+    if (work) {
+        try std.testing.expectEqual(null, try owner.selection(task));
+        try std.testing.expect(after.outstanding.empty());
+        try std.testing.expectEqual(0, after.reserved);
+    } else {
+        try std.testing.expectEqual(key, after.outstanding);
+        try std.testing.expectEqual(estimate, after.reserved);
+        try std.testing.expectEqual(key, (try owner.selection(task)).?.key);
+    }
+    certifier.release.?(certifier.context, key);
+    try store.begin();
+    try owner.retireAttempt(subject, key);
+    try held.namespace.commit("test.resident-retired");
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try std.testing.expect((try owner.ledger(task)).outstanding.empty());
+}
+
+test "native_certification. work preserves a resident residual reservation before retention" {
+    try residentPublication(false, false);
+}
+
+test "native_certification. work preserves a resident boot reservation before retention" {
+    try residentPublication(true, false);
+}
+
+test "native_certification. work supersedes its own resident reservation across services" {
+    try residentPublication(false, true);
+}
+
 const AliasHolder = enum { resident, residual, marker, related, unrelated };
 
 fn reserveAlias(holder: AliasHolder) !void {

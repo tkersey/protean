@@ -113,7 +113,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer replies.deinit();
             var residuals: std.AutoHashMap(state.Digest, ResidualValidation.History) = .init(a);
             defer residuals.deinit();
-            var boots: std.AutoHashMap(state.Digest, state.CutRecord) = .init(a);
+            var boots: std.AutoHashMap(state.Digest, BootCut) = .init(a);
             defer boots.deinit();
             var validation: PublicationValidation = .{
                 .service = self,
@@ -137,6 +137,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validation.observerHeads();
             try validation.finish();
         }
+        const BootCut = struct { record: state.CutRecord, blocked: bool };
+
+        fn blocksAfter(
+            blocked: bool,
+            after: state.CutRecord,
+            moment: ?turn_verdict.Moment,
+        ) !bool {
+            const action = moment orelse return false;
+            if (blocked and action == .refusal) return error.InvalidArchive;
+            return turn_verdict.publicationVerdict(after, action) == .blocks;
+        }
+
         const PublicationValidation = publicationValidationType();
         fn publicationValidationType() type {
             return struct {
@@ -154,7 +166,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, ResidualValidation.History),
-                boots: *std.AutoHashMap(state.Digest, state.CutRecord),
+                boots: *std.AutoHashMap(state.Digest, BootCut),
                 root_record: ?state.CutRecord = null,
                 root_turn: turn_verdict.TurnHistory = .{},
                 executable: ?state.Digest = null,
@@ -456,17 +468,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const after = row.cut orelse return error.InvalidArchive;
                     try validation.recorded(after.executable);
                     const last = validation.boots.get(item.id);
-                    _ = try Refusals.cutPublished(
+                    const moment = try Refusals.cutPublished(
                         validation.service,
                         a,
                         validation.parent,
                         .{ .succession = row },
-                        last,
+                        if (last) |boot| boot.record else null,
                         after,
                         try lifts(command),
                         null,
                     );
-                    try validation.boots.put(item.id, after);
+                    const blocked = try blocksAfter(last != null and last.?.blocked, after, moment);
+                    try validation.boots.put(item.id, .{ .record = after, .blocked = blocked });
                 }
                 fn rootCheckpoint(validation: *@This(), seq: u64) !state.Digest {
                     if (validation.root_history.current) |held| return held.checkpoint;
@@ -527,10 +540,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const prior = try validation.observeRoot(row);
                     const moment =
                         try Refusals.cutAdmitted(service, a, at, turn, prior, after, lift);
-                    const blocks = if (moment) |action|
-                        turn_verdict.publicationVerdict(after, action) == .blocks
-                    else
-                        false;
+                    const blocked = validation.root_turn.hold != .open;
+                    const blocks = try blocksAfter(blocked, after, moment);
                     validation.root_turn.hold = if (blocks) .fixed else .open;
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
                         validation.root_cancelled)
@@ -726,7 +737,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 validation.parent.id,
                             );
                             defer succession.deinit();
-                            const last = validation.boots.get(row.id);
+                            const last: ?state.CutRecord = if (validation.boots.get(row.id)) |boot|
+                                boot.record
+                            else
+                                null;
                             if (!contracts.eql(succession.value.cut, last))
                                 return error.InvalidArchive;
                         }

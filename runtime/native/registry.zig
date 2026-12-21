@@ -36,6 +36,10 @@ pub const ReadView = struct {
         return self.read_object(self.source, a, ref, limit);
     }
 
+    pub fn storeReported(self: ReadView, err: anyerror) bool {
+        return @import("store.zig").Store.projectionReported(self.native_scope, err);
+    }
+
     pub fn context(
         self: ReadView,
         comptime P: type,

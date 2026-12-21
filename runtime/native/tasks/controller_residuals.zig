@@ -671,7 +671,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image,
                 .{ .state = checkpoint },
                 runtime,
-                self.execution(.{ .task = parent.id, .work = value.id }, revision),
+                self.executionFor(.residual, .{ .task = parent.id, .work = value.id }, revision),
                 floor orelse 0,
             );
         }
@@ -736,7 +736,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.origin,
                 attempt,
                 pending.omission,
-                self.execution(.{ .task = parent.id, .work = value.id }, revision),
+                self.executionFor(.residual, .{ .task = parent.id, .work = value.id }, revision),
             );
             restored.bindSegmentOrigin(
                 .{ .digest = value.checkpoint.digest, .bytes = value.checkpoint.bytes },

@@ -460,10 +460,20 @@ pub fn Service(comptime Types: type) type {
             return owner.verifying(subject.task);
         }
         pub fn execution(self: *Self, subject: evaluator.Subject, next: u64) evaluator.Execution {
+            return self.executionFor(.work, subject, next);
+        }
+        pub fn executionFor(
+            self: *Self,
+            comptime role: certification.request_stage.Role,
+            subject: evaluator.Subject,
+            next: u64,
+        ) evaluator.Execution {
             const owner = self.certifier orelse return .reference;
-            const owned: evaluator.Owned =
-                .{ .certifier = owner.certifier(), .subject = subject, .revision = next };
-            return .{ .certified = owned };
+            return .{ .certified = .{
+                .certifier = owner.certifierFor(role),
+                .subject = subject,
+                .revision = next,
+            } };
         }
         pub fn certifyDue(self: *Self) !bool {
             var completed: certification.VerificationTurn = .{};

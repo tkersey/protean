@@ -4,6 +4,7 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const evaluator = @import("protean_evaluator");
+const PublisherRole = @import("tasks/request_stage.zig").Role;
 const durability = @import("durability.zig");
 const sqlite = @import("sqlite.zig");
 const journal = @import("store.zig");
@@ -408,7 +409,7 @@ pub const Namespace = struct {
     evicts_epoch: u64 = 0,
     attempt_keys: @import("certification.zig").AttemptKeys = .{},
     refusals: @import("certification.zig").Refusals = .{},
-    custody: std.AutoHashMapUnmanaged(evaluator.AttemptKey, void) = .empty,
+    custody: std.AutoHashMapUnmanaged(evaluator.AttemptKey, PublisherRole) = .empty,
     settled: std.ArrayList(evaluator.AttemptKey) = .empty,
     settled_epoch: u64 = 0,
     outside: std.AutoHashMapUnmanaged(u64, durability.Device) = .empty,

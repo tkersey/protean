@@ -16255,6 +16255,65 @@ test "T-m6 root a forged reopen reset with no progress is rejected" {
     try s6bForgeRootCut(&fixture, id, reset);
 }
 
+test "T-m6 root a transient block requires reopening before another refusal" {
+    try blockedRootRetry(false, true);
+    try blockedRootRetry(false, false);
+}
+
+fn blockedRootRetry(sixth: bool, reopen: bool) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const count: u32 = if (sixth) 6 else 3;
+    const times = count + @as(u32, @intFromBool(reopen));
+    const id = try refusedOwner(&fixture, .{ .kosmos = error.Busy }, times);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    var blocked = try settleRefusal(&fixture, id);
+    if (sixth) {
+        _ = try service.resumeTask(frame, "next-block", id, blocked.revision);
+        blocked = try settleRefusal(&fixture, id);
+    }
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(count, injectedFired());
+    var row = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expect(row.pending != null);
+    try std.testing.expectEqual(count, row.cut.?.refusals);
+    try service.validateWorkspace(frame, id);
+    if (reopen) {
+        _ = try service.resumeTask(frame, "next-retry", id, blocked.revision);
+        _ = try s6bTransientWait(&fixture, id, count + 1);
+        const next = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqual(count + 1, next.cut.?.refusals);
+        try std.testing.expectEqual(row.cut.?.reopens + 1, next.cut.?.reopens);
+        try std.testing.expect(contracts.eql(row.cut.?.at, next.cut.?.at));
+        return service.validateWorkspace(frame, id);
+    }
+    const store = &fixture.namespace.store;
+    const Row = native.testing.state.RootOperation;
+    try store.begin();
+    defer store.rollback();
+    row.cut.?.refusals += 1;
+    try store.putTurnRecord(Row, "root_operation", row.id, id, row);
+    const snapshot = try store.putObject(try contracts.encodeOwned(Row, frame, row));
+    var parent = blocked;
+    parent.revision += 1;
+    parent.event_high += 1;
+    try store.putEvent(.{
+        .task = id,
+        .seq = parent.event_high,
+        .revision = parent.revision,
+        .kind = .cut,
+        .data = .{ .bytes = native.testing.turn_verdict.root_cut },
+        .subject_publications = .{ .items = &.{.{ .root = .{
+            .id = row.id,
+            .observation = snapshot,
+        } }} },
+    });
+    try store.putTask(parent, blocked.revision);
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(frame, id));
+}
+
 fn s6bFencePending(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
     const row = try rootRow(&fixture.namespace, fixture.frame, id);
     const attempt = row.pending.?.attempt.?;
@@ -16713,6 +16772,10 @@ test "T-m6 root a parked bare refusal fixes the retained floor" {
     try restartStamp(1, .drift);
 }
 
+test "T-m6 root an open retry cannot advance its restart floor by one" {
+    try restartStamp(1, .retry_drift);
+}
+
 test "T-m6 root a pending turn excludes a restart floor" {
     try pendingRootPosition(.parked, .mixed, 2);
 }
@@ -16772,7 +16835,7 @@ fn pendingRootPosition(
     try walk.service.validateWorkspace(walk.frame, id);
 }
 
-const RestartStamp = enum { keep, first, previous, drift };
+const RestartStamp = enum { keep, first, previous, drift, retry, retry_drift };
 
 fn restartStamp(steps: usize, change: RestartStamp) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
@@ -16794,9 +16857,12 @@ fn restartStamp(steps: usize, change: RestartStamp) !void {
     const floor = restarted.floor.?;
     try std.testing.expect(floor > 1);
     try std.testing.expectEqual(floor, try root.outerRevision());
-    evaluator.refusals = .{ .cause = .producer, .times = 1 };
+    const retry = change == .retry or change == .retry_drift;
+    if (retry) {
+        evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+    } else evaluator.refusals = .{ .cause = .producer, .times = 1 };
     _ = try service.pump(frame);
-    try std.testing.expectEqual(1, evaluator.refusals.fired);
+    try std.testing.expectEqual(1, injectedFired());
     const refused = try rootRow(&fixture.namespace, frame, id);
     try std.testing.expectEqual(restarted.execution_revision, refused.execution_revision);
     try std.testing.expectEqual(null, refused.pending);
@@ -16805,6 +16871,12 @@ fn restartStamp(steps: usize, change: RestartStamp) !void {
     try std.testing.expectEqual(floor, stamp.revision);
     try service.validateWorkspace(frame, id);
     try std.testing.expectEqual(floor, stamp.origin);
+    try std.testing.expectEqual(floor, refused.floor.?);
+    if (retry) {
+        try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+        try std.testing.expectEqual(1, refused.cut.?.refusals);
+        try std.testing.expectEqual(null, (try service.task(frame, id)).value.blocker);
+    }
     var walk = try S6bWalk.of(&fixture, id);
     const turn: S6bWalk.turns.Turn = .{ .root = &walk.row };
     const admit = S6bWalk.Refusals.cutAdmitted;
@@ -16812,12 +16884,12 @@ fn restartStamp(steps: usize, change: RestartStamp) !void {
     const moment = try admit(service, frame, walk.parent, turn, null, cut, false);
     try std.testing.expectEqual(.refusal, moment.?);
     cut.at.?.origin = switch (change) {
-        .keep => return,
+        .keep, .retry => return,
         .first => 1,
         .previous => floor - 1,
-        .drift => {
+        .drift, .retry_drift => {
             var changed = refused;
-            try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+            if (!retry) try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
             changed.floor = floor + 1;
             try std.testing.expectError(error.InvalidArchive, s6bForgedRoot(&fixture, id, changed));
             return service.validateWorkspace(frame, id);

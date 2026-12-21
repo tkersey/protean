@@ -351,27 +351,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             )) return .progressed;
             var preparation = std.heap.ArenaAllocator.init(a);
             defer preparation.deinit();
-            const prepared =
-                if (entry.declaration.capture) |adapter|
-                    prepareProjection(
-                        self,
-                        preparation.allocator(),
-                        value,
-                        pending,
-                        adapter,
-                        try entry.payload(preparation.allocator(), request.binding.payload),
-                    ) catch |err| return rejectPreparation(
-                        self,
-                        a,
-                        initial,
-                        pending,
-                        dispatched,
-                        entry,
-                        request,
-                        err,
-                    )
-                else
-                    null;
+            const prepared = if (entry.declaration.capture) |adapter| prepare: {
+                const arena = preparation.allocator();
+                const payload = try entry.payload(arena, request.binding.payload);
+                const binding = occurrenceProjectionBinding(self, arena, value, pending) catch |err|
+                    return blockPreparation(self, a, initial, pending, err);
+                const result = prepareAt(self, arena, binding, adapter, payload) catch |err|
+                    return blockPreparation(self, a, initial, pending, err);
+                const failure = switch (result) {
+                    .prepared => |body| break :prepare body,
+                    .adapter_failure => |err| err,
+                };
+                if (!entry.declaration.inference)
+                    return blockPreparation(self, a, initial, pending, failure);
+                const reply = try projectionRejection(
+                    self,
+                    arena,
+                    binding,
+                    adapter,
+                    payload,
+                    failure,
+                ) orelse return blockPreparation(self, a, initial, pending, failure);
+                var schema = try data.schema.decode(arena, entry.resume_schema);
+                defer schema.deinit();
+                try data.schema.validateValue(arena, schema.descriptor, reply);
+                return publishPreparationRejection(self, a, initial, dispatched, reply);
+            } else null;
             return dispatchAcquisition(
                 self,
                 a,
@@ -383,38 +388,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (entry.declaration.capture) |adapter| adapter.operation() else .environment,
                 null,
             );
-        }
-        fn rejectPreparation(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            pending: Occurrence,
-            dispatched: Occurrence,
-            entry: registry.Entry,
-            request: data.invocation.Request,
-            failure: anyerror,
-        ) !Step {
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            const temporary = arena.allocator();
-            const adapter = entry.declaration.capture orelse return failure;
-            if (!entry.declaration.inference or adapter.reject_preparation == null)
-                return blockPreparation(self, a, initial, pending, failure);
-            const binding = try occurrenceProjectionBinding(self, temporary, initial, pending);
-            if (try projectionRejection(
-                self,
-                temporary,
-                binding,
-                adapter,
-                try entry.payload(temporary, request.binding.payload),
-                failure,
-            )) |reply| {
-                var schema = try data.schema.decode(temporary, entry.resume_schema);
-                defer schema.deinit();
-                try data.schema.validateValue(temporary, schema.descriptor, reply);
-                return publishPreparationRejection(self, a, initial, dispatched, reply);
-            }
-            return blockPreparation(self, a, initial, pending, failure);
         }
         fn blockPreparation(
             self: *Self,
@@ -1070,16 +1043,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             payload: []const u8,
         ) ![]u8 {
             const binding = try occurrenceProjectionBinding(self, a, value, pending);
+            return switch (try prepareAt(self, a, binding, adapter, payload)) {
+                .prepared => |bytes| bytes,
+                .adapter_failure => |err| err,
+            };
+        }
+        const Preparation = union(enum) { prepared: []u8, adapter_failure: anyerror };
+        pub fn prepareAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            binding: registry.ProjectionBinding,
+            adapter: registry.CaptureAdapter,
+            payload: []const u8,
+        ) !Preparation {
             return store(self).project(
-                []u8,
+                Preparation,
                 a,
                 self.handlers,
                 binding,
                 struct {
                     adapter: registry.CaptureAdapter,
                     payload: []const u8,
-                    pub fn run(this: @This(), context: registry.ProjectionContext) ![]u8 {
-                        return this.adapter.prepare(context, this.payload);
+                    pub fn run(this: @This(), context: registry.ProjectionContext) !Preparation {
+                        const bytes = this.adapter.prepare(context, this.payload) catch |err| {
+                            if (context.objects.storeReported(err)) return err;
+                            return .{ .adapter_failure = err };
+                        };
+                        return .{ .prepared = bytes };
                     }
                 }{ .adapter = adapter, .payload = payload },
             );
