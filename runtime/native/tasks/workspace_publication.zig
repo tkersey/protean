@@ -28,7 +28,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const residualPublication = Residuals.residualPublication;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
-        const subjectRemove = Scheduling.subjectRemove;
         const unclaim = Scheduling.unclaim;
         const validateControllerInteraction = ControllerProtocol.validateControllerInteraction;
         const validateControllerResidual = Residuals.validateControllerResidual;
@@ -384,7 +383,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .acquire,
                 scheduled[0..scheduled_count],
             );
-            if (stopped) |subject| subjectRemove(self, subject);
+            if (stopped) |subject| Scheduling.withdraw(self, subject);
             if (disposed) unclaim(self, parent.id);
         }
         fn validateDelegatePort(

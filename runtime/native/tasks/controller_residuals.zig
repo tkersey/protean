@@ -591,9 +591,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
             );
             if (value.execution_revision != execution) Scheduling.unpace(self, subject);
-            if (value.schedule == .parked) subjectRemove(self, subject) else {
-                Scheduling.claim(self, task_id);
-            }
+            if (value.schedule != .parked) Scheduling.claim(self, task_id);
             return admitted;
         }
         pub fn residualProvenance(
@@ -1078,7 +1076,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try std.math.add(u64, residual.execution_revision, 1),
             );
             if (terminal) {
-                subjectRemove(self, .{ .task = task_id, .residual = id });
+                Scheduling.withdraw(self, .{ .task = task_id, .residual = id });
                 std.debug.assert(self.residents.active.?.driver.work == driver);
                 try release(self, a, .close);
             }
@@ -1127,7 +1125,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ControllerState.putResidual(self, residual);
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, latest.revision, "controller.residual-held", .preserve);
-            subjectRemove(self, .{ .task = latest.id, .residual = residual.id });
+            Scheduling.withdraw(self, .{ .task = latest.id, .residual = residual.id });
             return .waiting;
         }
         fn refuseResidual(

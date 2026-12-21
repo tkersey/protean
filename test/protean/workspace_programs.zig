@@ -20519,13 +20519,14 @@ pub fn reconstructionContinuity(
     process: ?ReconstructionProcess,
     scenario: ReconstructionCase,
 ) !void {
-    try runReconstruction(process, scenario, null);
+    try runReconstruction(process, scenario, null, null);
 }
 
 fn runReconstruction(
     process: ?ReconstructionProcess,
     scenario: ReconstructionCase,
     stop: ?*ResidualStop,
+    order: ?*ResidualOrder,
 ) !void {
     const operator_failure = scenario == .operator_failure or scenario == .operator_failure_plain;
     const operator_unrearmed = scenario == .operator_unrearmed or
@@ -20557,6 +20558,7 @@ fn runReconstruction(
     const scratch = arena.allocator();
     try reconstructionRegistryOwner(.{
         .residual_stop = stop,
+        .residual_order = order,
         .operator_failure = &operator_failure,
         .operator_unrearmed = &operator_unrearmed,
         .operator = &operator,
@@ -21934,6 +21936,10 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
     if (current.value.controller_epoch > fixture.progress.epochs) {
         try reconstructionEpochIdentity(fixture, frame, current);
         if (fixture.progress.epochs == 1) {
+            if (fixture.residual_order) |order| {
+                try order.check(fixture, frame);
+                return true;
+            }
             try reconstructionParkHistoricalResidual(fixture, frame);
             try std.testing.expectError(
                 error.StaleOccurrence,
@@ -22596,7 +22602,7 @@ const ResidualStop = struct {
 
     fn run(plan: ResidualStop) !void {
         var stop = plan;
-        try runReconstruction(null, .residual_retry_cancel, &stop);
+        try runReconstruction(null, .residual_retry_cancel, &stop, null);
         try std.testing.expect(stop.reached);
     }
 };
@@ -26326,6 +26332,7 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
     const fixture = .{
         .progress = &progress,
         .residual_stop = service_owner.registry.*.environment.*.residual_stop,
+        .residual_order = service_owner.registry.*.environment.*.residual_order,
         .operator_failure = service_owner.operator_failure.*,
         .operator_unrearmed = service_owner.operator_unrearmed.*,
         .operator = service_owner.operator.*,
@@ -31111,4 +31118,235 @@ test "workspace commands honor a peer's cancellation floor on a ready work resid
 
 test "workspace commands honor a peer's cancellation floor after work eviction" {
     try PeerRestart.run(.{ .evict = true });
+}
+
+const ChildOrder = struct {
+    peer: bool = true,
+    stop: bool = true,
+    readmit: bool = true,
+    replay: bool = false,
+
+    const policy: native.workspace.RunPolicy = .{
+        .continuation = .owner_scheduled,
+        .stop = .terminal,
+    };
+    const Service = native.tasks.Service(WaitTypes);
+
+    fn run(plan: ChildOrder) !void {
+        const protean = @import("protean");
+        var compiled = try protean.compile(
+            std.testing.allocator,
+            protean.system(.{
+                .InitialArgs = void,
+                .Result = WaitTypes.Output,
+                .Failure = void,
+                .application = WaitApplication,
+            }),
+        );
+        defer compiled.deinit();
+        var fixture: AuthoredWaitFixture = .{};
+        defer fixture.deinit();
+        try fixture.initImage(&compiled);
+        try fixture.initHandlers();
+        try fixture.initProfile();
+        try fixture.initOwner();
+        try fixture.initSource();
+        var selected: AuthoredWaitCase = .{
+            .fixture = &fixture,
+            .scenario = .owned_message,
+            .index = 0,
+        };
+        defer selected.deinit();
+        try selected.submit();
+        try selected.selectAndWait();
+        var other = try Service.init(
+            fixture.a,
+            fixture.io,
+            &fixture.namespace,
+            fixture.assets,
+            &fixture.application,
+            fixture.handlers,
+            fixture.profile,
+        );
+        defer support.expectCleanup(other.close(fixture.a));
+        try plan.exercise(&fixture, selected.initial.value, &other);
+    }
+
+    fn exercise(
+        plan: ChildOrder,
+        fixture: *AuthoredWaitFixture,
+        waiting: native.workspace.Work,
+        other: *Service,
+    ) !void {
+        const owner = &fixture.service;
+        const writer = if (plan.peer) other else owner;
+        const a = fixture.scratch;
+        const task = waiting.task;
+        const program = waiting.program;
+        const first = try owner.workspaceStart(a, "order-x", task, program, fixture.input, policy);
+        const x = first.receipt.workspace.?;
+        const initial = (try owner.workspaceWork(a, task, x)).value;
+        try std.testing.expectEqual(.queued, initial.schedule);
+        const changed = try plan.change(writer, a, initial);
+        try std.testing.expect(!changed.replayed);
+        const now = (try owner.workspaceWork(a, task, x)).value;
+        try std.testing.expectEqual(plan.stop, now.schedule == .parked);
+        const second = try owner.workspaceStart(a, "order-y", task, program, fixture.input, policy);
+        const y = second.receipt.workspace.?;
+        if (plan.readmit)
+            try controlWork(owner, a, task, x, .{ .delegate = policy }, "order-readmit");
+        if (plan.replay) {
+            const replayed = try plan.change(writer, a, initial);
+            try std.testing.expect(replayed.replayed);
+            try std.testing.expect(contracts.eql(changed.receipt, replayed.receipt));
+        }
+        const before_x = (try owner.workspaceWork(a, task, x)).value;
+        const before_y = (try owner.workspaceWork(a, task, y)).value;
+        const parked = plan.stop and !plan.readmit;
+        try std.testing.expectEqual(!parked, before_x.schedule == .queued);
+        try std.testing.expectEqual(.queued, before_y.schedule);
+        const ahead = if (plan.stop) before_y else before_x;
+        const behind = if (plan.stop) before_x else before_y;
+        const advanced = try expectTurn(owner, a, ahead, behind);
+        _ = if (parked)
+            try expectTurn(owner, a, advanced, behind)
+        else
+            try expectTurn(owner, a, behind, advanced);
+        const still = (try owner.workspaceWork(a, task, waiting.id)).value;
+        try std.testing.expect(contracts.eql(waiting, still));
+    }
+
+    fn expectTurn(
+        owner: *Service,
+        a: std.mem.Allocator,
+        next: native.workspace.Work,
+        other: native.workspace.Work,
+    ) !native.workspace.Work {
+        try std.testing.expectEqual(.progressed, try owner.pump(a));
+        const advanced = (try owner.workspaceWork(a, next.task, next.id)).value;
+        try std.testing.expectEqual(next.execution_revision + 1, advanced.execution_revision);
+        const unchanged = (try owner.workspaceWork(a, other.task, other.id)).value;
+        try std.testing.expect(contracts.eql(other, unchanged));
+        return advanced;
+    }
+
+    fn change(
+        plan: ChildOrder,
+        writer: *Service,
+        a: std.mem.Allocator,
+        initial: native.workspace.Work,
+    ) !native.tasks.Admission {
+        return writer.workspaceControl(
+            a,
+            "order-control",
+            initial.task,
+            initial.id,
+            initial.execution_revision,
+            initial.control_revision,
+            if (plan.stop) .park else .{ .delegate = policy },
+        );
+    }
+};
+
+test "workspace commands peer park puts a readmitted child behind a queued sibling" {
+    try ChildOrder.run(.{});
+}
+
+test "workspace commands local park and replay preserve sibling order" {
+    try ChildOrder.run(.{ .peer = false, .replay = true });
+}
+
+test "workspace commands uninterrupted delegation keeps the first child ahead" {
+    try ChildOrder.run(.{ .stop = false, .replay = true });
+}
+
+test "workspace commands a peer park leaves the next pump for the queued sibling" {
+    try ChildOrder.run(.{ .readmit = false });
+}
+
+const ResidualOrder = struct {
+    peer: bool,
+    park: bool,
+    early: bool = false,
+    replay: bool = false,
+    reached: bool = false,
+
+    fn run(plan: ResidualOrder) !void {
+        var order = plan;
+        try runReconstruction(null, .residual_history, null, &order);
+        try std.testing.expect(order.reached);
+    }
+
+    fn check(order: *ResidualOrder, fixture: anytype, frame: std.mem.Allocator) !void {
+        const service = fixture.service;
+        const task = fixture.task;
+        const operation = try reconstructionRecord(
+            native.testing.state.ControllerSuccession,
+            fixture,
+            frame,
+            "controller_succession",
+            fixture.progress.first_succession.?,
+        );
+        const id = operation.residual.?;
+        const row = try reconstructionRecord(
+            native.testing.state.ControllerResidual,
+            fixture,
+            frame,
+            "controller_residual",
+            id,
+        );
+        try std.testing.expectEqual(.queued, row.schedule);
+        const Service = @TypeOf(service.*);
+        var peer = try Service.init(
+            fixture.a,
+            fixture.io,
+            fixture.namespace,
+            fixture.assets,
+            fixture.application,
+            fixture.handlers.*,
+            service.profile,
+        );
+        defer support.expectCleanup(peer.close(fixture.a));
+        const issuer = if (order.peer) &peer else service;
+        var expected: contracts.workspace.Expected = .{
+            .work = try workspaceRef(frame, .residual, id),
+            .execution_revision = row.execution_revision,
+            .control_revision = row.control_revision,
+        };
+        const early = if (order.early) try newcomer(service, frame) else null;
+        if (order.park) {
+            _ = try issuer.workspaceCommand(frame, "stop-cleanup", task, .{
+                .work = .{ .park = expected },
+            });
+            expected.control_revision += 1;
+        }
+        const other = early orelse try newcomer(service, frame);
+        const command: contracts.workspace.Command = .{ .work = .{ .advance = expected } };
+        _ = try service.workspaceCommand(frame, "resume-cleanup", task, command);
+        if (order.replay) _ = try service.workspaceCommand(frame, "resume-cleanup", task, command);
+        const cleanup = try position(service.runnable, .{ .task = task, .residual = id });
+        const root = try position(service.runnable, .{ .task = other });
+        try std.testing.expectEqual(order.park, root < cleanup);
+        order.reached = true;
+    }
+
+    fn newcomer(service: anytype, frame: std.mem.Allocator) ![16]u8 {
+        return (try service.submit(frame, "other-task", .{ .items = &.{2} })).receipt.task;
+    }
+
+    fn position(queue: anytype, subject: @TypeOf(queue.items(.subject)[0])) !usize {
+        for (0..queue.len) |offset| {
+            const index = (queue.cursor + offset) % queue.len;
+            if (contracts.eql(queue.items(.subject)[index], subject)) return offset;
+        }
+        return error.MissingSubject;
+    }
+};
+
+test "WORK-C07 a residual parked by a peer rejoins behind queued tasks" {
+    try ResidualOrder.run(.{ .peer = true, .park = true });
+}
+
+test "WORK-C07 a queued residual keeps its turn across another advance" {
+    try ResidualOrder.run(.{ .peer = false, .park = false, .replay = true });
 }

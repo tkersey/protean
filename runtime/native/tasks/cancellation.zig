@@ -339,7 +339,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try persistScheduled(self, a, value, previous, "task.resume", .preserve, ready.items);
             for (reopened.retired.items) |removed| {
                 Scheduling.unpace(self, removed.subject);
-                if (removed.blocked) Scheduling.subjectRemove(self, removed.subject);
+                if (removed.blocked) Scheduling.withdraw(self, removed.subject);
             }
             claim(self, task_id);
             return admitted;

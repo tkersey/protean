@@ -163,9 +163,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.runnable.remove(subject);
         }
         pub fn removeRoot(self: *Self, id: state.TaskId) void {
+            withdraw(self, .{ .task = id });
+        }
+        pub fn withdraw(self: *Self, subject: workspace.Subject) void {
             var next = self.namespace.services.first;
-            while (next) |pool| : (next = pool.next)
-                pool.runnable.remove(.{ .task = id });
+            while (next) |pool| : (next = pool.next) pool.runnable.remove(subject);
         }
         pub fn waiting(self: *Self, subject: workspace.Subject) bool {
             if (self.runnable.find(subject, 0)) |i| return waitingAt(self, i);

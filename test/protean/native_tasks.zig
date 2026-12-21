@@ -19256,3 +19256,96 @@ fn finishQueuedRecovery(fixture: *PureRecoveryFixture) !void {
     }
     return error.MissingQueuedRecovery;
 }
+
+test "round robin progresses the queued yielder before a peer's answered question" {
+    try QuestionOrder.run(.{});
+}
+
+test "round robin progresses a yielder queued before a peer presents a question" {
+    try QuestionOrder.run(.{ .early = true, .replay = true });
+}
+
+test "round robin progresses after local presentation or an intervening scan" {
+    try QuestionOrder.run(.{ .local = true, .replay = true });
+    try QuestionOrder.run(.{ .scan = true });
+}
+
+const QuestionOrder = struct {
+    local: bool = false,
+    scan: bool = false,
+    early: bool = false,
+    replay: bool = false,
+
+    fn run(options: QuestionOrder) !void {
+        var fixture: FairSchedulingFixture = .{};
+        defer fixture.deinit();
+        try fixture.initAssets();
+        try fixture.initHandlers();
+        try fixture.initOwner();
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        const id = (try service.submit(frame, "question", 2)).receipt.task;
+        var peer = if (options.local) null else try peerService(&fixture);
+        defer if (peer) |*other| expectCleanup(other.close(frame));
+        const presenter = if (peer) |*other| other else service;
+        if (peer != null) {
+            var current = try presenter.task(frame, id);
+            defer current.deinit();
+            _ = try presenter.resumeTask(frame, "present", id, current.value.revision);
+        }
+        const early = if (options.early) try service.submit(frame, "yielder", 0) else null;
+        for (0..8) |_| switch (try presenter.pump(frame)) {
+            .progressed => continue,
+            .waiting => break,
+            else => return error.MissingQuestion,
+        } else return error.MissingQuestion;
+        var pending = try service.pendingQuestion(frame, id) orelse return error.MissingQuestion;
+        defer pending.deinit();
+        if (options.scan) try std.testing.expect(try service.pump(frame) != .work);
+        const yielder = early orelse try service.submit(frame, "yielder", 0);
+        const y = yielder.receipt.task;
+        var waiting = try service.task(frame, id);
+        defer waiting.deinit();
+        try std.testing.expectEqual(.waiting_input, try service.status(frame, waiting.value));
+        const before = try execution(&fixture, y);
+        const admission = try answer(&fixture, pending.value);
+        try std.testing.expect(!admission.replayed);
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expectEqual(before + 1, try execution(&fixture, y));
+        try std.testing.expectEqual(waiting.value.execution_revision, try execution(&fixture, id));
+        if (options.replay) {
+            const repeated = try answer(&fixture, pending.value);
+            try std.testing.expect(repeated.replayed);
+            try std.testing.expect(contracts.eql(admission.receipt, repeated.receipt));
+        }
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expectEqual(before + 1, try execution(&fixture, y));
+        var answered = try service.task(frame, id);
+        defer answered.deinit();
+        const expected = waiting.value.execution_revision + 1;
+        try std.testing.expectEqual(expected, answered.value.execution_revision);
+        try std.testing.expectEqual(.completed, answered.value.outcome_kind);
+    }
+
+    fn execution(fixture: *FairSchedulingFixture, id: [16]u8) !u64 {
+        var task = try fixture.service.task(fixture.frame, id);
+        defer task.deinit();
+        return task.value.execution_revision;
+    }
+
+    fn answer(
+        fixture: *FairSchedulingFixture,
+        question: native.testing.state.Question,
+    ) !native.tasks.Admission {
+        return fixture.service.respond(
+            fixture.frame,
+            "answer",
+            question.task,
+            question.id,
+            question.revision,
+            question.request_digest,
+            "fair.answer.v1",
+            .{ .number_string = "73" },
+        );
+    }
+};

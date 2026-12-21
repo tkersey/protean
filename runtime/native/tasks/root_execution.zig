@@ -956,7 +956,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             try effectSchedule(self, a, &parent, pending, .parked, reason);
             try persist(self, a, parent, initial.revision, "effect.blocked", .preserve);
-            subjectRemove(self, .{
+            Scheduling.withdraw(self, .{
                 .task = parent.id,
                 .work = pending.work,
                 .residual = pending.residual,

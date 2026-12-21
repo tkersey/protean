@@ -1819,7 +1819,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             switch (v) {
                 .blocks => {
                     Scheduling.unpace(self, subject);
-                    Scheduling.subjectRemove(self, subject);
+                    Scheduling.withdraw(self, subject);
                 },
                 .abandons => Scheduling.unpace(self, subject),
                 .retries, .runs => {

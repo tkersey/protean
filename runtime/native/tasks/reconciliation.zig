@@ -33,7 +33,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const recoveryRecord = Recovery.recoveryRecord;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
-        const runnableRemove = Scheduling.runnableRemove;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
         const Controller = @import("controller_state.zig").Operations(Types, Self);
@@ -711,8 +710,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending,
                 if (pending.residual != null) advancing else value.schedule == .queued,
             );
-            if (pending.residual == null and
-                value.schedule != .queued) runnableRemove(self, value.id);
+            if (pending.residual != null and !advancing)
+                Scheduling.withdraw(self, .{ .task = value.id, .residual = pending.residual });
         }
         fn recoveryCompletionRecord(
             self: *Self,

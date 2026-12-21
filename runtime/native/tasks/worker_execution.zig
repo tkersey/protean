@@ -67,7 +67,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const requireCustody = Lifecycle.requireCustody;
         const resourceIdentity = registry.resourceIdentity;
         const retire = Lifecycle.retire;
-        const runnableRemove = Scheduling.runnableRemove;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
@@ -234,7 +233,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(event_bytes);
             try event(self, value, .input_required, event_bytes);
             try persist(self, a, value.*, initial.revision, "question.awaiting", .preserve);
-            runnableRemove(self, value.id);
+            Scheduling.removeRoot(self, value.id);
             try retire(self, a);
             return .waiting;
         }
@@ -1339,11 +1338,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 cancel,
             );
             if (cancel) return .progressed;
-            subjectRemove(
-                self,
-                .{ .task = value.id, .work = pending.work, .residual = pending.residual },
-            );
-            if (root) try retire(self, a);
+            if (root) {
+                try retire(self, a);
+            } else Scheduling.withdraw(self, occurrenceAttemptSubject(pending));
             return .waiting;
         }
         fn parkedRetention(
@@ -1729,11 +1726,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try effectSchedule(self, a, &value, saved.value, .parked, .unavailable_environment);
             try persist(self, a, value, previous, "effect.unknown", .preserve);
-            subjectRemove(self, .{
-                .task = work.task,
-                .work = work.subject_work,
-                .residual = work.subject_residual,
-            });
+            if (work.subject_work != null or work.subject_residual != null)
+                Scheduling.withdraw(self, work.subject());
             try retire(self, a);
         }
         pub fn notSent(self: *Self, a: std.mem.Allocator, work: Work) !void {
@@ -1814,6 +1808,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 saved.value,
                 cancelling,
             );
+            if (!cancelling and (work.subject_work != null or work.subject_residual != null))
+                Scheduling.withdraw(self, work.subject());
         }
         fn retainNonTransmission(self: *Self, work: Work) !void {
             if (work.entry.declaration.capture == null) return;
