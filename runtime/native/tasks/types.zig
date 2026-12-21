@@ -183,6 +183,7 @@ pub const RunnableQueue = struct {
     const Rows = std.MultiArrayList(Runnable);
     rows: Rows = .empty,
     len: usize = 0,
+    cursor: usize = 0,
     pub fn deinit(self: *RunnableQueue, a: std.mem.Allocator) void {
         self.rows.deinit(a);
     }
@@ -214,11 +215,13 @@ pub const RunnableQueue = struct {
         }
         return null;
     }
-    pub fn expireParked(self: *RunnableQueue, at: i96) void {
-        var i = self.len;
-        while (i < self.rows.len) {
-            if (self.rows.items(.until)[i] <= at) self.rows.swapRemove(i) else i += 1;
-        }
+    pub fn remove(self: *RunnableQueue, subject: workspace.Subject) void {
+        const index = self.find(subject, 0) orelse return;
+        if (index >= self.len) return;
+        self.rows.orderedRemove(index);
+        self.len -= 1;
+        if (index < self.cursor) self.cursor -= 1;
+        if (self.cursor == self.len) self.cursor = 0;
     }
 };
 pub const Scheduling = struct {
@@ -489,7 +492,105 @@ comptime {
     std.debug.assert(resident_capacity < host.resident);
 }
 
+pub const Services = struct {
+    first: ?*Residents = null,
+    delays: std.ArrayList(Runnable) = .empty,
+
+    pub fn delayed(self: Services, subject: workspace.Subject) ?usize {
+        for (self.delays.items, 0..) |entry, index| {
+            if (contracts.eql(entry.subject, subject)) return index;
+        }
+        return null;
+    }
+
+    pub fn reserveDelay(self: *Services, a: std.mem.Allocator, at: i96) !void {
+        var i: usize = 0;
+        while (i < self.delays.items.len) {
+            if (self.delays.items[i].until > at) {
+                i += 1;
+            } else _ = self.delays.swapRemove(i);
+        }
+        try self.delays.ensureUnusedCapacity(a, 1);
+    }
+
+    pub fn attach(self: *Services, pool: *Residents, epoch: state.Digest) void {
+        pool.epoch = epoch;
+        pool.next = self.first;
+        self.first = pool;
+    }
+
+    pub fn detach(self: *Services, pool: *Residents) void {
+        var link = &self.first;
+        while (link.*) |item| : (link = &item.next) {
+            if (item != pool) continue;
+            link.* = item.next;
+            return;
+        }
+        unreachable;
+    }
+
+    pub fn holdsRoot(self: Services, id: state.TaskId) bool {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            const active = pool.active orelse continue;
+            if (active.subject == .root and same(&active.task, &id) and
+                active.root_control != null) return true;
+        }
+        return false;
+    }
+
+    pub fn live(self: Services, epoch: state.Digest) bool {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            if (same(&pool.epoch, &epoch)) return true;
+        }
+        return false;
+    }
+
+    pub fn find(self: Services, subject: workspace.Subject) ?*Work {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            if (pool.attempts.find(subject)) |work| return work;
+        }
+        return null;
+    }
+
+    pub fn holdsPlacement(self: Services, subject: PlacementSubject) bool {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            if (pool.attempts.holdsPlacement(subject)) return true;
+        }
+        return false;
+    }
+
+    pub fn busy(self: Services, task: ?state.TaskId) bool {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            if (task) |id| {
+                if (pool.attempts.holdsTask(id)) return true;
+            } else if (!pool.attempts.idle()) return true;
+        }
+        return false;
+    }
+
+    pub fn cancel(self: Services, task: state.TaskId) void {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            for (pool.attempts.items.items) |*work| {
+                if (same(&work.task, &task)) work.cancel_requested = true;
+            }
+        }
+    }
+};
+
 pub const Residents = struct {
+    next: ?*Residents = null,
+    epoch: state.Digest = undefined,
+    allocator: std.mem.Allocator,
+    roots: *evaluator.Roots,
+    attempts: Attempts = .{},
+    runnable: RunnableQueue = .{},
+    active: ?Active = null,
     entries: [resident_capacity]Parked = undefined,
     count: usize = 0,
     clock: u64 = 0,
@@ -530,6 +631,10 @@ pub const Residents = struct {
             if (chosen == null or entry.stopped < self.entries[chosen.?].stopped) chosen = index;
         }
         return chosen orelse oldest.?;
+    }
+
+    pub fn occupied(self: *const Residents) bool {
+        return self.active != null or self.count != 0;
     }
 
     pub fn holds(self: *const Residents) bool {

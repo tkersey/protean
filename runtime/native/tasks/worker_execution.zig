@@ -1553,7 +1553,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             result: WorkResult,
         ) !void {
             // All front ends publish a joined worker through this same owner.
-            _ = try currentWork(self, work);
+            const retained = try currentWork(self, work);
             try requireCustody(self, a, work.task, work.subject_work);
             switch (result) {
                 .acquired => |bytes| return acquire(self, a, work, bytes),
@@ -1566,9 +1566,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .unknown => return unknown(self, a, work),
                 .rederived => |finding| {
-                    _ = try currentWork(self, work);
                     if (work.recovery == null) return error.InvalidRecovery;
-                    return completeRecoveryWork(self, a, work, .{ .rederived = finding });
+                    const result_value = if (retained.cancel_requested and finding == .result)
+                        .unavailable
+                    else
+                        finding;
+                    return completeRecoveryWork(self, a, work, .{ .rederived = result_value });
                 },
                 .failure => |err| {
                     _ = try currentWork(self, work);

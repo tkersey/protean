@@ -395,6 +395,7 @@ pub const Namespace = struct {
     lock: c_int,
     database: *sqlite.Database,
     store: journal.Store,
+    services: @import("tasks/types.zig").Services = .{},
     replay_active: @import("certification.zig").Occupancy = .{},
     fences: @import("certification.zig").FenceLog = .{},
     replays: @import("certification.zig").Replays = .{},
@@ -947,6 +948,7 @@ pub const Namespace = struct {
             try self.database.close();
             try self.database.destroy();
             self.store.deinit();
+            self.services.delays.deinit(self.allocator);
             self.refusals.deinit(self.allocator);
             self.accounts.deinit(self.allocator);
             self.held_tasks.deinit(self.allocator);

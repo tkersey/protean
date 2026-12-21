@@ -853,7 +853,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .reference = retained,
             }, issued);
             driver.slotCommitted(retained.attempt() != null);
-            self.active.?.outer_operation = .{
+            self.residents.active.?.outer_operation = .{
                 .digest = storage.digest(retained.capsule),
                 .bytes = retained.capsule.len,
             };

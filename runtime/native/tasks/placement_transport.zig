@@ -774,7 +774,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (self.placement_pending.items, 0..) |pending, index| {
                 if (pending.waiting_at == self.rechecks.completed and
                     self.rechecks.jobs.items.len != 0) continue;
-                if (self.attempts.holdsPlacement(pending.subject)) continue;
+                if (self.namespace.services.holdsPlacement(pending.subject)) continue;
                 const task = pending.subject.task;
                 const result = placementStartJob(
                     self,

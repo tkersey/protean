@@ -48,15 +48,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             id: state.TaskId,
-            method: state.Method,
+            resuming: ?*state.Task,
         ) !bool {
-            const active = self.active orelse return false;
-            if (active.root_control == null or !same(&active.task, &id)) return false;
-            if (active.subject != .root and
-                !(method == .@"resume" and active.subject == .residual)) return false;
-            if (!active.advanced and active.outer_operation != null) return false;
-            if (try Lifecycle.retainActive(self, a)) return true;
-            self.active.?.advanced = false;
+            const local = self.residents;
+            defer self.residents = local;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                self.residents = pool;
+                if (resuming) |value| try Execution.flushTurns(self, a, value);
+                const active = pool.active orelse continue;
+                if (active.root_control == null or !same(&active.task, &id)) continue;
+                if (active.subject != .root and
+                    !(resuming != null and active.subject == .residual)) continue;
+                if (active.advanced or active.outer_operation == null) {
+                    if (try Lifecycle.retainActive(self, a)) return true;
+                    pool.active.?.advanced = false;
+                }
+                if (pool != local) try Lifecycle.endActive(self, .retire);
+            }
             return false;
         }
 
@@ -73,13 +82,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const request = try cancelDigest(a, task_id, .{ .bytes = reason });
             if (try replay(self, a, id, request)) |prior| return prior;
             try requireCustody(self, a, task_id, null);
-            _ = try retainProgress(self, a, task_id, .cancel);
+            _ = try retainProgress(self, a, task_id, null);
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
-            const queue_root = self.attempts.find(.{ .task = task_id }) == null;
+            const queue_root = self.namespace.services.find(.{ .task = task_id }) == null;
             const executable = compatible: {
                 compatible(self, value) catch |err| switch (err) {
                     error.IncompatibleProfile => break :compatible false,
@@ -123,7 +132,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 task_id,
                 needs_cancellation,
-                executable,
                 admitted,
             );
         }
@@ -132,7 +140,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             needs_cancellation: bool,
-            executable: bool,
             admitted: Admission,
         ) !Admission {
             // The receipt now survives retries. If applying its cancellation
@@ -140,15 +147,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer self.namespace.fence();
             self.preparations.cancelTaskWaits(task_id);
             if (self.certifier) |owner| owner.clearWaiting(task_id);
-            // Cancellation intent survives a different launch configuration,
-            // but it grants no authority to run the root or retained cleanup.
-            if (needs_cancellation and !executable) {
-                claim(self, task_id);
-                return admitted;
-            }
-            for (self.attempts.items.items) |*work| if (same(&work.task, &task_id)) {
-                work.cancel_requested = true;
-            };
+            self.namespace.services.cancel(task_id);
             // A new cancellation can also interrupt admitted recovery before
             // it acquires the worker. Prior cancellation intent does not abort
             // a later explicit recovery needed to settle unknown delivery.
@@ -206,9 +205,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         fn recoveryInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
-            for (self.attempts.items.items) |work| if (same(&work.task, &task_id)) {
-                if (work.recovery) |recovery| if (same(&recovery.id, &id)) return true;
-            };
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                for (pool.attempts.items.items) |work| {
+                    if (!same(&work.task, &task_id)) continue;
+                    const recovery = work.recovery orelse continue;
+                    if (same(&recovery.id, &id)) return true;
+                }
+            }
             return false;
         }
         fn interruptQueuedRecoveries(
@@ -277,8 +281,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
             if (value.terminal()) return error.TerminalTask;
-            try Execution.flushTurns(self, a, &value);
-            if (try retainProgress(self, a, task_id, .@"resume")) return error.StaleRevision;
+            if (try retainProgress(self, a, task_id, &value)) return error.StaleRevision;
             try Refusals.gateResume(self, a, &value);
             var reopened = try Refusals.reopenTask(self, a, &value);
             defer reopened.deinit(a);

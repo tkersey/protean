@@ -257,12 +257,12 @@ test "ahead_certification. R18.5 ahead-only fence on reused held resident select
         }
     } else return error.MissingWork;
     const subject: certification.Subject = .{ .task = task };
-    try std.testing.expect(service.active != null);
+    try std.testing.expect(service.residents.active != null);
     try std.testing.expect(try owner.exposure(subject, pairs.ahead) != null);
     try namespace.store.begin();
     try owner.importFence(pairs.ahead, triggering);
     try namespace.commit("certification.test-r18-5-ahead-fence");
-    try std.testing.expect(service.active != null);
+    try std.testing.expect(service.residents.active != null);
     try base.perform(&service, parent, frame.allocator(), work);
     try base.finish(&service, parent, task);
     _ = try base.drain(&service);

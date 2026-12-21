@@ -76,7 +76,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 issued.command,
             );
-            if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
+            if (self.namespace.services.find(.{ .task = value.task, .work = value.id })) |active|
                 active.cancel_requested = true;
             return admitted;
         }
@@ -124,8 +124,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ),
                     publication_command,
                 );
-                if (self.attempts.find(.{ .task = value.task, .work = value.id })) |active|
-                    active.cancel_requested = true;
+                const subject: workspace.Subject = .{ .task = value.task, .work = value.id };
+                if (self.namespace.services.find(subject)) |active| active.cancel_requested = true;
                 return admitted;
             }
             return null;

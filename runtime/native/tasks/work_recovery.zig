@@ -7,6 +7,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
 const Work = task_types.Work;
+const same = task_types.same;
 const cleanupComplete = task_types.cleanupComplete;
 const operation = task_types.operation;
 
@@ -142,7 +143,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const ids = try controllerResidualIds(self, a, task_id);
                 defer a.free(ids);
                 for (ids) |id| {
-                    try recoverControllerResidual(self, a, task_id, id);
+                    try recoverControllerResidual(self, a, task_id, id, selected != null);
                 }
             }
         }
@@ -165,6 +166,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             id: state.Digest,
+            imported: bool,
         ) !void {
             var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
             defer residual.deinit();
@@ -175,7 +177,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             if (pending.value.state == .dispatching) {
-                if (try recoverUnstarted(self, a, parent.value, pending.value)) return;
+                if (try preserveDispatch(self, a, parent.value, pending.value)) return;
                 try recoverDispatchedResidual(
                     self,
                     a,
@@ -202,6 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     task_id,
                 );
                 defer recovery.deinit();
+                if (!imported and liveRecovery(self, recovery.value)) return;
                 try finishRecovery(
                     self,
                     a,
@@ -213,13 +216,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             }
         }
-        fn recoverUnstarted(
+        fn liveRecovery(self: *Self, saved: state.Reconciliation) bool {
+            const epoch = saved.owner_epoch orelse return false;
+            return self.namespace.services.live(epoch);
+        }
+        fn preserveDispatch(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             pending: occurrence.Occurrence,
         ) !bool {
             const attempt = pending.state.dispatching.id;
+            if (self.namespace.services.find(.{
+                .task = parent.id,
+                .work = pending.work,
+                .residual = pending.residual,
+            })) |work| {
+                if (same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt))
+                    return true;
+            }
             if (!try store(self).dispatchWasUnsealed(attempt)) return false;
             const lost = try occurrence.notSent(pending, .{
                 .task = parent.id,
@@ -303,7 +318,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
                     defer pending.deinit();
                     if (pending.value.state != .dispatching) continue;
-                    if (try recoverUnstarted(self, a, parent.value, pending.value)) continue;
+                    if (try preserveDispatch(self, a, parent.value, pending.value)) continue;
                     try recoverDispatchedChild(self, a, parent.value, child.value, pending.value);
                 }
             }
@@ -611,10 +626,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             for (ids) |id| {
                 if (selected) |task_id| if (!std.meta.eql(id, task_id)) continue;
-                try recoverUnknownTask(self, a, id);
+                try recoverUnknownTask(self, a, id, selected != null);
             }
         }
-        fn recoverUnknownTask(self: *Self, a: std.mem.Allocator, id: state.TaskId) !void {
+        fn recoverUnknownTask(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: state.TaskId,
+            imported: bool,
+        ) !void {
             var decoded = self.task(a, id) catch |err| switch (err) {
                 error.Denied => return,
                 else => return err,
@@ -635,6 +655,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var item =
                 try record(self, state.Reconciliation, a, "reconciliation", pending, id);
             defer item.deinit();
+            if (!imported and liveRecovery(self, item.value)) return;
             try finishRecovery(self, a, decoded.value, saved.value, item.value, null, .interrupted);
         }
         fn recoverDispatchedTask(self: *Self, a: std.mem.Allocator, id: state.TaskId) !void {
@@ -649,7 +670,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, occurrence.Occurrence, a, "occurrence", current, id);
             defer saved.deinit();
             if (saved.value.state != .dispatching) return;
-            if (try recoverUnstarted(self, a, value, saved.value)) return;
+            if (try preserveDispatch(self, a, value, saved.value)) return;
             const binding: occurrence.Binding = .{
                 .id = current,
                 .task = id,

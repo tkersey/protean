@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync,
-  realpathSync, renameSync, rmSync, unlinkSync, writeFileSync} from 'node:fs';
+  realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs';
 import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
 import {setImmediate as nextTurn} from 'node:timers/promises';
@@ -203,17 +203,26 @@ function inventory(work, prefix, host = measuredHost) {
   ahead('product', buildIn(product, 'protean'));
   ahead('ahead-tests', buildIn(home('ahead-tests'), 'build-native-ahead-check'));
   add('ahead', grouped('ahead-tests', 'native-ahead', [['ahead_certification.', 'native_ahead_tests.']]), ['ahead-tests']);
-  const promotions = join(home('promotion-tests'), 'generations');
   const fixture = join(prefix, 'promotion-fixture');
+  const link = join(prefix, 'promotion-link');
+  const promotions = {
+    'promotion-export': link + '/../generations',
+    promotion: join(home('promotion-tests'), 'generations'),
+  };
   const fixtureCommand = [process.execPath, 'tools/native/qualification_tests.mjs',
     join(fixture, 'verification/native-promotion-fixture'), JSON.stringify([['native_promotion.']])];
   add('promotion-fixture', buildIn(fixture, 'build-native-promotion-fixture-check'), ['setup']);
-  add('promotion-export', fixtureCommand, ['promotion-fixture']);
+  add('promotion-export', () => {
+    const child = join(mode === 'run' ? fixture : home('promotion-tests'), 'verification');
+    mkdirSync(child, {recursive: true});
+    symlinkSync(child, link);
+    return fixtureCommand;
+  }, ['promotion-fixture']);
   add('promotion-tests', () => {
-    const generations = readdirSync(promotions);
+    const generations = readdirSync(promotions.promotion);
     assert.equal(generations.length, 1, 'the fixture must export one generation');
     assert.match(generations[0], /^[0-9a-f]{64}$/);
-    const roots = join(promotions, generations[0], 'roots');
+    const roots = `${promotions['promotion-export']}/${generations[0]}/roots`;
     singleRoot(roots);
     return buildIn(home('promotion-tests'), 'build-native-promotion-proof-check', '-Dahead=' + roots);
   }, ['promotion-export'], home('promotion-tests'));
@@ -377,8 +386,8 @@ try {
       assert(groups.every(group => groupBudget(group, limit) === budget), 'combined targets must share a budget');
       const deadline = Math.min(laneDeadline, start + budget * 1000);
       const [program, ...args] = typeof command === 'function' ? command() : command;
-      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(budget),
-        ...(['promotion-export', 'promotion'].includes(name) ? {PROTEAN_PROMOTION_DIR: promotions} : {})};
+      const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(budget)};
+      if (promotions[name]) groupEnv.PROTEAN_PROMOTION_DIR = promotions[name];
       const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
       if (name === 'setup') seedArchives(work);
       const recorded = measured.get(name);

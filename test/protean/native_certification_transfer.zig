@@ -1231,7 +1231,7 @@ test "native_certification. a returning controller reports the active home child
         work.control_revision,
         .advance,
     );
-    try std.testing.expect(service.active != null or service.residents.count != 0);
+    try std.testing.expect(service.residents.active != null or service.residents.count != 0);
     const kept = (try service.workspaceWork(a, task, work.id)).value;
     const head = home.namespace.store.head;
     try std.testing.expectError(error.ChildCustodyRetained, service.placementAccept(
@@ -2263,7 +2263,7 @@ fn selectedWork(
     const started = try base.startListWorkspace(&source.service, &builder, a, task);
     try base.advanceListWork(&source.service, a, started);
     const subject: certification.Subject = .{ .task = task, .work = started.work };
-    const prepared = (try source.service.active.?.driver.work.source()).prepared;
+    const prepared = (try source.service.residents.active.?.driver.work.source()).prepared;
     const pair = (try Certification.planned(owner.host, prepared)).?;
     _ = try base.drain(&source.service);
     var state = try owner.pairState(pair);
@@ -2805,7 +2805,7 @@ fn refusedPrivateStage(sliced: bool) !void {
     _ = try service.resumeTask(a, "resume-staged", task, parked.revision);
     const held: ?certification.Id = if (sliced) blk: {
         try @import("native_tasks.zig").handTurn(service, &destination.namespace, a, task);
-        const root = service.active.?.driver.root;
+        const root = service.residents.active.?.driver.root;
         try std.testing.expect(root.attemptOpen());
         const key = root.custodyKey() orelse return error.MissingCaptureKey;
         try std.testing.expectEqual(owner.keyIssuer(), key.issuer);

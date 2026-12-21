@@ -1923,8 +1923,8 @@ fn retainInvalidOutputHandoff(
                     c.controller.handoff_identity,
                 )) {
                     state.output_stage = "retain acquired handoff operation";
-                    try std.testing.expect(fixture.service.active != null);
-                    const active = &fixture.service.active.?;
+                    try std.testing.expect(fixture.service.residents.active != null);
+                    const active = &fixture.service.residents.active.?;
                     try std.testing.expect(
                         active.subject == .root and std.meta.eql(active.task, task),
                     );

@@ -38,7 +38,6 @@ pub const AttemptPage = task_types.AttemptPage;
 pub const AttemptValuePart = task_types.AttemptValuePart;
 pub const AttemptValue = task_types.AttemptValue;
 
-const Active = task_types.Active;
 const CompilerFact = task_types.CompilerFact;
 const PlacementJob = task_types.PlacementJob;
 const PlacementPending = task_types.PlacementPending;
@@ -67,14 +66,10 @@ pub fn Service(comptime Types: type) type {
         roots: *evaluator.Roots,
         owns_roots: bool,
         certifier: ?*certification.Owner = null,
-        active: ?Active = null,
-        residents: task_types.Residents = .{},
+        residents: *task_types.Residents,
         /// Only this process's explicit admissions/resumes are runnable. Merely
         /// opening a namespace never resumes a persisted task.
-        runnable: task_types.RunnableQueue = .{},
-        /// Logical queue order is items[cursor..] followed by items[0..cursor].
-        /// Advancing a turn must not move every remaining ID.
-        runnable_cursor: usize = 0,
+        runnable: *task_types.RunnableQueue,
         resident_turns: u8 = 0,
         /// Unsettled cleanup retains ownership, but never runnable work.
         owned: std.ArrayList(state.TaskId) = .empty,
@@ -82,7 +77,7 @@ pub fn Service(comptime Types: type) type {
         shutdown_cancel_requested: bool = false,
         remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
-        attempts: Attempts = .{},
+        attempts: *Attempts,
         scheduling: task_types.Scheduling = .{},
         preparations: @import("preparation.zig").Preparations = undefined,
         realizations: *@import("realization.zig").Realizations = undefined,

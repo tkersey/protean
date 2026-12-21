@@ -1310,8 +1310,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (pending) |*value| value.deinit();
             if (pending != null and pending.?.value.pending != null)
                 return error.GuestCutUnavailable;
-            if (self.active) |active| if (active.subject == .root and
-                contracts.eql(active.task, parent.id) and active.root_control != null)
+            if (self.namespace.services.holdsRoot(parent.id))
                 return error.GuestCutUnavailable;
             try requireControllerRealizationOccurrence(self, a, parent, operation_id);
             return cut;

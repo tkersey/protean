@@ -650,7 +650,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ControllerState.putResidual(self, saved.value);
             try self.namespace.commit("controller.residual-suspend");
             driver.slotCommitted(attempt != null);
-            self.active.?.outer_operation = saved.value.outer_operation.?.capsule;
+            self.residents.active.?.outer_operation = saved.value.outer_operation.?.capsule;
             return null;
         }
         fn restartResidual(
@@ -752,7 +752,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: state.ControllerResidual,
         ) !*evaluator.Driver {
             try Lifecycle.focus(self, a, .{ .task = parent.id, .residual = value.id });
-            if (self.active) |active| {
+            if (self.residents.active) |active| {
                 if (std.meta.eql(active.task, parent.id) and active.subject == .residual and
                     std.meta.eql(active.subject.residual, value.id) and
                     active.execution_revision == value.execution_revision)
@@ -817,6 +817,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             try compatible(self, parent.value);
+            const subject: workspace.Subject = .{ .task = task_id, .residual = id };
+            if (try Lifecycle.yieldController(self, a, subject)) return .progressed;
             var saved =
                 try record(self, state.ControllerResidual, a, "controller_residual", id, task_id);
             defer saved.deinit();
@@ -883,8 +885,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (residual.outcome_kind == .yielded) control = .resume_yield;
             const encoded =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
-            self.active.?.root_control = encoded;
-            self.active.?.root_quantum = 256;
+            self.residents.active.?.root_control = encoded;
+            self.residents.active.?.root_quantum = 256;
 
             return null;
         }
@@ -934,7 +936,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 occurrence_id,
                 task_id,
             );
-            if (self.active.?.root_control == null) {
+            if (self.residents.active.?.root_control == null) {
                 if (try prepareResidualControl(
                     self,
                     a,
@@ -943,8 +945,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     current,
                 )) |step| return step;
             }
-            var decoded =
-                try contracts.decodeOwned(data.invocation.Control, a, self.active.?.root_control.?);
+            const encoded = self.residents.active.?.root_control.?;
+            var decoded = try contracts.decodeOwned(data.invocation.Control, a, encoded);
             defer decoded.deinit();
             const control = decoded.value;
             const consumed = try consumeResidualOccurrence(task_id, control, current);
@@ -1071,11 +1073,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try ControllerState.putResidual(self, residual);
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, parent.revision, "controller.residual", .preserve);
-            self.active.?.execution_revision = residual.execution_revision;
-            self.active.?.driver.revise(try std.math.add(u64, residual.execution_revision, 1));
+            self.residents.active.?.execution_revision = residual.execution_revision;
+            self.residents.active.?.driver.revise(
+                try std.math.add(u64, residual.execution_revision, 1),
+            );
             if (terminal) {
                 subjectRemove(self, .{ .task = task_id, .residual = id });
-                std.debug.assert(self.active.?.driver.work == driver);
+                std.debug.assert(self.residents.active.?.driver.work == driver);
                 try release(self, a, .close);
             }
             return .progressed;
@@ -1146,22 +1150,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
         ) !Step {
             const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
-            const quantum = self.active.?.root_quantum;
+            const quantum = self.residents.active.?.root_quantum;
             if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
                 .ok => {},
                 .refused => |refused| return refuseResidual(self, a, subject, refused, control),
             };
-            if (!self.active.?.root_cut_ready) {
+            if (!self.residents.active.?.root_cut_ready) {
                 const progress = switch (try driver.pump(self.roots.baseQuantum())) {
                     .ok => |value| value,
                     .refused => |refused| return refuseResidual(self, a, subject, refused, control),
                 };
                 if (progress == .suspended) {
-                    self.active.?.advanced = true;
+                    self.residents.active.?.advanced = true;
                     return .progressed;
                 }
                 if (progress != .cut) return error.InvalidRuntimeProgress;
-                self.active.?.root_cut_ready = true;
+                self.residents.active.?.root_cut_ready = true;
             }
             const publication = switch (try driver.publish(a, .none, 0)) {
                 .published => |value| value,
@@ -1170,9 +1174,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(publication.outcome);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
-            self.allocator.free(self.active.?.root_control.?);
-            self.active.?.root_control = null;
-            self.active.?.root_cut_ready = false;
+            self.allocator.free(self.residents.active.?.root_control.?);
+            self.residents.active.?.root_control = null;
+            self.residents.active.?.root_cut_ready = false;
             var decision = try cuts.begin(Types, self, a, .{
                 .task = parent.id,
                 .child = .{ .role = .residual, .work = residual.id },

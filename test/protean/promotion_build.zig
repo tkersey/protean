@@ -95,14 +95,18 @@ test "native_promotion. export one workspace child for the build proof" {
     const child = try deriveChild(a, &service);
     const pair = try proof.runEmbedded(a, child, .compiled);
     try qualify(&namespace, pair);
+    const directory = try proof.directory();
     const result = try promotion.exportGeneration(
         a,
         service.certifier.?,
         service.roots.source(),
-        try proof.directory(),
+        directory,
         .none,
     );
     try std.testing.expectEqual(1, result.entries.len);
     const expected = std.fmt.bytesToHex(pair.artifact, .lower);
     try std.testing.expectEqualStrings(&expected, result.entries[0]);
+    const id = result.generation orelse return error.MissingGeneration;
+    const roots = try std.fmt.allocPrint(a, "{s}/{s}/roots", .{ directory, id });
+    try std.testing.expectEqualStrings(roots, result.roots.?);
 }

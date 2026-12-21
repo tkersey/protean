@@ -1003,7 +1003,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!activeObserver(self, work.value)) return error.CorruptState;
                 if (observer.selection.source.level != .outer_execution or
                     !contracts.eql(observer.source_work, value.id)) continue;
-                const driver = self.active.?.driver.work;
+                const driver = self.residents.active.?.driver.work;
                 const capsule = switch (try driver.retainCapsule(runtimeProvenance(value.*))) {
                     .ok => |bytes| bytes,
                     .refused => |why| return why,

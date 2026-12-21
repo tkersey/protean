@@ -408,8 +408,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = start.task_id,
                 .work = prior.*.id,
             });
-            self.active.?.execution_revision = saved.execution_revision;
-            self.active.?.driver.revise(try std.math.add(u64, saved.execution_revision, 1));
+            self.residents.active.?.execution_revision = saved.execution_revision;
+            self.residents.active.?.driver.revise(
+                try std.math.add(u64, saved.execution_revision, 1),
+            );
             return admitted;
         }
         fn workspaceInitialWork(
@@ -581,7 +583,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             why: evaluator.Driver.Refused,
         ) anyerror {
             store(self).rollback();
-            return refuseStart(self, start, released.reject(self.active.?.driver.work, why));
+            const driver = self.residents.active.?.driver.work;
+            return refuseStart(self, start, released.reject(driver, why));
         }
         fn refuseStart(
             self: *Self,
@@ -706,8 +709,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try cuts.begin(Types, self, a, work, null, publication.*, false, basis);
             if (decision == .refused) {
                 var refused = decision.refused;
-                if (refused.settles())
-                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                if (refused.settles()) {
+                    const driver = self.residents.active.?.driver.work;
+                    refused.settlement = driver.rejected(publication.certified);
+                }
                 return refuseStart(self, start, refused);
             }
             if (decision != .release) return error.InvalidInitialCheckpoint;

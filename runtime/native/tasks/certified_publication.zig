@@ -195,7 +195,7 @@ pub fn begin(
         publication,
         guarded,
         basis,
-        try service.active.?.driver.work.source(),
+        try service.residents.active.?.driver.work.source(),
         &decided,
     );
 }
@@ -268,7 +268,8 @@ fn captureOuter(
     cut: *Released,
 ) !?evaluator.Driver.Refused {
     if (cut.publication.trace == null) return null;
-    switch (try stage.Outer.capture(a, service.active.?.driver.work, subject, cut.publication)) {
+    const driver = service.residents.active.?.driver.work;
+    switch (try stage.Outer.capture(a, driver, subject, cut.publication)) {
         .ok => |outer| {
             cut.outer = outer;
             return null;

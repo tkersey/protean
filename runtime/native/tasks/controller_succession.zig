@@ -368,7 +368,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |*refused| {
                     if (refused.settles())
                         refused.settlement =
-                            self.active.?.driver.work.rejected(publication.certified);
+                            self.residents.active.?.driver.work.rejected(publication.certified);
                     return refusedBoot(self, a, parent, initial, refused.*);
                 },
             };
@@ -817,8 +817,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (parent.terminal() or parent.controller_succession != null or
                 parent.cancellation != null)
                 return error.ControllerRecoveryUnavailable;
-            if (self.active) |active| if (std.meta.eql(active.task, parent.id) and
-                active.subject == .root and active.root_control != null)
+            if (self.namespace.services.holdsRoot(parent.id))
                 return error.ControllerRecoveryUnavailable;
             var outer = try rootOperation(self, a, parent);
             defer if (outer) |*saved| saved.deinit();

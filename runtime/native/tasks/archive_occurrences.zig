@@ -49,9 +49,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         pub fn archiveAccess(self: *Self, task_id: ?state.TaskId) !void {
             try allowed(self);
-            if (task_id) |id| {
-                if (self.attempts.holdsTask(id)) return error.UnsettledOccurrence;
-            } else if (!self.attempts.idle()) return error.UnsettledOccurrence;
+            if (self.namespace.services.busy(task_id)) return error.UnsettledOccurrence;
         }
         pub fn requireArchiveRecord(
             records: []const state.ArchiveRecord,

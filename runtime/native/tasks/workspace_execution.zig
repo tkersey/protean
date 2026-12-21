@@ -92,7 +92,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             trace: kosmos.Instrumentation.Output,
             outer: ?@import("request_stage.zig").Outer,
         ) !evaluator.Outcome(workspace.RuntimeTrace) {
-            const driver = self.active.?.driver.work;
+            const driver = self.residents.active.?.driver.work;
             const bytes = if (outer) |saved| saved.bytes else switch (try driver.publishCapsule(
                 a,
                 .outer_execution,
@@ -365,7 +365,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !*evaluator.Driver {
             try Lifecycle.dropTurn(self, .{ .task = value.task, .work = value.id });
             try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
-            if (self.active) |active| {
+            if (self.residents.active) |active| {
                 if (std.meta.eql(active.task, value.task) and active.subject == .work and
                     std.meta.eql(active.subject.work, value.id) and
                     active.execution_revision == value.execution_revision and
@@ -1304,7 +1304,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 issued.command,
             );
             driver.slotCommitted(attempt != null);
-            self.active.?.outer_operation = value.outer_operation.?.capsule;
+            self.residents.active.?.outer_operation = value.outer_operation.?.capsule;
             return .{ .admitted = admitted };
         }
         pub fn suspendedSchedule(
@@ -1379,7 +1379,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (issued.command == null and !issued.replaced_outer and
                 driver.sliced() and self.residents.holds())
             {
-                self.active.?.turn = .{
+                self.residents.active.?.turn = .{
                     .event_watermark = initial.event_watermark,
                     .control = try contracts.encodeOwned(@TypeOf(control), self.allocator, control),
                     .quantum = guest_quantum,
@@ -1404,17 +1404,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
         const Suspended = union(enum) { admitted: Admission, refused: evaluator.Driver.Refused };
-        fn currentTurn(self: *Self, work: workspace.Work) !bool {
+        fn currentTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+        ) !?contracts.Decoded(data.invocation.Control) {
             const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
             const resident = if (self.residents.owner(subject)) |at|
                 self.residents.entries[at].active
             else
-                self.active orelse return false;
-            if (!task_types.owns(resident, subject)) return false;
-            const turn = resident.turn orelse return false;
-            if (turn.event_watermark == work.event_watermark) return true;
+                self.residents.active orelse return null;
+            if (!task_types.owns(resident, subject)) return null;
+            const turn = resident.turn orelse return null;
+            if (turn.event_watermark == work.event_watermark) {
+                var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
+                errdefer control.deinit();
+                const quantum = if (work.outer_operation) |pending|
+                    pending.guest_quantum
+                else
+                    try advanceQuantum(self, a, work, control.value);
+                if (turn.quantum == quantum) return control;
+                control.deinit();
+            }
             try Lifecycle.dropTurn(self, subject);
-            return false;
+            return null;
         }
         fn continueTurn(
             self: *Self,
@@ -1423,7 +1436,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
         ) !bool {
             const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
-            if (!try currentTurn(self, initial)) return false;
+            var control = try currentTurn(self, a, initial) orelse return false;
+            defer control.deinit();
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             observerAdvanceAllowed(self, a, initial) catch |err| switch (err) {
@@ -1436,17 +1450,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const epoch = self.scheduling.retained_epoch;
             try Lifecycle.focus(self, a, subject);
-            if (self.active == null) return false;
+            if (self.residents.active == null) return false;
             var latest = parent;
             try Refusals.syncParent(self, a, &latest, epoch);
-            const turn = self.active.?.turn.?;
-            var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
-            defer control.deinit();
-            self.active.?.turn = null;
+            const turn = self.residents.active.?.turn.?;
+            self.residents.active.?.turn = null;
             var consumed = false;
             defer if (consumed) self.allocator.free(turn.control);
             errdefer if (!consumed) {
-                if (self.active) |*current| if (task_types.owns(current.*, subject) and
+                if (self.residents.active) |*current| if (task_types.owns(current.*, subject) and
                     current.turn == null)
                 {
                     current.turn = turn;
@@ -1459,7 +1471,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 latest,
                 initial,
-                self.active.?.driver.work,
+                self.residents.active.?.driver.work,
                 control.value,
                 turn.control,
                 turn.quantum,
@@ -1481,7 +1493,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 }
                 try Lifecycle.focus(self, a, subject);
-                if (self.active == null) continue;
+                if (self.residents.active == null) continue;
                 var parent = try self.task(a, subject.task);
                 defer parent.deinit();
                 if (scope) |target| {
@@ -1489,30 +1501,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 var saved = try self.workspaceWork(a, subject.task, subject.work.?);
                 defer saved.deinit();
-                if (!try currentTurn(self, saved.value)) continue;
+                var control = try currentTurn(self, a, saved.value) orelse continue;
+                defer control.deinit();
                 if (!try flushAdvanceAllowed(self, a, saved.value)) {
                     try Lifecycle.dropTurn(self, subject);
                     continue;
                 }
-                const turn = self.active.?.turn.?;
-                var control = try contracts.decodeOwned(data.invocation.Control, a, turn.control);
-                defer control.deinit();
-                self.active.?.turn = null;
+                const turn = self.residents.active.?.turn.?;
+                self.residents.active.?.turn = null;
                 var consumed = false;
-                defer if (consumed) self.allocator.free(turn.control);
+                const owner = self.residents.allocator;
+                defer if (consumed) owner.free(turn.control);
                 errdefer if (!consumed) {
-                    if (self.active) |*active| if (task_types.owns(active.*, subject) and
+                    if (self.residents.active) |*active| if (task_types.owns(active.*, subject) and
                         active.turn == null)
                     {
                         active.turn = turn;
-                    } else self.allocator.free(turn.control) else self.allocator.free(turn.control);
+                    } else owner.free(turn.control) else owner.free(turn.control);
                 };
                 const suspended = try workspaceSuspendPump(
                     self,
                     a,
                     parent.value,
                     saved.value,
-                    self.active.?.driver.work,
+                    self.residents.active.?.driver.work,
                     turn.control,
                     turn.quantum,
                     turn.elapsed,
@@ -1538,7 +1550,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return true;
         }
         fn heldTurn(self: *Self, id: ?state.TaskId) ?workspace.Subject {
-            if (self.active) |active| if (active.turn != null and
+            if (self.residents.active) |active| if (active.turn != null and
                 (id == null or same(&active.task, &id.?)))
                 return .{ .task = active.task, .work = active.subject.work };
             for (self.residents.entries[0..self.residents.count]) |entry| {
@@ -1961,7 +1973,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             released: cuts.Released,
         ) !void {
             const owner = self.certifier orelse return;
-            const active = self.active orelse return;
+            const active = self.residents.active orelse return;
             if (active.subject != .work) return;
             try owner.settle(
                 .{ .task = value.task, .work = value.id },
@@ -2059,8 +2071,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             if (decision == .refused) {
                 var refused = decision.refused;
-                if (refused.settles())
-                    refused.settlement = self.active.?.driver.work.rejected(publication.certified);
+                if (refused.settles()) {
+                    const driver = self.residents.active.?.driver.work;
+                    refused.settlement = driver.rejected(publication.certified);
+                }
                 return refuseWork(self, a, initial, refused, control, .{
                     .operation_id = operation_id,
                     .request = request,
@@ -2135,7 +2149,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             issued: GuardOperation,
         ) !Stepped {
             store(self).rollback();
-            const refused = released.reject(self.active.?.driver.work, why);
+            const refused = released.reject(self.residents.active.?.driver.work, why);
             return refuseWork(self, a, initial, refused, control, issued);
         }
         fn commitWorkspaceCut(
@@ -2195,9 +2209,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 command,
             );
-            self.active.?.execution_revision = value.execution_revision;
-            self.active.?.outer_operation = null;
-            self.active.?.driver.revise(try std.math.add(u64, value.execution_revision, 1));
+            self.residents.active.?.execution_revision = value.execution_revision;
+            self.residents.active.?.outer_operation = null;
+            self.residents.active.?.driver.revise(
+                try std.math.add(u64, value.execution_revision, 1),
+            );
             return admitted;
         }
     };

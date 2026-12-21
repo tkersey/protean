@@ -7076,7 +7076,7 @@ fn interruptSuspendedWork(owned: *Owned, a: std.mem.Allocator) !InterruptedReque
     });
     const suspended = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(suspended.outer_operation != null);
-    try std.testing.expect(service.active != null);
+    try std.testing.expect(service.residents.active != null);
     owner.probe.staged = failDrive;
     try std.testing.expectError(error.InjectedOwnerFailure, service.workspacePump(a, "cut", task, .{
         .expected = .{
@@ -7851,7 +7851,7 @@ fn heldPlanBuild(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocat
     try advanceWork(service, scratch, selected, 1);
     try std.testing.expectEqual(builds + 1, planBuilds(service));
     try std.testing.expect(planHits(service) > hits);
-    const active = service.active orelse return error.MissingResident;
+    const active = service.residents.active orelse return error.MissingResident;
     try std.testing.expectEqualDeep(selected.work, active.subject.work);
 }
 
@@ -7910,7 +7910,7 @@ test "native_concurrency. a full resident table parks the oldest without an open
 fn boundedResidents(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocator) !void {
     service.residents.limit = 3;
     const attempted = try parkWorkspaceTurn(service, owned);
-    const opened = (service.active orelse return error.MissingResident).driver;
+    const opened = (service.residents.active orelse return error.MissingResident).driver;
     try std.testing.expect(opened.attemptOpen());
     var diagnostic: native.program_construction.Diagnostic = .{};
     const document = try listDocument(owned, scratch);
@@ -7926,7 +7926,7 @@ fn boundedResidents(service: *OwnerService, owned: *Owned, scratch: std.mem.Allo
         works[0].work,
         works[0].task,
     ) orelse return error.MissingWork;
-    const kept = (service.active orelse return error.MissingResident).driver;
+    const kept = (service.residents.active orelse return error.MissingResident).driver;
     works[2] = try listWork(service, scratch, task, program, 3);
     try advanceWork(service, scratch, works[2], 0);
     try std.testing.expectEqual(service.residents.limit, service.residents.count + 1);
@@ -8282,7 +8282,7 @@ test "native_concurrency. a realized switch stores the capsules of the in-place 
     defer expectCleanup(host.releaseRuntime(target));
     try advanceWork(service, scratch, agent.base, 0);
     const work = try fixture.work(agent.base);
-    const driver = (service.active orelse return error.MissingResident).driver.work;
+    const driver = (service.residents.active orelse return error.MissingResident).driver.work;
     var oracle: SwitchOracle = .{ .a = scratch };
     const decision = try driver.realize(target, .{
         .execution = work.id,
@@ -11134,7 +11134,7 @@ fn writeClientCut(owned: *Owned, end: ClientCutEnd) ![16]u8 {
     try std.testing.expectEqual(held.control_revision + 1, answered.control_revision);
     try std.testing.expect(answered.runtime_capsule != null);
     try std.testing.expect(contracts.eql(held.outer_operation, answered.outer_operation));
-    try std.testing.expect(service.active.?.driver.work.attemptOpen());
+    try std.testing.expect(service.residents.active.?.driver.work.attemptOpen());
     try std.testing.expectEqual(null, try keyedJob(owner, scratch, key));
     defer evaluator.kosmos_refusals = .{};
     evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .capsule, .times = 1 };
@@ -11673,7 +11673,7 @@ fn failedRefusalRead(owned: *Owned, a: std.mem.Allocator) !Suspended {
     defer expectCleanup(service.close(parent));
     const parked = try parkWorkspaceTurn(&service, owned);
     const held = try parkedWork(&service, a, parked);
-    const driver = service.active.?.driver.work;
+    const driver = service.residents.active.?.driver.work;
     evaluator.kosmos_refusals = .{ .site = .pump, .err = error.InvalidInput, .times = 1 };
     defer evaluator.kosmos_refusals = .{};
     const refusal = switch (try driver.pump(1)) {
@@ -11775,7 +11775,7 @@ fn failedSuspend(owned: *Owned, scratch: std.mem.Allocator) !Suspended {
     try std.testing.expect(std.meta.isError(pumped));
     try std.testing.expectEqual(1, suspend_fault.fired);
     try std.testing.expect(namespace.store.fenced);
-    const active = service.active orelse return error.MissingResident;
+    const active = service.residents.active orelse return error.MissingResident;
     const key = active.driver.work.slotKey() orelse return error.MissingAttempt;
     try std.testing.expectEqual(parked.attempt.key, key);
     return .{ parked, held };
@@ -12073,8 +12073,8 @@ fn fencedWorkRestart(drop: bool, cold: bool) !void {
     try owner.importFence(pair, .{});
     try namespace.commit("certification.test-fence");
     const Lifecycle = native.testing.lifecycle.Operations(OwnerTypes, OwnerService);
-    if (cold and service.active != null) try Lifecycle.endActive(&service, .discard);
-    if (!cold) try std.testing.expect(service.active != null);
+    if (cold and service.residents.active != null) try Lifecycle.endActive(&service, .discard);
+    if (!cold) try std.testing.expect(service.residents.active != null);
     evaluator.kosmos_calls = .{};
     var newer: usize = 0;
     for (0..64) |round| {
@@ -12115,7 +12115,7 @@ test "native_certification. a fenced capsule cannot renew the restarted turn's r
     try service.certifier.?.importFence(parkedPair(parked), .{});
     try namespace.commit("certification.test-fence");
     const Lifecycle = native.testing.lifecycle.Operations(OwnerTypes, OwnerService);
-    if (service.active != null) try Lifecycle.endActive(&service, .discard);
+    if (service.residents.active != null) try Lifecycle.endActive(&service, .discard);
     defer evaluator.kosmos_refusals = .{};
     for (1..4) |attempt| {
         const before = try parkedWork(&service, a, parked);
@@ -12142,7 +12142,7 @@ test "native_certification. a reused work resident stamps a refused advance from
     const service = &fixture.service;
     const started = try startWorkspace(service, &fixture.owned, a);
     const initial = try fixture.work(started);
-    const resident = service.active orelse return error.MissingResident;
+    const resident = service.residents.active orelse return error.MissingResident;
     try std.testing.expectEqual(started.work, resident.subject.work);
     const opens = service.scheduling.resident_opens;
     try advanceListWork(service, a, started);
@@ -12151,7 +12151,7 @@ test "native_certification. a reused work resident stamps a refused advance from
     try std.testing.expect(!published.terminal());
     try std.testing.expectEqual(null, published.outer_operation);
     try std.testing.expectEqual(null, published.cut);
-    try std.testing.expectEqual(resident.driver.work, service.active.?.driver.work);
+    try std.testing.expectEqual(resident.driver.work, service.residents.active.?.driver.work);
 
     evaluator.kosmos_refusals = .{ .site = .advance, .err = error.Busy, .times = 1 };
     defer evaluator.kosmos_refusals = .{};
@@ -12374,7 +12374,7 @@ fn s6cL6WorkStart(cell: fair.S6cCell) !void {
     try fair.expectFirstRefusal(&service.scheduling, cell);
     try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
     try std.testing.expect(!namespace.store.fenced);
-    try std.testing.expect(service.active == null);
+    try std.testing.expect(service.residents.active == null);
     evaluator.kosmos_refusals = .{};
     const started = try startWorkspace(&service, &owned, scratch);
     try advanceListWork(&service, scratch, started);
@@ -14183,7 +14183,7 @@ const CloseAllocators = struct {
             const chosen = try owner.selection(started.task) orelse return error.MissingSelection;
             try std.testing.expectEqual(started.work, chosen.work);
             const key = chosen.key;
-            const active = service.active orelse return error.MissingResident;
+            const active = service.residents.active orelse return error.MissingResident;
             try std.testing.expect(active.turn == null and active.root_control == null);
             try std.testing.expectEqual(key, active.driver.work.custodyKey().?);
             try std.testing.expect(namespace.custody.contains(key));
@@ -14196,7 +14196,7 @@ const CloseAllocators = struct {
 
 fn retainCloseRecheck(service: *OwnerService, scratch: std.mem.Allocator) !void {
     const a = service.allocator;
-    const active = service.active.?;
+    const active = service.residents.active.?;
     const work = try s6cWork(service, scratch, .{
         .task = active.task,
         .work = active.subject.work,

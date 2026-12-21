@@ -323,7 +323,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Departure {
             const db = store(self);
             try db.writing();
-            const busy = self.active != null or self.residents.count != 0 or self.runnable.len != 0;
+            const busy = self.residents.occupied() or self.runnable.len != 0;
             if (placement == null and (busy or db.head.generation != 0))
                 return error.NonEmptyNamespace;
             var rows = try db.database.prepare("SELECT id FROM tasks LIMIT 2", &.{});

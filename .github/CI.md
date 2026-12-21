@@ -683,8 +683,8 @@ gives no control and quantum 0, and the input is those arguments. Otherwise the
 observer reads the task's committed record, its current occurrence and any
 settled reply from the store, and derives the turn's input from them alone: the
 input checkpoint, the control (the settled reply; the cancellation reason when a
-cancellation is pending and the occurrence is ready, awaiting or unsent, or there
-is none; `resume_yield` after a yield; otherwise `none`) and whether a
+cancellation is pending and the occurrence is ready, awaiting, unsent or refused,
+or there is none; `resume_yield` after a yield; otherwise `none`) and whether a
 cancellation is pending. For every turn the law requires that the control and
 quantum the evaluator's `Driver` was given before its resident call are those the
 admission rule or `root_turns.request` gives for that input, and that core

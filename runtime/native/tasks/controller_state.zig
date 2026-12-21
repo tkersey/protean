@@ -418,7 +418,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
         ) !?evaluator.Driver.Refused {
-            const active = self.active orelse return null;
+            const active = self.residents.active orelse return null;
             if (!active.driver.live()) return null;
             if (active.subject == .residual)
                 return retainResidualOperation(self, a, active);
@@ -472,7 +472,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             try self.namespace.commit("controller.outer-suspend");
             root.slotCommitted(retained.attempt() != null);
-            self.active.?.outer_operation = pending.capsule;
+            self.residents.active.?.outer_operation = pending.capsule;
             return null;
         }
         pub fn validateRootOperation(

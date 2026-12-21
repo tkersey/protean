@@ -368,9 +368,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return try record(self, state.Question, a, "question", question_id, id);
         }
         fn occurrenceInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
-            for (self.attempts.items.items) |work| if (same(&work.task, &task_id) and
-                same(&work.occurrence, &id)) return true;
-            return false;
+            const work = self.namespace.services.find(.{ .task = task_id }) orelse return false;
+            return same(&work.occurrence, &id);
         }
         pub fn status(self: *Self, a: std.mem.Allocator, value: state.Task) !Status {
             switch (value.outcome_kind) {
@@ -392,7 +391,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.blocker != null) return .blocked;
             if (value.cancellation != null) return .cancelling;
             // Worker-owned execution is active while ineligible for another turn.
-            if (self.attempts.holdsTask(value.id)) return .running;
+            if (self.namespace.services.busy(value.id)) return .running;
             for (self.runnable.items(.subject)) |subject| if (subject.work == null and same(
                 &subject.task,
                 &value.id,

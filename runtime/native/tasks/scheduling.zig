@@ -71,20 +71,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectAppendAssumeCapacity(self, .{ .task = id });
         }
         fn subjectAppendAssumeCapacity(self: *Self, subject: workspace.Subject) void {
-            const queue = &self.runnable;
-            var entry: task_types.Runnable = .{ .subject = subject };
-            if (queue.find(subject, queue.len)) |i| {
-                if (queue.rows.items(.until)[i] > now(self)) entry = queue.rows.get(i);
-                queue.rows.swapRemove(i);
-            }
-            if (self.runnable_cursor == 0) {
+            const queue = self.runnable;
+            const services = &self.namespace.services;
+            const entry: task_types.Runnable = if (services.delayed(subject)) |index|
+                services.delays.items[index]
+            else
+                .{ .subject = subject };
+            if (queue.find(subject, queue.len)) |i| queue.rows.swapRemove(i);
+            if (queue.cursor == 0) {
                 queue.appendAssumeCapacity(entry);
             } else {
                 // Insert immediately before the logical head, preserving that
                 // head's position after insertion. New work is always last.
-                queue.rows.insertAssumeCapacity(self.runnable_cursor, entry);
+                queue.rows.insertAssumeCapacity(queue.cursor, entry);
                 queue.len += 1;
-                self.runnable_cursor += 1;
+                queue.cursor += 1;
             }
         }
         pub fn ensureOwnershipCapacity(self: *Self, id: ?state.TaskId) !void {
@@ -110,33 +111,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subjectRemove(self, .{ .task = id });
         }
         pub fn reserveWait(self: *Self, subject: workspace.Subject) !bool {
-            const queue = &self.runnable;
-            queue.expireParked(now(self));
+            const queue = self.runnable;
+            try self.namespace.services.reserveDelay(self.namespace.allocator, now(self));
             if (queue.find(subject, 0) != null) return false;
             try queue.rows.append(self.allocator, .{ .subject = subject });
             return true;
         }
         pub fn parkAll(self: *Self) void {
             self.runnable.len = 0;
-            self.runnable.expireParked(now(self));
-            self.runnable_cursor = 0;
+            self.runnable.rows.clearRetainingCapacity();
+            self.runnable.cursor = 0;
             self.resident_turns = 0;
         }
         pub fn subjectRemove(self: *Self, subject: workspace.Subject) void {
-            const queue = &self.runnable;
-            const i = queue.find(subject, 0) orelse return;
-            if (i >= queue.len) return;
-            const entry = queue.rows.get(i);
-            queue.rows.orderedRemove(i);
-            queue.len -= 1;
-            if (i < self.runnable_cursor) self.runnable_cursor -= 1;
-            if (self.runnable_cursor == queue.len) self.runnable_cursor = 0;
-            if (entry.until != 0 and entry.until > now(self))
-                queue.rows.appendAssumeCapacity(entry);
+            self.runnable.remove(subject);
+        }
+        pub fn removeRoot(self: *Self, id: state.TaskId) void {
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next)
+                pool.runnable.remove(.{ .task = id });
         }
         pub fn waiting(self: *Self, subject: workspace.Subject) bool {
-            const i = self.runnable.find(subject, 0) orelse return false;
-            return waitingAt(self, i);
+            if (self.runnable.find(subject, 0)) |i| return waitingAt(self, i);
+            const services = &self.namespace.services;
+            const index = services.delayed(subject) orelse return false;
+            const entry = services.delays.items[index];
+            if (now(self) < entry.until and !(Refusals.fenced(self, entry.pair) catch false))
+                return true;
+            unpace(self, subject);
+            return false;
         }
         fn waitingAt(self: *Self, index: usize) bool {
             const until = self.runnable.rows.items(.until)[index];
@@ -145,11 +148,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const pair = self.runnable.rows.items(.pair)[index];
                 if (!(Refusals.fenced(self, pair) catch false)) return true;
             }
-            clearWait(self, index);
+            unpace(self, self.runnable.rows.items(.subject)[index]);
             return false;
         }
-        fn clearWait(self: *Self, index: usize) void {
-            const queue = &self.runnable;
+        fn clearDeadline(queue: *task_types.RunnableQueue, index: usize) void {
             if (index < queue.len) {
                 queue.items(.until)[index] = 0;
                 queue.items(.pair)[index] = null;
@@ -164,13 +166,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .until = now(self) + wait,
                 .pair = cut.pair,
             };
-            const queue = &self.runnable;
-            if (queue.find(subject, 0)) |index| {
-                queue.rows.set(index, entry);
-            } else queue.rows.appendAssumeCapacity(entry);
+            const services = &self.namespace.services;
+            if (services.delayed(subject)) |index| {
+                services.delays.items[index] = entry;
+            } else services.delays.appendAssumeCapacity(entry);
+            var next = services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                const index = queue.find(subject, 0) orelse continue;
+                if (index < queue.len) {
+                    queue.rows.set(index, entry);
+                } else queue.rows.swapRemove(index);
+            }
+        }
+        pub fn cancelWaitReservation(self: *Self, subject: workspace.Subject) void {
+            const queue = self.runnable;
+            if (queue.find(subject, queue.len)) |i| queue.rows.swapRemove(i);
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
-            if (self.runnable.find(subject, 0)) |i| clearWait(self, i);
+            const services = &self.namespace.services;
+            if (services.delayed(subject)) |index| _ = services.delays.swapRemove(index);
+            var next = services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                if (queue.find(subject, 0)) |i| clearDeadline(queue, i);
+            }
         }
         pub fn shutdownWaiting(self: *Self) bool {
             for (self.runnable.items(.subject), 0..) |id, index| {
@@ -212,10 +232,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const count = self.runnable.len;
             for (0..count) |_| {
                 if (self.runnable.len == 0) break;
-                const index = self.runnable_cursor;
+                const index = self.runnable.cursor;
                 const id = self.runnable.items(.subject)[index];
-                self.runnable_cursor += 1;
-                if (self.runnable_cursor == self.runnable.len) self.runnable_cursor = 0;
+                self.runnable.cursor += 1;
+                if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
                 if (self.verifying(id) or waitingAt(self, index)) continue;
                 const step = (if (id.residual) |residual_id|
@@ -237,7 +257,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .idle;
         }
         fn retainResidentTurn(self: *Self, subject: workspace.Subject, step: Step) void {
-            const active = self.active orelse {
+            const active = self.residents.active orelse {
                 self.resident_turns = 0;
                 return;
             };
@@ -251,7 +271,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             for (self.runnable.items(.subject), 0..) |candidate, position| {
                 if (!std.meta.eql(candidate, subject)) continue;
-                self.runnable_cursor = position;
+                self.runnable.cursor = position;
                 self.resident_turns += 1;
                 return;
             }
@@ -439,6 +459,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             compatible(self, value) catch
                 return blocked(self, a, value, .incompatible_profile);
+            if (try Lifecycle.yieldController(self, a, .{ .task = id })) return .progressed;
             if (value.controller_succession) |succession| return pumpControllerSuccession(
                 self,
                 a,
@@ -459,7 +480,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .runs, .retries => {},
                 }
             }
-            if (self.active) |active| {
+            if (self.residents.active) |active| {
                 if (active.subject == .root and std.meta.eql(active.task, id) and
                     active.root_control != null) return pumpRoot(self, a, value);
             }
@@ -514,7 +535,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dispatching => |attempt| {
                     // This worker still owns the attempt even when another
                     // task now owns the sole physical Kosmos resident.
-                    if (self.attempts.find(.{ .task = id })) |work| {
+                    if (self.namespace.services.find(.{ .task = id })) |work| {
                         if (same(&work.occurrence, &pending.id) and
                             same(&work.attempt, &attempt.id)) return .idle;
                     }
@@ -553,9 +574,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             attempt: anytype,
         ) !Step {
-            if (self.attempts.find(.{ .task = value.id })) |work| if (work.recovery != null and
-                same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt.id))
-                return .idle;
+            if (self.namespace.services.find(.{ .task = value.id })) |work| {
+                if (work.recovery != null and same(&work.occurrence, &pending.id) and
+                    same(&work.attempt, &attempt.id)) return .idle;
+            }
             if (try pendingRecovery(
                 self,
                 a,
@@ -563,6 +585,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.id,
                 attempt.id,
             )) |recovery_id| return recoveryWork(self, a, value, pending, recovery_id);
+            if (value.schedule == .parked and value.blocker == .unavailable_environment) {
+                runnableRemove(self, value.id);
+                return .idle;
+            }
             return blocked(self, a, value, .unavailable_environment);
         }
         fn advance(
@@ -591,7 +617,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             const cancelling = latest.cancellation != null and !latest.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
-            std.debug.assert(self.active.?.driver.root == root);
+            std.debug.assert(self.residents.active.?.driver.root == root);
             _ = consumed;
             const encoded_control =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, applied.control);
@@ -599,8 +625,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator.free(encoded_control);
                 return err;
             };
-            self.active.?.root_control = encoded_control;
-            self.active.?.root_quantum = applied.quantum;
+            self.residents.active.?.root_control = encoded_control;
+            self.residents.active.?.root_quantum = applied.quantum;
             return pumpRoot(self, a, latest);
         }
     };

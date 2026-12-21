@@ -52,6 +52,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image = application.image;
             const profile_objects = try task_types.ProfileObjects.init(a, profile);
             errdefer a.free(profile_objects.resources);
+            const residents = try a.create(task_types.Residents);
+            errdefer a.destroy(residents);
             const roots = if (profile.roots) |supplied| roots: {
                 if (supplied.origin(.{
                     .digest = image.reference.digest,
@@ -59,7 +61,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }, null) != .program) return error.InvalidAssets;
                 break :roots supplied;
             } else try evaluator.Roots.openDefault(a, image);
+            residents.* = .{ .allocator = a, .roots = roots };
             var self: Self = .{
+                .residents = residents,
+                .attempts = &residents.attempts,
+                .runnable = &residents.runnable,
                 .allocator = a,
                 .io = io,
                 .namespace = namespace,
@@ -98,6 +104,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try recoverPlacementFiles(&self, a);
             try store(&self).installAttemptIndex();
             try self.attempts.reserve(self.allocator);
+            namespace.services.attach(residents, self.owner_epoch);
             return self;
         }
         pub fn store(self: *Self) *storage.Store {
@@ -197,9 +204,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return custody;
         }
         pub fn retire(self: *Self, a: std.mem.Allocator) !void {
-            const active = self.active orelse return;
+            const active = self.residents.active orelse return;
             if (active.turn != null) return shelve(self, a);
             try release(self, a, .retire);
+        }
+        pub fn yieldController(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+        ) !bool {
+            const local = self.residents;
+            defer self.residents = local;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                if (pool == local) continue;
+                const active = pool.active orelse continue;
+                if (active.subject != .root and active.subject != .residual) continue;
+                if (!task_types.owns(active, subject)) continue;
+                self.residents = pool;
+                if (try retainActive(self, a)) return true;
+                try endActive(self, .retire);
+            }
+            return false;
         }
         pub fn retireAll(self: *Self, a: std.mem.Allocator) !void {
             try retire(self, a);
@@ -211,7 +237,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             subject: workspace.Subject,
             comptime matches: fn (task_types.Active, workspace.Subject) bool,
         ) !void {
-            if (self.active) |active| if (matches(active, subject)) try retire(self, a);
+            if (self.residents.active) |active| if (matches(active, subject)) try retire(self, a);
             var index: usize = 0;
             while (index < self.residents.count) {
                 if (matches(self.residents.entries[index].active, subject)) {
@@ -230,29 +256,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.scheduling.resident_releases +|= 1;
             parked.driver.end(teardown) catch |err| {
                 if (parked.driver.live()) return err;
-                if (parked.turn) |turn| self.allocator.free(turn.control);
+                if (parked.turn) |turn| self.residents.allocator.free(turn.control);
                 _ = self.residents.take(index);
-                parked.driver.reap(self.roots.reaper());
+                parked.driver.reap(self.residents.roots.reaper());
                 self.namespace.fence();
                 return err;
             };
-            if (parked.turn) |turn| self.allocator.free(turn.control);
+            if (parked.turn) |turn| self.residents.allocator.free(turn.control);
             _ = self.residents.take(index);
             try parked.driver.destroy();
         }
         pub fn shelve(self: *Self, a: std.mem.Allocator) !void {
-            const active = self.active orelse return;
+            const active = self.residents.active orelse return;
             if (active.subject != .work or self.residents.limit < 2)
                 return release(self, a, .retire);
             std.debug.assert(self.residents.limit <= task_types.resident_capacity);
             if (self.residents.count + 1 >= self.residents.limit)
                 try retireParked(self, self.residents.victim());
             self.residents.push(active);
-            self.active = null;
+            self.residents.active = null;
         }
         pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             try selectResident(self, a, subject);
-            const active = self.active orelse return;
+            const active = self.residents.active orelse return;
             const pair = (try active.driver.progressPair()) orelse return;
             const owner = self.certifier orelse return;
             if (!try owner.fenced(pair)) return;
@@ -260,20 +286,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try endActive(self, .discard);
         }
         fn selectResident(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
-            if (self.active) |active| if (task_types.owns(active, subject)) return;
+            if (self.residents.active) |active| if (task_types.owns(active, subject)) return;
             const index = self.residents.owner(subject) orelse return shelve(self, a);
             const recalled = self.residents.take(index);
             errdefer self.residents.push(recalled);
             try shelve(self, a);
-            std.debug.assert(self.active == null);
-            self.active = recalled;
+            std.debug.assert(self.residents.active == null);
+            self.residents.active = recalled;
         }
         pub fn install(self: *Self, active: task_types.Active) void {
-            std.debug.assert(self.active == null);
+            std.debug.assert(self.residents.active == null);
             if (active.driver == .root)
                 active.driver.root.bindFence(self.namespace, fenceNamespace);
             self.scheduling.resident_opens +|= 1;
-            self.active = active;
+            self.residents.active = active;
         }
         fn fenceNamespace(context: *anyopaque) void {
             const namespace: *Namespace = @ptrCast(@alignCast(context));
@@ -288,22 +314,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
         }
         pub fn retainActive(self: *Self, a: std.mem.Allocator) !bool {
-            const held = self.active orelse return false;
+            const held = self.residents.active orelse return false;
             const bytes = held.root_control orelse return false;
             var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
             defer control.deinit();
             const cancel = control.value == .cancel;
             const refused = try retainRootOperation(self, a) orelse return false;
-            _ = try Refusals.refuseCut(self, a, subjectOf(self.active.?), refused, cancel, .{});
+            _ = try Refusals.refuseCut(self, a, subjectOf(held), refused, cancel, .{});
             self.scheduling.retained_epoch +%= 1;
             return true;
         }
         pub fn endActive(self: *Self, teardown: evaluator.Teardown) !void {
-            const active = self.active.?;
+            const active = self.residents.active.?;
             self.scheduling.resident_releases +|= 1;
             active.driver.end(teardown) catch |err| {
                 if (active.driver.live()) return err;
-                active.driver.reap(self.roots.reaper());
+                active.driver.reap(self.residents.roots.reaper());
                 freeActive(self);
                 self.namespace.fence();
                 return err;
@@ -318,18 +344,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
         pub fn destroyActive(self: *Self) !void {
-            const active = self.active.?;
+            const active = self.residents.active.?;
             try active.driver.destroy();
             freeActive(self);
         }
         fn freeActive(self: *Self) void {
-            const active = self.active.?;
-            if (active.root_control) |bytes| self.allocator.free(bytes);
-            if (active.turn) |turn| self.allocator.free(turn.control);
-            self.active = null;
+            const active = self.residents.active.?;
+            if (active.root_control) |bytes| self.residents.allocator.free(bytes);
+            if (active.turn) |turn| self.residents.allocator.free(turn.control);
+            self.residents.active = null;
         }
         pub fn dropTurn(self: *Self, subject: workspace.Subject) !void {
-            const held = if (self.active) |active|
+            const held = if (self.residents.active) |active|
                 (active.turn != null or active.root_control != null) and
                     task_types.owns(active, subject)
             else
@@ -354,7 +380,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             before: []const ?state.OpenAttempt,
             after: []const ?state.OpenAttempt,
         ) !void {
-            if (self.active) |active| if (task_types.owns(active, subject) and
+            if (self.residents.active) |active| if (task_types.owns(active, subject) and
                 active.driver.attemptOpen())
             {
                 if (active.driver.slotKey()) |key| if (hasSlotKey(before, key) and
@@ -368,7 +394,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
         pub fn discardSubject(self: *Self, subject: workspace.Subject) !void {
-            if (self.active) |active| if (task_types.owns(active, subject))
+            if (self.residents.active) |active| if (task_types.owns(active, subject))
                 return endActive(self, .discard);
             const index = self.residents.owner(subject) orelse return;
             try endParked(self, index, .discard);
@@ -376,7 +402,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             try compatible(self, value);
             try focus(self, a, .{ .task = value.id });
-            if (self.active) |active| {
+            if (self.residents.active) |active| {
                 if (reusableRoot(active, value)) return active.driver.root;
                 try retire(self, a);
             }
@@ -396,7 +422,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 active.realization_revision == value.realization_revision;
         }
         fn openRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
-            std.debug.assert(self.active == null);
+            std.debug.assert(self.residents.active == null);
             var pending = try rootOperation(self, a, value);
             defer if (pending) |*saved| saved.deinit();
             const operation = if (pending) |saved| saved.value.pending else null;
@@ -472,8 +498,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .root_control = root_control,
             });
             if (operation) |operation_value| {
-                self.active.?.root_quantum = operation_value.guest_quantum;
-                self.active.?.outer_operation = operation_value.capsule;
+                self.residents.active.?.root_quantum = operation_value.guest_quantum;
+                self.residents.active.?.outer_operation = operation_value.capsule;
             }
             return root;
         }
@@ -492,7 +518,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: state.Task,
             row: state.RootOperation,
         ) !*evaluator.Root {
-            std.debug.assert(self.active == null);
+            std.debug.assert(self.residents.active == null);
             const operation = row.pending orelse return error.CorruptState;
             const floor = try Refusals.floorOf(self, a, row.floor, row.pending);
             if (operation.guest_quantum > @import("../root_turns.zig").guest_quantum)
@@ -530,8 +556,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer endActive(self, .discard) catch self.namespace.fence();
             if (dropped) |report| try root.carryDropped(report);
             try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
-            self.active.?.root_control = root_control;
-            self.active.?.root_quantum = operation.guest_quantum;
+            self.residents.active.?.root_control = root_control;
+            self.residents.active.?.root_quantum = operation.guest_quantum;
             return root;
         }
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
@@ -563,7 +589,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);
             self.runtime_cache.families.deinit(self.allocator);
+            self.namespace.services.detach(self.residents);
             self.attempts.deinit(self.allocator);
+            self.allocator.destroy(self.residents);
             self.preparations.close();
             self.realizations.destroy(self.allocator);
             self.allocator.free(self.profile_objects.resources);
@@ -590,6 +618,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!try hasLocalCustody(self, a, id, null) and
                     !try hasFrozenCustody(self, a, id, null))
                     continue;
+                _ = try yieldController(self, a, .{ .task = id });
                 var decoded = try task(self, a, id);
                 defer decoded.deinit();
                 var value = decoded.value;
@@ -601,6 +630,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer store(self).rollback();
                 try event(self, &value, .parked, "{}");
                 try persist(self, a, value, previous, "task.park", .preserve);
+                const Scheduling = @import("scheduling.zig").Operations(Types, Self);
+                Scheduling.removeRoot(self, id);
             }
             @import("scheduling.zig").Operations(Types, Self).parkAll(self);
             try retireAll(self, a);

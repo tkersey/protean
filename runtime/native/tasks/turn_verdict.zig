@@ -984,6 +984,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         parent.id,
                     );
                     try liftCommit(self, a, parent, next.id, .work, snapshot, next);
+                    row.* = next;
                 },
                 .residual => |row| {
                     var next = row.*;
@@ -1000,7 +1001,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try liftCommit(self, a, parent, next.id, .residual, snapshot, next);
                 },
             }
-            applyLifted(turn, lifted);
+            if (turn != .work) applyLifted(turn, lifted);
             Scheduling.unpace(self, turn.subject(parent.id));
             var scoped_after = scoped;
             scoped_after.stored = lifted;
@@ -1586,11 +1587,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn refuseFirst(self: *Self, value: Refused) anyerror {
             store(self).rollback();
-            const resident = self.active.?.driver;
+            const resident = self.residents.active.?.driver;
             var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = resident.settling(),
-                .role = if (self.active.?.subject == .preparation) .boot else .work,
+                .role = if (self.residents.active.?.subject == .preparation) .boot else .work,
             };
             defer staged.deinit();
             settleFirst(self, resident, &staged) catch |err| {
@@ -1663,7 +1664,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             cancel: bool,
             command: Command,
         ) !Outcome {
-            const resident = self.active.?.driver;
+            const resident = self.residents.active.?.driver;
             var staged: Staged = .{
                 .settlement = value.settlement,
                 .settling = resident.settling(),
@@ -1796,7 +1797,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const persists = turn != .work;
             const reserved = (v == .retries or v == .runs) and
                 try Scheduling.reserveWait(self, subject);
-            errdefer if (reserved) Scheduling.unpace(self, subject);
+            errdefer if (reserved) Scheduling.cancelWaitReservation(self, subject);
             task.revision = try std.math.add(u64, parent.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
@@ -2020,7 +2021,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             operation: state.RootOperation,
         ) !task_types.Step {
-            if (self.active) |active| if (active.subject == .root and
+            if (self.residents.active) |active| if (active.subject == .root and
                 contracts.eql(active.task, parent.id)) try Lifecycle.endActive(self, .discard);
             var row = operation;
             var task = parent;
@@ -2037,7 +2038,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: *state.Task,
             row: *state.RootOperation,
         ) !void {
-            if (row.cut == null) if (self.active) |active| {
+            if (row.cut == null) if (self.residents.active) |active| {
                 if (active.subject == .root and contracts.eql(active.task, value.id))
                     try Lifecycle.endActive(self, .discard);
             };

@@ -283,11 +283,7 @@ const BuildGraph = struct {
                 s.bootstrap_horos = true;
             }
         }
-        s.ahead = s.b.option(
-            []const u8,
-            "ahead",
-            "Absolute directory of <sha256>.kar roots Kosmos compiles ahead of time",
-        );
+        s.ahead = s.aheadDirectory();
         s.realizations = realizationOptions(s.b);
         s.native_direct = s.b.option(
             bool,
@@ -304,6 +300,24 @@ const BuildGraph = struct {
             "sqlite-source",
             "Authenticated optional native SQLite source",
         ) orelse s.b.path(".protean-native/inputs/sqlite");
+    }
+
+    fn aheadDirectory(s: *BuildGraph) ?[]const u8 {
+        const b = s.b;
+        const path = b.option(
+            []const u8,
+            "ahead",
+            "Absolute directory of <sha256>.kar roots Kosmos compiles ahead of time",
+        ) orelse return null;
+        if (!s.native_enabled or !std.fs.path.isAbsolute(path)) return path;
+        var components = std.fs.path.componentIterator(path);
+        while (components.next()) |part| {
+            if (!std.mem.eql(u8, part.name, "..")) continue;
+            b.graph.poisonCache();
+            return std.Io.Dir.realPathFileAbsoluteAlloc(b.graph.io, path, b.allocator) catch |err|
+                std.debug.panic("ahead directory: {t}", .{err});
+        }
+        return path;
     }
 
     fn kosmosDependency(s: *BuildGraph, target: std.Build.ResolvedTarget) *std.Build.Dependency {

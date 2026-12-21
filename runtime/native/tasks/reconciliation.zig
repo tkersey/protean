@@ -489,6 +489,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .inference = entry.declaration.inference,
             });
         }
+        fn ownsRecovery(self: *Self, item: state.Reconciliation) !bool {
+            if (item.outcome != .pending) return error.CorruptState;
+            const epoch = item.owner_epoch orelse return error.CorruptState;
+            if (same(&epoch, &self.owner_epoch)) return true;
+            if (self.namespace.services.live(epoch)) return false;
+            return error.CorruptState;
+        }
         pub fn recoveryWork(
             self: *Self,
             a: std.mem.Allocator,
@@ -502,8 +509,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
             defer saved.deinit();
             const item = saved.value;
-            if (item.outcome != .pending or item.owner_epoch == null or
-                !same(&item.owner_epoch.?, &self.owner_epoch)) return error.CorruptState;
+            if (!try ownsRecovery(self, item)) return .idle;
             const request = try store(self).object(self.allocator, item.request, null);
             errdefer self.allocator.free(request);
             var decoded = try data.invocation.decode(data.invocation.Request, a, request);

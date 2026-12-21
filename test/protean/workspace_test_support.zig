@@ -323,8 +323,8 @@ fn keyHolders(
     key: native.certification.Key,
 ) KeyHolders {
     var count: KeyHolders = .{};
-    if (service.active) |active| count.live(active.driver, key);
-    const residents = &service.residents;
+    if (service.residents.active) |active| count.live(active.driver, key);
+    const residents = service.residents;
     for (residents.entries[0..residents.count]) |parked|
         count.live(parked.active.driver, key);
     if (service.roots.reaper().holdsKey(key)) count.add(true);

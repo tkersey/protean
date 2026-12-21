@@ -96,21 +96,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try decodeOwned(
                 data.invocation.Control,
                 a,
-                self.active.?.root_control orelse return error.CorruptState,
+                self.residents.active.?.root_control orelse return error.CorruptState,
             );
             defer decoded.deinit();
             const control = decoded.value;
             const consumed = try rootConsumed(self, a, latest, control);
             const stepped = try root.stepped(a) orelse {
-                self.active.?.advanced = true;
+                self.residents.active.?.advanced = true;
                 return .progressed;
             };
             const publication = switch (stepped) {
                 .turned => |turned_value| turned_value,
                 .refused => |refused| return refuseRoot(self, a, latest, refused, control),
             };
-            self.allocator.free(self.active.?.root_control.?);
-            self.active.?.root_control = null;
+            self.allocator.free(self.residents.active.?.root_control.?);
+            self.residents.active.?.root_control = null;
             return finishRoot(self, a, latest, root, control, consumed, publication);
         }
         fn gateRoot(
@@ -147,8 +147,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
             publication: evaluator.Turned,
         ) anyerror!Step {
-            std.debug.assert(self.active.?.driver.root == root);
-            std.debug.assert(self.active.?.root_control == null);
+            std.debug.assert(self.residents.active.?.driver.root == root);
+            std.debug.assert(self.residents.active.?.root_control == null);
             const encoded = publication.outcome;
             defer a.free(encoded);
             // Kosmos may now be ahead of storage. Any failure below fences all
@@ -429,7 +429,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // client JSON. Failure below still fences the uncommitted owner;
             // restart uses the prior durable cut and acquired reply.
             if (outcome == .completed or outcome == .failed or outcome == .cancelled) {
-                std.debug.assert(self.active.?.driver.root == root);
+                std.debug.assert(self.residents.active.?.driver.root == root);
                 try release(self, a, .close);
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
@@ -446,7 +446,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => .{ .durable = "world.advance" },
             };
             try persistTransition(self, a, value, initial.revision, transition, .preserve, &.{});
-            if (self.active) |*active| {
+            if (self.residents.active) |*active| {
                 active.outer_operation = null;
                 active.execution_revision = value.execution_revision;
                 active.driver.revise(try std.math.add(u64, value.execution_revision, 1));
@@ -490,8 +490,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             root: *evaluator.Root,
             ending: task_types.Release,
         ) !Step {
-            std.debug.assert(self.active.?.driver.root == root);
-            std.debug.assert(self.active.?.root_control == null);
+            std.debug.assert(self.residents.active.?.driver.root == root);
+            std.debug.assert(self.residents.active.?.root_control == null);
             try release(self, a, ending);
             return .progressed;
         }
@@ -518,8 +518,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reason: []const u8,
         ) !Step {
             store(self).rollback();
-            std.debug.assert(self.active.?.driver.root == root);
-            std.debug.assert(self.active.?.root_control == null);
+            std.debug.assert(self.residents.active.?.driver.root == root);
+            std.debug.assert(self.residents.active.?.root_control == null);
             const epoch = self.scheduling.retained_epoch;
             try release(self, a, ending);
             var latest = initial;
