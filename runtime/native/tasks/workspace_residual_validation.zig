@@ -645,6 +645,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         pending.id,
                         before.occurrence.?.id,
                     )) return error.InvalidArchive;
+                    if (before.value.schedule == .parked and
+                        before.occurrence.?.state != .unknown and
+                        (pending.state != .ready or ctx.value.blocker != null))
+                        return error.InvalidArchive;
                     try validateResidualDelivery(
                         ctx.self,
                         ctx.a,
@@ -717,6 +721,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const admitted =
                         try Refusals.cutAdmitted(ctx.self, a, parent, turn, last, after, false);
                     const moment = admitted orelse return error.InvalidArchive;
+                    if (before.value.schedule == .parked and moment == .reopen)
+                        return error.InvalidArchive;
                     const held = ctx.value.blocker == .publication_refused;
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = !ctx.value.cancellation_applied, .cancel = after.cancel };
@@ -730,7 +736,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn progress(ctx: *@This(), before: state.ResidualPublication) !void {
                     if (ctx.event_value.kind != .workspace_progress) return error.InvalidArchive;
                     if (ctx.value.execution_revision != before.value.execution_revision) {
-                        if (ctx.item.cut != null) return error.InvalidArchive;
+                        if (before.value.schedule == .parked or ctx.item.cut != null)
+                            return error.InvalidArchive;
                         ctx.expected.execution_revision = std.math.add(
                             u64,
                             ctx.expected.execution_revision,

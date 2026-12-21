@@ -473,7 +473,12 @@ pub const Active = struct {
     driver: Resident,
 };
 
-pub const Turn = struct { control: []u8, quantum: u64, elapsed: u64 };
+pub const Turn = struct {
+    event_watermark: u64,
+    control: []u8,
+    quantum: u64,
+    elapsed: u64,
+};
 
 pub const resident_capacity = 32;
 

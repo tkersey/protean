@@ -5492,6 +5492,8 @@ fn suspendedHistory(
     defer facts.deinit();
     const checks = .{ .service = service, .scratch = a, .facts = &facts };
     try validateCutHistory(checks, task);
+    if (publicationCheck(.parked_suspension)) |inject|
+        return checkBlockedPublication(service, a, work, inject, .wake);
     if (stale) {
         try std.testing.expect(reopen and advance);
         work.cut = before.cut;
@@ -6941,6 +6943,8 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     const reference = try startedWork(service, a, task, start, "owner-reference");
     const uninterrupted = try explicitPumps(service, a, task, reference, turnFinished);
     try service.completeWork(a, owned.held, .not_sent);
+    if (peer_turn) |plan|
+        return checkPeerTurn(fixture, task, start, id, uninterrupted, plan);
     const held = try ownerHolds(service, a, task, id);
     try std.testing.expectEqual(@as(u64, 1), held.execution_revision);
     try std.testing.expectEqual(null, held.outer_operation);
@@ -6962,6 +6966,83 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     try expectFrozenControlRefused(service, a, task, pending);
 }
 
+const PeerTurn = struct { same_work: bool, requeue: bool, cached: bool };
+var peer_turn: ?PeerTurn = null;
+
+fn peerTurnCase(plan: PeerTurn) !void {
+    peer_turn = plan;
+    defer peer_turn = null;
+    try withContextOwner(authoredOwnerTurn);
+    try std.testing.expectEqual(null, peer_turn);
+}
+
+fn checkPeerTurn(
+    fixture: anytype,
+    task: [16]u8,
+    start: anytype,
+    id: [32]u8,
+    expected: native.workspace.Work,
+    plan: PeerTurn,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const Service = @TypeOf(service.*);
+    var peer = try Service.init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        service.profile,
+    );
+    defer support.expectCleanup(peer.close(fixture.a));
+    const held = try ownerHolds(service, a, task, id);
+    try std.testing.expectEqual(1, held.execution_revision);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
+    if (plan.cached) try Lifecycle.shelve(service, a);
+    const other = if (plan.same_work) id else try startedWork(&peer, a, task, start, "sibling");
+    try controlWork(&peer, a, task, other, .park, "peer-park");
+    const parked = (try service.workspaceWork(a, task, other)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expect(holdsTurn(service, task, id));
+    if (plan.requeue) {
+        const policy = native.workspace.RunPolicy{
+            .continuation = .owner_scheduled,
+            .stop = .terminal,
+        };
+        try controlWork(&peer, a, task, other, .{ .delegate = policy }, "peer-queue");
+        const opens = service.scheduling.resident_opens;
+        const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+        try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
+        const expected_opens = opens + @as(u64, @intFromBool(plan.same_work));
+        try std.testing.expectEqual(expected_opens, service.scheduling.resident_opens);
+    }
+    try shutdownStep(service, fixture.application, .park);
+    try std.testing.expect(!holdsTurn(service, task, id));
+    if (plan.same_work and !plan.requeue) {
+        try std.testing.expectEqualDeep(parked, (try service.workspaceWork(a, task, id)).value);
+    } else if (!plan.same_work and plan.requeue) {
+        try expectOwnerResult((try service.workspaceWork(a, task, id)).value, expected);
+    } else {
+        _ = try expectFlushed(service, a, task, id, expected);
+    }
+    try service.validateWorkspace(a, task);
+    peer_turn = null;
+}
+
+test "workspace commands peer park ends an unpublished turn before shutdown" {
+    try peerTurnCase(.{ .same_work = true, .requeue = false, .cached = false });
+}
+
+test "workspace commands peer requeue starts from the published work" {
+    try peerTurnCase(.{ .same_work = true, .requeue = true, .cached = true });
+}
+
+test "workspace commands peer writes to a sibling preserve an unpublished turn" {
+    try peerTurnCase(.{ .same_work = false, .requeue = false, .cached = true });
+}
+
 fn expectFlushed(
     service: anytype,
     a: std.mem.Allocator,
@@ -6975,13 +7056,17 @@ fn expectFlushed(
     try std.testing.expect(pending.outer_operation != null);
     try std.testing.expectEqual(.queued, pending.schedule);
     const turned = try explicitPumps(service, a, task, id, turnFinished);
+    try expectOwnerResult(turned, expected);
+    return pending;
+}
+
+fn expectOwnerResult(turned: native.workspace.Work, expected: native.workspace.Work) !void {
     try std.testing.expectEqual(@as(u64, 2), turned.execution_revision);
     try std.testing.expectEqual(null, turned.outer_operation);
     try std.testing.expect(turned.guest_work != 0);
     try std.testing.expectEqualDeep(expected.checkpoint, turned.checkpoint);
     try std.testing.expectEqualDeep(expected.outcome, turned.outcome);
     try std.testing.expectEqual(expected.guest_work, turned.guest_work);
-    return pending;
 }
 
 fn explicitPumps(
@@ -22488,6 +22573,8 @@ fn cancelResidualRetry(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !
     const before = try reconstructionRecord(Residual, fixture, frame, kind, id);
     try std.testing.expectEqual(.transient, before.cut.?.class.?);
     try std.testing.expect(!before.cut.?.cancel and before.current_occurrence != null);
+    if (publicationCheck(.parked_reply)) |inject|
+        return checkParkedReply(fixture, frame, before, inject);
     service.roots.pace(1);
     const subjects = service.runnable.items(.subject);
     for (subjects, service.runnable.items(.until), 0..) |item, *until, index| {
@@ -26769,6 +26856,15 @@ fn s6bPublishedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
     if (residual.execution_revision != refused.execution) {
         try std.testing.expect(s6b_residual_progressed);
         try std.testing.expectEqual(null, residual.cut);
+        if (publicationCheck(.parked_execution)) |inject| if (inject) {
+            try std.testing.expectError(error.InvalidArchive, fixture.service.validateWorkspace(
+                frame,
+                fixture.task,
+            ));
+            s6b_residual_published = true;
+            fixture.progress.residual_refused = true;
+            return;
+        };
         try s6bExport(fixture, frame, "published");
         try fixture.service.close(fixture.a);
         fixture.service_open.* = false;
@@ -26819,6 +26915,21 @@ fn parkProgressedResidual(
     try std.testing.expectEqual(row.control_revision + 1, held.control_revision);
     try std.testing.expect(contracts.eql(row.cut, held.cut));
     try service.validateWorkspace(frame, task);
+    if (publication_case) |plan| {
+        if (plan.subject == .parked_execution and plan.inject) {
+            var queued = held;
+            queued.schedule = .queued;
+            const store = &service.namespace.store;
+            try store.begin();
+            defer store.rollback();
+            try store.putTurnRecord(Residual, "controller_residual", row.id, task, queued);
+            try service.namespace.commit("test.residual-schedule");
+            try service.runnable.append(service.allocator, .{
+                .subject = .{ .task = task, .residual = row.id },
+            });
+            return;
+        }
+    }
     expected.control_revision = held.control_revision;
     const resumed = try service.workspaceCommand(frame, "continue-progress", task, .{
         .work = .{ .advance = expected },
@@ -29093,6 +29204,8 @@ fn cancellingParkedRequestCutCountsAndPaces(fixture: anytype) !void {
     const parked = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.parked, parked.schedule);
     try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    if (publicationCheck(.parked_retry)) |inject|
+        return checkBlockedPublication(service, a, parked, inject, .second);
     try awaitWorkRetry(service, parked);
     refusals.* = .{ .err = error.OutOfMemory, .site = .capsule, .times = 1 };
     const reply = try service.workspaceCommand(a, "rc-cxl-oom", task, .{
@@ -29315,7 +29428,18 @@ fn delegateBlocked(service: anytype, a: std.mem.Allocator, blocked: native.works
     return error.MissingDelegatedRetry;
 }
 
-const PublicationCase = enum { residual, boot, work, abandon, delegated, floor };
+const PublicationCase = enum {
+    residual,
+    boot,
+    work,
+    abandon,
+    delegated,
+    floor,
+    parked_retry,
+    parked_suspension,
+    parked_execution,
+    parked_reply,
+};
 var publication_case: ?struct { subject: PublicationCase, inject: bool } = null;
 
 fn publicationCheck(subject: PublicationCase) ?bool {
@@ -29335,6 +29459,16 @@ fn blockedPublicationCase(subject: PublicationCase, inject: bool) !void {
         .abandon,
         .delegated,
         => try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock),
+        .parked_retry => try withContextOwner(cancellingParkedRequestCutCountsAndPaces),
+        .parked_suspension => try withContextOwner(parkedOrigin),
+        .parked_reply => try reconstructionContinuity(null, .residual_retry_cancel),
+        .parked_execution => {
+            s6b_refused_residual = null;
+            s6b_residual_progressed = false;
+            s6b_residual_published = false;
+            try reconstructionContinuity(null, .residual_retain_published);
+            try std.testing.expect(s6b_residual_progressed and s6b_residual_published);
+        },
         .floor => try withContextOwner(forgedCutWork),
     }
     try std.testing.expectEqual(null, publication_case);
@@ -29351,6 +29485,33 @@ fn checkBlockedResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8, inje
     try std.testing.expectEqual(.parked, row.schedule);
     try std.testing.expect(row.cut.?.cancel and row.outer_operation == null);
     try checkBlockedPublication(fixture.service, a, row, inject, .retry);
+    fixture.progress.residual_refused = true;
+}
+
+fn checkParkedReply(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    before: native.testing.state.ControllerResidual,
+    inject: bool,
+) !void {
+    const parked = try fixture.service.workspaceCommand(frame, "park-reply", fixture.task, .{
+        .work = .{ .park = .{
+            .work = try workspaceRef(frame, .residual, before.id),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        } },
+    });
+    try std.testing.expect(parked.disposition != .rejected);
+    const row = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        frame,
+        "controller_residual",
+        before.id,
+    );
+    try std.testing.expectEqual(.parked, row.schedule);
+    try std.testing.expectEqualDeep(before.current_occurrence, row.current_occurrence);
+    try checkBlockedPublication(fixture.service, frame, row, inject, .wake);
     fixture.progress.residual_refused = true;
 }
 
@@ -29373,13 +29534,16 @@ fn checkBlockedPublication(
     a: std.mem.Allocator,
     blocked: anytype,
     inject: bool,
-    action: enum { retry, abandon },
+    action: enum { retry, abandon, second, wake },
 ) !void {
     const State = native.testing.state;
     const T = @TypeOf(blocked);
     const store = &service.namespace.store;
-    try std.testing.expectEqual(.transient, blocked.cut.?.class.?);
-    try std.testing.expectEqual(3, blocked.cut.?.refusals);
+    if (action != .wake) {
+        try std.testing.expectEqual(.transient, blocked.cut.?.class.?);
+        const count: u32 = if (action == .second) 1 else 3;
+        try std.testing.expectEqual(count, blocked.cut.?.refusals);
+    }
     try service.validateWorkspace(a, blocked.task);
     if (!inject) return;
     var facts = try service.prepareWorkspaceValidation(blocked.task);
@@ -29394,7 +29558,7 @@ fn checkBlockedPublication(
     var row = blocked;
     if (T == native.workspace.Work and action == .abandon) {
         try abandonBlockedWork(&row);
-    } else row.cut.?.refusals += 1;
+    } else if (action != .wake) row.cut.?.refusals += 1;
     try store.begin();
     defer store.rollback();
     if (T == native.workspace.Work) {
@@ -29416,6 +29580,12 @@ fn checkBlockedPublication(
         try std.testing.expectEqual(1, items.len);
         if (T == State.ControllerResidual) {
             row.blocker = null;
+            if (action == .wake) {
+                try std.testing.expect(items[0].residual.occurrence.?.state == .settled_reply);
+                event.kind = .workspace_progress;
+                event.workspace_command = null;
+                row.schedule = .queued;
+            }
             try store.putTurnRecord(T, "controller_residual", row.id, row.task, row);
             items[0].residual.value = .from(row);
             items[0].residual.cut = row.cut;
@@ -29426,6 +29596,17 @@ fn checkBlockedPublication(
         }
         event.subject_publications.items = items;
     }
+    try rejectPublication(service, a, task, event, &facts);
+}
+
+fn rejectPublication(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.Task,
+    event: native.testing.state.Event,
+    facts: anytype,
+) !void {
+    const store = &service.namespace.store;
     try store.putEvent(event);
     try store.putTask(task, task.revision - 1);
     const manifest = service.assets.manifest;
@@ -29435,7 +29616,7 @@ fn checkBlockedPublication(
     });
     try std.testing.expectError(
         error.InvalidArchive,
-        service.validateWorkspaceRecordsPrepared(a, task.id, index.records.items, &facts),
+        service.validateWorkspaceRecordsPrepared(a, task.id, index.records.items, facts),
     );
 }
 
@@ -29452,6 +29633,22 @@ fn checkFreshWorkFloor(fixture: anytype, sliced: AuthoredFixture, inject: bool) 
     if (!inject) return;
     row.floor = std.math.maxInt(u64);
     try rejectForgedWork(checks, row);
+}
+
+test "workspace commands park prevents an automatic cancellation retry" {
+    try blockedPublicationCase(.parked_retry, true);
+}
+
+test "workspace commands a retained suspension cannot wake parked work" {
+    try blockedPublicationCase(.parked_suspension, true);
+}
+
+test "WORK-C07 parked residual execution requires a new command" {
+    try blockedPublicationCase(.parked_execution, true);
+}
+
+test "WORK-C07 parked residual reply cannot wake itself" {
+    try blockedPublicationCase(.parked_reply, true);
 }
 
 test "WORK-C07 blocked residual cannot publish another refusal" {

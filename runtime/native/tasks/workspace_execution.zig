@@ -1379,9 +1379,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (issued.command == null and !issued.replaced_outer and
                 driver.sliced() and self.residents.holds())
             {
-                const Control = data.invocation.Control;
                 self.active.?.turn = .{
-                    .control = try contracts.encodeOwned(Control, self.allocator, control),
+                    .event_watermark = initial.event_watermark,
+                    .control = try contracts.encodeOwned(@TypeOf(control), self.allocator, control),
                     .quantum = guest_quantum,
                     .elapsed = elapsed,
                 };
@@ -1404,6 +1404,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
         const Suspended = union(enum) { admitted: Admission, refused: evaluator.Driver.Refused };
+        fn currentTurn(self: *Self, work: workspace.Work) !bool {
+            const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
+            const resident = if (self.residents.owner(subject)) |at|
+                self.residents.entries[at].active
+            else
+                self.active orelse return false;
+            if (!task_types.owns(resident, subject)) return false;
+            const turn = resident.turn orelse return false;
+            if (turn.event_watermark == work.event_watermark) return true;
+            try Lifecycle.dropTurn(self, subject);
+            return false;
+        }
         fn continueTurn(
             self: *Self,
             a: std.mem.Allocator,
@@ -1411,12 +1423,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
         ) !bool {
             const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
-            const index = self.residents.owner(subject);
-            const cached =
-                if (index) |at| self.residents.entries[at].active.turn != null else false;
-            const active = if (self.active) |value| value.turn != null and
-                task_types.owns(value, subject) else false;
-            if (!cached and !active) return false;
+            if (!try currentTurn(self, initial)) return false;
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
             observerAdvanceAllowed(self, a, initial) catch |err| switch (err) {
@@ -1482,6 +1489,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 var saved = try self.workspaceWork(a, subject.task, subject.work.?);
                 defer saved.deinit();
+                if (!try currentTurn(self, saved.value)) continue;
                 if (!try flushAdvanceAllowed(self, a, saved.value)) {
                     try Lifecycle.dropTurn(self, subject);
                     continue;

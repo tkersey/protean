@@ -176,11 +176,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn checkParkedTurn(ctx: *@This()) !void {
                     const before = ctx.prior orelse return;
-                    if (ctx.command != null or before.control.schedule != .parked or
-                        before.control.blocker != .publication_refused) return;
-                    if (ctx.item.execution_revision != before.execution_revision or
-                        !contracts.eql(ctx.initial.?.work.cut, ctx.observed.work.cut))
-                        return error.InvalidArchive;
+                    if (ctx.command != null or before.control.schedule != .parked) return;
+                    const prior = ctx.initial.?.work;
+                    var carried = ctx.observed.work;
+                    carried.event_watermark = prior.event_watermark;
+                    carried.blocker = prior.blocker;
+                    if (ctx.event_value.kind == .resumed) {
+                        carried.cut = prior.cut;
+                    } else {
+                        carried.observer = prior.observer;
+                    }
+                    if (!contracts.eql(carried, prior)) return error.InvalidArchive;
                 }
 
                 fn run(ctx: *@This()) !void {
@@ -796,6 +802,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
                     if (ctx.event_value.kind == .resumed) return ctx.reopened(before);
+                    if (before.control.schedule == .parked) {
+                        if (ctx.observer_progress) return;
+                        if (before.control.delivery != .dispatching) return error.InvalidArchive;
+                        return ctx.deliveryProgress(before);
+                    }
                     if (ctx.item.control_revision == before.control_revision and
                         try ctx.held(before)) return;
                     if (ctx.item.execution_revision > before.execution_revision) {
