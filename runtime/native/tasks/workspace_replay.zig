@@ -19,7 +19,11 @@ const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
 const CutKey = struct { kind: state.RecordKind, id: state.Digest };
-const Published = struct { cut: state.CutRecord, execution: u64 = 0 };
+const Published = struct {
+    cut: ?state.CutRecord = null,
+    execution: u64 = 0,
+    history: turn_verdict.TurnHistory = .{ .floor = 0 },
+};
 
 fn eventSubjectId(
     a: std.mem.Allocator,
@@ -114,7 +118,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer admissions.deinit();
             var replies: std.AutoHashMap(state.Digest, void) = .init(a);
             defer replies.deinit();
-            var residuals: std.AutoHashMap(state.Digest, state.ResidualPublication) = .init(a);
+            var residuals: std.AutoHashMap(state.Digest, ResidualValidation.History) = .init(a);
             defer residuals.deinit();
             var cuts: std.AutoHashMap(CutKey, Published) = .init(a);
             defer cuts.deinit();
@@ -156,7 +160,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 successor_ids: *std.AutoHashMap(state.Digest, state.Digest),
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
-                residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
+                residuals: *std.AutoHashMap(state.Digest, ResidualValidation.History),
                 cuts: *std.AutoHashMap(CutKey, Published),
                 executable: ?state.Digest = null,
                 origins: []const state.Origin = &.{},
@@ -420,13 +424,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .controller_residual,
                             item.value.id,
                         );
+                        const position_row = try validation.residuals.getOrPut(item.value.id);
+                        if (!position_row.found_existing) position_row.value_ptr.* = .{};
                         const writer = try ResidualValidation.validateResidualPublication(
                             validation.service,
                             validation.a,
                             validation.parent,
                             event_value,
                             item,
-                            validation.residuals.get(item.value.id),
+                            position_row.value_ptr,
                             if (command) |decoded| decoded.value else null,
                             if (admission) |entry| entry.value else null,
                         );
@@ -435,7 +441,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (!contracts.eql(id, item.value.id)) return error.InvalidArchive;
                         }
                         if (writer) |executable| try validation.recorded(executable);
-                        try validation.residuals.put(item.value.id, item);
                     }
                 }
                 fn successionCut(
@@ -526,9 +531,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     at.controller_runtime = runtime.runtime;
                     at.realization_revision = runtime.realization_revision;
                     const turn: turn_verdict.Turn = .{ .root = row };
-                    const last = lastCut(validation.cuts.get(key), row.execution_revision);
+                    const prior = try validation.observeRoot(key, row);
                     const moment =
-                        try Refusals.cutAdmitted(service, a, at, turn, last, after, lift);
+                        try Refusals.cutAdmitted(service, a, at, turn, prior.cut, after, lift);
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
                         validation.root_cancelled)
                     {
@@ -539,13 +544,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             after.cancel == parent.cancellation_applied)
                             return error.InvalidArchive;
                     }
-                    const published: Published =
-                        .{ .cut = after, .execution = row.execution_revision };
-                    try validation.cuts.put(key, published);
+                    try validation.cuts.put(key, .{
+                        .execution = row.execution_revision,
+                        .cut = after,
+                        .history = prior.history,
+                    });
                 }
-                fn lastCut(published: ?Published, execution: u64) ?state.CutRecord {
-                    const held = published orelse return null;
-                    return if (held.execution == execution) held.cut else null;
+                fn observeRoot(
+                    validation: *@This(),
+                    key: CutKey,
+                    row: *state.RootOperation,
+                ) !Published {
+                    var prior = validation.cuts.get(key) orelse Published{};
+                    if (prior.execution != row.execution_revision)
+                        prior = .{ .execution = row.execution_revision };
+                    try prior.history.stamp(prior.cut, row.cut);
+                    try Refusals.observeTurn(
+                        validation.service,
+                        validation.a,
+                        &prior.history,
+                        .{ .root = row },
+                    );
+                    return prior;
                 }
                 fn lifts(command: ?workspace.PublicationCommand) !bool {
                     const issued = command orelse return false;
@@ -670,14 +690,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.parent.id,
                     );
                     defer residual.deinit();
-                    const last =
-                        validation.residuals.get(id) orelse return error.InvalidArchive;
+                    const entry =
+                        validation.residuals.getPtr(id) orelse return error.InvalidArchive;
+                    const last = entry.publication orelse return error.InvalidArchive;
                     const kept = try residualPublication(
                         validation.service,
                         validation.a,
                         residual.value,
                     );
                     const turn: turn_verdict.Turn = .{ .residual = &residual.value };
+                    try entry.turn.stamp(last.cut, kept.cut);
+                    try Refusals.observeTurn(validation.service, validation.a, &entry.turn, turn);
                     try Refusals.residualCarried(
                         validation.service,
                         validation.a,
@@ -720,13 +743,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             defer root.deinit();
                             const value = &root.value;
                             const key: CutKey = .{ .kind = row.kind, .id = row.id };
-                            const published = validation.cuts.get(key);
-                            const last = lastCut(published, value.execution_revision);
+                            const prior = try validation.observeRoot(key, value);
                             const parent = validation.parent;
                             const turn: turn_verdict.Turn = .{ .root = value };
                             const service = validation.service;
                             const a = validation.a;
-                            try Refusals.cutCarried(service, a, parent, turn, last, value.cut);
+                            try Refusals.cutCarried(service, a, parent, turn, prior.cut, value.cut);
                         }
                         if (row.kind == .workspace_port_reply and
                             !validation.replies.contains(row.id)) return error.InvalidArchive;

@@ -185,7 +185,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.prior,
                         ctx.command,
                     )) return ctx.cutTransition();
-                    if (try ctx.abandoned()) return;
+                    if (try ctx.abandoned()) return ctx.restartFloor(ctx.observed.work.floor);
                     if (try ctx.lifted()) return;
 
                     ctx.execution_changed =
@@ -392,6 +392,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                 }
 
+                fn restartFloor(ctx: *@This(), actual: ?u64) !void {
+                    const initial: turn_verdict.Turn = .{ .work = &ctx.initial.?.work };
+                    const required = try Refusals.abandonFloor(ctx.self, ctx.a, initial);
+                    if ((actual orelse 0) < (required orelse 0)) return error.InvalidArchive;
+                }
+
                 fn outerProgress(ctx: *@This()) !void {
                     const turn: turn_verdict.Turn = .{ .work = &ctx.observed.work };
                     const current = turn.pending();
@@ -404,9 +410,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (current) |next| {
                         if (ctx.item.outer_operation != null and before.outer_operation == null) {
                             if (!try ctx.begins()) return error.InvalidArchive;
-                            return;
+                            return ctx.restartFloor(next.origin);
                         }
-                        const prior = initial.pending() orelse return;
+                        const prior = initial.pending() orelse return ctx.restartFloor(next.origin);
                         if (contracts.eql(next.capsule, prior.capsule)) {
                             if (next.origin != prior.origin) return error.InvalidArchive;
                             return;
@@ -421,12 +427,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         )) {
                             if (!try ctx.begins()) return error.InvalidArchive;
                             ctx.abandoned_pending = true;
-                            return;
+                            return ctx.restartFloor(next.origin);
                         }
                         try ctx.continued(prior, next);
-                    } else if (!state.Blocker.certification(ctx.actual.blocker) and
-                        before.outer_operation != null and !try ctx.clearedOuter(before))
-                        return error.InvalidArchive;
+                    } else {
+                        if (!state.Blocker.certification(ctx.actual.blocker) and
+                            before.outer_operation != null and !try ctx.clearedOuter(before))
+                            return error.InvalidArchive;
+                        try ctx.restartFloor(ctx.observed.work.floor);
+                    }
                 }
 
                 fn continued(
@@ -920,8 +929,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
                     var work = ctx.observed.work;
-                    if (ctx.requestedCut()) work.guard = null;
+                    var initial = ctx.initial.?.work;
+                    if (ctx.requestedCut()) {
+                        work.guard = null;
+                        initial.guard = null;
+                    }
                     const turn: turn_verdict.Turn = .{ .work = &work };
+                    const before: turn_verdict.Turn = .{ .work = &initial };
+                    const base = if (prior) |cut| cut.at else null;
+                    const named = if (after.at) |at| at.capsule != null else false;
+                    const retired = turn.pending() == null and named and
+                        !contracts.eql(base, after.at);
+                    if (retired or (ctx.requestedCut() and before.pending() != null)) {
+                        const pending = before.pending() orelse return false;
+                        const stamp = try Refusals.stampTurn(ctx.self, ctx.a, base, pending);
+                        if (!contracts.eql(stamp, after.at)) return false;
+                    }
                     const cancel = try ctx.refusedCancel(prior);
                     if (!ctx.requestedCut() and cancel and !after.cancel) return false;
                     const moment = Refusals.cutPublished(

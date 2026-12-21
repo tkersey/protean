@@ -721,6 +721,43 @@ const CutCommand = struct {
     }
 };
 
+pub const TurnHistory = union(enum) {
+    floor: u64,
+    pending: struct { origin: u64, revision: u64 },
+
+    pub fn stamp(history: *TurnHistory, before: ?state.CutRecord, after: ?state.CutRecord) !void {
+        const cut = after orelse return;
+        const at = cut.at orelse return;
+        if (at.capsule == null) return;
+        if (before) |prior| if (contracts.eql(prior.at, cut.at)) return;
+        try history.observe(at);
+    }
+
+    fn observe(history: *TurnHistory, at: state.CutAt) !void {
+        try at.validate();
+        switch (history.*) {
+            .floor => |floor| if (at.origin < floor) return error.InvalidArchive,
+            .pending => |last| {
+                if (at.revision < last.revision or
+                    (at.origin != last.origin and at.origin <= last.revision))
+                    return error.InvalidArchive;
+            },
+        }
+        history.* = .{ .pending = .{ .origin = at.origin, .revision = at.revision } };
+    }
+
+    pub fn clear(history: *TurnHistory, next: ?u64) !void {
+        const floor = next orelse 0;
+        switch (history.*) {
+            .floor => |prior| if (floor < prior) return error.InvalidArchive,
+            .pending => |last| if (floor <= last.revision) return error.InvalidArchive,
+        }
+        history.* = .{ .floor = floor };
+    }
+};
+
+const Suspension = enum { absent, possible, required };
+
 const CutPosition = struct {
     at: state.CutAt,
     decoded: ?contracts.Decoded(kosmos.Capsule.Envelope) = null,
@@ -729,6 +766,13 @@ const CutPosition = struct {
         const decoded = try task_types.readCapsule(a, bytes);
         const outer = decoded.value.record.outer_revision;
         return .{ .at = .{ .capsule = ref, .revision = outer }, .decoded = decoded };
+    }
+    fn suspension(self: *const @This()) Suspension {
+        const image = self.record() orelse return .absent;
+        const distance = self.at.revision - self.at.origin;
+        if (distance <= 1) return .absent;
+        if (image.operation == .advance) return .required;
+        return if (distance > 2) .possible else .absent;
     }
     pub fn record(self: *const @This()) ?kosmos.Capsule.Record {
         const held = self.decoded orelse return null;
@@ -1224,19 +1268,34 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!contracts.eql(next, after)) return error.InvalidArchive;
         }
 
-        pub fn progressAdmitted(
+        pub fn observeTurn(
+            self: *Self,
+            a: std.mem.Allocator,
+            history: *TurnHistory,
+            turn: Turn,
+        ) !void {
+            const pending = turn.pending() orelse return history.clear(floorOfTurn(turn));
+            var now = try retainedPosition(self, a, pending, null);
+            defer now.deinit();
+            try history.observe(now.at);
+            const cut = turn.stored() orelse return;
+            if (now.suspension() == .required and
+                try later(self, a, now.at, now.record(), cut.at)) return error.InvalidArchive;
+        }
+
+        fn progressAdmitted(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             turn: Turn,
             last: ?state.CutAt,
-            after: ?state.CutAt,
+            after: state.CutAt,
             exact: bool,
-        ) !bool {
-            const held = after orelse return false;
-            var now = try anchored(self, a, parent, turn, held, exact);
+        ) !Suspension {
+            var now = try anchored(self, a, parent, turn, after, exact);
             defer now.deinit();
-            return later(self, a, held, now.record(), last);
+            if (!try later(self, a, after, now.record(), last)) return .absent;
+            return now.suspension();
         }
 
         pub fn cutAdmitted(
@@ -1248,16 +1307,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             after: state.CutRecord,
             lift: bool,
         ) !?Moment {
-            const exact = turn != .root;
-            return cutPublished(self, a, parent, turn, last, after, lift, null) catch |err| {
-                if (err != error.InvalidArchive) return err;
-                const held = last orelse return err;
-                const at = after.at orelse return err;
-                if (at.capsule == null or
-                    !try progressAdmitted(self, a, parent, turn, held.at, at, exact)) return err;
-                const moved = progressed(held, at);
-                return cutPublished(self, a, parent, turn, moved, after, lift, null);
+            if (last) |held| if (after.at) |at| {
+                if (at.capsule != null and !contracts.eql(held.at, after.at)) {
+                    const step =
+                        try progressAdmitted(self, a, parent, turn, held.at, at, turn != .root);
+                    if (step == .possible) {
+                        if (cutPublished(self, a, parent, turn, held, after, lift, null)) |moment|
+                            return moment
+                        else |err| if (err != error.InvalidArchive) return err;
+                    }
+                    if (step != .absent) {
+                        const moved = progressed(held, at);
+                        return cutPublished(self, a, parent, turn, moved, after, lift, null);
+                    }
+                }
             };
+            return cutPublished(self, a, parent, turn, last, after, lift, null);
         }
 
         pub fn cutCarried(
@@ -1280,7 +1345,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const held = kept orelse return error.InvalidArchive;
             const at = held.at orelse return error.InvalidArchive;
             if (!contracts.eql(progressed(prior, at), held) or at.capsule == null or
-                !try progressAdmitted(self, a, parent, turn, prior.at, held.at, true))
+                try progressAdmitted(self, a, parent, turn, prior.at, at, true) == .absent)
                 return error.InvalidArchive;
         }
 

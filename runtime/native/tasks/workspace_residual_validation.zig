@@ -351,13 +351,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             };
         }
+        pub const History = struct {
+            publication: ?state.ResidualPublication = null,
+            turn: turn_verdict.TurnHistory = .{ .floor = 0 },
+        };
+
         pub fn validateResidualPublication(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             event_value: state.Event,
             item: state.ResidualPublication,
-            prior: ?state.ResidualPublication,
+            history: *History,
             command: ?workspace.PublicationCommand,
             admission: ?WorkspaceAdmission,
         ) !?state.Digest {
@@ -367,13 +372,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .parent = parent,
                 .event_value = event_value,
                 .item = item,
-                .prior = prior,
+                .history = history,
                 .command = command,
                 .admission = admission,
                 .value = item.value,
                 .expected = undefined,
             };
             try validation.run();
+            history.publication = item;
             return validation.recording;
         }
         const ResidualPublicationValidation = residualPublicationValidationType();
@@ -384,7 +390,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent: state.Task,
                 event_value: state.Event,
                 item: state.ResidualPublication,
-                prior: ?state.ResidualPublication,
+                history: *History,
                 command: ?workspace.PublicationCommand,
                 admission: ?WorkspaceAdmission,
                 value: state.ControllerResidualObservation,
@@ -393,7 +399,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn run(ctx: *@This()) !void {
                     if (!std.meta.eql(ctx.value.task, ctx.parent.id)) return error.InvalidArchive;
                     try ctx.occurrenceIdentity();
-                    if (ctx.prior) |before| {
+                    if (ctx.history.publication) |before| {
+                        if (ctx.value.execution_revision == before.value.execution_revision)
+                            try ctx.history.turn.stamp(before.cut, ctx.item.cut)
+                        else if (ctx.command == null)
+                            ctx.history.turn = .{ .floor = 0 };
                         if (before.value.outcome_kind == .completed or
                             before.value.outcome_kind == .failed or
                             before.value.outcome_kind == .cancelled)
@@ -508,17 +518,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) return error.InvalidArchive;
                     if (!contracts.eql(ctx.item.cut, observed.value.cut))
                         return error.InvalidArchive;
+                    const Refusals = turn_verdict.Operations(Types, Self);
+                    const turn: turn_verdict.Turn = .{ .residual = &observed.value };
+                    try Refusals.observeTurn(ctx.self, ctx.a, &ctx.history.turn, turn);
                     if (abandoned) {
                         if (observed.value.outer_operation != null or observed.value.cut != null)
                             return error.InvalidArchive;
                         return;
                     }
-                    const Refusals = turn_verdict.Operations(Types, Self);
                     try Refusals.cutCarried(
                         ctx.self,
                         ctx.a,
                         ctx.parent,
-                        .{ .residual = &observed.value },
+                        turn,
                         before.cut,
                         ctx.item.cut,
                     );

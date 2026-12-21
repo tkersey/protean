@@ -3983,7 +3983,6 @@ pub const Owner = struct {
             },
             .decided => |verdict| {
                 try self.finish(job, .{ .verdict = verdict, .cost = cost });
-                replays.forget(job.key);
                 self.serve(cost);
                 try self.forwardSlice(finished.measured);
             },
@@ -4452,6 +4451,11 @@ pub const Owner = struct {
     }
 
     fn finish(self: *Owner, job: Job, compared: Compared) !void {
+        try self.commitProbation(job, compared);
+        self.namespace.replays.forget(job.key);
+    }
+
+    fn commitProbation(self: *Owner, job: Job, compared: Compared) !void {
         if (compared.verdict) |known| if (ruling(known) == .mismatch)
             try validateMismatch(job.key, job.pair.toPair(), known);
         if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;

@@ -29620,3 +29620,39 @@ test "T-m6 releasing a resident residual after the eighth resume preserves the t
     try residentResidualCase(.{ .placement = true, .oom = true });
     try residentResidualCase(.{ .progress = true });
 }
+
+fn cancelAfterFloor(fixture: anytype, suspended: native.workspace.Work) !void {
+    var changed = suspended;
+    const origin = suspended.outer_operation.?.origin;
+    try std.testing.expect(origin > 1);
+    changed.outer_operation.?.origin = 1;
+    try rejectForgedWork(fixture, changed);
+}
+
+fn retiredCancelPosition(fixture: anytype, suspended: native.workspace.Work) !void {
+    try refuseFencedCancelCut(fixture, suspended);
+    const result = try fixture.service.workspaceWork(fixture.scratch, suspended.task, suspended.id);
+    var cut = result.value.cut.?;
+    const pending = suspended.outer_operation.?;
+    try std.testing.expectEqualDeep(pending.capsule, cut.at.?.capsule.?);
+    try std.testing.expectEqual(pending.origin, cut.at.?.origin);
+    try std.testing.expect(cut.at.?.revision > pending.origin + 1);
+    cut.at.?.origin += 1;
+    try rejectForgedCut(fixture, result.value, cut);
+}
+
+fn cancelFloorHistory(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, cancelAfterFloor);
+}
+
+fn retiredCancelHistory(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, retiredCancelPosition);
+}
+
+test "workspace commands preserve the floor of an abandoned turn at the next begin" {
+    try withContextOwner(cancelFloorHistory);
+}
+
+test "workspace commands keep the origin of a retired cancellation in its refusal" {
+    try withContextOwner(retiredCancelHistory);
+}

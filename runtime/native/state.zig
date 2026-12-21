@@ -271,7 +271,8 @@ pub const CutAt = struct {
     origin: u64 = 1,
 
     pub fn validate(self: CutAt) error{InvalidArchive}!void {
-        if (self.origin == 0 or self.origin > self.revision) return error.InvalidArchive;
+        if (self.origin == 0 or self.origin > self.revision or
+            (self.origin == self.revision and self.capsule != null)) return error.InvalidArchive;
     }
 
     pub fn advances(self: CutAt, before: CutAt) error{InvalidArchive}!bool {

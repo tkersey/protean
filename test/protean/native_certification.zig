@@ -15394,3 +15394,99 @@ test "native_certification. disposal reads signed reports with and without obser
     try disposalReport(.observed, true, false);
     try disposalReport(.current, false, true);
 }
+
+fn finishProbationRetry(
+    owner: *certification.Owner,
+    job: certification.Job,
+    paced: bool,
+    incomplete: bool,
+) !void {
+    const runs = &owner.namespace.replays.runs;
+    const pair = job.pair.toPair();
+    const before = try owner.pairState(pair);
+    if (incomplete) owner.probe.verdict = incompleteComparison;
+    defer owner.probe.verdict = null;
+    if (paced) {
+        owner.namespace.store.observe_transition = failProbationVerdict;
+        defer owner.namespace.store.observe_transition = null;
+        try std.testing.expectError(error.InjectedFault, owner.work(.due));
+        try std.testing.expectEqual(.running, (try jobRow(owner, job.key)).?.phase);
+        try std.testing.expect(try hasEvidence(owner, job.key));
+        try std.testing.expectEqual(before, try owner.pairState(pair));
+        try std.testing.expectEqual(1, runs.get(job.key).?.failures);
+    }
+    try std.testing.expect(try owner.work(.due));
+    try std.testing.expectEqual(null, try jobRow(owner, job.key));
+    try std.testing.expect(!try hasEvidence(owner, job.key));
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(before.agreements + @intFromBool(!incomplete), after.agreements);
+    try std.testing.expectEqual(before.incomplete + @intFromBool(incomplete), after.incomplete);
+    if (runs.contains(job.key)) return error.RetainedProbationRetry;
+}
+
+fn probationRetryLifetime(prepare: bool, detach: bool, paced: bool, incomplete: bool) !void {
+    const a = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("retry-lifetime");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    _ = try submit(service, a, "retry", text("retry"));
+    const job = try onlyJob(owner);
+    const runs = &held.namespace.replays.runs;
+    {
+        var session = try native.Session(Types).init(service);
+        defer expectCleanup(session.deinit());
+        if (paced) {
+            VerifyHold.arm();
+            defer VerifyHold.disarm();
+            try std.testing.expect(try service.certify());
+            try awaitStoppedVerifier(service);
+            try std.testing.expect(!try service.certify());
+        }
+        const pending = try onlyJob(owner);
+        if (prepare) {
+            owner.verifier.fail_prepare = true;
+            defer owner.verifier.fail_prepare = false;
+            try std.testing.expectError(error.OutOfMemory, owner.work(.due));
+            try std.testing.expectEqual(pending, try onlyJob(owner));
+        } else {
+            refuseVerifierThreads();
+            defer restoreVerifierThreads();
+            try std.testing.expect(!try owner.work(.due));
+            try std.testing.expectEqual(1, JobThreads.count(&JobThreads.started, .verification));
+            try std.testing.expectEqual(pending.runs + 1, (try onlyJob(owner)).runs);
+        }
+        const retry = try onlyJob(owner);
+        try std.testing.expectEqual(job.key, retry.key);
+        try std.testing.expectEqual(.pending, retry.phase);
+        try std.testing.expectEqual(0, retry.charged);
+        if (paced) try std.testing.expectEqual(1, runs.get(job.key).?.failures);
+        if (!detach) {
+            var peer = try held.fixture.open(&held.namespace, false);
+            defer expectCleanup(peer.close(held.fixture.arena.allocator()));
+            if (!paced) return finishProbationRetry(peer.certifier.?, job, false, incomplete);
+            _ = try submit(service, a, "other", text("other"));
+            const other = try laterProbation(owner, job.key);
+            owner.verifier.refused_until = 0;
+            try std.testing.expect(try service.certify());
+            try std.testing.expectEqual(other.key, (try issuedRun(owner)).replay.key);
+            try finishProbationRetry(peer.certifier.?, job, true, incomplete);
+            try std.testing.expect(runs.get(other.key).?.live);
+            session.stop();
+            try std.testing.expect(try peer.certify());
+            try std.testing.expectEqual(null, try jobRow(owner, other.key));
+            try std.testing.expectEqual(0, runs.count());
+            return;
+        }
+    }
+    try finishProbationRetry(owner, job, paced, incomplete);
+}
+
+test "native_certification. a peer retires only the completed probation retry" {
+    try probationRetryLifetime(false, false, true, false);
+}
+
+test "native_certification. detached probation retires a failed preparation on incomplete" {
+    try probationRetryLifetime(true, true, false, true);
+}

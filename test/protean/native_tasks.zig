@@ -18251,3 +18251,87 @@ test "public session shutdown after a failed admission preserves the storage fai
     try fencedBatch(true, false, true, false);
     try fencedBatch(false, false, false, true);
 }
+
+const SparseHistory = enum { preserved, stale, overlap, reopened };
+
+fn sparseHistory(change: SparseHistory, resumes: u32, steps: usize) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try s6bOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    for (0..resumes) |i| {
+        if (i != 0) try fixture.service.park(fixture.frame);
+        try s6bResume(&fixture, id);
+    }
+    const before = (try rootRow(&fixture.namespace, fixture.frame, id)).cut.?;
+    try std.testing.expectEqual(resumes, before.reopens);
+    try s6bPumps(&fixture, steps);
+    try fixture.service.park(fixture.frame);
+    var walk: S6bWalk = try .of(&fixture, id);
+    const moved = walk.row.cut.?;
+    const current = walk.row.pending.?;
+    try std.testing.expectEqual(0, moved.reopens);
+    try std.testing.expectEqual(before.at.?.origin, current.origin);
+    try std.testing.expectEqual(before.at.?.revision + steps, moved.at.?.revision);
+    try std.testing.expectEqualDeep(current.capsule, moved.at.?.capsule.?);
+    try fixture.service.validateWorkspace(fixture.frame, id);
+    switch (change) {
+        .stale, .overlap => {
+            walk.row.cut = before;
+            if (change == .overlap) walk.row.pending.?.origin = before.at.?.revision;
+            try s6bForgeRootCut(&fixture, id, walk.row);
+        },
+        .preserved, .reopened => {
+            try s6bResume(&fixture, id);
+            var next = (try rootRow(&fixture.namespace, fixture.frame, id)).cut.?;
+            try std.testing.expectEqual(1, next.reopens);
+            try std.testing.expectEqual(.reopen, (try walk.admitted(before, next, false)).?);
+            try fixture.service.validateWorkspace(fixture.frame, id);
+            if (change == .preserved) return;
+            next.reopens += resumes;
+            try std.testing.expectError(error.InvalidArchive, walk.admitted(before, next, false));
+        },
+    }
+}
+
+test "T-m6 root a later suspension retires the last published reopen count" {
+    try sparseHistory(.stale, 1, 1);
+}
+
+test "T-m6 root a suspension cannot start inside the last published turn" {
+    try sparseHistory(.overlap, 1, 1);
+}
+
+test "T-m6 root the first reopen after hidden progress starts counting again" {
+    try sparseHistory(.reopened, 1, 1);
+}
+
+test "T-m6 only a bare stamp can name the exact start" {
+    var at: S6bWalk.At = .{ .revision = 7, .origin = 7 };
+    try at.validate();
+    at.capsule = .{ .digest = @splat(1), .bytes = 1 };
+    try std.testing.expectError(error.InvalidArchive, at.validate());
+}
+
+test "T-m6 retaining a begun root before the first pump does not settle reopen debt" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try s6bOwner(&fixture);
+    const frame = fixture.frame;
+    const id = (try fixture.service.submit(frame, "unstepped", 10)).receipt.task;
+    try s6bBeginSlices(&fixture, id);
+    try fixture.service.park(frame);
+    var walk: S6bWalk = try .of(&fixture, id);
+    const pending = walk.row.pending.?;
+    var prior = try walk.refused(pending.capsule, 1);
+    const at = prior.at.?;
+    try std.testing.expectEqual(pending.origin + 1, at.revision);
+    prior.at = .{ .revision = pending.origin, .origin = pending.origin };
+    try walk.carried(prior, prior);
+    var reset = prior;
+    reset.at = at;
+    reset.reopens = 0;
+    try std.testing.expectError(error.InvalidArchive, walk.carried(prior, reset));
+}
