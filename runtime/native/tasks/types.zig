@@ -176,6 +176,7 @@ pub const Work = struct {
 };
 pub const Runnable = struct {
     subject: workspace.Subject,
+    authored_wait: ?state.Digest = null,
     until: i96 = 0,
     pair: ?state.CutPair = null,
 };
@@ -215,9 +216,39 @@ pub const RunnableQueue = struct {
         }
         return null;
     }
-    pub fn remove(self: *RunnableQueue, subject: workspace.Subject) void {
+    pub fn suspendWait(
+        self: *RunnableQueue,
+        subject: workspace.Subject,
+        id: state.Digest,
+    ) void {
         const index = self.find(subject, 0) orelse return;
         if (index >= self.len) return;
+        self.removeAt(index);
+        self.rows.appendAssumeCapacity(.{ .subject = subject, .authored_wait = id });
+    }
+    pub fn awaits(self: *const RunnableQueue, subject: workspace.Subject, id: state.Digest) bool {
+        const index = self.find(subject, self.len) orelse return false;
+        const waiting = self.rows.items(.authored_wait)[index] orelse return false;
+        return same(&waiting, &id);
+    }
+    pub fn removePlacement(self: *RunnableQueue, subject: PlacementSubject) void {
+        var index = self.rows.len;
+        while (index != 0) {
+            index -= 1;
+            const item = self.rows.items(.subject)[index];
+            if (contracts.eql(item.task, subject.task) and contracts.eql(item.work, subject.work))
+                self.removeAt(index);
+        }
+    }
+    pub fn remove(self: *RunnableQueue, subject: workspace.Subject) void {
+        const index = self.find(subject, 0) orelse return;
+        self.removeAt(index);
+    }
+    fn removeAt(self: *RunnableQueue, index: usize) void {
+        if (index >= self.len) {
+            if (self.rows.items(.authored_wait)[index] != null) self.rows.swapRemove(index);
+            return;
+        }
         self.rows.orderedRemove(index);
         self.len -= 1;
         if (index < self.cursor) self.cursor -= 1;

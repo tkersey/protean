@@ -268,16 +268,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // Eligibility is derived from the transaction's complete successor.
             // Reserve before commit: an acknowledged event cannot lose its
             // wake-up to allocation failure, or require each producer to notify.
-            var wake: std.ArrayList(workspace.Subject) = .empty;
+            var wake: std.ArrayList(Waits.Wakeup) = .empty;
             defer wake.deinit(a);
             try workspaceWaitWakeups(self, a, &successor, ownership, &wake);
-            try wake.appendSlice(a, scheduled);
             if (ownership == .acquire) try ensureOwnershipCapacity(self, value.id);
-            try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len);
+            try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len + scheduled.len);
             try store(self).putTask(successor, previous);
             try transition.finish(self.namespace);
             if (ownership == .acquire) claim(self, value.id);
-            for (wake.items) |subject| subjectAddAssumeCapacity(self, subject);
+            if (successor.schedule == .parked and
+                (successor.blocker != null or successor.terminal()))
+                Scheduling.removeRoot(self, successor.id);
+            for (wake.items) |item| Scheduling.wakeWait(self, item);
+            for (scheduled) |subject| subjectAddAssumeCapacity(self, subject);
         }
         pub fn snapshotRecord(
             self: *Self,

@@ -18898,3 +18898,361 @@ test "T-m6 retaining a begun root before the first pump does not settle reopen d
     reset.reopens = 0;
     try std.testing.expectError(error.InvalidArchive, walk.carried(prior, reset));
 }
+
+test "worker start rejects stale dispatch after a peer's earlier resume" {
+    try BlockedDispatch.run(.{});
+}
+
+test "worker start rejects stale entries and honors an explicit resume" {
+    try BlockedDispatch.run(.{ .paired = false });
+    try BlockedDispatch.run(.{ .reverse = true, .probe = false });
+}
+
+const BlockedDispatch = struct {
+    const Service = native.tasks.Service(T);
+    threadlocal var preparations: usize = 0;
+
+    paired: bool = true,
+    reverse: bool = false,
+    probe: bool = true,
+    resume_first: bool = false,
+
+    fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+        preparations += 1;
+        if (preparations == 1) return error.Capacity;
+        return CapturingIncrement.prepare(ctx, payload);
+    }
+
+    fn run(options: BlockedDispatch) !void {
+        const a = std.testing.allocator;
+        var compiled = try protean.compile(a, protean.system(.{
+            .InitialArgs = T.Input,
+            .Result = T.Output,
+            .Failure = T.Failure,
+            .application = Application,
+        }));
+        defer compiled.deinit();
+        const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+        defer a.free(image);
+        _ = try horos.data.program_image.encode(a, compiled.image(), image);
+        var f: OwnerRecoveryFixture = .{ .captured = true, .image = image };
+        defer f.deinit();
+        try f.initAssets();
+        try f.initHandlers();
+        var entries = f.handlers.entries[0..f.grants.len].*;
+        const leaf = &entries[0].declaration;
+        try std.testing.expectEqualStrings("task-owner.increment.v1", leaf.identity);
+        try std.testing.expect(!leaf.inference);
+        preparations = 0;
+        leaf.capture.?.prepare = prepare;
+        f.handlers.entries = &entries;
+        try f.initProfile();
+        try f.initOwner();
+        var peer = if (options.paired) try Service.init(
+            a,
+            f.io,
+            &f.namespace,
+            f.assets,
+            &f.application,
+            f.handlers,
+            f.profile,
+        ) else null;
+        defer if (peer) |*service| expectCleanup(service.close(f.frame));
+        const other = if (peer) |*service| service else &f.service;
+        const first = if (options.reverse) other else &f.service;
+        const second = if (options.reverse) &f.service else other;
+        try options.exercise(&f, first, second);
+    }
+
+    fn withoutWork(service: *Service, frame: std.mem.Allocator) !native.tasks.Step {
+        const step = try service.pump(frame);
+        if (step != .work) return step;
+        try service.notSent(frame, step.work);
+        return error.DispatchWithoutFreshResume;
+    }
+
+    fn exercise(
+        options: BlockedDispatch,
+        f: *OwnerRecoveryFixture,
+        first: *Service,
+        second: *Service,
+    ) !void {
+        const frame = f.frame;
+        const id = (try first.submit(frame, "submit", 20)).receipt.task;
+        const ready = for (0..32) |_| {
+            const task = (try first.task(frame, id)).value;
+            if (task.current_occurrence != null) break task;
+            _ = try withoutWork(first, frame);
+        } else return error.MissingOccurrence;
+        const occurrence = ready.current_occurrence.?;
+        try std.testing.expect((try f.occurrenceRecord(id, occurrence)).state == .ready);
+        if (options.paired) _ = try second.resumeTask(frame, "early", id, ready.revision);
+        try std.testing.expectEqual(.waiting, try withoutWork(first, frame));
+        const blocked = (try second.task(frame, id)).value;
+        try std.testing.expect(blocked.schedule == .parked and blocked.blocker == .capacity);
+        try std.testing.expectEqual(.blocked, try first.status(frame, blocked));
+        try std.testing.expectEqual(.blocked, try second.status(frame, blocked));
+        if (options.probe) {
+            _ = try withoutWork(second, frame);
+            const after = (try second.task(frame, id)).value;
+            try std.testing.expectEqualDeep(blocked, after);
+            try std.testing.expectEqual(.blocked, try second.status(frame, after));
+        }
+        try std.testing.expectEqual(1, preparations);
+        try std.testing.expect((try f.occurrenceRecord(id, occurrence)).state == .ready);
+        const retry = if (options.resume_first) first else second;
+        _ = try retry.resumeTask(frame, "fresh", id, blocked.revision);
+        const step = try retry.pump(frame);
+        try std.testing.expect(step == .work);
+        defer expectCleanup(retry.notSent(frame, step.work));
+        try std.testing.expectEqualDeep(occurrence, step.work.occurrence);
+        try std.testing.expectEqualStrings("increment:20", step.work.prepared.?);
+        try std.testing.expectEqual(2, preparations);
+    }
+};
+
+const ControllerBoundary = enum { checkpoint, placement, retained, stale };
+
+fn controllerBoundary(
+    boundary: ControllerBoundary,
+    through_peer: bool,
+    pace: u64,
+    steps: usize,
+) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = boundary != .checkpoint };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    var peer = try peerService(&fixture);
+    var peer_live = true;
+    defer if (peer_live) expectCleanup(peer.close(frame));
+    fixture.submitted = try service.submit(frame, "controller-boundary", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(&fixture, id);
+    const initial = (try service.task(frame, id)).value;
+    _ = try peer.resumeTask(frame, "take-root", id, initial.revision);
+    if (fixture.moving) {
+        try fixture.configurePlacement();
+        service.profile.placement = &fixture.source_config;
+        peer.profile.placement = &fixture.source_config;
+    }
+    const subject: native.placement.Subject = .{ .task = id };
+    const prior = if (boundary == .stale) try service.placementCut(frame, subject) else null;
+    var walk = try S6bWalk.of(&fixture, id);
+    const pending = walk.row.pending orelse return error.MissingPriorRoot;
+    const before = try walk.at(pending.capsule);
+    const owner = if (through_peer) &peer else service;
+    errdefer if (peer_live and fixture.service_live and owner.residents.active != null) {
+        const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+        expectCleanup(Lifecycle.endActive(owner, .discard));
+    };
+    owner.roots.pace(pace);
+    for (0..steps) |_| try std.testing.expectEqual(.progressed, try owner.pump(frame));
+    const live = owner.residents.active orelse return error.MissingLiveRoot;
+    try std.testing.expect(live.advanced);
+    const position = try live.driver.root.outerRevision();
+    try std.testing.expect(position > before.revision);
+    if (boundary == .checkpoint) {
+        _ = try service.exportCheckpoint(frame, id, fixture.bundle);
+        return expectControllerArchive(&fixture, position);
+    }
+    if (prior) |stale| try std.testing.expectError(
+        error.StaleRevision,
+        service.placementFreeze(frame, subject, "destination", stale, @splat(33)),
+    );
+    const reader = if (boundary == .retained) owner else service;
+    const cut = try reader.placementCut(frame, subject);
+    try expectControllerCut(&fixture, cut, position);
+    const intent = try service.placementFreeze(frame, subject, "destination", cut, @splat(34));
+    try std.testing.expectEqualDeep(cut, intent.cut);
+    if (owner.residents.active != null) return error.FrozenControllerStillLive;
+    const frozen = try rootRow(&fixture.namespace, frame, id);
+    const held = frozen.pending orelse return error.MissingFrozenRoot;
+    const retained = native.placement.ObjectIdentity.optional(held.capsule);
+    try std.testing.expectEqualDeep(cut.outer, retained);
+    try owner.close(frame);
+    if (through_peer) peer_live = false else fixture.service_live = false;
+    const closed = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expect(contracts.eql(frozen, closed));
+    try std.testing.expect(!fixture.namespace.store.fenced);
+}
+
+fn expectControllerCut(
+    fixture: *ControllerMicroprogressFixture,
+    cut: native.placement.Cut,
+    position: u64,
+) !void {
+    const frame = fixture.frame;
+    const row = try rootRow(&fixture.namespace, frame, fixture.subject.task);
+    const saved = row.pending orelse return error.MissingControllerCut;
+    const outer = cut.outer orelse return error.MissingControllerCapsule;
+    try std.testing.expectEqualDeep(native.placement.ObjectIdentity.from(saved.capsule), outer);
+    const bytes = try fixture.namespace.store.object(frame, saved.capsule, null);
+    const capsule = try kosmos.Capsule.read(frame, bytes);
+    if (capsule.record.outer_revision != position) return error.StaleControllerCut;
+}
+
+fn expectControllerArchive(fixture: *ControllerMicroprogressFixture, position: u64) !void {
+    const frame = fixture.frame;
+    const archive = native.testing.archive;
+    var reader = try archive.Reader.open(frame, fixture.bundle);
+    defer reader.deinit();
+    const id = fixture.submitted.receipt.task;
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const ref = archive.record(reader.manifest.value, .root_operation, identity) orelse
+        return error.MissingArchivedRoot;
+    const bytes = try reader.object(frame, ref, null);
+    const saved = try contracts.decodeOwned(native.testing.state.RootOperation, frame, bytes);
+    const pending = saved.value.pending orelse return error.MissingArchivedCapsule;
+    const capsule = try kosmos.Capsule.read(frame, try reader.object(frame, pending.capsule, null));
+    if (capsule.record.outer_revision != position) return error.StaleControllerArchive;
+}
+
+test "controller microprogress exports a peer's latest capsule without a placement cut" {
+    try controllerBoundary(.checkpoint, true, 1, 1);
+}
+
+test "controller microprogress freezes the latest peer capsule through close" {
+    try controllerBoundary(.placement, true, 1, 1);
+}
+
+test "controller microprogress retires a peer that already retained its live capsule" {
+    try controllerBoundary(.retained, true, 1, 1);
+}
+
+test "controller microprogress rejects a cut preceding a peer's physical progress" {
+    try controllerBoundary(.stale, true, 1, 1);
+}
+
+test "controller microprogress exports and freezes fresh progress on the same service" {
+    try controllerBoundary(.checkpoint, false, 1, 1);
+    try controllerBoundary(.placement, false, 1, 1);
+}
+
+test "pure recovery interrupts queued work when its issuer closes before a peer pumps" {
+    try queuedRecoveryRetirement(.{});
+}
+
+test "pure recovery interrupts queued work when its issuer parks" {
+    try queuedRecoveryRetirement(.{ .park = true });
+}
+
+test "pure recovery survives close of the peer that requested prior cancellation" {
+    try queuedRecoveryRetirement(.{ .retire_peer = true });
+}
+
+test "pure recovery survives park of the peer that requested prior cancellation" {
+    try queuedRecoveryRetirement(.{ .retire_peer = true, .park = true });
+}
+
+fn queuedRecoveryRetirement(options: struct {
+    retire_peer: bool = false,
+    park: bool = false,
+    pump_first: bool = false,
+    replay_first: bool = false,
+}) !void {
+    var fixture: PureRecoveryFixture = .{ .scenario = .prior_cancel };
+    defer fixture.deinit();
+    try fixture.prepare();
+    var peer = try fixture.openService(false);
+    var peer_live = true;
+    defer if (peer_live) expectCleanup(peer.close(fixture.frame));
+    const cancellation = try peer.requestCancel(
+        fixture.frame,
+        "prior-cancel",
+        fixture.original.task,
+        "settle then cancel",
+    );
+    try std.testing.expect(!cancellation.replayed);
+    try fixture.admit();
+    try std.testing.expectEqual(cancellation.receipt.revision, fixture.expected_revision);
+    if (options.pump_first) try pumpRecoveryPeer(&peer, fixture.frame);
+    if (options.replay_first) try replayQueuedRecovery(&fixture, &peer);
+    const retiring = if (options.retire_peer) &peer else &fixture.service;
+    if (options.park) {
+        try retiring.park(fixture.frame);
+    } else {
+        try retiring.close(fixture.frame);
+        if (options.retire_peer) peer_live = false else fixture.service_live = false;
+    }
+    if (options.retire_peer) return finishQueuedRecovery(&fixture);
+    try pumpRecoveryPeer(&peer, fixture.frame);
+    var stopped = try peer.reconciliation(
+        fixture.frame,
+        fixture.original.task,
+        fixture.admitted.receipt.reconciliation.?,
+    );
+    defer stopped.deinit();
+    try std.testing.expectEqual(.unresolved, std.meta.activeTag(stopped.value.outcome));
+    try std.testing.expectEqual(.interrupted, stopped.value.outcome.unresolved);
+    try std.testing.expectEqual(.none, stopped.value.provenance);
+    var task = try peer.task(fixture.frame, fixture.original.task);
+    defer task.deinit();
+    try std.testing.expectEqual(.unknown, try peer.status(fixture.frame, task.value));
+    try std.testing.expect(task.value.cancellation != null and !task.value.cancellation_applied);
+    try replayQueuedRecovery(&fixture, &peer);
+    try pumpRecoveryPeer(&peer, fixture.frame);
+    try std.testing.expectEqual(0, PureRecoveryFixture.Pure.derivations.load(.acquire));
+    _ = try fixture.namespace.store.auditRetention(
+        fixture.handlers,
+        fixture.application.image_identity,
+    );
+}
+
+fn pumpRecoveryPeer(peer: *native.tasks.Service(FairTypes), frame: std.mem.Allocator) !void {
+    for (0..8) |_| switch (try peer.pump(frame)) {
+        .idle => return,
+        .work => |work| {
+            try peer.notSent(frame, work);
+            return error.UnexpectedPeerDispatch;
+        },
+        .progressed, .waiting => {},
+    };
+    return error.RecoveryPeerDidNotQuiesce;
+}
+
+fn replayQueuedRecovery(
+    fixture: *PureRecoveryFixture,
+    peer: *native.tasks.Service(FairTypes),
+) !void {
+    const replay = try peer.reconcile(
+        fixture.frame,
+        "pure-recover",
+        fixture.original.task,
+        fixture.expected_revision,
+        fixture.original.occurrence,
+        fixture.original.attempt,
+        .rederive,
+    );
+    try std.testing.expect(replay.replayed);
+    try std.testing.expectEqualDeep(fixture.admitted.receipt, replay.receipt);
+}
+
+fn finishQueuedRecovery(fixture: *PureRecoveryFixture) !void {
+    for (0..8) |_| {
+        const step = try fixture.service.pump(fixture.frame);
+        if (step != .work) continue;
+        fixture.work = step.work;
+        errdefer if ((!fixture.worker_started or fixture.worker_releasable) and
+            fixture.service.holdsAttempt(fixture.work))
+            expectCleanup(fixture.service.notSent(fixture.frame, fixture.work));
+        try std.testing.expect(fixture.work.recovery != null);
+        try std.testing.expectEqualDeep(
+            fixture.admitted.receipt.reconciliation.?,
+            fixture.work.recovery.?.id,
+        );
+        try std.testing.expect(!try fixture.service.shouldCancelWork(fixture.work));
+        fixture.worker = try native.testing.Worker.init(fixture.a, fixture.io);
+        fixture.worker_live = true;
+        try fixture.worker.start(fixture.work, &fixture.service, null);
+        fixture.worker_started = true;
+        try fixture.joinWorker();
+        try std.testing.expect(!try fixture.settle());
+        try fixture.success();
+        try std.testing.expectEqual(1, PureRecoveryFixture.Pure.derivations.load(.acquire));
+        return;
+    }
+    return error.MissingQueuedRecovery;
+}

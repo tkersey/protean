@@ -45,7 +45,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const semanticRuntime = Observations.semanticRuntime;
         const settleWorkspaceReply = Waits.settleWorkspaceReply;
         const store = Lifecycle.store;
-        const subjectRemove = Scheduling.subjectRemove;
         const validateWorkspaceReadIn = Replay.validateWorkspaceReadIn;
         const workspaceBuildSource = Sources.workspaceBuildSource;
         const workspaceCandidateObservation = Observations.workspaceCandidateObservation;
@@ -68,7 +67,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
-        const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
@@ -215,7 +213,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 if (!retained or (pending.residual != null and !parked))
                     try parkWorkspaceWait(self, a, initial, pending, selection, retained);
-                subjectRemove(self, .{ .task = initial.id, .residual = pending.residual });
+                var next = self.namespace.services.first;
+                while (next) |pool| : (next = pool.next) {
+                    pool.runnable.suspendWait(.{
+                        .task = initial.id,
+                        .residual = pending.residual,
+                    }, pending.id);
+                }
                 try retire(self, a);
                 return .waiting;
             }

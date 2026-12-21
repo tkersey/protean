@@ -30581,3 +30581,226 @@ test "workspace commands preserve the floor of an abandoned turn at the next beg
 test "workspace commands keep the origin of a retired cancellation in its refusal" {
     try withContextOwner(retiredCancelHistory);
 }
+
+const AuthoredWake = struct {
+    writer: enum { owner, peer, unclaimed } = .peer,
+    foreign_profile: bool = false,
+    replay: bool = false,
+    close_peer: bool = false,
+};
+
+fn amendAuthoredWait(
+    selected: *AuthoredWaitCase,
+    writer: *native.tasks.Service(WaitTypes),
+    replay: bool,
+) !void {
+    const fixture = selected.fixture;
+    const task = selected.parent.receipt.task;
+    var guarded: AfterCommitAllocator = .{
+        .backing = fixture.scratch,
+        .namespace = &fixture.namespace,
+        .generation = fixture.namespace.store.head.generation,
+    };
+    const id = "authored-wake-message";
+    const first = try writer.message(guarded.allocator(), id, task, selected.selection);
+    try std.testing.expectEqual(0, guarded.rejected);
+    try std.testing.expect(!first.replayed);
+    if (replay) {
+        const again = try writer.message(fixture.scratch, id, task, selected.selection);
+        try std.testing.expect(again.replayed);
+        try std.testing.expectEqualDeep(first.receipt.id, again.receipt.id);
+    }
+    var queued = try writer.task(fixture.a, task);
+    defer queued.deinit();
+    try std.testing.expectEqual(1, queued.value.messages.items.len);
+}
+
+fn checkAuthoredWake(plan: AuthoredWake) !void {
+    const protean = @import("protean");
+    var compiled = try protean.compile(
+        std.testing.allocator,
+        protean.system(.{
+            .InitialArgs = void,
+            .Result = WaitTypes.Output,
+            .Failure = void,
+            .application = WaitApplication,
+        }),
+    );
+    defer compiled.deinit();
+    var fixture: AuthoredWaitFixture = .{};
+    defer fixture.deinit();
+    try fixture.initImage(&compiled);
+    try fixture.initHandlers();
+    try fixture.initProfile();
+    try fixture.initOwner();
+    try fixture.initSource();
+    var selected: AuthoredWaitCase = .{
+        .fixture = &fixture,
+        .scenario = .owned_message,
+        .index = 0,
+    };
+    defer selected.deinit();
+    try selected.submit();
+    try selected.selectAndWait();
+    var profile = fixture.profile;
+    if (plan.foreign_profile) profile.bytes = "different-wait-launch";
+    var peer = try native.tasks.Service(WaitTypes).init(
+        fixture.a,
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        profile,
+    );
+    var peer_open = true;
+    defer if (peer_open) support.expectCleanup(peer.close(fixture.a));
+    const a = fixture.scratch;
+    try std.testing.expectEqual(.idle, try fixture.service.pump(a));
+    if (plan.writer == .unclaimed) {
+        try fixture.service.close(a);
+        fixture.service_open = false;
+    }
+    const writer = if (plan.writer == .owner) &fixture.service else &peer;
+    try amendAuthoredWait(&selected, writer, plan.replay);
+    try std.testing.expectEqual(.idle, try peer.pump(a));
+    if (plan.writer == .unclaimed) return;
+    if (plan.close_peer) {
+        try peer.close(a);
+        peer_open = false;
+    }
+    for (0..30) |_| {
+        const step = try fixture.service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step != .idle) break;
+    } else return error.LiveAuthoredWaitStayedIdle;
+    try selected.observeCompletion();
+    try selected.cancelChildren();
+    try selected.observeDisposal();
+}
+
+test "AUT-07 authored wait wakes its live owner when an unclaimed peer sends a message" {
+    try checkAuthoredWake(.{});
+}
+
+test "AUT-07 authored wait survives an incompatible writer replaying a message and closing" {
+    try checkAuthoredWake(.{ .foreign_profile = true, .replay = true, .close_peer = true });
+}
+
+test "AUT-07 authored wait input preserves a local claim and never replaces a closed one" {
+    try checkAuthoredWake(.{ .writer = .owner });
+    try checkAuthoredWake(.{ .writer = .unclaimed });
+}
+
+const PeerRestart = struct {
+    evict: bool = false,
+    shelve: bool = false,
+    depth: u64 = 1,
+    quantum: u64 = 1,
+
+    var selected: PeerRestart = .{};
+
+    fn run(plan: PeerRestart) !void {
+        selected = plan;
+        defer selected = .{};
+        try withContextOwner(exercise);
+    }
+
+    fn exercise(fixture: anytype) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const profile = service.profile;
+        const authored = try authoredRoot(service, a);
+        try validatedPolicy(service, native.testing.digest(authored));
+        const roots = service.profile.semantic_construction.?.roots;
+        defer {
+            service.allocator.free(roots);
+            service.profile = profile;
+        }
+        const sliced = try authoredSliced(fixture, authored, "peer-restart");
+        const task = sliced.task;
+        const id = sliced.work;
+        const ready = service.residents.active orelse return error.MissingResident;
+        try std.testing.expectEqual(id, ready.subject.work);
+        try std.testing.expect(ready.driver.work.sliced() and !ready.driver.work.advancing());
+        const raw = try ready.driver.work.outerRevision();
+        const Service = @TypeOf(service.*);
+        const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
+        if (selected.shelve) try Lifecycle.shelve(service, a);
+        var peer = try Service.init(
+            fixture.a,
+            fixture.io,
+            fixture.namespace,
+            fixture.assets,
+            fixture.application,
+            fixture.handlers.*,
+            service.profile,
+        );
+        defer support.expectCleanup(peer.close(fixture.a));
+        const refused = try refuseRestart(&peer, a, sliced, raw);
+        try std.testing.expectEqual(ready.execution_revision, refused.execution_revision);
+        try std.testing.expectEqual(ready.realization_revision, refused.realization_revision);
+        if (selected.evict) try Lifecycle.discardSubject(service, .{ .task = task, .work = id });
+        try awaitWorkRetry(service, refused);
+        try pumpQuantum(service, a, task, id, "peer-retry", selected.quantum);
+        const resumed = (try service.workspaceWork(a, task, id)).value;
+        const next = resumed.outer_operation orelse return error.MissingOperation;
+        const floor = refused.floor.?;
+        try std.testing.expect(try native.testing.turn_verdict.pendingCancel(
+            &service.namespace.store,
+            a,
+            next,
+        ));
+        try std.testing.expect(next.origin >= floor);
+        const bytes = try service.namespace.store.object(a, next.capsule, null);
+        var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, bytes);
+        defer cap.deinit();
+        try std.testing.expect(cap.value.record.outer_revision > next.origin);
+        try std.testing.expectEqual(null, resumed.floor);
+        try service.validateWorkspace(a, task);
+    }
+
+    fn refuseRestart(
+        peer: anytype,
+        a: std.mem.Allocator,
+        sliced: AuthoredFixture,
+        raw: u64,
+    ) !native.workspace.Work {
+        const task = sliced.task;
+        const id = sliced.work;
+        const turns = native.testing.turn_verdict;
+        const Refusals = turns.Operations(ContextTypes, @TypeOf(peer.*));
+        const revision = for (0..64) |i| {
+            const op = try std.fmt.allocPrint(a, "peer-slice-{d}", .{i});
+            try pumpQuantum(peer, a, task, id, op, 1);
+            const row = (try peer.workspaceWork(a, task, id)).value;
+            try std.testing.expect(row.cut == null and row.current_occurrence == null);
+            const pending = row.outer_operation orelse return error.MissingOperation;
+            try std.testing.expect(!try turns.pendingCancel(&peer.namespace.store, a, pending));
+            var pos = try Refusals.position(peer, a, pending.capsule, 0);
+            defer pos.deinit();
+            if (pos.at.revision >= raw + selected.depth) break pos.at.revision;
+        } else return error.InsufficientProgress;
+        const faults = native.evaluator.kosmosRefusals();
+        defer faults.* = .{};
+        faults.* = .{ .err = error.Busy, .site = .advance, .times = 1 };
+        const cancel = native.workspace.Command{ .cancel = .{ .bytes = "peer" } };
+        try controlWork(peer, a, task, id, cancel, "peer-cancel");
+        try std.testing.expectEqual(1, faults.fired);
+        const refused = (try peer.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(null, refused.outer_operation);
+        try std.testing.expectEqual(@as(?u64, revision + 1), refused.floor);
+        const cut = refused.cut orelse return error.MissingRefusal;
+        try std.testing.expect(cut.cancel and cut.class == .transient);
+        try std.testing.expectEqualStrings("Busy", try cut.@"error".text());
+        return refused;
+    }
+};
+
+test "workspace commands honor a peer's cancellation floor on a ready work resident" {
+    try PeerRestart.run(.{});
+}
+
+test "workspace commands honor a peer's cancellation floor after work eviction" {
+    try PeerRestart.run(.{ .evict = true });
+}

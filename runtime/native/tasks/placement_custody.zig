@@ -24,13 +24,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const record = Records.record;
         const requireMovableControllerDependency = Observers.requireMovableControllerDependency;
         const requireObserverMobility = Observers.requireObserverMobility;
-        const retainRootOperation = Controller.retainRootOperation;
-        const retire = Lifecycle.retire;
         const retirePlacementFiles = Transport.retirePlacementFiles;
         const rootImage = Controller.rootImage;
         const rootOperation = Controller.rootOperation;
         const store = Lifecycle.store;
-        const subjectRemove = Scheduling.subjectRemove;
         const validateArchiveAdmissions = Occurrences.validateArchiveAdmissions;
         const validateWorkspaceArchive = Snapshots.validateWorkspaceArchive;
         const workspaceIds = Recovery.workspaceIds;
@@ -42,7 +39,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const PlacementControl = @import("placement_control.zig").Operations(Types, Self);
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
-        const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
@@ -117,9 +113,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
         ) !@import("../placement.zig").Cut {
+            var parent = try self.task(a, subject.task);
+            defer parent.deinit();
+            return currentCut(self, a, &parent, subject.work);
+        }
+        fn currentCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *contracts.Decoded(state.Task),
+            work: ?state.Digest,
+        ) !@import("../placement.zig").Cut {
+            if (work == null) try retainController(self, a, parent, .placement);
+            return storedCut(self, a, parent.value, work);
+        }
+        pub fn retainController(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *contracts.Decoded(state.Task),
+            boundary: enum { placement, checkpoint },
+        ) !void {
+            const local = self.residents;
+            defer self.residents = local;
+            const epoch = self.scheduling.retained_epoch;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                const active = pool.active orelse continue;
+                if (!placed(active, .{ .task = parent.value.id })) continue;
+                self.residents = pool;
+                if (pool == local and boundary == .checkpoint) {
+                    try Lifecycle.retire(self, a);
+                } else _ = try Lifecycle.retainActive(self, a);
+            }
+            if (epoch == self.scheduling.retained_epoch) return;
+            const refreshed = try self.task(a, parent.value.id);
+            parent.deinit();
+            parent.* = refreshed;
+        }
+        pub fn storedCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: ?state.Digest,
+        ) !@import("../placement.zig").Cut {
             const p = @import("../placement.zig");
-            if (subject.work) |id| {
-                var child = try self.workspaceWork(a, subject.task, id);
+            if (work) |id| {
+                var child = try self.workspaceWork(a, parent.id, id);
                 defer child.deinit();
                 const value = child.value;
                 return .{
@@ -136,19 +174,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .runtime = p.ObjectIdentity.optional(value.runtime),
                 };
             }
-            _ = try Lifecycle.retainActive(self, a);
-            var parent = try self.task(a, subject.task);
-            defer parent.deinit();
-            var saved = try rootOperation(self, a, parent.value);
+            var saved = try rootOperation(self, a, parent);
             defer if (saved) |*item| item.deinit();
             return .{
-                .execution = parent.value.execution_revision,
-                .control = parent.value.revision,
-                .realization = parent.value.realization_revision,
-                .checkpoint = p.ObjectIdentity.from(parent.value.checkpoint),
+                .execution = parent.execution_revision,
+                .control = parent.revision,
+                .realization = parent.realization_revision,
+                .checkpoint = p.ObjectIdentity.from(parent.checkpoint),
                 .outer = p.ObjectIdentity.optional(if (saved != null and
                     saved.?.value.pending != null) saved.?.value.pending.?.capsule else null),
-                .runtime = p.ObjectIdentity.optional(parent.value.controller_runtime),
+                .runtime = p.ObjectIdentity.optional(parent.controller_runtime),
             };
         }
         pub fn placementFreeze(
@@ -186,7 +221,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try journal.requireSettled(store(self), a, subject, site);
             try requireSettledPlacementMoves(self, a, subject, site, transfer);
             try compatible(self, parent.value);
-            if (!std.meta.eql(expected, try placementCut(self, a, subject)))
+            if (!contracts.eql(expected, try currentCut(self, a, &parent, subject.work)))
                 return error.StaleRevision;
             if (self.namespace.services.holdsPlacement(subject)) return error.UnsettledOccurrence;
             try @import("request_stage.zig").requireParked(a, store(self), subject.task);
@@ -206,7 +241,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const frozen = try current.freeze(site, intent);
             try retirePlacementSubject(self, a, subject);
             try publishPlacementFreeze(self, a, parent.value, subject, site, frozen, intent);
-            subjectRemove(self, .{ .task = subject.task, .work = subject.work });
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) pool.runnable.removePlacement(subject);
             return intent;
         }
         fn requireMoveIntent(
@@ -231,10 +267,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             // Retire before publication. If retirement fails, nothing has been
             // offered and the sole source retains its prior ownership.
-            try Lifecycle.retireOwned(self, a, .{
+            const selected: workspace.Subject = .{
                 .task = subject.task,
                 .work = subject.work,
-            }, placed);
+            };
+            const local = self.residents;
+            defer self.residents = local;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                self.residents = pool;
+                if (pool.active) |active| if (placed(active, selected)) {
+                    try Lifecycle.endActive(self, if (active.turn != null) .discard else .retire);
+                };
+                try Lifecycle.retireOwned(self, a, selected, placed);
+            }
         }
         fn placed(active: Active, subject: workspace.Subject) bool {
             return contracts.eql(active.task, subject.task) and

@@ -1013,6 +1013,9 @@ pub const Driver = opaque {
             ),
         };
     }
+    pub fn readyAt(self: *Driver, floor: ?u64) bool {
+        return self.storage().advance == .ready and self.turnBaseline() == @max(1, floor orelse 0);
+    }
     pub fn turnBaseline(self: *Driver) u64 {
         return switch (self.storage().advance) {
             .ready, .published => |floor| @max(1, floor),

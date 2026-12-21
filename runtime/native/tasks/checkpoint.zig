@@ -62,16 +62,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !archive_api.Exported {
             try archiveAccess(self, task_id);
             try self.namespace.barrier();
-            try retire(self, a);
+            var value = try self.task(a, task_id);
+            defer value.deinit();
+            try compatible(self, value.value);
+            try PlacementCustody.retainController(self, a, &value, .checkpoint);
             var compiler_facts: Compiler.CompilerFacts = .{ .allocator = self.allocator };
             defer compiler_facts.deinit();
             const prior_compiler_facts = self.compiler_facts;
             if (self.compiler_facts == null) self.compiler_facts = &compiler_facts;
             defer self.compiler_facts = prior_compiler_facts;
             _ = try store(self).auditRetention(self.handlers, self.application.image_identity);
-            var value = try self.task(a, task_id);
-            defer value.deinit();
-            try compatible(self, value.value);
             {
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
@@ -720,7 +720,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const intent = transfer.offer.value.intent;
                 if (!std.meta.eql(value.id, intent.subject.task) or
                     !std.meta.eql(original_runtime, intent.source_native) or
-                    !std.meta.eql(try self.placementCut(a, intent.subject), intent.cut) or
+                    !contracts.eql(
+                        try PlacementCustody.storedCut(self, a, value, intent.subject.work),
+                        intent.cut,
+                    ) or
                     !std.meta.eql(
                         try self.placementCompatibility(a, intent.subject),
                         intent.compatibility,

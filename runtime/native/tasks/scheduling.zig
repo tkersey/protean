@@ -70,13 +70,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn runnableAppendAssumeCapacity(self: *Self, id: state.TaskId) void {
             subjectAppendAssumeCapacity(self, .{ .task = id });
         }
+        pub fn wakeWait(
+            self: *Self,
+            wake: @import("workspace_waits.zig").Operations(Types, Self).Wakeup,
+        ) void {
+            if (wake.queue == self.runnable) {
+                subjectAddAssumeCapacity(self, wake.subject);
+            } else {
+                appendTo(self, wake.queue, wake.subject, wake.occurrence_id);
+            }
+        }
         fn subjectAppendAssumeCapacity(self: *Self, subject: workspace.Subject) void {
-            const queue = self.runnable;
+            appendTo(self, self.runnable, subject, null);
+        }
+        fn appendTo(
+            self: *Self,
+            queue: *task_types.RunnableQueue,
+            subject: workspace.Subject,
+            authored_wait: ?state.Digest,
+        ) void {
             const services = &self.namespace.services;
-            const entry: task_types.Runnable = if (services.delayed(subject)) |index|
+            var entry: task_types.Runnable = if (services.delayed(subject)) |index|
                 services.delays.items[index]
             else
                 .{ .subject = subject };
+            entry.authored_wait = authored_wait;
             if (queue.find(subject, queue.len)) |i| queue.rows.swapRemove(i);
             if (queue.cursor == 0) {
                 queue.appendAssumeCapacity(entry);
@@ -155,7 +173,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (index < queue.len) {
                 queue.items(.until)[index] = 0;
                 queue.items(.pair)[index] = null;
-            } else queue.rows.swapRemove(index);
+            } else if (queue.rows.items(.authored_wait)[index] == null)
+                queue.rows.swapRemove(index);
         }
         pub fn pace(self: *Self, subject: workspace.Subject, cut: state.CutRecord) void {
             const step: u6 = @intCast((cut.refusals -| 1) % turn_verdict.retries);
@@ -175,13 +194,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const queue = &pool.runnable;
                 const index = queue.find(subject, 0) orelse continue;
                 if (index < queue.len) {
-                    queue.rows.set(index, entry);
-                } else queue.rows.swapRemove(index);
+                    queue.items(.until)[index] = entry.until;
+                    queue.items(.pair)[index] = entry.pair;
+                } else if (queue.rows.items(.authored_wait)[index] == null)
+                    queue.rows.swapRemove(index);
             }
         }
         pub fn cancelWaitReservation(self: *Self, subject: workspace.Subject) void {
             const queue = self.runnable;
-            if (queue.find(subject, queue.len)) |i| queue.rows.swapRemove(i);
+            if (queue.find(subject, queue.len)) |i| clearDeadline(queue, i);
         }
         pub fn unpace(self: *Self, subject: workspace.Subject) void {
             const services = &self.namespace.services;
@@ -238,6 +259,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
                 if (self.verifying(id) or waitingAt(self, index)) continue;
+                if (self.runnable.items(.authored_wait)[index]) |expected| {
+                    var parent = try self.task(a, id.task);
+                    defer parent.deinit();
+                    compatible(self, parent.value) catch continue;
+                    const current = parent.value.current_occurrence;
+                    if (id.residual == null and !contracts.eql(current, expected)) {
+                        subjectRemove(self, id);
+                        continue;
+                    }
+                    self.runnable.items(.authored_wait)[index] = null;
+                }
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|

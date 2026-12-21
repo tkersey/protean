@@ -42,8 +42,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             var ready = parent.messages.items.len != 0 or parent.cancellation != null;
             for (selection.works.items) |ref| {
-                var work =
-                    try self.workspaceWork(a, parent.id, try wp.identity(ref, .work));
+                const id = try wp.identity(ref, .work);
+                var work = try Programs.retainedWorkspaceWork(self, a, parent.id, id);
                 defer work.deinit();
                 ready = ready or
                     work.value.event_watermark > selection.after or
@@ -51,27 +51,60 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return ready;
         }
+        pub const Wakeup = struct {
+            queue: *task_types.RunnableQueue,
+            subject: workspace.Subject,
+            occurrence_id: state.Digest,
+        };
+        fn ownsWait(self: *Self, parent: state.Task, ownership: Ownership) bool {
+            compatible(self, parent) catch return false;
+            if (ownership == .acquire) return true;
+            for (self.owned.items) |id| if (contracts.eql(id, parent.id)) return true;
+            return false;
+        }
+        fn prepareWakeups(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            subject: workspace.Subject,
+            id: state.Digest,
+            owned: bool,
+            wake: *std.ArrayList(Wakeup),
+        ) !bool {
+            const start = wake.items.len;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                if (queue == self.runnable) {
+                    if (!owned) continue;
+                } else if (!queue.awaits(subject, id)) continue;
+                if (start == wake.items.len and !try workspaceWaitReadyAt(self, a, parent, id))
+                    return false;
+                try wake.append(a, .{ .queue = queue, .subject = subject, .occurrence_id = id });
+            }
+            return start != wake.items.len;
+        }
         pub fn workspaceWaitWakeups(
             self: *Self,
             a: std.mem.Allocator,
             parent: *state.Task,
             ownership: Ownership,
-            wake: *std.ArrayList(workspace.Subject),
+            wake: *std.ArrayList(Wakeup),
         ) !void {
             if (!try hasLocalCustody(self, a, parent.id, null)) return;
-            var owned = ownership == .acquire;
-            for (self.owned.items) |id| owned = owned or std.meta.eql(id, parent.id);
-            if (!owned) return;
-            // Custody can retain cancellation while this launch cannot execute
-            // the task. Journal writes must not turn that ownership into a wake.
-            compatible(self, parent.*) catch |err| switch (err) {
-                error.IncompatibleProfile => return,
-            };
-            if (!parent.terminal() and parent.blocker != .publication_refused) {
-                if (parent.current_occurrence) |id| {
-                    if (try workspaceWaitReadyAt(self, a, parent.*, id))
-                        try wake.append(a, .{ .task = parent.id });
-                }
+            const owned = ownsWait(self, parent.*, ownership);
+            if (!owned and self.namespace.services.first == self.residents and
+                self.residents.next == null) return;
+            if (!parent.terminal() and parent.blocker == null) {
+                if (parent.current_occurrence) |id| _ = try prepareWakeups(
+                    self,
+                    a,
+                    parent.*,
+                    .{ .task = parent.id },
+                    id,
+                    owned,
+                    wake,
+                );
             }
             const ids = try controllerResidualIds(self, a, parent.id);
             defer a.free(ids);
@@ -90,12 +123,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     !residual.value.cancellation_applied)
                     continue;
                 const current = residual.value.current_occurrence orelse continue;
-                if (!try workspaceWaitReadyAt(self, a, parent.*, current)) continue;
+                const subject: workspace.Subject = .{ .task = parent.id, .residual = id };
+                if (!try prepareWakeups(self, a, parent.*, subject, current, owned, wake))
+                    continue;
                 residual.value.schedule = .queued;
                 residual.value.blocker = null;
                 try Controller.putResidual(self, residual.value);
                 try residualProgressEvent(self, a, parent, residual.value);
-                try wake.append(a, .{ .task = parent.id, .residual = id });
             }
         }
         fn workspaceWaitReadyAt(

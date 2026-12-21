@@ -16,6 +16,7 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
+        const Cancellation = @import("cancellation.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
@@ -563,8 +564,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn close(self: *Self, a: std.mem.Allocator) !void {
             if (!self.attempts.idle() or self.session_attached) return error.Busy;
             try Execution.flushTurns(self, a, null);
+            if (!store(self).fenced) {
+                try self.namespace.barrier();
+                for (self.owned.items) |id|
+                    _ = try Cancellation.interruptQueuedRecoveries(self, a, id, .close);
+            }
             self.realizations.stop();
-            if (!store(self).fenced) try self.namespace.barrier();
             if (self.placement_job) |job| {
                 job.job.deinit();
                 self.placement_job = null;
@@ -601,22 +606,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Execution.flushTurns(self, a, null);
             try self.namespace.barrier();
             if (!self.attempts.idle()) return error.Busy;
-            self.realizations.stop();
-            self.preparations.abandon();
-            if (self.placement_job) |job| {
-                job.job.deinit();
-                self.placement_job = null;
-            }
-            self.placement_peers.deinit(self.allocator);
-            self.placement_notices.deinit(self.allocator);
-            self.placement_pending.clearRetainingCapacity();
-            self.rechecks.clear(self.allocator, self.recordingHost());
             for (self.owned.items) |id| {
                 // Host suspension drops volatile ownership, not the child's
                 // admitted scheduling intent. Explicit task resume restores
                 // eligible children; a controller work.park remains durable.
                 if (!try hasLocalCustody(self, a, id, null) and
                     !try hasFrozenCustody(self, a, id, null))
+                    continue;
+                const recovery = try Cancellation.interruptQueuedRecoveries(self, a, id, .park);
+                if (recovery == .peer_root or self.namespace.services.find(.{ .task = id }) != null)
                     continue;
                 _ = try yieldController(self, a, .{ .task = id });
                 var decoded = try task(self, a, id);
@@ -633,6 +631,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const Scheduling = @import("scheduling.zig").Operations(Types, Self);
                 Scheduling.removeRoot(self, id);
             }
+            self.realizations.stop();
+            self.preparations.abandon();
+            if (self.placement_job) |job| {
+                job.job.deinit();
+                self.placement_job = null;
+            }
+            self.placement_peers.deinit(self.allocator);
+            self.placement_notices.deinit(self.allocator);
+            self.placement_pending.clearRetainingCapacity();
+            self.rechecks.clear(self.allocator, self.recordingHost());
             @import("scheduling.zig").Operations(Types, Self).parkAll(self);
             try retireAll(self, a);
         }

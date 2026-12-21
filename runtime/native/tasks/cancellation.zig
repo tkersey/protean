@@ -151,7 +151,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // A new cancellation can also interrupt admitted recovery before
             // it acquires the worker. Prior cancellation intent does not abort
             // a later explicit recovery needed to settle unknown delivery.
-            try interruptQueuedRecoveries(self, a, task_id);
+            _ = try interruptQueuedRecoveries(self, a, task_id, .cancel);
             if (needs_cancellation) {
                 claim(self, task_id);
             }
@@ -215,11 +215,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
-        fn interruptQueuedRecoveries(
+        pub fn interruptQueuedRecoveries(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
-        ) !void {
+            cause: enum { cancel, close, park },
+        ) !enum { released, peer_root } {
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body W" ++
                     "HERE r.task=? AND r.kind='reconciliation'",
@@ -228,10 +229,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer query.deinit();
             var pending_ids: ArrayList(state.Digest) = .empty;
             defer pending_ids.deinit(a);
+            var peer_root = false;
             while (try query.step() == .row) {
                 var item = try decodeOwned(state.Reconciliation, a, try query.bytes(0));
                 defer item.deinit();
                 if (item.value.outcome != .pending) continue;
+                if (cause != .cancel) {
+                    const epoch = item.value.owner_epoch orelse return error.CorruptState;
+                    if (!same(&epoch, &self.owner_epoch)) {
+                        if (cause == .park and !peer_root and self.namespace.services.live(epoch)) {
+                            var parent = try task(self, a, task_id);
+                            defer parent.deinit();
+                            const root = parent.value.current_occurrence;
+                            peer_root = contracts.eql(root, item.value.occurrence);
+                        }
+                        continue;
+                    }
+                }
                 if (recoveryInFlight(self, task_id, item.value.id)) continue;
                 try pending_ids.append(a, item.value.id);
             }
@@ -256,9 +270,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pending.value,
                     item.value,
                     null,
-                    .unavailable,
+                    if (cause == .cancel) .unavailable else .interrupted,
                 );
             }
+            return if (peer_root) .peer_root else .released;
         }
         pub fn resumeTask(
             self: *Self,

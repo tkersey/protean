@@ -96,7 +96,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
             );
             try persist(self, a, value, parent.revision, "controller.preparation", .preserve);
-            if (parked) runnableRemove(self, value.id);
+            if (parked) Scheduling.removeRoot(self, value.id);
             return .progressed;
         }
         fn controllerPreparationFailure(

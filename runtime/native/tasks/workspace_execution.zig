@@ -365,18 +365,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !*evaluator.Driver {
             try Lifecycle.dropTurn(self, .{ .task = value.task, .work = value.id });
             try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
+            const capsule: ?state.Reference = if (value.outer_operation) |op| op.capsule else null;
             if (self.residents.active) |active| {
                 if (std.meta.eql(active.task, value.task) and active.subject == .work and
                     std.meta.eql(active.subject.work, value.id) and
                     active.execution_revision == value.execution_revision and
                     active.realization_revision == value.realization_revision and
-                    std.meta.eql(
-                        active.outer_operation,
-                        if (value.outer_operation) |pending| @as(
-                            ?state.Reference,
-                            pending.capsule,
-                        ) else null,
-                    )) return active.driver.work;
+                    contracts.eql(active.outer_operation, capsule) and
+                    (value.outer_operation != null or active.driver.work.readyAt(value.floor)))
+                    return active.driver.work;
                 try retire(self, a);
             }
             const revision = try std.math.add(u64, value.execution_revision, 1);
@@ -420,7 +417,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .subject = .{ .work = value.id },
                 .execution_revision = value.execution_revision,
                 .realization_revision = value.realization_revision,
-                .outer_operation = if (value.outer_operation) |pending| pending.capsule else null,
+                .outer_operation = capsule,
                 .driver = .{ .work = driver },
             });
             if (value.outer_operation) |pending| if (!driver.advancing())
