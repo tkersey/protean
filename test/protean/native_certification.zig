@@ -7618,19 +7618,6 @@ test "native_certification. a superseding publication surrenders only its own su
 
 const raw_kosmos = @import("kosmos");
 
-const PlanHold = struct {
-    var released: std.atomic.Value(bool) = .init(true);
-    var entered: std.atomic.Value(u32) = .init(0);
-
-    fn hold() void {
-        _ = entered.fetchAdd(1, .acq_rel);
-        for (0..1 << 36) |_| {
-            if (released.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
-    }
-};
-
 fn planBuilds(service: *OwnerService) u64 {
     return raw_kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.builds;
 }
@@ -7776,16 +7763,6 @@ fn specializedAgent(
     };
 }
 
-fn awaitPlanHold() !void {
-    const io = std.testing.io;
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
-    while (PlanHold.entered.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
-            return error.PlanBuildDidNotStart;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-}
-
 fn settlePreparation(service: *OwnerService, subject: native.workspace.Subject) !void {
     const io = std.testing.io;
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
@@ -7823,22 +7800,23 @@ fn heldPlanBuild(service: *OwnerService, owned: *Owned, scratch: std.mem.Allocat
     const input = try listInput(scratch, 32);
     const base = try service.workspaceStart(scratch, "start-held", task, program, input, .{});
     const builds = planBuilds(service);
-    PlanHold.released.store(false, .release);
-    PlanHold.entered.store(0, .release);
-    native.testing.workspace_build.building = PlanHold.hold;
-    defer native.testing.workspace_build.building = null;
-    defer PlanHold.released.store(true, .release);
+    var hold: Jobs.Hold = .{ .point = .building };
+    service.preparations.probe.hold = &hold;
+    defer {
+        service.preparations.probe.hold = null;
+        hold.drain();
+    }
     const subject: native.workspace.Subject = .{ .task = task };
     service.preparations.current = subject;
     const pending = service.workspaceSpecialize(scratch, "specialize-held", task, program);
     service.preparations.current = null;
     try std.testing.expectError(error.PreparationPending, pending);
     _ = try service.preparations.advance();
-    try awaitPlanHold();
+    try hold.reached(300);
     try advanceWork(service, scratch, peer, 0);
     try std.testing.expect(service.preparations.blocks(subject));
     try std.testing.expectEqual(builds, planBuilds(service));
-    PlanHold.released.store(true, .release);
+    hold.release();
     try settlePreparation(service, subject);
     const specialized = try service.workspaceSpecialize(scratch, "specialize-held", task, program);
     try std.testing.expectEqual(builds + 1, planBuilds(service));
@@ -7969,43 +7947,6 @@ fn listWork(
 
 const Switching = native.testing.realization;
 const RealizeCommand = @FieldType(protean.contracts.workspace.Work, "realize");
-
-const SwitchHold = struct {
-    var point: Switching.Point = .started;
-    var released: std.atomic.Value(bool) = .init(true);
-    var entered: std.atomic.Value(u32) = .init(0);
-
-    fn hold(arrived: Switching.Point) void {
-        if (arrived != point) return;
-        _ = entered.fetchAdd(1, .acq_rel);
-        for (0..1 << 36) |_| {
-            if (released.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
-    }
-
-    fn arm(at: Switching.Point) void {
-        point = at;
-        entered.store(0, .release);
-        released.store(false, .release);
-        Switching.gate = hold;
-    }
-
-    fn disarm() void {
-        released.store(true, .release);
-        Switching.gate = null;
-    }
-
-    fn reached() !void {
-        const io = std.testing.io;
-        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
-        while (entered.load(.acquire) == 0) {
-            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
-                return error.RealizationDidNotStart;
-            try io.sleep(.fromMilliseconds(1), .awake);
-        }
-    }
-};
 
 fn realizeCommand(
     scratch: std.mem.Allocator,
@@ -8210,6 +8151,8 @@ test "native_concurrency. each direct pump commits one switch queued before deta
 }
 
 test "native_concurrency. a held realization lets another subject run and switches once" {
+    var hold: Jobs.Hold = .{ .point = .started };
+    defer hold.drain();
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -8220,13 +8163,13 @@ test "native_concurrency. a held realization lets another subject run and switch
     const before = try fixture.work(agent.base);
     const command = try realizeCommand(scratch, before, agent.runtime);
     const issuer: native.workspace.Subject = .{ .task = agent.base.task };
-    SwitchHold.arm(.started);
-    defer SwitchHold.disarm();
+    service.realizations.probe.hold = &hold;
+    defer hold.release();
     try std.testing.expectError(
         error.PreparationPending,
         realizeDeferred(service, scratch, issuer, "approve-held", command),
     );
-    try SwitchHold.reached();
+    try hold.reached(300);
     try std.testing.expect(service.realizations.blocks(issuer));
     try std.testing.expect(service.realizations.blocks(.{
         .task = agent.base.task,
@@ -8234,7 +8177,7 @@ test "native_concurrency. a held realization lets another subject run and switch
     }));
     try advanceWork(service, scratch, peer, 0);
     try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
-    SwitchHold.released.store(true, .release);
+    hold.release();
     try settleRealization(service, scratch, issuer);
     const admitted = try realizeDeferred(service, scratch, issuer, "approve-held", command);
     try std.testing.expect(!admitted.replayed);
@@ -8309,6 +8252,8 @@ test "native_concurrency. a realized switch stores the capsules of the in-place 
 const ShutdownOrder = enum { closed_first, queued_first };
 
 fn shutdownRace(order: ShutdownOrder) !void {
+    var hold: Jobs.Hold = .{ .point = .publishing };
+    defer hold.drain();
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -8318,21 +8263,22 @@ fn shutdownRace(order: ShutdownOrder) !void {
     const before = try fixture.work(agent.base);
     const command = try realizeCommand(scratch, before, agent.runtime);
     const issuer: native.workspace.Subject = .{ .task = agent.base.task };
-    SwitchHold.arm(.publishing);
-    defer SwitchHold.disarm();
+    service.realizations.probe.hold = &hold;
+    defer hold.release();
     try std.testing.expectError(
         error.PreparationPending,
         realizeDeferred(service, scratch, issuer, "approve-shutdown", command),
     );
-    try SwitchHold.reached();
+    try hold.reached(300);
     const job = try soleRealization(service);
     switch (order) {
         .closed_first => {
+            try std.testing.expectEqual(0, service.realizations.queued());
             service.realizations.close();
-            SwitchHold.released.store(true, .release);
+            hold.release();
         },
         .queued_first => {
-            SwitchHold.released.store(true, .release);
+            hold.release();
             try awaitQueued(service, 1);
             service.realizations.close();
         },
@@ -8376,6 +8322,8 @@ fn applyRace(fixture: *SwitchFixture, race: Race, agent: Specialized) !void {
 }
 
 fn raceRejection(race: Race, during: bool) ![]const u8 {
+    var hold: Jobs.Hold = .{ .point = .started };
+    defer hold.drain();
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -8386,15 +8334,15 @@ fn raceRejection(race: Race, during: bool) ![]const u8 {
     const command = try realizeCommand(scratch, before, agent.runtime);
     const issuer: native.workspace.Subject = .{ .task = agent.base.task };
     if (during) {
-        SwitchHold.arm(.started);
-        defer SwitchHold.disarm();
+        service.realizations.probe.hold = &hold;
+        defer hold.release();
         try std.testing.expectError(
             error.PreparationPending,
             realizeDeferred(service, scratch, issuer, "approve-race", command),
         );
-        try SwitchHold.reached();
+        try hold.reached(300);
         try applyRace(&fixture, race, agent);
-        SwitchHold.released.store(true, .release);
+        hold.release();
         try settleRealization(service, scratch, issuer);
         try std.testing.expectEqual(@as(u64, 1), service.realizations.stale);
     } else try applyRace(&fixture, race, agent);
@@ -8425,6 +8373,8 @@ test "native_concurrency. a realization raced by a cancel gives the cancel's rej
 }
 
 test "native_concurrency. a realization stopped before its switch keeps the stored work" {
+    var hold: Jobs.Hold = .{ .point = .publishing };
+    defer hold.drain();
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -8433,14 +8383,15 @@ test "native_concurrency. a realization stopped before its switch keeps the stor
     const before = try fixture.work(agent.base);
     const command = try realizeCommand(scratch, before, agent.runtime);
     const issuer: native.workspace.Subject = .{ .task = agent.base.task };
-    SwitchHold.arm(.publishing);
+    fixture.service.realizations.probe.hold = &hold;
+    defer hold.release();
     try std.testing.expectError(
         error.PreparationPending,
         realizeDeferred(&fixture.service, scratch, issuer, "approve-stopped", command),
     );
-    try SwitchHold.reached();
+    try hold.reached(300);
     fixture.service.realizations.close();
-    SwitchHold.disarm();
+    hold.release();
     try fixture.service.park(scratch);
     try fixture.reopen();
     try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
@@ -8449,16 +8400,9 @@ test "native_concurrency. a realization stopped before its switch keeps the stor
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
 }
 
-fn releaseHoldLater(io: std.Io) void {
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
-    while (!SwitchHold.released.load(.acquire)) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) break;
-        io.sleep(.fromMilliseconds(1), .awake) catch break;
-    }
-    SwitchHold.released.store(true, .release);
-}
-
 test "native_concurrency. a realization running at park is abandoned and switches after reopen" {
+    var hold: Jobs.Hold = .{ .point = .started, .release_seconds = 10 };
+    defer hold.drain();
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -8468,25 +8412,25 @@ test "native_concurrency. a realization running at park is abandoned and switche
     const before = try fixture.work(agent.base);
     const command = try realizeCommand(scratch, before, agent.runtime);
     const issuer: native.workspace.Subject = .{ .task = agent.base.task };
-    SwitchHold.arm(.started);
-    defer SwitchHold.disarm();
+    fixture.service.realizations.probe.hold = &hold;
+    defer hold.release();
     try std.testing.expectError(
         error.PreparationPending,
         realizeDeferred(&fixture.service, scratch, issuer, "approve-abandoned", command),
     );
-    try SwitchHold.reached();
-    const releaser = try std.Thread.spawn(.{}, releaseHoldLater, .{io});
-    defer releaser.join();
+    try hold.reached(300);
     const started = std.Io.Clock.awake.now(io).toMilliseconds();
     try fixture.service.park(scratch);
     const parked = std.Io.Clock.awake.now(io).toMilliseconds() - started;
-    SwitchHold.disarm();
+    hold.release();
     try std.testing.expect(parked < 5_000);
     try fixture.reopen();
     try std.testing.expectEqualDeep(before, try fixture.work(agent.base));
     _ = try fixture.service.workspaceRealize(scratch, "approve-abandoned", issuer.task, command);
     const after = try fixture.work(agent.base);
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+    hold.drain();
+    try std.testing.expect(hold.shutdown_rejected);
 }
 
 test "native_concurrency. a committed switch reopens from the capsule the store holds" {
@@ -9232,12 +9176,12 @@ const JobThreads = struct {
         }
     }
 
-    fn preparing(_: [32]u8) void {
+    fn preparing() void {
         ran(.preparation);
     }
 
-    fn realizing(point: Switching.Point) void {
-        if (point == .started) ran(.realization);
+    fn realizing() void {
+        ran(.realization);
     }
 
     fn verifying(point: native.testing.verification.Point) void {
@@ -9251,11 +9195,12 @@ const JobThreads = struct {
 };
 
 fn providerPreparation(refused: bool) !void {
+    var observer: Jobs.Hold = .{ .point = .{ .observe = JobThreads.preparing } };
+    defer observer.drain();
     const preparation = native.testing.preparation;
     var pool = preparation.Preparations.init(std.testing.allocator);
     defer pool.close();
-    preparation.gate = JobThreads.preparing;
-    defer preparation.gate = null;
+    pool.probe.hold = &observer;
     const checks = try raw_kosmos.Checks.create(native.evaluator.check_capacities);
     defer checks.release();
     const key: [32]u8 = @splat(5);
@@ -9285,6 +9230,8 @@ fn providerPreparation(refused: bool) !void {
 }
 
 fn providerRealization(refused: bool) !void {
+    var observer: Jobs.Hold = .{ .point = .{ .observe = JobThreads.realizing } };
+    defer observer.drain();
     var fixture: SwitchFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -9294,8 +9241,7 @@ fn providerRealization(refused: bool) !void {
     const before = try fixture.work(agent.base);
     const command = try realizeCommand(scratch, before, agent.runtime);
     const issuer: native.workspace.Subject = .{ .task = agent.base.task };
-    Switching.gate = JobThreads.realizing;
-    defer Switching.gate = null;
+    service.realizations.probe.hold = &observer;
     if (!refused) {
         try std.testing.expectError(
             error.PreparationPending,

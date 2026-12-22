@@ -4607,19 +4607,6 @@ test "workspace commands build a validated plan in the worker while another subj
     try withContextOwner(heldWorkerPlan);
 }
 
-const WorkerPlanHold = struct {
-    var released: std.atomic.Value(bool) = .init(true);
-    var entered: std.atomic.Value(u32) = .init(0);
-
-    fn hold() void {
-        _ = entered.fetchAdd(1, .acq_rel);
-        for (0..1 << 36) |_| {
-            if (released.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
-    }
-};
-
 fn planBuilds(service: anytype) u64 {
     return kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.builds;
 }
@@ -4636,11 +4623,6 @@ fn heldWorkerPlan(fixture: anytype) !void {
     defer service.profile = profile;
     const prepared = try prepareWorkerValidation(fixture);
     const builds = planBuilds(service);
-    WorkerPlanHold.released.store(false, .release);
-    WorkerPlanHold.entered.store(0, .release);
-    native.testing.workspace_build.building = WorkerPlanHold.hold;
-    defer native.testing.workspace_build.building = null;
-    defer WorkerPlanHold.released.store(true, .release);
     const captured = try heldValidation(service, a, prepared.task, builds);
     try std.testing.expectEqual(builds + 1, planBuilds(service));
     const runtime = try acquireValidatedRuntime(service, a, captured);
@@ -4663,18 +4645,18 @@ fn heldValidation(
         defer turn.deinit();
         const step = try service.pump(turn.allocator());
         if (step != .work) continue;
+        var hold: native.testing.jobs.Hold = .{ .point = .building };
         const worker = try native.testing.Worker.init(a, service.io);
         defer support.expectCleanup(worker.deinit(a));
+        worker.plan_probe.hold = &hold;
         try worker.start(step.work, service, null);
-        try awaitWorkerPlan(service.io);
-        try peerProceeds(service, a);
-        try std.testing.expect(!worker.finished());
-        try std.testing.expectEqual(builds, planBuilds(service));
-        WorkerPlanHold.released.store(true, .release);
-        while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
+        const observed = observeWorkerPlan(service, a, worker, &hold, builds);
+        hold.release();
+        worker.completion().waitUncancelable(service.io);
         try worker.join();
+        defer support.expectCleanup(worker.release());
         try service.completeWork(a, step.work, worker.result.?);
-        try worker.release();
+        try observed;
         const store = &service.namespace.store;
         const bytes = (try store.recordBytes(a, "capture", step.work.attempt, task)).?;
         defer a.free(bytes);
@@ -4683,6 +4665,19 @@ fn heldValidation(
         return captured.value;
     }
     return error.MissingSemanticCapture;
+}
+
+fn observeWorkerPlan(
+    service: anytype,
+    a: std.mem.Allocator,
+    worker: *native.testing.Worker,
+    hold: *native.testing.jobs.Hold,
+    builds: u64,
+) !void {
+    try hold.reached(300);
+    try peerProceeds(service, a);
+    try std.testing.expect(!worker.finished());
+    try std.testing.expectEqual(builds, planBuilds(service));
 }
 
 fn peerProceeds(service: anytype, a: std.mem.Allocator) !void {
@@ -4702,15 +4697,6 @@ fn peerProceeds(service: anytype, a: std.mem.Allocator) !void {
     return error.PeerDidNotProceed;
 }
 
-fn awaitWorkerPlan(io: std.Io) !void {
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 300_000;
-    while (WorkerPlanHold.entered.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
-            return error.PlanBuildDidNotStart;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
-}
-
 test "workspace commands reject a held switch once when a fence lands and then run fenced" {
     try withContextOwner(heldFencedSwitch);
 }
@@ -4718,20 +4704,6 @@ test "workspace commands reject a held switch once when a fence lands and then r
 test "workspace commands arm the first turn after a switch on the target pair" {
     try withContextOwner(switchedTurnArmed);
 }
-
-const SwitchGate = struct {
-    var released: std.atomic.Value(bool) = .init(true);
-    var entered: std.atomic.Value(u32) = .init(0);
-
-    fn hold(point: native.testing.realization.Point) void {
-        if (point != .started) return;
-        _ = entered.fetchAdd(1, .acq_rel);
-        for (0..1 << 36) |_| {
-            if (released.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
-    }
-};
 
 const Validated = struct { task: [16]u8, program: [32]u8, runtime: contracts.workspace.Ref };
 const SwitchCommand = @FieldType(contracts.workspace.Work, "realize");
@@ -4867,23 +4839,25 @@ fn heldFencedSwitch(fixture: anytype) !void {
     stage = "defer";
     const command = try switchCommand(a, work, validated.runtime);
     const issuer: native.workspace.Subject = .{ .task = validated.task };
-    SwitchGate.released.store(false, .release);
-    SwitchGate.entered.store(0, .release);
-    native.testing.realization.gate = SwitchGate.hold;
-    defer native.testing.realization.gate = null;
-    defer SwitchGate.released.store(true, .release);
+    var hold: native.testing.jobs.Hold = .{ .point = .started };
+    service.realizations.probe.hold = &hold;
+    defer {
+        service.realizations.probe.hold = null;
+        hold.drain();
+    }
+    errdefer service.realizations.stop();
+    defer hold.release();
     try std.testing.expectError(
         error.PreparationPending,
         deferredSwitch(service, a, issuer, command),
     );
-    while (SwitchGate.entered.load(.acquire) == 0)
-        try service.io.sleep(.fromMilliseconds(1), .awake);
+    try hold.reached(300);
     stage = "fence";
     try service.namespace.store.begin();
     errdefer service.namespace.store.rollback();
     try service.certifier.?.importFence(pair, .{});
     try service.namespace.commit("workspace.test-fence");
-    SwitchGate.released.store(true, .release);
+    hold.release();
     stage = "settle";
     const admitted = try settleSwitch(service, a, issuer, command);
     try std.testing.expect(!admitted.replayed);

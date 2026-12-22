@@ -1,6 +1,7 @@
 //! One environmental or pure recovery slot. Its private region and immutable
 //! request outlive join; it never holds a Store or a Resident pointer.
 const std = @import("std");
+const jobs = @import("protean_jobs");
 const c = @import("native_c");
 const data = @import("horos_data");
 const tasks = @import("tasks.zig");
@@ -61,6 +62,7 @@ pub const Worker = struct {
     work: tasks.Work = undefined,
     send_gate: *registry.SendGate = undefined,
     send: registry.SendGate.Send = .{},
+    plan_probe: jobs.Probe = jobs.no_probe,
     send_probe: if (@import("builtin").is_test) ?*SendProbe else void =
         if (@import("builtin").is_test) null else {},
     authority: registry.Authority = undefined,
@@ -241,9 +243,10 @@ pub const Worker = struct {
             // Compilation has no external delivery. Cancellation is definitely
             // not sent and never invents an uncertain environmental effect.
             return .{
-                .acquired = try @import("workspace_build.zig").run(
+                .acquired = try @import("workspace_build.zig").runObserved(
                     ctx,
                     self.work.prepared orelse return error.InvalidPreparedRequest,
+                    self.plan_probe,
                 ),
             };
         }

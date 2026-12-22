@@ -6043,19 +6043,6 @@ test "worker start rejects unsealed and stale attempts and executes the retained
     try std.testing.expectEqual(1, FairCapture.acquisitions);
 }
 
-const PreparationGate = struct {
-    var released: std.atomic.Value(bool) = .init(true);
-    var entered: std.atomic.Value(u32) = .init(0);
-
-    fn hold(_: [32]u8) void {
-        _ = entered.fetchAdd(1, .acq_rel);
-        for (0..1 << 36) |_| {
-            if (released.load(.acquire)) return;
-            std.atomic.spinLoopHint();
-        }
-    }
-};
-
 fn preparationUntilReady(
     pool: *native.testing.preparation.Preparations,
     io: std.Io,
@@ -6071,17 +6058,16 @@ fn preparationUntilReady(
 }
 
 test "public session preparation defers each waiting subject until one shared job finishes" {
+    var hold: native.testing.jobs.Hold = .{ .point = .started };
+    defer hold.drain();
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssets();
     const preparation = native.testing.preparation;
     var pool = preparation.Preparations.init(fixture.a);
     defer pool.close();
-    PreparationGate.released.store(false, .release);
-    PreparationGate.entered.store(0, .release);
-    preparation.gate = PreparationGate.hold;
-    defer preparation.gate = null;
-    defer PreparationGate.released.store(true, .release);
+    pool.probe.hold = &hold;
+    defer hold.release();
     const checks = try kosmos.Checks.create(native.evaluator.check_capacities);
     defer checks.release();
     const key: [32]u8 = @splat(7);
@@ -6098,15 +6084,10 @@ test "public session preparation defers each waiting subject until one shared jo
     pool.current = null;
     try std.testing.expect(pool.blocks(first) and pool.blocks(second));
     try std.testing.expect(try pool.advance());
-    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
-    while (PreparationGate.entered.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
-            return error.PreparationDidNotStart;
-        try fixture.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try hold.reached(10);
     _ = try pool.advance();
     try std.testing.expect(pool.lookup(key) == null and pool.blocks(first));
-    PreparationGate.released.store(true, .release);
+    hold.release();
     try preparationUntilReady(&pool, fixture.io, key);
     try std.testing.expect(!pool.blocks(first) and !pool.blocks(second));
     try std.testing.expectEqual(1, pool.started);
@@ -6114,6 +6095,8 @@ test "public session preparation defers each waiting subject until one shared jo
 }
 
 test "public session preparation close abandons a held job without joining it" {
+    var hold: native.testing.jobs.Hold = .{ .point = .started };
+    defer hold.drain();
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssets();
@@ -6121,11 +6104,8 @@ test "public session preparation close abandons a held job without joining it" {
     var pool = preparation.Preparations.init(fixture.a);
     var open = true;
     defer if (open) pool.close();
-    PreparationGate.released.store(false, .release);
-    PreparationGate.entered.store(0, .release);
-    preparation.gate = PreparationGate.hold;
-    defer preparation.gate = null;
-    defer PreparationGate.released.store(true, .release);
+    pool.probe.hold = &hold;
+    defer hold.release();
     const checks = try kosmos.Checks.create(native.evaluator.check_capacities);
     defer checks.release();
     pool.current = .{ .task = @splat(3) };
@@ -6136,18 +6116,13 @@ test "public session preparation close abandons a held job without joining it" {
     } });
     pool.current = null;
     try std.testing.expect(try pool.advance());
-    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
-    while (PreparationGate.entered.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
-            return error.PreparationDidNotStart;
-        try fixture.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try hold.reached(10);
     const started = std.Io.Clock.awake.now(fixture.io);
     open = false;
     pool.close();
     const elapsed = started.durationTo(std.Io.Clock.awake.now(fixture.io));
     try std.testing.expect(elapsed.toMilliseconds() < 1_000);
-    try std.testing.expect(!PreparationGate.released.load(.acquire));
+    try std.testing.expect(!hold.released.isSet());
 }
 
 const ColdSection = struct {
@@ -6198,6 +6173,8 @@ const ColdSection = struct {
 };
 
 test "cancel shutdown settles a task waiting for a held source render before reopen" {
+    var hold: native.testing.jobs.Hold = .{ .point = .started };
+    defer hold.drain();
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssetsWith(ColdSection);
@@ -6211,11 +6188,8 @@ test "cancel shutdown settles a task waiting for a held source render before reo
     });
     try fixture.initOwner();
     const root = (try fixture.service.submit(fixture.frame, "read-cold-section", 0)).receipt.task;
-    PreparationGate.released.store(false, .release);
-    PreparationGate.entered.store(0, .release);
-    native.testing.preparation.gate = PreparationGate.hold;
-    defer native.testing.preparation.gate = null;
-    defer PreparationGate.released.store(true, .release);
+    fixture.service.preparations.probe.hold = &hold;
+    defer hold.release();
     const code = shutdown: {
         var session = try native.Session(FairTypes).init(&fixture.service);
         defer expectCleanup(session.deinit());
@@ -6224,12 +6198,7 @@ test "cancel shutdown settles a task waiting for a held source render before reo
             if (fixture.service.preparations.running.items.len != 0) break;
         }
         try std.testing.expect(fixture.service.preparations.blocks(.{ .task = root }));
-        const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
-        while (PreparationGate.entered.load(.acquire) == 0) {
-            if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline)
-                return error.PreparationDidNotStart;
-            try fixture.io.sleep(.fromMilliseconds(1), .awake);
-        }
+        try hold.reached(10);
         break :shutdown try cancelShutdown(&fixture, &session);
     };
     try sessionPublicationReopen(&fixture);
@@ -6237,16 +6206,7 @@ test "cancel shutdown settles a task waiting for a held source render before reo
     defer saved.deinit();
     try std.testing.expectEqual(.cancelled, saved.value.outcome_kind);
     try std.testing.expectEqual(0, code);
-    try std.testing.expect(!PreparationGate.released.load(.acquire));
-}
-
-fn awaitPreparationGate(io: std.Io) !void {
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 10_000;
-    while (PreparationGate.entered.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline)
-            return error.PreparationDidNotStart;
-        try io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try std.testing.expect(!hold.released.isSet());
 }
 
 test "direct pump delivers a cold render after public session detach" {
@@ -6286,6 +6246,8 @@ test "direct pump delivers a cold render after public session detach" {
 }
 
 test "public session wakes from an idle wait when a source render finishes" {
+    var hold: native.testing.jobs.Hold = .{ .point = .started };
+    defer hold.drain();
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssetsWith(ColdSection);
@@ -6299,11 +6261,8 @@ test "public session wakes from an idle wait when a source render finishes" {
     });
     try fixture.initOwner();
     _ = (try fixture.service.submit(fixture.frame, "wake-cold-section", 0)).receipt.task;
-    PreparationGate.released.store(false, .release);
-    PreparationGate.entered.store(0, .release);
-    native.testing.preparation.gate = PreparationGate.hold;
-    defer native.testing.preparation.gate = null;
-    defer PreparationGate.released.store(true, .release);
+    fixture.service.preparations.probe.hold = &hold;
+    defer hold.release();
     var session = try native.Session(FairTypes).init(&fixture.service);
     defer expectCleanup(session.deinit());
     for (0..8) |_| {
@@ -6312,9 +6271,9 @@ test "public session wakes from an idle wait when a source render finishes" {
     }
     try std.testing.expectEqual(1, fixture.service.preparations.running.items.len);
     const job = fixture.service.preparations.running.items[0];
-    try awaitPreparationGate(fixture.io);
+    try hold.reached(10);
     _ = try session.collect(fixture.frame, false);
-    PreparationGate.released.store(true, .release);
+    hold.release();
     const limit = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 60_000;
     while (job.phase.load(.acquire) != .finished) {
         if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= limit)
@@ -6505,20 +6464,9 @@ fn inspectedSection(
     return reply.observation_json.bytes;
 }
 
-fn releaseRenderForReader(
-    io: std.Io,
-    reader: *const std.atomic.Value(bool),
-    done: *const std.atomic.Value(bool),
-) void {
-    defer PreparationGate.released.store(true, .release);
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 60_000;
-    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline) {
-        if (reader.load(.acquire) or done.load(.acquire)) return;
-        io.sleep(.fromMilliseconds(1), .awake) catch return;
-    }
-}
-
 test "a synchronous section read shares the pending render and its page bytes" {
+    var hold: native.testing.jobs.Hold = .{ .point = .reader, .release_seconds = 60 };
+    defer hold.drain();
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssets();
@@ -6534,26 +6482,12 @@ test "a synchronous section read shares the pending render and its page bytes" {
     pool.current = .{ .task = task };
     try std.testing.expectError(error.PreparationPending, inspectedSection(&fixture, record.value));
     pool.current = null;
-    PreparationGate.released.store(false, .release);
-    PreparationGate.entered.store(0, .release);
-    native.testing.preparation.gate = PreparationGate.hold;
-    defer native.testing.preparation.gate = null;
-    defer PreparationGate.released.store(true, .release);
+    pool.probe.hold = &hold;
+    defer hold.release();
     try std.testing.expect(try pool.advance());
-    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 10_000;
-    while (PreparationGate.entered.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(fixture.io).toMilliseconds() >= deadline) return error.Timeout;
-        try fixture.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    var done: std.atomic.Value(bool) = .init(false);
-    const release = try std.Thread.spawn(.{}, releaseRenderForReader, .{
-        fixture.io, &pool.running.items[0].reader, &done,
-    });
-    const actual = read: {
-        defer release.join();
-        defer done.store(true, .release);
-        break :read try inspectedSection(&fixture, record.value);
-    };
+    try hold.reached(10);
+    const actual = try inspectedSection(&fixture, record.value);
+    try std.testing.expect(hold.reader_seen);
     try std.testing.expectEqualStrings(expected, actual);
     try std.testing.expectEqual(started + 1, pool.started);
     pool.current = .{ .task = task };

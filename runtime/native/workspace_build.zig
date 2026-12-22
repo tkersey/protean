@@ -1,6 +1,7 @@
 //! Frozen compiler work for the existing acquisition slot. No Store or Resident
 //! crosses the worker boundary; only the owner can publish program custody.
 const std = @import("std");
+const jobs = @import("protean_jobs");
 const RefusalScope = @import("kosmos").Scope;
 const c = @import("protean_contracts");
 const construction = @import("program_construction.zig");
@@ -138,13 +139,17 @@ fn encodeOutput(a: std.mem.Allocator, output: Output, reason: ?[]const u8) ![]u8
 }
 
 pub fn run(ctx: registry.Context, bytes: []const u8) ![]u8 {
+    return runObserved(ctx, bytes, jobs.no_probe);
+}
+
+pub fn runObserved(ctx: registry.Context, bytes: []const u8, probe: jobs.Probe) ![]u8 {
     try ctx.checkCancellation();
     var input = try c.decodeOwned(Input, ctx.allocator, bytes);
     defer input.deinit();
     switch (input.value) {
         .program => |program| return runProgram(ctx, program),
         .derive => |proposal| return runDerive(ctx, proposal),
-        .validate => |candidate| return runValidate(ctx, candidate),
+        .validate => |candidate| return runValidate(ctx, candidate, probe),
     }
 }
 
@@ -328,12 +333,12 @@ fn derive(ctx: registry.Context, input: DeriveInput) ![]u8 {
     return bytes;
 }
 
-fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
+fn runValidate(ctx: registry.Context, input: ValidateInput, probe: jobs.Probe) ![]u8 {
     const started = std.Io.Clock.awake.now(ctx.io);
     var refusal: RefusalScope = .{ .capture_allocation = true };
     var code: []const u8 = "";
     var outcome: c.workspace.ValidationOutcome = .validated;
-    refusal.run(validate, .{ ctx, input }) catch |err| {
+    refusal.run(validate, .{ ctx, input, probe }) catch |err| {
         code = refusal.caught(err).name();
         outcome = switch (@as(anyerror, err)) {
             error.OutOfMemory, error.Capacity, error.Limit => .resource_exhausted,
@@ -350,7 +355,7 @@ fn runValidate(ctx: registry.Context, input: ValidateInput) ![]u8 {
     } }, refusal.reason);
 }
 
-fn validate(ctx: registry.Context, input: ValidateInput) !void {
+fn validate(ctx: registry.Context, input: ValidateInput, probe: jobs.Probe) !void {
     const a = ctx.allocator;
     try ctx.checkCancellation();
     const host = try inspectionHost(a, ctx.checks);
@@ -367,6 +372,7 @@ fn validate(ctx: registry.Context, input: ValidateInput) !void {
     }
     try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
     try ctx.checkCancellation();
+    if (comptime @import("builtin").is_test) probe.pass(.building);
     warmPlan(a, ctx.checks, input.image.bytes, input.candidate.bytes);
 }
 
@@ -376,9 +382,6 @@ pub fn warmPlan(
     image: []const u8,
     code: []const u8,
 ) void {
-    if (comptime @import("builtin").is_test) {
-        if (building) |hook| hook();
-    }
     sharePlan(a, checks, image, code) catch return;
 }
 
@@ -396,9 +399,6 @@ fn sharePlan(
     const prepared = try host.prepareWithRuntime(a, image, runtime, .{});
     try host.releasePrepared(prepared);
 }
-
-pub var building: if (@import("builtin").is_test) ?*const fn () void else void =
-    if (@import("builtin").is_test) null else {};
 
 test "record only a propagated Kosmos refusal in the active workspace scope" {
     const Probe = struct {

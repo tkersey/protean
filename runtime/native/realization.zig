@@ -82,17 +82,6 @@ pub const Outcome = union(enum) {
     refused: preparation.Refusal,
 };
 
-pub const Point = enum { started, publishing };
-
-pub var gate: if (builtin.is_test) ?*const fn (Point) void else void =
-    if (builtin.is_test) null else {};
-
-fn pass(point: Point) void {
-    if (comptime builtin.is_test) {
-        if (gate) |hook| hook(point);
-    }
-}
-
 pub fn realize(
     a: std.mem.Allocator,
     input: Input,
@@ -248,6 +237,7 @@ pub const Order = struct {
 const Phase = enum(u8) { running, finished, abandoned };
 
 pub const Job = struct {
+    probe: jobs.Probe = jobs.no_probe,
     owner: *Realizations,
     io: std.Io,
     link: std.Io.Mutex = .init,
@@ -264,12 +254,22 @@ pub const Job = struct {
     reaper: evaluator.Reaper = .{},
 
     fn run(job: *Job) void {
-        pass(.started);
+        const observer = job.probe;
+        defer if (comptime builtin.is_test) observer.finish();
+        if (comptime builtin.is_test) observer.begin();
         const relayed: Relay = .{ .context = job, .publish = relay };
         job.outcome = realize(job_allocator, job.input, relayed, &job.reaper);
         job.link.lockUncancelable(job.io);
         if (job.phase.load(.acquire) == .abandoned) {
             job.link.unlock(job.io);
+            if (comptime builtin.is_test) {
+                if (observer.hold) |held| {
+                    held.shutdown_rejected = job.outcome == .decided and
+                        job.outcome.decided.decision == .rejected and
+                        job.outcome.decided.failure != null and
+                        job.outcome.decided.failure.? == error.Shutdown;
+                }
+            }
             job.reaper.drain() catch |err|
                 std.log.err("abandoned realization end failed: {s}", .{@errorName(err)});
             return job.destroy();
@@ -281,7 +281,7 @@ pub const Job = struct {
 
     fn relay(context: *anyopaque, publication: Publication) Decision {
         const job: *Job = @ptrCast(@alignCast(context));
-        pass(.publishing);
+        if (comptime builtin.is_test) job.probe.pass(.publishing);
         var request: Switch = .{ .job = job, .publication = publication };
         if (!job.enqueue(&request)) return .{
             .decision = .rejected,
@@ -337,6 +337,7 @@ pub const Switch = struct {
 };
 
 pub const Realizations = struct {
+    probe: jobs.Probe = jobs.no_probe,
     io: std.Io,
     lock: std.Io.Mutex = .init,
     closed: bool = false,
@@ -452,6 +453,7 @@ pub const Realizations = struct {
         const owned = try order.owned();
         errdefer owned.deinit();
         job.* = .{
+            .probe = self.probe,
             .owner = self,
             .io = self.io,
             .order = owned,
@@ -463,6 +465,7 @@ pub const Realizations = struct {
         };
         errdefer job.input.deinit();
         job.thread = jobs.spawn(.realization, Job.run, job) catch return error.Unthreaded;
+        if (comptime builtin.is_test) self.probe.launched();
         slot.* = job;
     }
 

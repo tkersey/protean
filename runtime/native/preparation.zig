@@ -77,9 +77,9 @@ pub const Request = union(enum) {
         }
     }
 
-    fn produce(self: Request, a: std.mem.Allocator) ![]u8 {
+    fn produce(self: Request, a: std.mem.Allocator, probe: jobs.Probe) ![]u8 {
         return switch (self) {
-            .compile => |item| compileShared(a, item.image, item.hooks, item.checks),
+            .compile => |item| compileShared(a, item.image, item.hooks, item.checks, probe),
             .render => |item| construction.semanticText(
                 a,
                 item.runtime,
@@ -91,10 +91,14 @@ pub const Request = union(enum) {
     }
 
     pub fn execute(self: Request, a: std.mem.Allocator) error{OutOfMemory}!Outcome {
+        return self.observed(a, jobs.no_probe);
+    }
+
+    fn observed(self: Request, a: std.mem.Allocator, probe: jobs.Probe) error{OutOfMemory}!Outcome {
         var scope: kosmos.Scope = .{};
         const prior = kosmos.Scope.exchange(&scope);
         defer _ = kosmos.Scope.exchange(prior);
-        const bytes = self.produce(a) catch |err| {
+        const bytes = self.produce(a, probe) catch |err| {
             const failure: anyerror = err;
             if (failure == error.OutOfMemory or failure == error.WriteFailed)
                 return error.OutOfMemory;
@@ -112,8 +116,10 @@ fn compileShared(
     image: []const u8,
     hooks: kosmos.Instrumentation.Hooks,
     checks: *kosmos.Checks,
+    probe: jobs.Probe,
 ) ![]u8 {
     const bytes = try kosmos.Compiler.compile(a, image, .{ .hooks = hooks });
+    if (comptime builtin.is_test) probe.pass(.building);
     @import("workspace_build.zig").warmPlan(a, checks, image, bytes);
     return bytes;
 }
@@ -229,6 +235,7 @@ const Budget = struct {
 const Phase = enum(u8) { running, finished, abandoned };
 
 const Job = struct {
+    probe: jobs.Probe = jobs.no_probe,
     key: state.Digest,
     request: Request,
     result: error{OutOfMemory}!Outcome = error.OutOfMemory,
@@ -240,9 +247,9 @@ const Job = struct {
     phase: std.atomic.Value(Phase) = .init(.running),
 
     fn run(job: *Job) void {
-        if (comptime builtin.is_test) {
-            if (gate) |hook| hook(job.key);
-        }
+        const observer = job.probe;
+        defer if (comptime builtin.is_test) observer.finish();
+        if (comptime builtin.is_test) observer.begin();
         job.execute();
         const budget = job.budget;
         budget.retain();
@@ -254,7 +261,7 @@ const Job = struct {
     }
 
     fn execute(job: *Job) void {
-        const result = job.request.execute(job_allocator);
+        const result = job.request.observed(job_allocator, job.probe);
         const input_bytes = job.request.size();
         job.request.deinit();
         job.budget.give(input_bytes);
@@ -285,9 +292,6 @@ fn release(outcome: Outcome) void {
     }
 }
 
-pub var gate: if (builtin.is_test) ?*const fn (state.Digest) void else void =
-    if (builtin.is_test) null else {};
-
 const Ready = struct { key: state.Digest, outcome: Outcome, used: u64, held: u32 };
 const Queued = struct { key: state.Digest, request: Request };
 const Waiter = struct { subject: workspace.Subject, key: state.Digest };
@@ -295,6 +299,7 @@ const Delivery = struct { subject: workspace.Subject, key: state.Digest, failed:
 const LastHold = enum { retain, discard };
 
 pub const Preparations = struct {
+    probe: jobs.Probe = jobs.no_probe,
     allocator: std.mem.Allocator,
     jobs_max: u32 = jobs_default,
     bytes_max: u64 = bytes_default,
@@ -517,6 +522,7 @@ pub const Preparations = struct {
                 const job = self.running.items[index];
                 const reservation = self.reserveDeliveries(self.waiters(key));
                 if (reservation) |_| job.reader.store(true, .release) else |_| {}
+                if (comptime builtin.is_test) job.probe.read(job.reader.load(.acquire));
                 if (job.thread) |thread| {
                     thread.join();
                     job.thread = null;
@@ -564,6 +570,7 @@ pub const Preparations = struct {
         const budget = self.budget.?;
         _ = budget.references.fetchAdd(1, .monotonic);
         job.* = .{
+            .probe = self.probe,
             .key = item.key,
             .request = item.request,
             .budget = budget,
@@ -573,10 +580,12 @@ pub const Preparations = struct {
         self.started += 1;
         if (comptime builtin.single_threaded) return unstarted(job);
         const thread = jobs.spawn(.preparation, Job.run, job) catch return unstarted(job);
+        if (comptime builtin.is_test) self.probe.launched();
         job.thread = thread;
     }
 
     fn unstarted(job: *Job) void {
+        job.probe = jobs.no_probe;
         job.execute();
         job.phase.store(.finished, .release);
     }
