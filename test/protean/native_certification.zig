@@ -10489,14 +10489,17 @@ test "native_certification. a probation replay closes incomplete once its limit 
 }
 
 const FullVerifier = struct {
+    var entered: std.atomic.Value(usize) = .init(0);
     var released: std.atomic.Value(bool) = .init(true);
 
     fn hold(_: verification_testing.Point) void {
+        _ = entered.fetchAdd(1, .acq_rel);
         const io = std.testing.io;
         while (!released.load(.acquire)) io.sleep(.fromMilliseconds(1), .awake) catch return;
     }
 
     fn arm() void {
+        entered.store(0, .release);
         released.store(false, .release);
         verification_testing.gate = hold;
     }
@@ -10570,6 +10573,7 @@ test "native_certification. a root waiting for a verifier slot does not rerun it
     try std.testing.expectEqual(@as(u32, 1), deferred_turns);
     FullVerifier.disarm();
     try awaitVerifier(service);
+    try std.testing.expectEqual(verification_testing.jobs_max, FullVerifier.entered.load(.acquire));
     try finishVerified(service, parent, task);
 }
 

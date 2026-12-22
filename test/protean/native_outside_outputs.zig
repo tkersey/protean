@@ -69,6 +69,11 @@ const Opened = struct {
 };
 
 fn eligible(opened: *Opened) !void {
+    const owner = opened.service.certifier.?;
+    const source = opened.service.roots.source();
+    const certification = native.kosmos.Diagnostics.Certification;
+    const description = try certification.describePrepared(owner.host, source.prepared);
+    owner.probe.promotion_root = description.artifact;
     const store = &opened.namespace.store;
     try store.begin();
     defer store.rollback();

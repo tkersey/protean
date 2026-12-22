@@ -447,10 +447,13 @@ executor when Kosmos reports the resident running it, and only a pair recorded
 on the compiled tier counts: probation comparisons of an ahead-of-time pair, or
 of a pair whose executor was never reported, do not qualify a runtime. A fence under any compiler
 or a suspect exposure disqualifies the runtime. At 65 fences Kosmos fences
-every pair. The stored runtime bytes must be available, and the packaged core
-is excluded because the CI product already compiles it ahead of time. Selection takes up to
-four entries by publications since the preceding export, with ties broken by
-ascending SHA-256.
+every pair. The packaged core is excluded because the CI product already
+compiles it ahead of time. For the pinned Kosmos `-Dahead` build, the stored
+runtime must be available, smaller than 256 MiB and rooted in that exact
+packaged core. A runtime approved under a different root still earns
+publication counts. It takes no place in the ranking. Selection takes up to
+four eligible entries by publications since the preceding export, with ties
+broken by ascending SHA-256.
 
 The command prints one JSON line. An empty selection prints `{"entries":[]}`,
 with `"degraded_durability":true` added when a full sync was refused, and

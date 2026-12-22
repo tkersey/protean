@@ -1002,6 +1002,7 @@ pub const Gate = union(enum) { release: ?Held, suspect, mismatch, incomplete, fe
 pub const Point = enum { start, replay, verdict };
 
 const Probe = struct {
+    promotion_root: ?state.Digest = null,
     replay_allocator: ?std.mem.Allocator = null,
     crash: ?Point = null,
     cost: ?u64 = null,

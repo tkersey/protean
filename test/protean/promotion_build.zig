@@ -53,12 +53,12 @@ fn deriveChild(a: Allocator, service: anytype) ![]const u8 {
     return service.namespace.store.object(a, code, null);
 }
 
-fn qualify(namespace: *native.Namespace, pair: cert.Pair) !void {
+fn qualify(namespace: *native.Namespace, pair: cert.Pair, publications: u64) !void {
     const usage: cert.ArtifactUsage = .{
         .artifact = pair.artifact,
-        .publications = 1000,
+        .publications = publications,
         .sessions = 2,
-        .since = 1000,
+        .since = publications,
     };
     const state: cert.PairState = .{
         .pair = .of(pair),
@@ -83,6 +83,33 @@ fn qualify(namespace: *native.Namespace, pair: cert.Pair) !void {
     try namespace.commit("promotion.build-proof");
 }
 
+fn qualifyOtherRoot(a: Allocator, service: anytype, image: []const u8) !void {
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const certification = kosmos.Diagnostics.Certification;
+    const core = try certification.describePrepared(owner.host, source.prepared);
+    const bytes = try kosmos.Compiler.compile(a, null, .{ .hooks = .{ .control = true } });
+    try owner.namespace.store.begin();
+    defer owner.namespace.store.rollback();
+    const artifact = try owner.namespace.store.putObject(bytes);
+    try owner.namespace.commit("promotion.generic-root");
+    try std.testing.expect(!contracts.eql(core.artifact, artifact.digest));
+    const host = owner.host;
+    const runtime = try host.admitRuntime(a, bytes, artifact.digest);
+    defer support.expectCleanup(host.releaseRuntime(runtime));
+    try std.testing.expectEqual(artifact.digest, try host.approvedRootIdentity(runtime));
+    const prepared = try host.prepareWithRuntime(a, image, runtime, .{});
+    defer support.expectCleanup(host.releasePrepared(prepared));
+    const input = try contracts.encodeOwned(fixtures.Types.Input, a, fixtures.text("control"));
+    const resident = try host.start(prepared, a, input);
+    defer support.expectCleanup(host.discardResident(resident));
+    const desc = try certification.describeResident(host, resident);
+    try std.testing.expectEqual(.compiled, desc.executor);
+    const pair = desc.pair orelse return error.MissingPair;
+    try std.testing.expectEqual(artifact.digest, pair.artifact);
+    try qualify(owner.namespace, pair, promotion.promotion_publications + 1);
+}
+
 test "native_promotion. export one workspace child for the build proof" {
     var fixture: fixtures.IdentityFixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
@@ -94,8 +121,20 @@ test "native_promotion. export one workspace child for the build proof" {
     defer support.expectCleanup(service.close(a));
     const child = try deriveChild(a, &service);
     const pair = try proof.runEmbedded(a, child, .compiled);
-    try qualify(&namespace, pair);
+    const owner = service.certifier.?;
     const directory = try proof.directory();
+    try qualifyOtherRoot(a, &service, fixture.image);
+    const mark = try owner.exportState();
+    const empty = try promotion.exportGeneration(
+        a,
+        owner,
+        service.roots.source(),
+        directory,
+        .none,
+    );
+    try std.testing.expectEqual(0, empty.entries.len);
+    try std.testing.expectEqualDeep(mark, try owner.exportState());
+    try qualify(&namespace, pair, promotion.promotion_publications);
     const result = try promotion.exportGeneration(
         a,
         service.certifier.?,

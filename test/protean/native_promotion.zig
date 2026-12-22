@@ -35,6 +35,8 @@ const Site = struct {
     }
 
     fn run(self: *Site, fault: promotion.Fault) !promotion.Result {
+        self.owner().probe.promotion_root = try self.approved();
+        defer self.owner().probe.promotion_root = null;
         return promotion.exportGeneration(
             self.a,
             self.owner(),

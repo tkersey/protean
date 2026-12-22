@@ -12,14 +12,8 @@ pub const refused_ms: i64 = 100;
 
 pub const Point = enum { started };
 
-pub var gate: if (builtin.is_test) ?*const fn (Point) void else void =
-    if (builtin.is_test) null else {};
-
-fn pass(point: Point) void {
-    if (comptime builtin.is_test) {
-        if (gate) |hook| hook(point);
-    }
-}
+const Gate = if (builtin.is_test) ?*const fn (Point) void else void;
+pub var gate: Gate = if (builtin.is_test) null else {};
 
 pub const Input = struct {
     replay: runner.Input,
@@ -67,6 +61,7 @@ pub fn Verifications(comptime Ticket: type) type {
             owner: *Self,
             ticket: Ticket,
             input: Input,
+            on_start: Gate,
             result: Result = .{
                 .finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 },
                 .thread_cpu = 0,
@@ -76,7 +71,9 @@ pub fn Verifications(comptime Ticket: type) type {
             thread: ?jobs.Thread = null,
 
             fn run(job: *Job) void {
-                pass(.started);
+                if (comptime builtin.is_test) {
+                    if (job.on_start) |hook| hook(.started);
+                }
                 const io = job.owner.io;
                 const started = threadCpu(io);
                 const input = job.input;
@@ -197,7 +194,12 @@ pub fn Verifications(comptime Ticket: type) type {
                 const owner = prepared.owner;
                 const job = prepared.storage.?;
                 assert(prepared.slot.* == null);
-                job.* = .{ .owner = owner, .ticket = ticket, .input = prepared.input };
+                job.* = .{
+                    .owner = owner,
+                    .ticket = ticket,
+                    .input = prepared.input,
+                    .on_start = gate,
+                };
                 job.thread = jobs.spawn(.verification, Job.run, job) catch {
                     owner.refused_until = owner.awake() + refused_ms;
                     return null;

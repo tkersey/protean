@@ -9,6 +9,7 @@ const Certification = @import("kosmos").Diagnostics.Certification;
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
 const Digest = [32]u8;
+const ahead_bytes_limit = 1 << 28;
 const open_directory: Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
 const create_file: Dir.CreateFileOptions = .{ .exclusive = true, .permissions = .fromMode(0o600) };
 
@@ -111,6 +112,18 @@ fn qualifications(arena: Allocator, owner: *cert.Owner) !Qualifications {
     return result;
 }
 
+fn approvedRoot(owner: *cert.Owner, ref: @import("protean_content").Reference) !Digest {
+    if (builtin.is_test) {
+        if (owner.probe.promotion_root) |root| return root;
+    }
+    const bytes = try owner.namespace.store.object(owner.allocator, ref, null);
+    defer owner.allocator.free(bytes);
+    const runtime = try owner.host.admitRuntime(owner.allocator, bytes, ref.digest);
+    const root = owner.host.approvedRootIdentity(runtime);
+    try owner.host.releaseRuntime(runtime);
+    return root;
+}
+
 fn select(arena: Allocator, owner: *cert.Owner, root: Digest, interval: u64) !Ranking {
     const qualified = try qualifications(arena, owner);
     const store = &owner.namespace.store;
@@ -128,10 +141,12 @@ fn select(arena: Allocator, owner: *cert.Owner, root: Digest, interval: u64) !Ra
             contracts.eql(root, usage.artifact)) continue;
         const q = qualified.get(usage.artifact) orelse continue;
         if (!q.compiled or q.excluded) continue;
-        _ = store.objectReference(usage.artifact, null) catch |err| switch (err) {
+        const ref = store.objectReference(usage.artifact, null) catch |err| switch (err) {
             error.MissingArtifact => continue,
             else => return err,
         };
+        if (ref.bytes >= ahead_bytes_limit) continue;
+        if (!contracts.eql(try approvedRoot(owner, ref), root)) continue;
         if (usage.interval != interval) usage.since = 0;
         ranking.consider(usage);
     }
