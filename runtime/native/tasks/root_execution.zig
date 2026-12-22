@@ -868,19 +868,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer work.deinit();
             if (!equal(work.value.current_occurrence, pending.id))
                 return error.StaleOccurrence;
+            var published =
+                try record(self, occurrence.Occurrence, a, "occurrence", pending.id, parent.id);
+            defer published.deinit();
+            const cancelling = pending.state == .dispatching and
+                published.value.state == .not_sent and
+                work.value.cancellation != null and !work.value.cancellation_applied;
+            const eligible: state.Schedule = if (cancelling) .queued else schedule;
             // Completion makes work eligible; it does not revoke a later park.
-            if (schedule != .queued or
-                work.value.schedule != .parked) work.value.schedule = schedule;
-            work.value.blocker = blocker;
+            if (eligible != .queued or
+                work.value.schedule != .parked) work.value.schedule = eligible;
+            work.value.blocker = if (cancelling) null else blocker;
             work.value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             try writeWorkspaceWork(self, &work.value, .replace);
             const event_data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
                 std.fmt.bytesToHex(id, .lower),
             });
             defer a.free(event_data);
-            var published =
-                try record(self, occurrence.Occurrence, a, "occurrence", pending.id, parent.id);
-            defer published.deinit();
             const observed: workspace.WorkObservation = .{
                 .work = work.value,
                 .occurrence = published.value,

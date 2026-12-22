@@ -158,6 +158,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn parkAll(self: *Self) void {
             self.runnable.len = 0;
             self.runnable.rows.clearRetainingCapacity();
+            self.shutdown_pending.clearRetainingCapacity();
             self.runnable.cursor = 0;
             self.resident_turns = 0;
         }
@@ -236,6 +237,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         pub fn shutdownWaiting(self: *Self) bool {
+            if (self.shutdown_pending.count() != 0) return true;
             for (self.runnable.items(.subject), 0..) |id, index| {
                 if (self.preparations.blocks(id) or self.realizations.blocks(id) or
                     self.verifying(id) or waitingAt(self, index)) return true;
@@ -260,6 +262,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (try pumpRecheck(self, a)) .progressed else .idle;
         }
         fn pumpScheduled(self: *Self, a: std.mem.Allocator) !Step {
+            if (try Tasks.pumpShutdownCancellation(self, a)) return .progressed;
             const cleanup_count = self.owned.items.len;
             if (try pumpOwnedCleanup(self, a, @min(cleanup_count, 1))) return .progressed;
             const step = try pumpRunnable(self, a);
@@ -280,6 +283,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.runnable.cursor += 1;
                 if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
+                if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
+                    continue;
                 if (self.verifying(id) or waitingAt(self, index)) continue;
                 if (self.runnable.items(.authored_wait)[index]) |expected| {
                     var parent = try self.task(a, id.task);

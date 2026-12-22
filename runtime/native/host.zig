@@ -279,9 +279,14 @@ pub fn Connection(comptime Types: type) type {
                 return failure;
             }
             var failure = try protocol.failure(a, request.id, kind, failureRecovery(kind));
-            if (request.method == .placement and err == error.PreparationPending) {
+            if (request.method == .placement) {
+                const marker = switch (err) {
+                    error.PreparationPending => "preparation_pending",
+                    error.WorkRetryPending => "work_retry_pending",
+                    else => return failure,
+                };
                 const details = failure.object.getPtr("error").?.object.getPtr("data").?;
-                try json.put(a, details, "preparation_pending", .{ .bool = true });
+                try json.put(a, details, marker, .{ .bool = true });
             }
             return failure;
         }
@@ -439,6 +444,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.OutOfMemory,
         error.Overloaded,
         error.PreparationPending,
+        error.WorkRetryPending,
         error.PeerBusy,
         => .Overloaded,
         error.TerminalTask,
@@ -2505,6 +2511,7 @@ test "placement overload identifies pending preparation independently of resourc
         error.Capacity,
         error.OutOfMemory,
         error.PreparationPending,
+        error.WorkRetryPending,
         error.Overloaded,
         error.PeerBusy,
     };
@@ -2526,5 +2533,10 @@ test "placement overload identifies pending preparation independently of resourc
             try std.testing.expect(pending.?.bool)
         else
             try std.testing.expect(pending == null);
+        const waiting = json.get(details, "work_retry_pending");
+        if (err == error.WorkRetryPending)
+            try std.testing.expect(waiting.?.bool)
+        else
+            try std.testing.expect(waiting == null);
     }
 }

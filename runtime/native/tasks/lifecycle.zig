@@ -280,6 +280,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn focus(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             try selectResident(self, a, subject);
             const active = self.residents.active orelse return;
+            const reopen = switch (active.driver) {
+                inline else => |driver| driver.needsReopen(),
+            };
+            if (reopen) return retire(self, a);
             const pair = (try active.driver.progressPair()) orelse return;
             const owner = self.certifier orelse return;
             if (!try owner.fenced(pair)) return;
@@ -492,7 +496,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .origin = operation_value.origin,
                         .quantum = operation_value.guest_quantum,
                         .cut_ready = cut_ready,
-                        .omission = operation_value.omission,
+                        .omission = operation_value.resumeOmission(),
                         .attempt = attempt,
                     },
                     self.execution(.{ .task = value.id }, revision),
@@ -602,6 +606,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.owns_roots) try self.roots.close();
             self.runnable.deinit(self.allocator);
             self.placement_pending.deinit(self.allocator);
+            self.shutdown_pending.deinit(self.allocator);
             self.owned.deinit(self.allocator);
             self.checked_workspace_programs.deinit(self.allocator);
             self.checked_workspace_runtimes.deinit(self.allocator);

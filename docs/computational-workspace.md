@@ -698,6 +698,12 @@ incomplete; a stale local work copy cannot certify remote cleanup. A fresh paren
 cancellation after reopening retries an unanswered idempotent control whose
 transport has not recorded a failure. Recorded failures require explicit retry
 or reconciliation.
+When an executor is waiting for a work retry deadline, it can return
+`Overloaded` with `work_retry_pending` set to `true` before admitting an
+automatic cleanup control. The controller retries the same signed request.
+This temporary response leaves the final control receipt open. Other overloads
+retain their existing failure and retry behavior.
+
 Each automatic cleanup request names the controller's durable cancellation
 event. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and

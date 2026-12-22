@@ -733,7 +733,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .context = &owner, .claim = Owner.claim },
                 pending.origin,
                 attempt,
-                pending.omission,
+                pending.resumeOmission(),
                 self.executionFor(.residual, .{ .task = parent.id, .work = value.id }, revision),
             );
             restored.bindSegmentOrigin(

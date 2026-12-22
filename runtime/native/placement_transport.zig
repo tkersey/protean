@@ -522,10 +522,15 @@ pub const Connection = struct {
             const kind = json.get(fault, "message") orelse return error.PeerRejected;
             if (kind != .string or !std.mem.eql(u8, kind.string, "Overloaded"))
                 return error.PeerRejected;
-            if (operation != .accept_staged) return error.PeerBusy;
             const details = json.get(fault, "data") orelse return error.PeerBusy;
-            const pending = json.get(details, "preparation_pending") orelse return error.PeerBusy;
-            if (pending == .bool and pending.bool) return error.PreparationPending;
+            if (operation == .resolve_control) {
+                const marker = json.get(details, "work_retry_pending") orelse return error.PeerBusy;
+                if (marker == .bool and marker.bool) return error.WorkRetryPending;
+            } else if (operation == .accept_staged) {
+                const pending = json.get(details, "preparation_pending") orelse
+                    return error.PeerBusy;
+                if (pending == .bool and pending.bool) return error.PreparationPending;
+            }
             return error.PeerBusy;
         }
         return json.copy(a, json.get(response.value, "result") orelse return error.InvalidPeer);
@@ -934,4 +939,31 @@ test "placement retries only pending staged acceptance and stops on later pressu
         try std.testing.expectEqual(expected, wire.sequence);
         try std.testing.expect(!wire.staged.contains(id));
     }
+}
+
+test "placement retries delayed work only for a marked control response" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frame: [16384]u8 = undefined;
+    var wire = try testConnection(a, &frame);
+    defer _ = stopChild(&wire.child, std.testing.io);
+    const replies =
+        \\{"id":"1","error":{"message":"Overloaded","data":{"work_retry_pending":true}}}
+        \\{"id":"2","error":{"message":"Overloaded","data":{"work_retry_pending":false}}}
+        \\{"id":"3","error":{"message":"Overloaded","data":{"work_retry_pending":"true"}}}
+        \\{"id":"4","error":{"message":"Overloaded","data":{"preparation_pending":true}}}
+        \\{"id":"5","error":{"message":"Overloaded","data":{"work_retry_pending":true}}}
+        \\{"id":"6","error":{"message":"Denied","data":{"work_retry_pending":true}}}
+        \\
+    ;
+    @memcpy(wire.input[0..replies.len], replies);
+    wire.end = replies.len;
+    const empty = json.object();
+    try std.testing.expectError(error.WorkRetryPending, wire.rpc(a, .resolve_control, empty));
+    for (0..3) |_| {
+        try std.testing.expectError(error.PeerBusy, wire.rpc(a, .resolve_control, empty));
+    }
+    try std.testing.expectError(error.PeerBusy, wire.rpc(a, .accept_staged, empty));
+    try std.testing.expectError(error.PeerRejected, wire.rpc(a, .resolve_control, empty));
 }

@@ -834,10 +834,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !registry.ProjectionBinding {
             const attempt_id: ?state.Digest = switch (pending.state) {
-                .dispatching, .unknown, .not_sent, .captured, .refused => |item| item.id,
-                .settled_reply => |item| item.attempt,
-                .admitted => |item| if (item == .reply) item.reply.attempt else null,
-                else => null,
+                .dispatching, .unknown, .not_sent => |item| item.id,
+                else => if (occurrence.settled(pending.state)) |reply|
+                    reply.attempt
+                else
+                    occurrence.uninterpretedCapture(pending.state),
             };
             if (attempt_id) |id| {
                 var attempt = try record(self, state.Attempt, a, "attempt", id, value.id);

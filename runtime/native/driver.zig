@@ -576,7 +576,11 @@ const DeferredAdopt = struct {
     bytes: u64,
 };
 
-const TurnStart = struct { origin: u64, baseline: u64 };
+const TurnStart = struct {
+    origin: u64,
+    baseline: u64,
+    prior: ?Certification.Pair = null,
+};
 
 const Storage = struct {
     parent: std.mem.Allocator,
@@ -587,6 +591,7 @@ const Storage = struct {
     capsule: ?kosmos.CapsuleReceipt,
     capsule_provenance: ?kosmos.Capsule.Provenance,
     segment_origin: ?SegmentOrigin,
+    continuation_only: bool = false,
     advance: union(enum) {
         ready: u64,
         advancing: TurnStart,
@@ -928,9 +933,28 @@ pub const Driver = opaque {
             return error.InvalidArchive;
         if (attempt) |held| if (!matchAttemptRecord(held.record, held.key, held.pair))
             return error.InvalidArchive;
-        const driver = try restoreCapsule(a, host, image, runtime, bytes, verifier, execution);
+        const prior: ?Certification.Pair = if (attempt) |held|
+            held.pair
+        else if (omitted) |missing|
+            if (missing.reason == .unpaired_drop) null else missing.pair
+        else
+            null;
+        const driver = try restoreCapsule(
+            a,
+            host,
+            image,
+            runtime,
+            bytes,
+            verifier,
+            execution,
+            prior,
+        );
         const owner = driver.storage();
-        if (origin) |at| owner.advance = .{ .advancing = .{ .origin = at, .baseline = at } };
+        if (origin) |at| owner.advance = .{ .advancing = .{
+            .origin = at,
+            .baseline = at,
+            .prior = if (execution.owned() != null) prior else null,
+        } };
         if (execution.owned() != null) {
             if (omitted) |saved| owner.attempt = .of(saved);
         }
@@ -945,13 +969,17 @@ pub const Driver = opaque {
         bytes: []const u8,
         verifier: kosmos.Capsule.Verifier,
         execution: Execution,
+        prior: ?Certification.Pair,
     ) !*Driver {
         const provenance = try capsuleProvenance(a, bytes);
         const program = try Program.openSelected(a, host, image, runtime, .core);
         errdefer program.destroyUnreferenced();
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
-        const prepared = try program.executable(execution);
+        const selected = try program.executable(execution);
+        const confined = execution.owned() != null and (prior == null or
+            !contracts.eql(try Certification.planned(program.storage().host, selected), prior));
+        const prepared = if (confined) try program.base() else selected;
         const approval = program.storage().approval;
         const resident = kosmos.recordingHost(host).restoreCapsule(
             prepared,
@@ -970,6 +998,7 @@ pub const Driver = opaque {
             .program = program,
             .own_program = true,
             .resident = resident,
+            .continuation_only = confined,
             .checkpoint = null,
             .capsule = null,
             .capsule_provenance = provenance,
@@ -1787,7 +1816,7 @@ pub const Driver = opaque {
         var origin = resolved;
         var pair = switch (owner.attempt) {
             .armed => |armed| @as(?Certification.Pair, armed.pair),
-            else => try self.executingPair(&origin),
+            else => self.priorPair() orelse try self.executingPair(&origin),
         };
         const settlement = if (Failure.of(origin.failure).settles())
             try self.settle(&pair, &origin)
@@ -1923,10 +1952,21 @@ pub const Driver = opaque {
     pub fn advancing(self: *Driver) bool {
         return self.storage().advance == .advancing;
     }
+    fn priorPair(self: *Driver) ?Certification.Pair {
+        return switch (self.storage().advance) {
+            .advancing => |turn| turn.prior,
+            else => null,
+        };
+    }
+    pub fn needsReopen(self: *Driver) bool {
+        const owner = self.storage();
+        return owner.continuation_only and owner.advance == .ready;
+    }
     pub fn progressPair(self: *Driver) !?Certification.Pair {
         const owner = self.storage();
         if (owner.life != .live or !self.advancing()) return null;
         if (owner.deferred) |held| return held.pair;
+        if (self.priorPair()) |prior| return prior;
         return switch (owner.attempt) {
             .none, .handed => null,
             .armed, .unselected, .dropped => (try self.description()).pair,
@@ -2250,7 +2290,10 @@ pub const Driver = opaque {
         };
         if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
         const executing = try Certification.executing(owner.host(), owner.resident);
-        const pair = if (attempt) |value| value.pair else executing orelse return null;
+        const pair = if (attempt) |value|
+            value.pair
+        else
+            self.priorPair() orelse executing orelse return null;
         const missing = if (report) |omitted| omitted.reason else .evidence_unavailable;
         const dropped = if (report) |omitted| omitted.dropped else null;
         const described = try Certification.describeResident(owner.host(), owner.resident);
@@ -2286,6 +2329,10 @@ pub const Driver = opaque {
     }
     fn retentionOmission(self: *Driver) !?Omission {
         var missing = self.omission() orelse return null;
+        if (self.priorPair()) |prior| {
+            missing.pair = prior;
+            return missing;
+        }
         const described = try self.description();
         if (described.pair) |pair| {
             missing.pair = pair;
@@ -2853,6 +2900,9 @@ pub const Root = opaque {
     }
     pub fn turnBaseline(self: *Root) u64 {
         return self.storage().driver.turnBaseline();
+    }
+    pub fn needsReopen(self: *Root) bool {
+        return self.storage().driver.needsReopen();
     }
     pub fn progressPair(self: *Root) !?Certification.Pair {
         return self.storage().driver.progressPair();

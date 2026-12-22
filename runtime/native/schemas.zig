@@ -1086,6 +1086,10 @@ fn addErrorSchema(ctx: SchemaContext, definitions: *json.Value) !void {
             "supported_versions",
             try array(a, try enumeration(a, &.{protocol.version}), 1),
         } }, &.{"supported_versions"});
+        if (kind == .Overloaded) details = try extend(a, details, &.{
+            .{ "preparation_pending", try literal(a, "{\"const\":true}") },
+            .{ "work_retry_pending", try literal(a, "{\"const\":true}") },
+        }, &.{ "preparation_pending", "work_retry_pending" });
         if (kind == .CursorExpired) details = try extend(a, details, &.{ .{
             "earliest_available_seq",
             count,

@@ -75,6 +75,10 @@ pub fn Service(comptime Types: type) type {
         owned: std.ArrayList(state.TaskId) = .empty,
         cleanup_cursor: usize = 0,
         shutdown_cancel_requested: bool = false,
+        shutdown_pending: std.AutoArrayHashMapUnmanaged(
+            workspace.Subject,
+            task_types.ShutdownCancellation,
+        ) = .empty,
         remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
         attempts: *Attempts,

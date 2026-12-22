@@ -598,24 +598,68 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .task = id,
                         .work = work_id,
                     });
-                    const operation_id = try std.fmt.allocPrint(a, "shutdown-work-{s}", .{
-                        std.fmt.bytesToHex(identity, .lower),
-                    });
-                    defer a.free(operation_id);
-                    _ = self.workspaceControl(
-                        a,
-                        operation_id,
-                        id,
-                        work_id,
-                        child.value.execution_revision,
+                    const subject: workspace.Subject = .{ .task = id, .work = work_id };
+                    if (try cancelForShutdown(self, a, &child.value, identity, reason)) {
+                        _ = self.shutdown_pending.swapRemove(subject);
+                        continue;
+                    }
+                    const pending = try task_types.ShutdownCancellation.init(
+                        identity,
                         child.value.control_revision,
-                        .{ .cancel = .{ .bytes = reason } },
-                    ) catch |err| {
-                        if (turn_verdict.isRefusal(err)) continue;
-                        return err;
-                    };
+                        reason,
+                    );
+                    try self.shutdown_pending.put(self.allocator, subject, pending);
                 }
             }
+        }
+        fn cancelForShutdown(
+            self: *Self,
+            a: std.mem.Allocator,
+            child: *const workspace.Work,
+            identity: state.Digest,
+            reason: []const u8,
+        ) !bool {
+            const operation_id = "shutdown-work-" ++ std.fmt.bytesToHex(identity, .lower);
+            _ = self.workspaceControl(
+                a,
+                operation_id[0..],
+                child.task,
+                child.id,
+                child.execution_revision,
+                child.control_revision,
+                .{ .cancel = .{ .bytes = reason } },
+            ) catch |err| {
+                if (err == error.Overloaded) return false;
+                if (turn_verdict.isRefusal(err)) return true;
+                return err;
+            };
+            return true;
+        }
+        pub fn pumpShutdownCancellation(self: *Self, a: std.mem.Allocator) !bool {
+            const pending = &self.shutdown_pending;
+            for (pending.keys(), 0..) |subject, index| {
+                if (self.runnableWaits(subject)) continue;
+                const request = pending.values()[index];
+                for (self.owned.items) |id| {
+                    if (!same(&id, &subject.task)) continue;
+                    if (!try hasLocalCustody(self, a, id, subject.work)) break;
+                    var child = try self.workspaceWork(a, id, subject.work.?);
+                    defer child.deinit();
+                    if (child.value.terminal() or
+                        child.value.control_revision != request.control_revision) break;
+                    if (!try cancelForShutdown(
+                        self,
+                        a,
+                        &child.value,
+                        request.identity,
+                        request.reason[0..request.reason_len],
+                    )) return false;
+                    break;
+                }
+                pending.swapRemoveAt(index);
+                return true;
+            }
+            return false;
         }
         pub fn placementActive(self: *const Self) bool {
             return self.placement_job != null or self.placement_pending.items.len != 0;

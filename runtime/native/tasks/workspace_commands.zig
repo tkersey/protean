@@ -182,7 +182,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn propagated(self: *Self, err: anyerror) bool {
             return store(self).fenced or err == error.OutOfMemory or
-                err == error.StorageUnavailable or err == error.PreparationPending;
+                err == error.StorageUnavailable or err == error.PreparationPending or
+                err == error.WorkRetryPending;
         }
         fn workspaceObservedReply(
             a: std.mem.Allocator,

@@ -1565,8 +1565,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn requireWorkReady(self: *Self, row: *const workspace.Work) !void {
             if (row.cut == null) return;
-            if (Scheduling.waiting(self, .{ .task = row.task, .work = row.id }))
-                return error.Overloaded;
+            if (!Scheduling.waiting(self, .{ .task = row.task, .work = row.id })) return;
+            if (self.remote_stopped_parent) |parent| {
+                if (contracts.eql(parent, row.task)) return error.WorkRetryPending;
+            }
+            return error.Overloaded;
         }
         pub fn admit(
             self: *Self,

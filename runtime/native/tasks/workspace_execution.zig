@@ -348,7 +348,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .context = &owner, .claim = Owner.claim },
                 pending.origin,
                 attempt,
-                pending.omission,
+                pending.resumeOmission(),
                 self.execution(.{ .task = value.task, .work = value.id }, revision),
             );
             driver.bindSegmentOrigin(

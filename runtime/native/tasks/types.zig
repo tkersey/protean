@@ -265,6 +265,24 @@ pub const RunnableQueue = struct {
         if (self.cursor == self.len) self.cursor = 0;
     }
 };
+pub const ShutdownCancellation = struct {
+    identity: state.Digest,
+    control_revision: u64,
+    reason: [state.Reason.max_length.?]u8 = undefined,
+    reason_len: u16,
+
+    pub fn init(identity: state.Digest, revision: u64, reason: []const u8) !ShutdownCancellation {
+        try validReason(.{ .bytes = reason });
+        var pending: ShutdownCancellation = .{
+            .identity = identity,
+            .control_revision = revision,
+            .reason_len = @intCast(reason.len),
+        };
+        @memcpy(pending.reason[0..reason.len], reason);
+        return pending;
+    }
+};
+
 pub const Scheduling = struct {
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,

@@ -225,6 +225,16 @@ pub const OuterOperation = struct {
     omission: ?@import("protean_evaluator").Omission = null,
     pair: ?CutPair = null,
 
+    pub fn resumeOmission(self: *const OuterOperation) ?@import("protean_evaluator").Omission {
+        if (self.omission) |missing| return missing;
+        if (self.attempt != null) return null;
+        const prior = self.pair orelse return null;
+        return .{
+            .pair = .{ .artifact = prior.artifact, .compiler = prior.compiler, .code = prior.code },
+            .reason = .evidence_unavailable,
+        };
+    }
+
     pub fn validateOrigin(self: *const OuterOperation, revision: u64) error{InvalidArchive}!void {
         if (self.origin == 0 or self.origin >= revision) return error.InvalidArchive;
     }

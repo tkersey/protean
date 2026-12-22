@@ -108,11 +108,17 @@ pub const Job = struct {
                 try p.matchDecision(arena.allocator(), offer.value, decision);
                 break :withdrawn .{ .decision = decision };
             },
-            .control => |selected| try self.exchangeControl(
+            .control => |selected| self.exchangeControl(
                 arena.allocator(),
                 connection,
                 selected,
-            ),
+            ) catch |err| {
+                if (err != error.WorkRetryPending or !selected.message.value.parent_stopped)
+                    return err;
+                try self.io.sleep(.fromMilliseconds(100), .awake);
+                retain = true;
+                return .{ .deferred = selected.message.value.subject };
+            },
         };
     }
     fn transfer(

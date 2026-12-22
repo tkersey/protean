@@ -824,7 +824,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .deferred => |subject| self.placement_pending.appendAssumeCapacity(.{
                     .id = running.id,
                     .subject = subject,
-                    .kind = .move,
+                    .kind = running.kind,
                 }),
                 .decision => |decision| {
                     if (!contracts.eql(decision.value.transfer, running.id))
