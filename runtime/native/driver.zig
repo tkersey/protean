@@ -603,6 +603,7 @@ const Storage = struct {
     attempt: Carried = .none,
     evidence: ?[]u8 = null,
     life: Life = .live,
+    fence: ?ResidentFence = null,
     deferred: ?DeferredAdopt = null,
     private: Private = .{},
     reap_next: ?*Driver = null,
@@ -1010,6 +1011,15 @@ pub const Driver = opaque {
         return @ptrCast(owner);
     }
 
+    pub fn bindFence(self: *Driver, context: *anyopaque, fence: *const fn (*anyopaque) void) void {
+        const owner = self.storage();
+        std.debug.assert(owner.fence == null);
+        owner.fence = .{ .context = context, .fence = fence };
+    }
+    fn fenceResident(self: *Driver) void {
+        const fence = self.storage().fence orelse return;
+        kosmos.Scope.unrecorded(ResidentFence.apply, .{fence});
+    }
     fn watch(self: *Driver, roots: *RootsStorage, subject: [16]u8) void {
         if (comptime !watching) return;
         self.storage().watch = .{ .roots = roots, .subject = subject };
@@ -1651,6 +1661,7 @@ pub const Driver = opaque {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
         };
+        errdefer self.fenceResident();
         const checkpoint = published.checkpoint.?;
         self.clearReceipt() catch |err| {
             output.free(published.outcome.encoded);
@@ -2838,7 +2849,6 @@ const RootStorage = struct {
     roots: *RootsStorage,
     driver: *Driver,
     origin: Origin,
-    fence: ?ResidentFence = null,
     core_episode: bool = false,
     turn: ?Turn = null,
     owned: ?Owned = null,
@@ -2850,9 +2860,7 @@ pub const Root = opaque {
     }
 
     pub fn bindFence(self: *Root, context: *anyopaque, fence: *const fn (*anyopaque) void) void {
-        const owner = self.storage();
-        std.debug.assert(owner.fence == null);
-        owner.fence = .{ .context = context, .fence = fence };
+        self.storage().driver.bindFence(context, fence);
     }
     pub fn begin(self: *Root, turn: Request) !void {
         const owner = self.storage();
@@ -3122,6 +3130,7 @@ pub const Root = opaque {
             return refused;
         }
         const previous = owner.driver;
+        next.storage().fence = previous.storage().fence;
         owner.driver = next;
         owner.core_episode = core_episode;
         try self.endSwap(previous, .retire);
@@ -3134,9 +3143,7 @@ pub const Root = opaque {
     fn endSwap(self: *Root, driver: *Driver, teardown: Teardown) !void {
         const owner = self.storage();
         endOrReap(driver, teardown, &owner.roots.reaper) catch |err| {
-            if (driver.storage().life.ending.resident) {
-                if (owner.fence) |fence| kosmos.Scope.unrecorded(ResidentFence.apply, .{fence});
-            }
+            if (driver.storage().life.ending.resident) owner.driver.fenceResident();
             return err;
         };
     }

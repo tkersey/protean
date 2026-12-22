@@ -492,6 +492,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const running = self.placement_job orelse return;
             running.job.deinit();
             self.placement_job = null;
+            if (self.residents.freeze_wait) |*wait| wait.slot_busy = false;
         }
         fn placementJob(
             self: *Self,
@@ -815,11 +816,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     },
                     .gate_error => |err| return err,
                     .complete => {},
-                    .started => |job| self.placement_job = .{
-                        .subject = pending.subject,
-                        .id = pending.id,
-                        .kind = pending.kind,
-                        .job = job,
+                    .started => |job| {
+                        self.placement_job = .{
+                            .subject = pending.subject,
+                            .id = pending.id,
+                            .kind = pending.kind,
+                            .job = job,
+                        };
+                        if (self.residents.freeze_wait) |*wait| wait.slot_busy = true;
                     },
                 }
                 _ = self.placement_pending.orderedRemove(index);

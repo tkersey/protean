@@ -358,6 +358,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return driver;
         }
+        fn reusableWork(self: *Self, value: workspace.Work, driver: *evaluator.Driver) !bool {
+            if (value.outer_operation != null) return true;
+            if (!driver.readyAt(value.floor)) return false;
+            if (value.runtime_trace == null) return true;
+            const owner = self.certifier orelse return true;
+            return !try owner.currentHold(value.task);
+        }
         pub fn workspaceResident(
             self: *Self,
             a: std.mem.Allocator,
@@ -372,7 +379,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     active.execution_revision == value.execution_revision and
                     active.realization_revision == value.realization_revision and
                     contracts.eql(active.outer_operation, capsule) and
-                    (value.outer_operation != null or active.driver.work.readyAt(value.floor)))
+                    try reusableWork(self, value, active.driver.work))
                     return active.driver.work;
                 try retire(self, a);
             }

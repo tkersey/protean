@@ -301,8 +301,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn install(self: *Self, active: task_types.Active) void {
             std.debug.assert(self.residents.active == null);
-            if (active.driver == .root)
-                active.driver.root.bindFence(self.namespace, fenceNamespace);
+            switch (active.driver) {
+                inline else => |driver| driver.bindFence(self.namespace, fenceNamespace),
+            }
             self.scheduling.resident_opens +|= 1;
             self.residents.active = active;
         }

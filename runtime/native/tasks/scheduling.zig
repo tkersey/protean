@@ -270,6 +270,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try pumpOwnedCleanup(self, a, cleanup_count - 1)) return .progressed;
             return pumpRunnable(self, a);
         }
+        fn blockedAt(self: *Self, index: usize) bool {
+            const id = self.runnable.items(.subject)[index];
+            if (self.preparations.blocks(id) or self.realizations.blocks(id)) return true;
+            if (id.work == null and self.namespace.services.freezePriority(id.task, .controller))
+                return true;
+            if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
+                return true;
+            return waitingAt(self, index);
+        }
+        fn rootHasPriority(self: *Self, subject: workspace.Subject) bool {
+            if (subject.work == null and subject.residual == null) return false;
+            if (!store(self).request_holds.comparingRoot(subject.task)) return false;
+            const root: workspace.Subject = .{ .task = subject.task };
+            const services = &self.namespace.services;
+            if (services.freezePriority(root.task, .controller)) return false;
+            var next = services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                const index = queue.find(root, 0) orelse continue;
+                if (index >= queue.len) continue;
+                if (queue == self.runnable) {
+                    if (!blockedAt(self, index)) return true;
+                } else if (queue.items(.until)[index] == 0) return true;
+            }
+            return false;
+        }
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
@@ -282,11 +308,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const id = self.runnable.items(.subject)[index];
                 self.runnable.cursor += 1;
                 if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
-                if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
-                if (id.work == null and self.namespace.services.waitingToFreeze(id.task)) continue;
-                if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
+                if (blockedAt(self, index) or self.verifying(id) or rootHasPriority(self, id))
                     continue;
-                if (self.verifying(id) or waitingAt(self, index)) continue;
                 if (self.runnable.items(.authored_wait)[index]) |expected| {
                     var parent = try self.task(a, id.task);
                     defer parent.deinit();

@@ -1454,6 +1454,11 @@ pub const RequestHolds = struct {
         }
     }
 
+    pub fn comparingRoot(self: *const RequestHolds, task: state.TaskId) bool {
+        const held = self.stages.getPtr(.{ .task = task }) orelse return false;
+        return held.run.live or held.verdict != null;
+    }
+
     pub fn finish(self: *RequestHolds, accepted: bool) void {
         if (accepted) for (self.retired.items) |subject| {
             _ = self.stages.remove(subject);

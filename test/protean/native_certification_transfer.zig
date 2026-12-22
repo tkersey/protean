@@ -1826,8 +1826,8 @@ fn failFreeze(_: *@FieldType(native.Namespace, "store"), transition: []const u8)
 }
 
 fn queueEscrowMove(
-    fixture: *Fixture,
-    source: *Site,
+    fixture: anytype,
+    source: anytype,
     target: [32]u8,
     placed: *Placed,
     task: [16]u8,
@@ -1840,9 +1840,19 @@ fn queueEscrowMove(
     placed.source_config.transport_directory = spool;
     const service = &source.service;
     const request = "escrow-move";
-    const transfer = p.operationId(placed.source_peers[0].site, task, request, .move);
+    try queueControllerMove(service, a, task, "request", request);
+    return p.operationId(placed.source_peers[0].site, task, request, .move);
+}
+
+fn queueControllerMove(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    command: []const u8,
+    request: []const u8,
+) !void {
     const parent = (try service.task(a, task)).value;
-    const reply = try service.workspaceCommand(a, "request", task, .{ .placement = .{
+    const reply = try service.workspaceCommand(a, command, task, .{ .placement = .{
         .move = .{
             .operation = .{ .bytes = request },
             .subject = .{ .controller = .{} },
@@ -1852,7 +1862,44 @@ fn queueEscrowMove(
     } });
     if (reply.disposition != .observed) std.debug.print("{s}\n", .{reply.observation_json.bytes});
     try std.testing.expectEqual(.observed, reply.disposition);
-    return transfer;
+}
+
+test "native_certification. a controller runs while a sibling transfer occupies the slot" {
+    const parent = std.testing.allocator;
+    var fixture: base.FairFixture = undefined;
+    try fixture.init(parent, &base.fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try identity(&fixture, "destination");
+    var source: SiteOf(base.FairFixture) = undefined;
+    try source.open(&fixture, "source", false);
+    defer source.close(&fixture);
+    var peer = try fixture.open(&source.namespace, false);
+    defer expectCleanup(peer.close(a));
+    const service = &source.service;
+    const task = try base.submit(&peer, parent, "scheduled", @as(u32, 0));
+    const other = try base.submit(service, parent, "sibling", @as(u32, 0));
+    var placed: Placed = undefined;
+    _ = try queueEscrowMove(&fixture, &source, target, &placed, task);
+    peer.profile.placement = &placed.source_config;
+    try queueControllerMove(service, a, other, "second", "second-move");
+    source.namespace.replay_active.active = .{
+        .key = .{ .issuer = 99, .sequence = 1 },
+        .task = task,
+    };
+    defer source.namespace.replay_active.active = null;
+    _ = try service.pump(a);
+    const running = service.placement_job orelse return error.SiblingNotDispatched;
+    try std.testing.expectEqual(other, running.subject.task);
+    source.namespace.replay_active.active = null;
+    try std.testing.expect(source.namespace.services.waitingToFreeze(task));
+    const initial = (try peer.task(a, task)).value;
+    for (0..8) |_| {
+        _ = try peer.pump(a);
+        const next = (try peer.task(a, task)).value;
+        if (next.execution_revision > initial.execution_revision) return;
+    }
+    return error.ControllerNotScheduled;
 }
 
 test "native_certification. a queued controller waits for one peer replay slice" {

@@ -503,7 +503,10 @@ A resume, message, park or other revision advance before release makes a stage
 stale. So does running the work parked by its hold. The re-executed turn stages
 its own attempt and waits for agreement before sending. An attached session
 can compare a root request asynchronously. Direct comparisons and asynchronous
-runs share the staged attempt's history. A deferred release rechecks the stage
+runs share the staged attempt's history. While a queued root is comparing or
+has a verdict to apply, automatic turns for its children wait across services
+in the namespace. Other tasks can run and explicit controls can still supersede
+the request. A deferred release rechecks the stage
 and current revision and reuses its completed verdict. A turn that stages no
 attempt of its own deletes the stale stage without a comparison.
 A cancelling turn that sends no request deletes any stage of its subject in its
@@ -511,7 +514,10 @@ own commit before its gate, so a fenced gate restarts that turn and a failed
 publication leaves no stage behind.
 A turn retried under the same control revision, after a deferred comparison or
 a crash, compares the original attempt. A fence prevents reinstating a
-retained attempt. The turn restarts from its durable state. Retiring the
+retained attempt. The turn restarts from its durable state. After a traced
+publication, held work begins its next turn at the committed checkpoint so
+that a retry after restart can reproduce the outer capsule. A suspended turn
+continues from its recorded operation. Retiring the
 attempt inside that turn's transaction returns any selection it holds and
 leaves its key to no later turn. A guarded workspace turn may publish despite
 a fence when its segment agrees with the reference and the turn sends no
@@ -653,6 +659,10 @@ and compares its kernel-reported executable mappings with the bound file before
 resuming the worker or sending replay inputs. When the bound path already names
 another file, the child exits with status 125. A replaced image settles as
 incomplete with reason `origin`.
+
+A queued controller move waits for the current replay slice and takes
+priority over the next slice. While another transfer occupies the service's
+placement slot, the local controller can still take turns.
 
 Freezing controller placement escrows the task ledger and selected replay
 in the source transaction. Its signed offer binds the budget, evidence and
@@ -881,7 +891,9 @@ recorded. Every driver end (retire, discard, close or lose) first marks the
 driver ended. It then surrenders a key the driver holds unless a committed row
 holds it, releases the program, and tears down the resident. If a step fails,
 the driver stays lost and keeps its key and resident, the end is retried, and
-the namespace is fenced while the resident remains. A refusal is recorded in
+the namespace is fenced while the resident remains. If Kosmos has already
+published and the driver fails before handing the publication to the owner,
+the resident fences its namespace before returning the error. A refusal is recorded in
 the same commit that removes its key from the turn's row. If that commit fails
 with a settlement outstanding, the namespace is fenced. Restart restores the
 previous committed turn. A non-transient refusal blocks the subject, as does

@@ -6928,7 +6928,11 @@ const InterruptedRequest = struct {
     control_revision: ?u64,
 };
 
-fn interruptWorkRequest(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest {
+fn interruptWorkRequest(
+    owned: *Owned,
+    a: std.mem.Allocator,
+    roots: ?*[1][32]u8,
+) !InterruptedRequest {
     var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
@@ -6942,7 +6946,17 @@ fn interruptWorkRequest(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest
         .stop = .terminal,
         .continuation = .owner_scheduled,
     });
-    const id = started.receipt.workspace.?;
+    const plain: Started = .{ .task = task, .work = started.receipt.workspace.? };
+    const id = if (roots) |selected| traced: {
+        const bytes = try raw_kosmos.Compiler.compile(a, null, .{
+            .hooks = .{ .control = true, .storage = true },
+        });
+        selected[0] = native.testing.digest(bytes);
+        selectedPolicy(&service, selected);
+        const built = try service.workspaceInstallRoot(a, task, program, bytes, selected[0]);
+        const work = try selectedWork(&service, a, plain, "traced", program, built.digest);
+        break :traced work.work;
+    } else plain.work;
     const yielded = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.yielded, yielded.outcome_kind);
     owner.probe.staged = failDrive;
@@ -6959,6 +6973,8 @@ fn interruptWorkRequest(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest
     var saved = try certification.request_stage.load(a, &namespace.store, subject) orelse
         return error.MissingStagedEvidence;
     defer saved.deinit();
+    if (roots != null)
+        try std.testing.expect(saved.value.trace != null and saved.value.outer != null);
     const key = saved.value.key orelse return error.MissingStagedEvidence;
     return .{
         .task = task,
@@ -6984,17 +7000,27 @@ fn releasedOnce(
 }
 
 test "native_certification. a work request retried after a crash compares its original attempt" {
+    try retryWorkRequest(null);
+}
+
+test "native_certification. a traced request keeps its warm attempt after a cold restart" {
+    var roots: [1][32]u8 = undefined;
+    try retryWorkRequest(&roots);
+}
+
+fn retryWorkRequest(roots: ?*[1][32]u8) !void {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
     defer owned.deinit();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const held = try interruptWorkRequest(&owned, a);
+    const held = try interruptWorkRequest(&owned, a, roots);
     var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(owned.parent));
+    if (roots) |selected| selectedPolicy(&service, selected);
     observeComparison(service.certifier.?);
     const yielded = held.yielded;
     _ = try service.workspaceControl(
@@ -7016,7 +7042,7 @@ test "native_certification. a work parked by a control before release takes its 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const held = try interruptWorkRequest(&owned, a);
+    const held = try interruptWorkRequest(&owned, a, null);
     const yielded = held.yielded;
     try std.testing.expectEqual(@as(?u64, yielded.control_revision), held.control_revision);
     var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
@@ -8931,6 +8957,64 @@ test "native_certification. nine completed holds survive until each request sett
     try std.testing.expectEqual(tasks.len, (try owner.statistics(a)).holds);
 }
 
+fn startYieldingWork(service: anytype, a: std.mem.Allocator, task: [16]u8) ![32]u8 {
+    var b = horos.source.Builder.init(a);
+    defer b.deinit();
+    const unit = try b.scalar(void);
+    const entry = try b.declare(&.{unit}, unit, &.{}, &.{});
+    const repeat = try b.term(.{ .call = .{
+        .function = entry,
+        .arguments = &.{try b.constant(void, {})},
+    } });
+    try b.define(entry, try b.term(.{ .yield_then = repeat }));
+    const source = try native.source_records.encode(a, b.module(entry, unit));
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try service.workspaceBuild(a, "build", task, source, &diagnostic);
+    const program = built.receipt.workspace.?;
+    const started = try service.workspaceStart(a, "start", task, program, &.{}, .{
+        .continuation = .owner_scheduled,
+        .stop = .terminal,
+    });
+    return started.receipt.workspace.?;
+}
+
+test "native_certification. a held root and its yielding child both advance" {
+    var held: FairVerifier = undefined;
+    try held.init("yielding-child", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const parent = std.testing.allocator;
+    const a = held.fixture.arena.allocator();
+    const task = try submit(service, parent, "question", @as(u32, 2));
+    const work = try startYieldingWork(service, a, task);
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try pumpUntilVerifying(service, parent);
+    const revision = (try service.task(a, task)).value.execution_revision;
+    const initial = (try service.workspaceWork(a, task, work)).value;
+    try std.testing.expectEqual(.yielded, initial.outcome_kind);
+    try pumpOnce(service, parent);
+    try std.testing.expectEqual(null, (try service.task(a, task)).value.current_occurrence);
+    VerifyHold.release();
+    try awaitVerifier(service);
+    for (0..8) |_| {
+        try pumpOnce(service, parent);
+        const root = (try service.task(a, task)).value;
+        const child = (try service.workspaceWork(a, task, work)).value;
+        if (root.current_occurrence == null) continue;
+        if (child.execution_revision == initial.execution_revision) continue;
+        try std.testing.expect(child.execution_revision > initial.execution_revision);
+        try std.testing.expectEqual(.yielded, child.outcome_kind);
+        try std.testing.expectEqual(.requested, root.outcome_kind);
+        try std.testing.expectEqual(revision + 1, root.execution_revision);
+        try std.testing.expectEqual(0, owner.stale_holds);
+        try std.testing.expectEqual(1, (try owner.statistics(a)).holds);
+        return;
+    }
+    return error.MissingScheduledProgress;
+}
+
 fn finishRetry(held: *FairVerifier, task: [16]u8) !void {
     const owner = held.service.certifier.?;
     const before = owner.now();
@@ -10783,6 +10867,34 @@ fn failedEndEffect(effect: evaluator.EndEffect, surrender: bool) !void {
     try std.testing.expectEqual(surrendered + 1, fault.surrendered);
     try std.testing.expect(!driver.live() and !driver.ending());
     try std.testing.expectEqual(custody, owner.namespace.custody.count());
+}
+
+test "native_certification. failure after publication fences the lost work resident" {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    _ = try drain(service);
+    const start = try service.workspaceStart(a, "yield", fixture.task, fixture.program, &.{}, .{});
+    const id = start.receipt.workspace.?;
+    const yielded = try fixture.work(id);
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    try std.testing.expect(!service.residents.active.?.driver.work.sliced());
+    defer evaluator.owner_faults = .{};
+    evaluator.owner_faults = .{ .times = 1 };
+    try std.testing.expectError(error.OutOfMemory, service.workspaceControl(
+        a,
+        "cancel",
+        fixture.task,
+        id,
+        yielded.execution_revision,
+        yielded.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    ));
+    try std.testing.expectEqual(1, evaluator.owner_faults.fired);
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try std.testing.expectError(error.StorageUnavailable, service.pump(a));
 }
 
 test "native_certification. a failed end resumes at a failed teardown without a second surrender" {
