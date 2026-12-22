@@ -278,7 +278,12 @@ pub fn Connection(comptime Types: type) type {
                 );
                 return failure;
             }
-            return protocol.failure(a, request.id, kind, failureRecovery(kind));
+            var failure = try protocol.failure(a, request.id, kind, failureRecovery(kind));
+            if (request.method == .placement and err == error.PreparationPending) {
+                const details = failure.object.getPtr("error").?.object.getPtr("data").?;
+                try json.put(a, details, "preparation_pending", .{ .bool = true });
+            }
+            return failure;
         }
         fn initialize(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             if (self.initialized) return protocol.failure(
@@ -2488,4 +2493,38 @@ pub fn certificationReport(a: std.mem.Allocator, owner: *certification.Owner) !j
     }
     try json.put(a, &result, "suspected", .{ .array = suspects });
     return result;
+}
+
+test "placement overload identifies pending preparation independently of resource errors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host: Connection(CloseTestTypes) = undefined;
+    var client: client_api.Client(CloseTestTypes) = undefined;
+    const errors = [_]anyerror{
+        error.Capacity,
+        error.OutOfMemory,
+        error.PreparationPending,
+        error.Overloaded,
+        error.PeerBusy,
+    };
+    for (errors) |err| {
+        const reply = try host.clientFailure(a, .{
+            .id = json.string("1"),
+            .method = .placement,
+            .params = json.object(),
+        }, &client, err);
+        const fault = json.get(reply, "error").?;
+        try std.testing.expectEqualStrings("Overloaded", (json.get(fault, "message").?).string);
+        const details = json.get(fault, "data").?;
+        try std.testing.expectEqualStrings(
+            "retry_same_operation_or_inspect",
+            (json.get(details, "recovery").?).string,
+        );
+        const pending = json.get(details, "preparation_pending");
+        if (err == error.PreparationPending)
+            try std.testing.expect(pending.?.bool)
+        else
+            try std.testing.expect(pending == null);
+    }
 }

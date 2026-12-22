@@ -71,6 +71,7 @@ test {
     _ = @import("host.zig");
     _ = @import("workspace_build.zig");
     _ = @import("guest_segment_proofs.zig");
+    _ = @import("guest_rechecks.zig");
     _ = @import("preparation.zig");
     _ = @import("realization.zig");
 }

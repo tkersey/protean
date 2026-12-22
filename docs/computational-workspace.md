@@ -422,9 +422,13 @@ loops inside its own cancellation still never stops. Archive import and export,
 offline commands, replay such a turn in the same slices. A placement freeze or
 accept instead queues it for the owner, which replays one slice per step between
 its other work, taking the queued re-checks in turn so that one that never ends
-does not hold up the rest. Until the replay passes, the placement answers
-`Overloaded` with `retry_same_operation_or_inspect`, and a source's move retries
-its destination. A replay that fails for a reason a retry could change, such as
+does not hold up the rest. While preparation is pending, placement answers
+`Overloaded` with `retry_same_operation_or_inspect` and sets
+`error.data.preparation_pending` to `true`. A source retries staged acceptance
+only on that signal. A shared replay counts as pending. A full queue with no
+replay for this request, or an allocation failure opening the archive, leaves
+the move available for inspection and explicit retry or withdrawal.
+A replay that fails for a reason a retry could change, such as
 memory or capacity, restarts from its original inputs on retry. Cancel-mode
 shutdown retains the re-checks needed to drain pending moves until they settle
 or the host parks. Parking drops all outstanding re-checks. Packaged and built

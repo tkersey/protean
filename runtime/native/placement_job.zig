@@ -88,7 +88,7 @@ pub const Job = struct {
         defer input.deinit();
         return switch (input.value) {
             .move => |move| .{ .decision = self.transfer(connection, move) catch |err| {
-                if (err == error.PeerBusy) {
+                if (err == error.PreparationPending) {
                     retain = true;
                     return .{ .deferred = move.offer.value.intent.subject };
                 }
@@ -125,9 +125,9 @@ pub const Job = struct {
             defer attempt.deinit();
             const a = attempt.allocator();
             return connection.transfer(a, move.offer, move.path.bytes) catch |err| {
-                if (err != error.PeerBusy) return err;
+                if (err != error.PreparationPending) return err;
                 try self.io.sleep(.fromMilliseconds(100), .awake);
-                if (self.yield_requested.load(.acquire)) return error.PeerBusy;
+                if (self.yield_requested.load(.acquire)) return err;
                 continue;
             };
         }
@@ -261,7 +261,7 @@ test "placement transport asks a busy destination again after a pause" {
             _: []const u8,
         ) !p.Signed(p.Decision) {
             self.calls += 1;
-            return if (self.calls < 3) error.PeerBusy else error.InvalidTransfer;
+            return if (self.calls < 3) error.PreparationPending else error.InvalidTransfer;
         }
     };
     var job: Job = .{
@@ -283,7 +283,7 @@ test "placement transport asks a busy destination again after a pause" {
     try std.testing.expect(waited >= 200 * std.time.ns_per_ms);
     job.yield_requested.store(true, .release);
     busy.calls = 0;
-    try std.testing.expectError(error.PeerBusy, job.transfer(&busy, .{
+    try std.testing.expectError(error.PreparationPending, job.transfer(&busy, .{
         .offer = std.mem.zeroes(p.Signed(p.Offer)),
         .path = .{ .bytes = "unused" },
     }));

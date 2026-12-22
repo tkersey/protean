@@ -34,22 +34,24 @@ jobs: std.ArrayList(Recheck) = .empty,
 cursor: usize = 0,
 refusals: [capacity]?Refusal = @splat(null),
 refusal_next: usize = 0,
-deferred: u64 = 0,
+collection: Mark = .{},
 completed: u64 = 0,
-collecting: ?state.Digest = null,
 transfers: std.AutoHashMapUnmanaged(state.Digest, Progress) = .empty,
 alternate: bool = false,
 
-pub const Mark = struct { collecting: ?state.Digest, deferred: u64 };
+pub const Mark = struct {
+    transfer: ?state.Digest = null,
+    waiting: enum { none, full, pending } = .none,
+};
 
 pub fn collect(self: *Self, transfer: ?state.Digest) Mark {
-    const mark: Mark = .{ .collecting = self.collecting, .deferred = self.deferred };
-    self.collecting = transfer;
+    const mark = self.collection;
+    self.collection = .{ .transfer = transfer };
     return mark;
 }
 
 pub fn proven(self: *Self, a: std.mem.Allocator, key: state.Digest, cached: bool) !bool {
-    const id = self.collecting orelse return cached;
+    const id = self.collection.transfer orelse return cached;
     const progress = try self.transfers.getOrPut(a, id);
     if (!progress.found_existing) progress.value_ptr.* = .empty;
     const proof = try progress.value_ptr.getOrPut(a, key);
@@ -63,19 +65,30 @@ pub fn retire(self: *Self, a: std.mem.Allocator, id: state.Digest) void {
 }
 
 pub fn abandon(self: *Self, a: std.mem.Allocator, mark: Mark) void {
-    if (self.collecting) |id| self.retire(a, id);
-    self.collecting = mark.collecting;
+    if (self.collection.transfer) |id| self.retire(a, id);
+    self.collection = mark;
 }
 
 pub fn settle(self: *Self, a: std.mem.Allocator, mark: Mark) !void {
-    defer self.collecting = mark.collecting;
-    if (self.deferred != mark.deferred) return error.PreparationPending;
-    if (self.collecting) |id| self.retire(a, id);
+    const current = self.collection;
+    self.collection = mark;
+    if (current.waiting == .pending) return error.PreparationPending;
+    if (current.transfer) |id| self.retire(a, id);
+    if (current.waiting == .full) return error.Capacity;
 }
 
-pub fn queued(self: *const Self, key: state.Digest) bool {
-    for (self.jobs.items) |job| if (contracts.eql(job.key, key)) return true;
-    return false;
+pub fn reserve(self: *Self, a: std.mem.Allocator, key: state.Digest) !bool {
+    for (self.jobs.items) |job| if (contracts.eql(job.key, key)) {
+        self.collection.waiting = .pending;
+        return false;
+    };
+    if (self.jobs.items.len == capacity) {
+        if (self.collection.waiting == .none) self.collection.waiting = .full;
+        return false;
+    }
+    try self.jobs.ensureUnusedCapacity(a, 1);
+    self.collection.waiting = .pending;
+    return true;
 }
 
 pub fn refusal(self: *const Self, key: state.Digest) ?anyerror {
@@ -161,4 +174,34 @@ fn release(a: std.mem.Allocator, host: *kosmos.Host, job: Recheck) void {
     host.releasePrepared(job.prepared) catch @panic("invalid re-check preparation");
     a.free(job.initial);
     a.free(job.control);
+}
+
+test "placement waits only for rechecks needed by the current pass" {
+    const a = std.testing.allocator;
+    var checks: Self = .{};
+    defer checks.jobs.deinit(a);
+    const transfer: state.Digest = @splat(42);
+    const shared: state.Digest = @splat(0);
+    const missing: state.Digest = @splat(99);
+    const initial = checks.collect(transfer);
+    for (0..capacity) |i| {
+        const key: state.Digest = @splat(@intCast(i));
+        try std.testing.expect(try checks.reserve(a, key));
+        checks.jobs.addOneAssumeCapacity().key = key;
+    }
+    try std.testing.expect(!try checks.reserve(a, missing));
+    try std.testing.expectError(error.PreparationPending, checks.settle(a, initial));
+    for ([_][2]state.Digest{ .{ shared, missing }, .{ missing, shared } }) |order| {
+        const mark = checks.collect(transfer);
+        for (order) |key| try std.testing.expect(!try checks.reserve(a, key));
+        try std.testing.expectError(error.PreparationPending, checks.settle(a, mark));
+    }
+    const blocked = checks.collect(transfer);
+    try std.testing.expect(!try checks.reserve(a, missing));
+    try std.testing.expectError(error.Capacity, checks.settle(a, blocked));
+    const cancelled = checks.collect(transfer);
+    try std.testing.expect(!try checks.reserve(a, shared));
+    checks.abandon(a, cancelled);
+    const complete = checks.collect(transfer);
+    try checks.settle(a, complete);
 }

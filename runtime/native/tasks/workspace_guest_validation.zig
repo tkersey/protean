@@ -317,12 +317,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     const rechecks = &ctx.self.rechecks;
                     if (rechecks.refusal(key)) |err| return err;
-                    rechecks.deferred += 1;
-                    if (rechecks.queued(key) or rechecks.jobs.items.len == Rechecks.capacity)
-                        return;
-                    const checkpoint = ctx.item.checkpoint orelse return error.InvalidArchive;
                     const a = ctx.self.allocator;
-                    try rechecks.jobs.ensureUnusedCapacity(a, 1);
+                    if (!try rechecks.reserve(a, key)) return;
+                    const checkpoint = ctx.item.checkpoint orelse return error.InvalidArchive;
                     const initial = try a.dupe(u8, ctx.initial_checkpoint orelse
                         try store(ctx.self).object(ctx.a, ctx.work.input, null));
                     errdefer a.free(initial);
@@ -380,7 +377,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.work.outcome,
                     )) return;
                     if (executable.sliced() and ctx.quantum != 0 and
-                        ctx.self.rechecks.collecting != null)
+                        ctx.self.rechecks.collection.transfer != null)
                         return ctx.recheck(executable, fact_key, &owned);
                     try ctx.replay(executable, fact_key);
                 }

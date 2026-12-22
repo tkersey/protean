@@ -386,7 +386,7 @@ pub const Connection = struct {
         var versions: std.array_list.Managed(json.Value) = .init(temporary);
         try versions.append(json.string(protocol.version));
         try json.put(temporary, &params, "protocol_versions", .{ .array = versions });
-        const initialized = try result.rpc(temporary, "initialize", params);
+        const initialized = try result.rpc(temporary, null, params);
         if (!std.mem.eql(
             u8,
             try json.text(
@@ -488,9 +488,10 @@ pub const Connection = struct {
     fn rpc(
         self: *Connection,
         a: std.mem.Allocator,
-        method: []const u8,
+        operation: ?std.meta.Tag(p.Request),
         params: json.Value,
     ) !json.Value {
+        const method: []const u8 = if (operation == null) "initialize" else "placement";
         self.sequence = try std.math.add(u64, self.sequence, 1);
         const id = try std.fmt.allocPrint(a, "{d}", .{self.sequence});
         var call = json.object();
@@ -519,8 +520,13 @@ pub const Connection = struct {
         self.usable = true;
         if (json.get(response.value, "error")) |fault| {
             const kind = json.get(fault, "message") orelse return error.PeerRejected;
-            const busy = kind == .string and std.mem.eql(u8, kind.string, "Overloaded");
-            return if (busy) error.PeerBusy else error.PeerRejected;
+            if (kind != .string or !std.mem.eql(u8, kind.string, "Overloaded"))
+                return error.PeerRejected;
+            if (operation != .accept_staged) return error.PeerBusy;
+            const details = json.get(fault, "data") orelse return error.PeerBusy;
+            const pending = json.get(details, "preparation_pending") orelse return error.PeerBusy;
+            if (pending == .bool and pending.bool) return error.PreparationPending;
+            return error.PeerBusy;
         }
         return json.copy(a, json.get(response.value, "result") orelse return error.InvalidPeer);
     }
@@ -528,10 +534,10 @@ pub const Connection = struct {
     pub fn request(self: *Connection, a: std.mem.Allocator, value: p.Request) !json.Value {
         var params = json.object();
         try json.put(a, &params, "request", try values.toJson(p.Request, a, value));
-        const result = self.rpc(a, "placement", params) catch |err| retry: {
+        const result = self.rpc(a, std.meta.activeTag(value), params) catch |err| retry: {
             if (value != .stage or err != error.PeerBusy) return err;
             try self.io.sleep(.fromMilliseconds(100), .awake);
-            break :retry self.rpc(a, "placement", params) catch |again| switch (again) {
+            break :retry self.rpc(a, .stage, params) catch |again| switch (again) {
                 error.PeerBusy => return error.Overloaded,
                 else => return again,
             };
@@ -621,8 +627,8 @@ pub const Connection = struct {
             _ = self.staged.remove(id);
         };
         return self.accept(a, offer) catch |err| {
-            keep = err == error.PeerBusy;
-            return err;
+            keep = err == error.PreparationPending;
+            return if (err == error.PeerBusy) error.Overloaded else err;
         };
     }
 
@@ -833,13 +839,9 @@ test "retained peer connection detects exit and finishRetaining preserves usable
     try std.testing.expect(slot.connection == null);
 }
 
-test "placement retries a stalled stage but reports persistent pressure before acceptance" {
+fn testConnection(a: std.mem.Allocator, frame: []u8) !Connection {
     const io = std.testing.io;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var frame: [16384]u8 = undefined;
-    var wire: Connection = .{
+    return .{
         .allocator = a,
         .io = io,
         .child = try @import("spawn.zig").child(io, .{
@@ -850,8 +852,17 @@ test "placement retries a stalled stage but reports persistent pressure before a
         }),
         .channel = .{ .argv = &.{}, .remote_name = "peer" },
         .site = std.mem.zeroes(p.Site),
-        .frame = &frame,
+        .frame = frame,
     };
+}
+
+test "placement retries a stalled stage but reports persistent pressure before acceptance" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frame: [16384]u8 = undefined;
+    var wire = try testConnection(a, &frame);
     defer _ = stopChild(&wire.child, io);
     const offer = std.mem.zeroes(p.Signed(p.Offer));
     const peer: state.Name = .{ .bytes = "source" };
@@ -888,4 +899,39 @@ test "placement retries a stalled stage but reports persistent pressure before a
         .offer = offer,
     } }));
     try std.testing.expectEqual(8, wire.sequence);
+}
+
+test "placement retries only pending staged acceptance and stops on later pressure" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var frame: [16384]u8 = undefined;
+    var wire = try testConnection(a, &frame);
+    defer _ = stopChild(&wire.child, io);
+    const offer = std.mem.zeroes(p.Signed(p.Offer));
+    const id = offer.value.intent.transfer;
+    const digest = try p.digest(p.Offer, a, offer.value);
+    const replies =
+        \\{"id":"1","error":{"message":"Overloaded","data":{"preparation_pending":true}}}
+        \\{"id":"2","error":{"message":"Overloaded"}}
+        \\{"id":"3","error":{"message":"Denied"}}
+        \\{"id":"4","error":{"message":"Overloaded","data":{"preparation_pending":true}}}
+        \\{"id":"5","error":{"message":"Overloaded","data":{"preparation_pending":false}}}
+        \\{"id":"6","error":{"message":"Overloaded","data":{"preparation_pending":"true"}}}
+        \\
+    ;
+    @memcpy(wire.input[0..replies.len], replies);
+    wire.end = replies.len;
+    try wire.staged.put(a, id, digest);
+    try std.testing.expectError(error.PreparationPending, wire.transfer(a, offer, "unused"));
+    try std.testing.expect(wire.staged.contains(id));
+    try std.testing.expectError(error.Overloaded, wire.transfer(a, offer, "unused"));
+    try std.testing.expect(!wire.staged.contains(id));
+    for ([_]u64{ 4, 5, 6 }) |expected| {
+        try wire.staged.put(a, id, digest);
+        try std.testing.expectError(error.Overloaded, wire.transfer(a, offer, "unused"));
+        try std.testing.expectEqual(expected, wire.sequence);
+        try std.testing.expect(!wire.staged.contains(id));
+    }
 }
