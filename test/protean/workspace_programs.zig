@@ -14936,12 +14936,14 @@ fn collectionParkedKind(
             .park,
         );
         try expectCollectedKindRejection(fixture, manifest_digest, parent, program, parked, &slow);
-        slow.deinit();
-        slow = try fixture.service.workspaceWork(
+    }
+    {
+        var slow = try fixture.service.workspaceWork(
             fixture.scratch,
             parent.receipt.task,
             slow_start.receipt.workspace.?,
         );
+        defer slow.deinit();
         _ = try fixture.service.workspaceControl(
             fixture.scratch,
             "collect-slow-delegate",
@@ -22983,12 +22985,13 @@ fn reconstructionParkPreparingChild(
             fixture.child.value.control_revision,
             .park,
         );
-        fixture.child.deinit();
-        fixture.child.* = try fixture.service.workspaceWork(
+        const parked_child = try fixture.service.workspaceWork(
             fixture.a,
             fixture.task,
             fixture.child_id,
         );
+        fixture.child.deinit();
+        fixture.child.* = parked_child;
         try std.testing.expect(
             fixture.child.value.current_port != null and !fixture.child.value.terminal(),
         );
@@ -25493,24 +25496,30 @@ fn reconstructionCleanupRecovery(
 ) !void {
     if (fixture.scenario == .recovery_cleanup) {
         try reconstructionCancelQueuedRecovery(fixture, recovery);
-        var current = try fixture.service.task(fixture.scratch, fixture.task);
-        defer current.deinit();
-        try reconstructionCancelRunningRecovery(fixture, current, occurrence_id, attempt_id);
-        current.deinit();
-        current = try fixture.service.task(fixture.scratch, fixture.task);
-        const pending = try fixture.service.reconcile(
-            fixture.scratch,
-            "pending-recovery-mobility",
-            fixture.task,
-            current.value.revision,
-            occurrence_id,
-            attempt_id,
-            .rederive,
-        );
-        try reconstructionPendingRecoveryMobility(fixture, pending);
-        current.deinit();
-        current = try fixture.service.task(fixture.scratch, fixture.task);
-        try reconstructionLookupUnsentCleanup(fixture, current, occurrence_id, attempt_id);
+        {
+            var current = try fixture.service.task(fixture.scratch, fixture.task);
+            defer current.deinit();
+            try reconstructionCancelRunningRecovery(fixture, current, occurrence_id, attempt_id);
+        }
+        {
+            var current = try fixture.service.task(fixture.scratch, fixture.task);
+            defer current.deinit();
+            const pending = try fixture.service.reconcile(
+                fixture.scratch,
+                "pending-recovery-mobility",
+                fixture.task,
+                current.value.revision,
+                occurrence_id,
+                attempt_id,
+                .rederive,
+            );
+            try reconstructionPendingRecoveryMobility(fixture, pending);
+        }
+        {
+            var current = try fixture.service.task(fixture.scratch, fixture.task);
+            defer current.deinit();
+            try reconstructionLookupUnsentCleanup(fixture, current, occurrence_id, attempt_id);
+        }
         try reconstructionRearmUnsentCleanup(fixture, id);
         var retried_cleanup = false;
         for (0..32) |_| {

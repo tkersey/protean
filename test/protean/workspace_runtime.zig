@@ -12314,15 +12314,17 @@ fn staleObserverRetry(
     selection.policy.continuation = .owner_scheduled;
     const fresh = try service.workspaceObserve(a, "retry-observer-fresh", task, selection);
     try observerCompleted(service, a, task, fresh.receipt.workspace.?);
-    var observed = try service.workspaceWork(a, task, fresh.receipt.workspace.?);
+    const successor = next: {
+        var observed = try service.workspaceWork(a, task, fresh.receipt.workspace.?);
+        defer observed.deinit();
+        try std.testing.expectEqual(
+            current.value.execution_revision,
+            observed.value.observer.?.consumed_revision.?,
+        );
+        break :next try automaticObserverRetry(service, a, observed.value, current.value);
+    };
+    var observed = try service.workspaceWork(a, task, successor);
     defer observed.deinit();
-    try std.testing.expectEqual(
-        current.value.execution_revision,
-        observed.value.observer.?.consumed_revision.?,
-    );
-    const successor = try automaticObserverRetry(service, a, observed.value, current.value);
-    observed.deinit();
-    observed = try service.workspaceWork(a, task, successor);
     _ = try service.workspaceStopObserving(a, "retry-observer-stop", task, .{
         .work = try workspaceRef(a, .work, observed.value.id),
         .execution_revision = observed.value.execution_revision,
