@@ -337,7 +337,8 @@ owners and timing.
   to the next call's refusal. `arm` and `pairOf` run before the attempt is armed.
 - `drop` and `readExecutingPair` construct the refusal. A transient pair read
   preserves the drop. During settlement, an allocation failure in `take` drops
-  the capture and makes the refusal transient.
+  the capture and makes the refusal transient. For a live, owned driver mid-turn,
+  `progressPair` also uses `readExecutingPair` when no saved pair applies.
 - `certified` runs after publication hands off or clears the attempt.
   `tearDown` runs after `end` clears it.
 - `realization`, `description` and `rewritten` read the leased resident without

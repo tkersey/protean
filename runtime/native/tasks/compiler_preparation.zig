@@ -643,7 +643,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .workspace_runtime => {
                         var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
                         defer saved.deinit();
-                        if (comptime @TypeOf(source) == *storage.Store) {
+                        const local = @TypeOf(source) == *storage.Store;
+                        if (comptime local) {
                             const selection = try Programs.selectionCompilerFact(
                                 a,
                                 saved.value.artifact,
@@ -677,6 +678,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             declared.lineage != null,
                             source,
                         );
+                        const checker = kosmos.Compiler.checker_identity;
+                        if (!local and declared.guest == null and declared.lineage == null)
+                            try requireSemanticPolicy(self, digest, checker);
                     },
                     else => unreachable,
                 }

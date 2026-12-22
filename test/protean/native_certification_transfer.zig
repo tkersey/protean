@@ -1825,25 +1825,20 @@ fn failFreeze(_: *@FieldType(native.Namespace, "store"), transition: []const u8)
     if (std.mem.eql(u8, transition, "placement.freeze")) return error.OutOfMemory;
 }
 
-test "native_certification. failed freeze and unsent withdrawal preserve the controller account" {
-    var fixture: Fixture = undefined;
-    try fixture.init(std.testing.allocator, &.{});
-    defer fixture.deinit();
+fn queueEscrowMove(
+    fixture: *Fixture,
+    source: *Site,
+    target: [32]u8,
+    placed: *Placed,
+    task: [16]u8,
+) ![32]u8 {
     const a = fixture.arena.allocator();
-    const target = try identity(&fixture, "adaptive-destination");
-    var source: Site = undefined;
-    try source.open(&fixture, "adaptive-source", false);
-    defer source.close(&fixture);
-    const before = try queued(&source);
-    const task = before.task;
-    var placed: Placed = undefined;
-    try placed.configure(&source, target, task);
+    try placed.configure(source, target, task);
     placed.destination_peers[0].channel = .{ .argv = &.{"peer"}, .remote_name = "source" };
     const spool = try fixture.path("moves");
     try std.Io.Dir.cwd().createDir(std.testing.io, spool, .fromMode(0o700));
     placed.source_config.transport_directory = spool;
     const service = &source.service;
-    const subject: p.Subject = .{ .task = task };
     const request = "escrow-move";
     const transfer = p.operationId(placed.source_peers[0].site, task, request, .move);
     const parent = (try service.task(a, task)).value;
@@ -1857,6 +1852,73 @@ test "native_certification. failed freeze and unsent withdrawal preserve the con
     } });
     if (reply.disposition != .observed) std.debug.print("{s}\n", .{reply.observation_json.bytes});
     try std.testing.expectEqual(.observed, reply.disposition);
+    return transfer;
+}
+
+test "native_certification. a queued controller waits for one peer replay slice" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try identity(&fixture, "adaptive-destination");
+    var source: Site = undefined;
+    try source.open(&fixture, "adaptive-source", false);
+    defer source.close(&fixture);
+    const before = try queued(&source);
+    const task = before.task;
+    const service = &source.service;
+    var placed: Placed = undefined;
+    const transfer = try queueEscrowMove(&fixture, &source, target, &placed, task);
+    var peer = try fixture.open(&source.namespace, false);
+    defer expectCleanup(peer.close(a));
+    peer.profile.placement = &placed.source_config;
+    const owner = peer.certifier.?;
+    owner.frozen = source.owner().now() + 100 * std.time.ns_per_s;
+    var session = try native.Session(base.Types).init(&peer);
+    defer expectCleanup(session.deinit());
+    base.VerifyHold.arm();
+    defer base.VerifyHold.disarm();
+    try std.testing.expect(try peer.certify());
+    try base.VerifyHold.reached();
+    const current = (try service.task(a, task)).value;
+    _ = try service.pump(a);
+    try std.testing.expectEqual(1, service.placement_pending.items.len);
+    try std.testing.expectEqual(transfer, service.placement_pending.items[0].id);
+    try std.testing.expectEqual(current.revision, (try service.task(a, task)).value.revision);
+    try std.testing.expect(source.namespace.replay_active.holds(before.job.key));
+    try std.testing.expect((try owner.budgetAuthority(task)).local());
+    base.VerifyHold.release();
+    try base.awaitVerifier(&peer);
+    const waiting = try base.onlyJob(owner);
+    try std.testing.expectEqual(before.job.key, waiting.key);
+    try std.testing.expectEqual(1, waiting.runs);
+    const next = try owner.slice(waiting);
+    try std.testing.expect((try owner.ledger(task)).unspent() >= next.nanoseconds);
+    try std.testing.expect(!try peer.certify());
+    try std.testing.expectEqual(waiting, try base.onlyJob(owner));
+    try peer.placementWithdraw(a, task, transfer);
+    try std.testing.expect(try peer.certify());
+    try base.awaitVerifier(&peer);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try std.testing.expectEqual(0, service.placement_pending.items.len);
+    try std.testing.expect((try owner.budgetAuthority(task)).local());
+}
+
+test "native_certification. failed freeze and unsent withdrawal preserve the controller account" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try identity(&fixture, "adaptive-destination");
+    var source: Site = undefined;
+    try source.open(&fixture, "adaptive-source", false);
+    defer source.close(&fixture);
+    const before = try queued(&source);
+    const task = before.task;
+    var placed: Placed = undefined;
+    const transfer = try queueEscrowMove(&fixture, &source, target, &placed, task);
+    const service = &source.service;
+    const subject: p.Subject = .{ .task = task };
     const owner = source.owner();
     owner.frozen = owner.now() + std.time.ns_per_s;
     const balance = try owner.freezeBalance(task);

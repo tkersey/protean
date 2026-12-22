@@ -1834,9 +1834,40 @@ fn exerciseBoundGuests(
             profile,
         );
         defer support.expectCleanup(service.close(owner));
-        if (index == 0) _ = try service.importCheckpoint(a, "copy", archive);
+        if (index == 0) try importBoundGuests(a, &service, archive);
         for (guests) |guest| try checkBoundGuest(a, &service, task, guest, index == 1);
     }
+}
+
+fn importBoundGuests(
+    a: std.mem.Allocator,
+    service: *native.tasks.Service(OwnerTypes),
+    archive: []const u8,
+) !void {
+    const approved = service.profile.semantic_construction.?;
+    defer service.profile.semantic_construction = approved;
+    const before = service.namespace.store.head;
+    for ([_]?@TypeOf(approved){
+        .{ .roots = &.{@splat(0)}, .checkers = approved.checkers, .guard = approved.guard },
+        .{ .roots = approved.roots, .checkers = &.{"other"}, .guard = approved.guard },
+        null,
+    }) |restricted| {
+        service.profile.semantic_construction = restricted;
+        try std.testing.expectError(
+            error.SemanticPolicyDenied,
+            service.importCheckpoint(a, "copy", archive),
+        );
+        try std.testing.expectEqualDeep(before, service.namespace.store.head);
+    }
+    service.profile.semantic_construction = approved;
+    const accepted = try service.importCheckpoint(a, "copy", archive);
+    try std.testing.expect(!accepted.replayed);
+    service.profile.semantic_construction = null;
+    const replayed = try service.importCheckpoint(a, "copy", archive);
+    try std.testing.expect(replayed.replayed);
+    try std.testing.expectEqualDeep(accepted.receipt, replayed.receipt);
+    var facts = try service.prepareWorkspaceValidation(accepted.receipt.task);
+    defer facts.deinit();
 }
 
 fn bindGuestGuard(

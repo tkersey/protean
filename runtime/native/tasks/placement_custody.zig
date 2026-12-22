@@ -241,6 +241,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const frozen = try current.freeze(site, intent);
             try retirePlacementSubject(self, a, subject);
             try publishPlacementFreeze(self, a, parent.value, subject, site, frozen, intent);
+            if (subject.work == null)
+                self.namespace.services.releaseFreezeWait(subject.task, transfer);
             var next = self.namespace.services.first;
             while (next) |pool| : (next = pool.next) pool.runnable.removePlacement(subject);
             return intent;

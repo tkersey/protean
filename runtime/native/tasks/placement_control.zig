@@ -714,7 +714,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try restoreUnsent(self, a, saved.value);
             const cancelled = try cancelUnsentMove(self, a, saved.value.intent.?);
             try self.namespace.commit("placement.withdraw-unsent");
-            if (cancelled) retireMove(self, transfer);
+            if (cancelled) retireMove(self, subject.task, transfer);
         }
         fn cancelUnsentMove(
             self: *Self,
@@ -806,14 +806,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try putWithdrawal(self, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
             if (joined) Transport.releasePlacementJob(self);
-            retireMove(self, transfer);
+            retireMove(self, task_id, transfer);
             if (offered and saved.value.decision == null) placementQueue(self, .{
                 .subject = saved.value.subject,
                 .id = transfer,
                 .kind = .move,
             });
         }
-        fn retireMove(self: *Self, transfer: state.Digest) void {
+        fn retireMove(self: *Self, task: state.TaskId, transfer: state.Digest) void {
+            self.namespace.services.releaseFreezeWait(task, transfer);
             var i: usize = 0;
             while (i < self.placement_pending.items.len) {
                 const pending = self.placement_pending.items[i];

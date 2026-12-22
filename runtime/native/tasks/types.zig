@@ -638,6 +638,24 @@ pub const Services = struct {
         return false;
     }
 
+    pub fn waitingToFreeze(self: Services, task: state.TaskId) bool {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            const wait = pool.freeze_wait orelse continue;
+            if (same(&wait.task, &task)) return true;
+        }
+        return false;
+    }
+
+    pub fn releaseFreezeWait(self: Services, task: state.TaskId, transfer: state.Digest) void {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            const wait = pool.freeze_wait orelse continue;
+            if (same(&wait.task, &task) and same(&wait.transfer, &transfer))
+                pool.freeze_wait = null;
+        }
+    }
+
     pub fn busy(self: Services, task: ?state.TaskId) bool {
         var next = self.first;
         while (next) |pool| : (next = pool.next) {
@@ -666,6 +684,7 @@ pub const Residents = struct {
     attempts: Attempts = .{},
     recoveries: std.AutoHashMapUnmanaged(state.Digest, void) = .empty,
     runnable: RunnableQueue = .{},
+    freeze_wait: ?struct { task: state.TaskId, transfer: state.Digest } = null,
     active: ?Active = null,
     entries: [resident_capacity]Parked = undefined,
     count: usize = 0,

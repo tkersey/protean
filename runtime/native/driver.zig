@@ -1954,8 +1954,8 @@ pub const Driver = opaque {
     }
     fn priorPair(self: *Driver) ?Certification.Pair {
         return switch (self.storage().advance) {
-            .advancing => |turn| turn.prior,
-            else => null,
+            .advancing, .published_advance => |turn| turn.prior,
+            .ready, .published => null,
         };
     }
     pub fn needsReopen(self: *Driver) bool {
@@ -1964,13 +1964,10 @@ pub const Driver = opaque {
     }
     pub fn progressPair(self: *Driver) !?Certification.Pair {
         const owner = self.storage();
-        if (owner.life != .live or !self.advancing()) return null;
+        if (owner.life != .live or owner.owned == null or !self.advancing()) return null;
         if (owner.deferred) |held| return held.pair;
         if (self.priorPair()) |prior| return prior;
-        return switch (owner.attempt) {
-            .none, .handed => null,
-            .armed, .unselected, .dropped => (try self.description()).pair,
-        };
+        return self.readExecutingPair();
     }
     pub fn sliced(self: *Driver) bool {
         return slicedRoot(self.storage().producer);
@@ -2093,6 +2090,7 @@ pub const Driver = opaque {
     }
     fn arm(self: *Driver) !?Refused {
         const owner = self.storage();
+        self.acceptPublication();
         if (owner.attempt == .armed and owner.attempt.armed.settled) {
             if (try self.clearSettled(owner.attempt.armed)) |refused| return refused;
         }
@@ -2328,6 +2326,10 @@ pub const Driver = opaque {
         return self.storage().attempt.omission();
     }
     fn retentionOmission(self: *Driver) !?Omission {
+        if (self.storage().attempt == .none) {
+            const pair = try self.progressPair() orelse return null;
+            return .{ .pair = pair, .reason = .evidence_unavailable };
+        }
         var missing = self.omission() orelse return null;
         if (self.priorPair()) |prior| {
             missing.pair = prior;
@@ -2348,9 +2350,7 @@ pub const Driver = opaque {
         if (owner.life != .live) return error.InvalidState;
         std.debug.assert(owner.attempt == .none);
         if (saved.dropped == null or owner.owned == null) return;
-        var carried = saved;
-        if (try self.pairOf()) |pair| carried.pair = pair;
-        owner.attempt = .of(carried);
+        owner.attempt = .of(saved);
     }
     pub fn revise(self: *Driver, revision: u64) void {
         self.acceptPublication();
@@ -5370,6 +5370,91 @@ test "E4 driver deferred adopt reports open slot and root realize rejects armed 
         .publish = Reject.publish,
     }));
     try std.testing.expectEqual(.program, root.storage().origin);
+}
+
+fn beginAfterSelection(driver: *Driver, host: *kosmos.Host) !void {
+    const origin = try driver.outerRevision();
+    const baseline = @max(1, try driver.checkpointFloor());
+    try Certification.detach(host);
+    try armDriver(driver);
+    try std.testing.expect(driver.storage().attempt == .none);
+    try Certification.attach(host, 9);
+    const control: data.invocation.Control = .none;
+    const quantum: u64 = 256;
+    _ = try (try driver.call(Driver.advanceCall, .{ control, quantum })).value();
+    driver.storage().advance = .{ .advancing = .{ .origin = origin, .baseline = baseline } };
+    driver.storage().segment_origin.?.begun = .{
+        .control = recordDigest(data.invocation.Control, control),
+        .quantum = quantum,
+    };
+}
+
+test "an unplanned pair survives suspension and refusal after a base publication" {
+    const a = std.testing.allocator;
+    const host = try testHost(a);
+    defer destroyHost(host);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| std.debug.panic("detach {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const execution: Execution = .{ .certified = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(3) },
+        .revision = 1,
+    } };
+    const image = try yieldingImage();
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        execution,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("destroy {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("discard {s}", .{@errorName(err)});
+    try beginAfterSelection(driver, host);
+    try std.testing.expect(!try (try driver.pumpCut(1)).value());
+    const pair = (try driver.description()).pair orelse return error.MissingPair;
+    try std.testing.expectEqual(pair, try driver.progressPair());
+    const saved = try (try driver.retainOperation(a, .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    })).value();
+    defer saved.deinit(a);
+    const missing = saved.omission() orelse return error.MissingOmission;
+    try std.testing.expectEqual(pair, missing.pair);
+    try std.testing.expectEqual(.evidence_unavailable, missing.reason);
+    try std.testing.expectEqual(null, missing.dropped);
+    try Certification.detach(host);
+    var context: u8 = 0;
+    const resumed = try Driver.openCapsule(
+        a,
+        host.package(),
+        .of(&image),
+        null,
+        saved.capsule,
+        .{ .context = &context, .claim = acceptClaim },
+        saved.origin,
+        null,
+        missing,
+        execution,
+    );
+    defer resumed.destroy() catch |err| std.debug.panic("destroy {s}", .{@errorName(err)});
+    defer resumed.discard() catch |err| std.debug.panic("discard {s}", .{@errorName(err)});
+    try Certification.attach(host, 9);
+    try std.testing.expect(!try resumed.rewritten());
+    for (0..cut_pumps_max) |_| {
+        if (try (try resumed.pumpCut(root_base_quantum)).value()) break;
+    } else return error.UnfinishedTurn;
+    const result = try resumed.drive(a, .none, 0);
+    defer a.free(result.outcome);
+    try std.testing.expectEqual(pair, result.certified.?.pair);
+    defer kosmos_refusals = .{};
+    kosmos_refusals = .{ .err = error.Limit, .site = .runtime, .times = 1 };
+    const refusal = (try resumed.runtimeBytes(a)).refused;
+    try std.testing.expectEqual(error.Limit, refusal.cause());
+    try std.testing.expectEqual(pair, refusal.pair);
+    try std.testing.expectEqual(missing, resumed.rejected(result.certified).?.missing);
 }
 
 test "a reference started before attachment never retains a plan as executed evidence" {

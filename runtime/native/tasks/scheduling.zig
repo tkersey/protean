@@ -283,6 +283,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.runnable.cursor += 1;
                 if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
                 if (self.preparations.blocks(id) or self.realizations.blocks(id)) continue;
+                if (id.work == null and self.namespace.services.waitingToFreeze(id.task)) continue;
                 if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
                     continue;
                 if (self.verifying(id) or waitingAt(self, index)) continue;

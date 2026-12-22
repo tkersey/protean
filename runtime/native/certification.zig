@@ -694,16 +694,20 @@ pub const FenceLog = struct {
 };
 
 pub const Occupancy = struct {
-    active: ?Id = null,
+    active: ?struct { key: Id, task: state.TaskId } = null,
 
-    fn claim(self: *Occupancy, key: Id) bool {
+    fn claim(self: *Occupancy, job: *const Job) bool {
         if (self.active != null) return false;
-        self.active = key;
+        self.active = .{ .key = job.key, .task = job.task };
         return true;
     }
 
     pub fn holds(self: *const Occupancy, key: Id) bool {
-        return contracts.eql(self.active orelse return false, key);
+        return contracts.eql((self.active orelse return false).key, key);
+    }
+
+    pub fn running(self: *const Occupancy, task: state.TaskId) bool {
+        return contracts.eql((self.active orelse return false).task, task);
     }
 
     fn vacate(self: *Occupancy) void {
@@ -4133,8 +4137,9 @@ pub const Owner = struct {
     fn advanceAdaptive(self: *Owner, selected: Job) !?SliceProgress {
         const asynchronous = self.verifier.asynchronous();
         if (asynchronous and !self.backgroundVacant()) return null;
+        if (self.namespace.services.waitingToFreeze(selected.task)) return null;
         const active = &self.namespace.replay_active;
-        if (!active.claim(selected.key)) return null;
+        if (!active.claim(&selected)) return null;
         var issued = false;
         defer if (!issued) active.vacate();
         var job = selected;

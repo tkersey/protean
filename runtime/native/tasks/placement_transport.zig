@@ -14,6 +14,7 @@ const operation = task_types.operation;
 const same = task_types.same;
 const PlacementStart = union(enum) {
     held,
+    replaying,
     gate_error: anyerror,
     complete,
     started: *@import("../placement_job.zig").Job,
@@ -617,6 +618,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     saved.value,
                     prior,
                 ) };
+            if (subject.work == null and self.namespace.replay_active.running(task_id))
+                return .replaying;
             const expected = if (prior) |custody| expected: {
                 if (custody.intent) |intent| if (std.meta.eql(
                     intent.transfer,
@@ -771,6 +774,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 releasePlacementJob(self);
                 return true;
             }
+            return startPendingPlacement(self, a);
+        }
+        fn startPendingPlacement(self: *Self, a: std.mem.Allocator) !bool {
+            self.residents.freeze_wait = null;
             for (self.placement_pending.items, 0..) |pending, index| {
                 if (pending.waiting_at == self.rechecks.completed and
                     self.rechecks.jobs.items.len != 0) continue;
@@ -799,6 +806,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 switch (result) {
                     .held => continue,
+                    .replaying => {
+                        if (self.residents.freeze_wait != null) continue;
+                        self.residents.freeze_wait = .{ .task = task, .transfer = pending.id };
+                        const prefix = self.placement_pending.items[0 .. index + 1];
+                        std.mem.rotate(task_types.PlacementPending, prefix, index);
+                        continue;
+                    },
                     .gate_error => |err| return err,
                     .complete => {},
                     .started => |job| self.placement_job = .{

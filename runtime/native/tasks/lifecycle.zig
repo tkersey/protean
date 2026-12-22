@@ -658,6 +658,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.placement_peers.deinit(self.allocator);
             self.placement_notices.deinit(self.allocator);
             self.placement_pending.clearRetainingCapacity();
+            self.residents.freeze_wait = null;
             self.rechecks.clear(self.allocator, self.recordingHost());
             @import("scheduling.zig").Operations(Types, Self).parkAll(self);
             try retireAll(self, a);
