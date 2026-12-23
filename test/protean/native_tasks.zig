@@ -14792,6 +14792,34 @@ fn expectOutcome(fixture: *ControllerMicroprogressFixture, id: [16]u8, kind: any
     try std.testing.expectEqual(kind, ended.value.outcome_kind);
 }
 
+test "root cut refusal: a fenced root returns the retention result before reopening" {
+    for ([_]bool{ false, true }) |cancel| {
+        var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+        defer fixture.deinit();
+        defer clearInjections();
+        try legacyOwner(&fixture);
+        const frame = fixture.frame;
+        const service = &fixture.service;
+        service.roots.pace(1);
+        fixture.submitted = try service.submit(frame, "retain-fence", 10);
+        const id = fixture.submitted.receipt.task;
+        try handRoot(&fixture, id);
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        const pair = (try service.residents.active.?.driver.progressPair()).?;
+        if (cancel) _ = try service.requestCancel(frame, "cancel", id, "stop");
+        try fencePair(&fixture, pair);
+        evaluator.kosmos_refusals = .{ .site = .retain, .err = error.Busy, .times = 1 };
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expectEqual(1, injectedFired());
+        try std.testing.expect(service.residents.active == null);
+        if (!cancel) {
+            const row = try rootRow(&fixture.namespace, frame, id);
+            try std.testing.expectEqual(1, row.cut.?.refusals);
+        }
+        try service.validateWorkspace(frame, id);
+    }
+}
+
 test "root cut refusal: a cancel received before a refused cut ends the turn" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();

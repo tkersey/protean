@@ -284,11 +284,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 inline else => |driver| driver.needsReopen(),
             };
             if (reopen) return retire(self, a);
-            const pair = (try active.driver.progressPair()) orelse return;
-            const owner = self.certifier orelse return;
-            if (!try owner.fenced(pair)) return;
-            if (active.subject == .root) return retire(self, a);
-            try endActive(self, .discard);
+            if (try progressFenced(self, active)) {
+                if (active.subject == .root) return retire(self, a);
+                try endActive(self, .discard);
+            }
+        }
+        fn progressFenced(self: *Self, active: task_types.Active) !bool {
+            const pair = (try active.driver.progressPair()) orelse return false;
+            const owner = self.certifier orelse return false;
+            return owner.fenced(pair);
         }
         fn selectResident(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !void {
             if (self.residents.active) |active| if (task_types.owns(active, subject)) return;
@@ -298,6 +302,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try shelve(self, a);
             std.debug.assert(self.residents.active == null);
             self.residents.active = recalled;
+        }
+        pub fn readyForTurn(
+            self: *Self,
+            active: task_types.Active,
+            floor: ?u64,
+            traced: bool,
+        ) !bool {
+            if (!active.driver.work.readyAt(floor)) return false;
+            if (!traced) return true;
+            const owner = self.certifier orelse return true;
+            return !try owner.currentHold(active.task);
         }
         pub fn install(self: *Self, active: task_types.Active) void {
             std.debug.assert(self.residents.active == null);
@@ -320,15 +335,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
         }
         pub fn retainActive(self: *Self, a: std.mem.Allocator) !bool {
-            const held = self.residents.active orelse return false;
-            const bytes = held.root_control orelse return false;
+            return try retainStep(self, a) != null;
+        }
+        fn retainStep(self: *Self, a: std.mem.Allocator) !?task_types.Step {
+            const held = self.residents.active orelse return null;
+            const bytes = held.root_control orelse return null;
             var control = try contracts.decodeOwned(data.invocation.Control, a, bytes);
             defer control.deinit();
             const cancel = control.value == .cancel;
-            const refused = try retainRootOperation(self, a) orelse return false;
-            _ = try Refusals.refuseCut(self, a, subjectOf(held), refused, cancel, .{});
+            const refused = try retainRootOperation(self, a) orelse return null;
+            const outcome = try Refusals.refuseCut(self, a, subjectOf(held), refused, cancel, .{});
             self.scheduling.retained_epoch +%= 1;
-            return true;
+            return outcome.step;
         }
         pub fn endActive(self: *Self, teardown: evaluator.Teardown) !void {
             const active = self.residents.active.?;
@@ -418,14 +436,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try endParked(self, index, .discard);
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
+            return switch (try acquireRoot(self, a, value)) {
+                .ready => |root| root,
+                .refused => error.GuestCutUnavailable,
+            };
+        }
+        const RootAcquisition = union(enum) { ready: *evaluator.Root, refused: task_types.Step };
+        pub fn acquireRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !RootAcquisition {
             try compatible(self, value);
-            try focus(self, a, .{ .task = value.id });
+            try selectResident(self, a, .{ .task = value.id });
             if (self.residents.active) |active| {
-                if (reusableRoot(active, value)) return active.driver.root;
-                try retire(self, a);
+                if (reusableRoot(active, value) and !active.driver.root.needsReopen() and
+                    !try progressFenced(self, active)) return .{ .ready = active.driver.root };
+                if (try retainStep(self, a)) |step| return .{ .refused = step };
+                try endActive(self, .retire);
             }
-            if (try restartFenced(self, a, value)) |root| return root;
-            return openRoot(self, a, value);
+            const root = try restartFenced(self, a, value) orelse try openRoot(self, a, value);
+            return .{ .ready = root };
         }
         fn restartFenced(self: *Self, a: std.mem.Allocator, value: state.Task) !?*evaluator.Root {
             var saved = try rootOperation(self, a, value) orelse return null;

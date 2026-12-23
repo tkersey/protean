@@ -393,3 +393,65 @@ fn slotKeysOf(
         try keys.append(a, attempt.key);
     }
 }
+
+pub fn startYieldingWork(service: anytype, a: std.mem.Allocator, task: [16]u8) ![32]u8 {
+    var b = horos.source.Builder.init(a);
+    defer b.deinit();
+    const unit = try b.scalar(void);
+    const entry = try b.declare(&.{unit}, unit, &.{}, &.{});
+    const repeat = try b.term(.{ .call = .{
+        .function = entry,
+        .arguments = &.{try b.constant(void, {})},
+    } });
+    try b.define(entry, try b.term(.{ .yield_then = repeat }));
+    const document = try native.source_records.encode(a, b.module(entry, unit));
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try service.workspaceBuild(a, "build", task, document, &diagnostic);
+    const program = built.receipt.workspace.?;
+    const started = try service.workspaceStart(a, "start", task, program, &.{}, .{
+        .continuation = .owner_scheduled,
+        .stop = .terminal,
+    });
+    return started.receipt.workspace.?;
+}
+
+pub fn buildSourceModule(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    op: []const u8,
+    module: source.Module,
+) ![32]u8 {
+    const document = try native.source_records.encode(a, module);
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try service.workspaceBuild(a, op, task, document, &diagnostic);
+    return built.receipt.workspace.?;
+}
+
+pub fn observeSourceWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    op: []const u8,
+    work: native.workspace.Work,
+    observer_program: [32]u8,
+    accumulator: contracts.workspace.Ref,
+    level: @FieldType(contracts.workspace.GuestViewSelection, "level"),
+    policy: contracts.workspace.ObserverPolicy,
+) ![32]u8 {
+    const observed = try service.workspaceObserve(a, op, work.task, .{
+        .program = try workspaceRef(a, .program, observer_program),
+        .source = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, work.id),
+                .execution_revision = work.execution_revision,
+                .control_revision = work.control_revision,
+            },
+            .realization_revision = work.realization_revision,
+            .nodes = .{ .all = .{} },
+            .level = level,
+        },
+        .accumulator = accumulator,
+        .policy = policy,
+    });
+    return observed.receipt.workspace.?;
+}

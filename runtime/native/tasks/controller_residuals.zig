@@ -753,7 +753,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.residents.active) |active| {
                 if (std.meta.eql(active.task, parent.id) and active.subject == .residual and
                     std.meta.eql(active.subject.residual, value.id) and
-                    active.execution_revision == value.execution_revision)
+                    active.execution_revision == value.execution_revision and
+                    (active.root_control != null or value.outer_operation != null or
+                        try Lifecycle.readyForTurn(
+                            self,
+                            active,
+                            value.floor,
+                            active.residual_traced,
+                        )))
                     return active.driver.work;
                 try retire(self, a);
             }
@@ -1072,6 +1079,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, parent.revision, "controller.residual", .preserve);
             self.residents.active.?.execution_revision = residual.execution_revision;
+            self.residents.active.?.residual_traced = publication.trace != null;
             self.residents.active.?.driver.revise(
                 try std.math.add(u64, residual.execution_revision, 1),
             );

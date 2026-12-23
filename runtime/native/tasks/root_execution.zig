@@ -50,7 +50,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const putRootOperation = Controller.putRootOperation;
         const record = Records.record;
         const release = Lifecycle.release;
-        const resident = Lifecycle.resident;
         const residualProgressEvent = Residuals.residualProgressEvent;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const rootConsumed = Controller.rootConsumed;
@@ -84,7 +83,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.controller_runtime,
             );
             const epoch = self.scheduling.retained_epoch;
-            const root = try resident(self, a, initial);
+            const root = switch (try Lifecycle.acquireRoot(self, a, initial)) {
+                .ready => |ready| ready,
+                .refused => |step| return step,
+            };
             var latest = initial;
             if (self.scheduling.retained_epoch != epoch) {
                 try Refusals.refreshParent(self, a, &latest);

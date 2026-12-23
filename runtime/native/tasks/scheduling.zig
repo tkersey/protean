@@ -32,7 +32,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const recoveryWork = reconciliation_ops.recoveryWork;
         const requireCustody = Lifecycle.requireCustody;
         const requireRuntimePolicy = Observations.requireRuntimePolicy;
-        const resident = Lifecycle.resident;
         const retire = Lifecycle.retire;
         const rootOperation = Controller.rootOperation;
         const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
@@ -279,7 +278,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return true;
             return waitingAt(self, index);
         }
-        fn rootHasPriority(self: *Self, subject: workspace.Subject) bool {
+        fn rootAllowed(self: *Self, a: std.mem.Allocator, id: state.TaskId) !bool {
+            var parent = try self.task(a, id);
+            defer parent.deinit();
+            if (parent.value.cancellation != null) return true;
+            requireRuntimePolicy(self, a, id, parent.value.controller_runtime) catch |err|
+                return if (err == error.SemanticPolicyDenied) false else err;
+            return true;
+        }
+        fn rootHasPriority(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !bool {
             if (subject.work == null and subject.residual == null) return false;
             if (!store(self).request_holds.comparingRoot(subject.task)) return false;
             const root: workspace.Subject = .{ .task = subject.task };
@@ -290,9 +297,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const queue = &pool.runnable;
                 const index = queue.find(root, 0) orelse continue;
                 if (index >= queue.len) continue;
+                const denied = queue.items(.policy_denied)[index];
                 if (queue == self.runnable) {
-                    if (!blockedAt(self, index)) return true;
-                } else if (queue.items(.until)[index] == 0) return true;
+                    if (blockedAt(self, index)) continue;
+                    if (!denied or try rootAllowed(self, a, root.task)) return true;
+                } else if (!denied and queue.items(.until)[index] == 0) return true;
             }
             return false;
         }
@@ -308,8 +317,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const id = self.runnable.items(.subject)[index];
                 self.runnable.cursor += 1;
                 if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
-                if (blockedAt(self, index) or self.verifying(id) or rootHasPriority(self, id))
-                    continue;
+                if (blockedAt(self, index) or self.verifying(id)) continue;
+                if (try rootHasPriority(self, a, id)) continue;
                 if (self.runnable.items(.authored_wait)[index]) |expected| {
                     var parent = try self.task(a, id.task);
                     defer parent.deinit();
@@ -321,14 +330,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     self.runnable.items(.authored_wait)[index] = null;
                 }
+                self.runnable.items(.policy_denied)[index] = false;
                 const step = (if (id.residual) |residual_id|
                     pumpControllerResidual(self, a, id.task, residual_id)
                 else if (id.work) |work_id|
                     pumpWorkspace(self, a, id.task, work_id)
                 else
                     pumpTask(self, a, id.task)) catch |err| switch (err) {
+                    error.SemanticPolicyDenied => denied: {
+                        if (id.work == null and id.residual == null) {
+                            const row = self.runnable.find(id, 0) orelse continue;
+                            self.runnable.rows.items(.policy_denied)[row] = true;
+                        }
+                        break :denied .idle;
+                    },
                     error.ObservationBlocked,
-                    error.SemanticPolicyDenied,
                     error.GuardPolicyDenied,
                     error.PreparationPending,
                     => .idle,
@@ -689,7 +705,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try requireCustody(self, a, initial.id, null);
             const epoch = self.scheduling.retained_epoch;
-            const root = try resident(self, a, initial);
+            const root = switch (try Lifecycle.acquireRoot(self, a, initial)) {
+                .ready => |ready| ready,
+                .refused => |step| return step,
+            };
             var latest = initial;
             if (self.scheduling.retained_epoch != epoch) {
                 try Refusals.refreshParent(self, a, &latest);

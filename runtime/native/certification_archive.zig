@@ -137,6 +137,7 @@ const RecordedView = struct {
 pub const ReplayFences = struct {
     allocator: std.mem.Allocator,
     owner: *certification.Owner,
+    hold: ?bool = null,
     carried: ?[]const state.ArchiveFence = null,
     recording: ?state.Reference = null,
     stored: ?[]state.ArchiveFence = null,

@@ -78,6 +78,7 @@ pub const PublicationPrefix = struct {
         lossless: Active = .empty,
         outer: Set = .empty,
         single_step: Set = .empty,
+        full_turn: ?u64 = null,
     };
 
     latest: std.AutoHashMap(state.Digest, Position),
@@ -110,8 +111,26 @@ pub const PublicationPrefix = struct {
         _ = group.single_step.remove(id);
     }
 
+    fn rememberAllowance(self: *PublicationPrefix, id: state.Digest) !void {
+        const prior = self.latest.get(id) orelse return;
+        const entry = try self.sources.getOrPut(self.latest.allocator, id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const group = entry.value_ptr;
+        if (group.full_turn == prior.seq or group.single_step.count() != 0) return;
+        const work = prior.publication;
+        if (!try self.blocked(id, work.execution_revision, prior.seq, work.outer_operation orelse
+            work.runtime_capsule)) group.full_turn = prior.seq;
+    }
+
+    pub fn hadFullTurn(self: *const PublicationPrefix, id: state.Digest) bool {
+        const prior = self.latest.get(id) orelse return false;
+        const group = self.sources.get(id) orelse return false;
+        return group.full_turn == prior.seq;
+    }
+
     pub fn put(self: *PublicationPrefix, item: state.WorkPublication, seq: u64) !void {
         const a = self.latest.allocator;
+        if (item.observer) |observer| try self.rememberAllowance(observer.source_work);
         if (self.latest.get(item.work)) |before| if (before.publication.observer) |observer|
             self.remove(observer.source_work, item.work);
         if (item.observer) |observer| {

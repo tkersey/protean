@@ -6895,6 +6895,46 @@ fn turnFinished(work: native.workspace.Work) bool {
     return work.execution_revision > 1;
 }
 
+test "workspace commands preserve the previous turn when control encoding fails" {
+    try withContextOwner(failTurnEncoding);
+}
+
+fn failTurnEncoding(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    const input = try gcdWork(service, a, owned.validated, "turn-input");
+    const start = try authoredStart(service, a, owned.validated, input, owned.authored);
+    const id = try startedWork(service, a, task, start, "turn-start");
+    try service.completeWork(a, owned.held, .not_sent);
+    const Service = @TypeOf(service.*);
+    const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+    const initial = (try service.workspaceWork(a, task, id)).value;
+    _ = try Execution.workspaceResident(service, a, initial);
+    try service.runnable.ensureUnusedCapacity(service.allocator, 1);
+    const parent = (try service.task(a, task)).value;
+    _ = try Execution.workspacePumpWork(service, a, parent, initial, 1, null, @splat(0), null);
+    const prior = service.residents.active.?.turn.?;
+    const original = service.allocator;
+    var fault = std.testing.FailingAllocator.init(original, .{ .fail_index = 0 });
+    service.allocator = fault.allocator();
+    const result = Execution.pumpWorkspace(service, a, task, id);
+    service.allocator = original;
+    const active = &service.residents.active.?;
+    if (fault.freed_bytes != 0 and fixture.namespace.store.fenced) active.turn = null;
+    try std.testing.expectError(error.OutOfMemory, result);
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try std.testing.expectEqual(0, fault.freed_bytes);
+    try std.testing.expectEqual(prior.control.ptr, active.turn.?.control.ptr);
+    try std.testing.expectEqualDeep(prior, active.turn.?);
+}
+
 fn authoredOwnerTurn(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -17994,6 +18034,8 @@ pub const ReconstructionCase = enum {
     residual_custody,
     residual_request_hold,
     residual_request_retry,
+    traced_residual_retry,
+    denied_controller,
     residual_request_retry_alias,
     residual_selected_alias,
     boot_hold,
@@ -18090,6 +18132,14 @@ test "WORK-C07 a residual's transient refusal that fails to tear down fences sto
 
 test "WORK-C07 certification retries a deferred residual request with its original attempt" {
     try reconstructionContinuity(null, .residual_request_retry);
+}
+
+test "WORK-C07 traced cleanup retries the request after an earlier residual publication" {
+    try reconstructionContinuity(null, .traced_residual_retry);
+}
+
+test "WORK-C07 a denied controller with a verdict lets its child run until policy returns" {
+    try reconstructionContinuity(null, .denied_controller);
 }
 
 test "WORK-C07 equal IDs preserve the deferred residual across a new work start" {
@@ -20743,7 +20793,8 @@ fn reconstructionInitialSource(
             false,
             true,
             cleanup_command,
-            if (scenario == .residual_outer or refusedResidualCase(scenario)) 256 else 0,
+            if (scenario == .residual_outer or scenario == .traced_residual_retry or
+                refusedResidualCase(scenario)) 256 else 0,
             scenario == .conversion_failure or scenario == .residual_history,
             scenario == .round_trip,
         ),
@@ -21935,7 +21986,8 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
             if (try reconstructionResidualCustody(fixture, frame)) return true;
             if (fixture.scenario == .residual_request_hold)
                 return reconstructionResidualHold(fixture, frame);
-            if (fixture.scenario == .residual_request_retry or fixture.scenario.residualAlias())
+            if (fixture.scenario == .residual_request_retry or
+                fixture.scenario == .traced_residual_retry or fixture.scenario.residualAlias())
                 return reconstructionResidualRetry(fixture, frame);
             if (try reconstructionResidualCancellation(fixture, frame)) return true;
             try reconstructionRetiredController(fixture, frame);
@@ -26139,6 +26191,78 @@ fn reconstructionStartChild(
     return child_id;
 }
 
+fn selectTracedController(
+    owner: anytype,
+    initial: native.testing.state.Task,
+    binding: native.testing.state.ControllerBinding,
+) !void {
+    const service = &owner.service.*;
+    const a = owner.scratch.*;
+    const code = try kosmos.Compiler.compile(a, null, .{ .hooks = .{
+        .control = true,
+        .storage = true,
+    } });
+    const identity = native.testing.digest(code);
+    const approved = owner.source_owner.*.approved;
+    approved.*[0] = identity;
+    service.profile.semantic_construction = .{
+        .roots = approved,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    const selection = try service.workspaceInstallRoot(
+        a,
+        initial.id,
+        binding.program,
+        code,
+        identity,
+    );
+    const runtime = try workspaceRef(a, .runtime, selection.digest);
+    _ = try service.workspaceRealizeController(a, "select-traced", initial.id, .{
+        .expected = .{ .cut = .{
+            .epoch = initial.controller_epoch,
+            .execution_revision = initial.execution_revision,
+            .realization_revision = initial.realization_revision,
+        } },
+        .runtime = .{ .selected = runtime },
+    });
+}
+
+fn deniedController(owner: anytype, task: [16]u8) !void {
+    const service = &owner.service.*;
+    const a = owner.scratch.*;
+    const policy = service.profile.semantic_construction;
+    defer service.profile.semantic_construction = policy;
+    const child = try support.startYieldingWork(service, a, task);
+    const cert = service.certifier.?;
+    cert.hold = true;
+    var session = try native.Session(Reconstruction.Types).init(service);
+    defer support.expectCleanup(session.deinit());
+    const holds = &service.namespace.store.request_holds;
+    for (0..64) |_| {
+        if (holds.stages.contains(.{ .task = task })) break;
+        if (try service.pump(a) == .work) return error.UnexpectedWork;
+    } else return error.MissingRoot;
+    cert.verifier.join();
+    try std.testing.expect(try service.serveVerifications());
+    try std.testing.expect(holds.stages.get(.{ .task = task }).?.verdict != null);
+    const prior = (try service.workspaceWork(a, task, child)).value.execution_revision;
+    service.profile.semantic_construction = null;
+    service.runnable.cursor = service.runnable.find(.{ .task = task, .work = child }, 0).?;
+    for (0..8) |_| {
+        _ = try service.pump(a);
+        if ((try service.workspaceWork(a, task, child)).value.execution_revision > prior) break;
+    } else return error.ChildDidNotProgress;
+    try std.testing.expectEqual(null, (try service.task(a, task)).value.current_occurrence);
+    service.profile.semantic_construction = policy;
+    for (0..64) |_| {
+        if ((try service.task(a, task)).value.current_occurrence != null) return;
+        cert.verifier.join();
+        _ = try service.serveVerifications();
+        _ = try service.pump(a);
+    }
+    return error.RootNeverReissued;
+}
+
 fn reconstructionTaskOwner(service_owner: anytype) !void {
     if (service_owner.process.* == null and service_owner.scenario.* == .round_trip) {
         service_owner.stage.*.* = "controller runtime action";
@@ -26163,6 +26287,10 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
         )).?,
     )).value;
     const a_ref = try workspaceRef(service_owner.scratch.*, .program, initial_binding.program);
+    const scenario = service_owner.scenario.*;
+    if (scenario == .traced_residual_retry or scenario == .denied_controller)
+        try selectTracedController(service_owner, initial.value, initial_binding);
+    if (scenario == .denied_controller) return deniedController(service_owner, task);
     try reconstructionSource(
         &service_owner.service.*,
         service_owner.scratch.*,
@@ -28443,46 +28571,9 @@ fn spinCleanup(b: *source.Builder) !source.Module {
     return b.module(entry, unit);
 }
 
-fn buildSourceModule(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    op: []const u8,
-    module: source.Module,
-) ![32]u8 {
-    const document = try native.source_records.encode(a, module);
-    var diagnostic: native.program_construction.Diagnostic = .{};
-    const built = try service.workspaceBuild(a, op, task, document, &diagnostic);
-    return built.receipt.workspace.?;
-}
+const buildSourceModule = support.buildSourceModule;
 
-fn observeSourceWork(
-    service: anytype,
-    a: std.mem.Allocator,
-    op: []const u8,
-    work: native.workspace.Work,
-    observer_program: [32]u8,
-    accumulator: contracts.workspace.Ref,
-    level: @FieldType(contracts.workspace.GuestViewSelection, "level"),
-    policy: contracts.workspace.ObserverPolicy,
-) ![32]u8 {
-    const observed = try service.workspaceObserve(a, op, work.task, .{
-        .program = try workspaceRef(a, .program, observer_program),
-        .source = .{
-            .expected = .{
-                .work = try workspaceRef(a, .work, work.id),
-                .execution_revision = work.execution_revision,
-                .control_revision = work.control_revision,
-            },
-            .realization_revision = work.realization_revision,
-            .nodes = .{ .all = .{} },
-            .level = level,
-        },
-        .accumulator = accumulator,
-        .policy = policy,
-    });
-    return observed.receipt.workspace.?;
-}
+const observeSourceWork = support.observeSourceWork;
 
 fn refusedObservationSchedule(fixture: anytype) !void {
     const service = fixture.service;

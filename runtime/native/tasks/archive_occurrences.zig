@@ -702,6 +702,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             );
                             defer saved.deinit();
                             if (kind[0] == .capture and
+                                saved.value.disposition != .definitely_not_sent and
                                 proof.preparation_rejections.contains(saved.value.occurrence))
                                 return error.InvalidArchive;
                         }

@@ -7000,15 +7000,56 @@ fn releasedOnce(
 }
 
 test "native_certification. a work request retried after a crash compares its original attempt" {
-    try retryWorkRequest(null);
+    try retryWorkRequest(null, false);
 }
 
 test "native_certification. a traced request keeps its warm attempt after a cold restart" {
     var roots: [1][32]u8 = undefined;
-    try retryWorkRequest(&roots);
+    try retryWorkRequest(&roots, false);
 }
 
-fn retryWorkRequest(roots: ?*[1][32]u8) !void {
+test "native_certification. a new observer preserves the staged request and its allowance" {
+    try retryWorkRequest(null, true);
+}
+
+fn observeInterruptedWork(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+) !void {
+    var seed = horos.source.Builder.init(a);
+    defer seed.deinit();
+    const number = try seed.scalar(u64);
+    const entry = try seed.declare(&.{number}, number, &.{}, &.{});
+    try seed.define(entry, try seed.pure(try seed.reference(seed.parameter(entry, 0))));
+    const module = seed.module(entry, try seed.scalar(void));
+    const program = try workspace_support.buildSourceModule(service, a, work.task, "seed", module);
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const started = try service.workspaceStart(a, "seed-value", work.task, program, input, .{});
+    const item = (try service.workspaceWork(a, work.task, started.receipt.workspace.?)).value;
+    const acc = try workspace_support.workspaceRef(a, .value, item.input_value.?.digest);
+    var builder = horos.source.Builder.init(a);
+    defer builder.deinit();
+    const observer = try workspace_support.buildSourceModule(
+        service,
+        a,
+        work.task,
+        "observer",
+        try workspace_sources.cutObserver(&builder, false),
+    );
+    _ = try workspace_support.observeSourceWork(
+        service,
+        a,
+        "observe",
+        work,
+        observer,
+        acc,
+        .guest_cut,
+        .{ .delivery = .sampled, .granularity = .one_guest_step },
+    );
+}
+
+fn retryWorkRequest(roots: ?*[1][32]u8, attach: bool) !void {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
     defer owned.deinit();
@@ -7021,6 +7062,7 @@ fn retryWorkRequest(roots: ?*[1][32]u8) !void {
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(owned.parent));
     if (roots) |selected| selectedPolicy(&service, selected);
+    if (attach) try observeInterruptedWork(&service, a, held.yielded);
     observeComparison(service.certifier.?);
     const yielded = held.yielded;
     _ = try service.workspaceControl(
@@ -7033,6 +7075,13 @@ fn retryWorkRequest(roots: ?*[1][32]u8) !void {
         .advance,
     );
     try std.testing.expectEqual(held.key, try releasedOnce(&service, a, held));
+    if (attach) {
+        try service.validateWorkspace(a, held.task);
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        try namespace.store.deleteCertification(@backingInt(certification.Kind.policy), &held.task);
+        try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, held.task));
+    }
 }
 
 test "native_certification. a work parked by a control before release takes its own hold" {
@@ -8957,26 +9006,7 @@ test "native_certification. nine completed holds survive until each request sett
     try std.testing.expectEqual(tasks.len, (try owner.statistics(a)).holds);
 }
 
-fn startYieldingWork(service: anytype, a: std.mem.Allocator, task: [16]u8) ![32]u8 {
-    var b = horos.source.Builder.init(a);
-    defer b.deinit();
-    const unit = try b.scalar(void);
-    const entry = try b.declare(&.{unit}, unit, &.{}, &.{});
-    const repeat = try b.term(.{ .call = .{
-        .function = entry,
-        .arguments = &.{try b.constant(void, {})},
-    } });
-    try b.define(entry, try b.term(.{ .yield_then = repeat }));
-    const source = try native.source_records.encode(a, b.module(entry, unit));
-    var diagnostic: native.program_construction.Diagnostic = .{};
-    const built = try service.workspaceBuild(a, "build", task, source, &diagnostic);
-    const program = built.receipt.workspace.?;
-    const started = try service.workspaceStart(a, "start", task, program, &.{}, .{
-        .continuation = .owner_scheduled,
-        .stop = .terminal,
-    });
-    return started.receipt.workspace.?;
-}
+const startYieldingWork = workspace_support.startYieldingWork;
 
 test "native_certification. a held root and its yielding child both advance" {
     var held: FairVerifier = undefined;
@@ -9062,6 +9092,31 @@ test "native_certification. a revision supersedes a hold retry only on commit" {
 test "native_certification. released hold time includes earlier replay attempts" {
     try releaseAfterRetry(false);
     try releaseAfterRetry(true);
+}
+
+test "native_certification. a child cannot erase a retry or its accrued cost" {
+    var held: FairVerifier = undefined;
+    try held.init("retry-child", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const a = held.fixture.arena.allocator();
+    const task = try submit(service, a, "question", @as(u32, 2));
+    const id = try startYieldingWork(service, a, task);
+    owner.probe.cost = 17;
+    try finishRetry(&held, task);
+    const initial = (try service.workspaceWork(a, task, id)).value.execution_revision;
+    service.runnable.cursor = service.runnable.find(.{ .task = task, .work = id }, 0).?;
+    owner.probe.cost = 29;
+    for (0..32) |_| {
+        try awaitVerifier(service);
+        try pumpOnce(service, std.testing.allocator);
+        if ((try service.task(a, task)).value.current_occurrence == null) continue;
+        if ((try service.workspaceWork(a, task, id)).value.execution_revision == initial) continue;
+        try std.testing.expectEqual(46, (try owner.statistics(a)).hold_nanoseconds);
+        return;
+    }
+    return error.MissingScheduledProgress;
 }
 
 fn releaseAfterRetry(detach: bool) !void {

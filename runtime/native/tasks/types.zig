@@ -177,6 +177,7 @@ pub const Work = struct {
 pub const Runnable = struct {
     subject: workspace.Subject,
     authored_wait: ?state.Digest = null,
+    policy_denied: bool = false,
     until: i96 = 0,
     pair: ?state.CutPair = null,
 };
@@ -530,6 +531,7 @@ pub const Active = struct {
     root_control: ?[]u8 = null,
     root_quantum: u64 = 0,
     root_cut_ready: bool = false,
+    residual_traced: bool = false,
     advanced: bool = false,
     turn: ?Turn = null,
     driver: Resident,

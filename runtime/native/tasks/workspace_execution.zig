@@ -35,6 +35,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const guestSegmentFact = GuestValidation.guestSegmentFact;
         const guestSegmentKey = GuestValidation.guestSegmentKey;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
+        const readyForTurn = Lifecycle.readyForTurn;
         const interpretCapture = Worker.interpretCapture;
         const observerAdvanceAllowed = Observers.observerAdvanceAllowed;
         const observerGuestQuantum = Observers.observerGuestQuantum;
@@ -358,13 +359,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return driver;
         }
-        fn reusableWork(self: *Self, value: workspace.Work, driver: *evaluator.Driver) !bool {
-            if (value.outer_operation != null) return true;
-            if (!driver.readyAt(value.floor)) return false;
-            if (value.runtime_trace == null) return true;
-            const owner = self.certifier orelse return true;
-            return !try owner.currentHold(value.task);
-        }
         pub fn workspaceResident(
             self: *Self,
             a: std.mem.Allocator,
@@ -374,12 +368,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
             const capsule: ?state.Reference = if (value.outer_operation) |op| op.capsule else null;
             if (self.residents.active) |active| {
+                const traced = value.runtime_trace != null;
                 if (std.meta.eql(active.task, value.task) and active.subject == .work and
                     std.meta.eql(active.subject.work, value.id) and
                     active.execution_revision == value.execution_revision and
                     active.realization_revision == value.realization_revision and
                     contracts.eql(active.outer_operation, capsule) and
-                    try reusableWork(self, value, active.driver.work))
+                    (capsule != null or try readyForTurn(self, active, value.floor, traced)))
                     return active.driver.work;
                 try retire(self, a);
             }
@@ -1239,15 +1234,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             occurrence_value.value.state != .refused))
                         return error.WaitingInput;
                 }
-                break :blk @as(
-                    u64,
-                    if (control.* == .reply and initial.cancellation != null and
-                        !initial.cancellation_applied) 0 else try observerGuestQuantum(
-                        self,
-                        a,
-                        initial,
-                    ),
-                );
+                break :blk try advanceQuantum(self, a, initial, control.*);
             };
         }
         fn workspaceSuspendPump(
@@ -1380,12 +1367,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            if (issued.command == null and !issued.replaced_outer and
-                driver.sliced() and self.residents.holds())
-            {
+            const automatic = issued.command == null and !issued.replaced_outer;
+            if (automatic and driver.sliced() and self.residents.holds()) {
+                const bytes = try contracts.encodeOwned(@TypeOf(control), self.allocator, control);
                 self.residents.active.?.turn = .{
                     .event_watermark = initial.event_watermark,
-                    .control = try contracts.encodeOwned(@TypeOf(control), self.allocator, control),
+                    .control = bytes,
                     .quantum = guest_quantum,
                     .elapsed = elapsed,
                 };
@@ -1606,7 +1593,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     initial,
                     control,
-                    try observerGuestQuantum(self, a, initial),
+                    guest_quantum,
                     base_quantum,
                     issued,
                 );
@@ -1863,7 +1850,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     initial,
                     control,
-                    try observerGuestQuantum(self, a, initial),
+                    try advanceQuantum(self, a, initial, control),
                     evaluator.turn_slice,
                     issued,
                 );
@@ -1937,8 +1924,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
             control: data.invocation.Control,
         ) !u64 {
-            return if (control == .reply and initial.cancellation != null and
-                !initial.cancellation_applied) 0 else observerGuestQuantum(self, a, initial);
+            if (control == .reply and initial.cancellation != null and
+                !initial.cancellation_applied) return 0;
+            if (try stagedQuantum(self, a, initial, control)) |quantum| return quantum;
+            return observerGuestQuantum(self, a, initial);
+        }
+        fn stagedQuantum(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            control: data.invocation.Control,
+        ) !?u64 {
+            if (!self.namespace.hasHold(work.task) or state.Blocker.certification(work.blocker) or
+                work.outer_operation != null)
+                return null;
+            const stage = @import("request_stage.zig");
+            const subject: evaluator.Subject = .{ .task = work.task, .work = work.id };
+            var pending = (stage.load(a, store(self), subject) catch |err| switch (err) {
+                error.PrivateStageUnavailable => return null,
+                else => return err,
+            }) orelse return null;
+            defer pending.deinit();
+            const saved = &pending.value;
+            const digest = evaluator.recordDigest(data.invocation.Control, control);
+            if (saved.stale(work.control_revision) or saved.revision != work.execution_revision or
+                !contracts.eql(saved.control, digest))
+                return null;
+            const segment = saved.segment orelse return null;
+            if (segment.initial or !contracts.eql(segment.control, saved.control) or
+                !contracts.eql(segment.input.digest, work.checkpoint.digest) or
+                segment.input.bytes != work.checkpoint.bytes) return null;
+            return switch (segment.quantum) {
+                1, 256 => segment.quantum,
+                else => null,
+            };
         }
         fn workspaceRestarted(
             self: *Self,

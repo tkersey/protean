@@ -586,6 +586,31 @@ fn retryProjectedNotSent(f: *Fixture, before: ns.Task) !void {
     return error.ProjectedRetryDidNotReject;
 }
 
+test "a local rejection preserves a prior attempt that was never sent" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const selected = try proposal(&f);
+    _ = try f.perform(.{ .context = .{ .command = .{ .select = .{ .projected = selected } } } });
+    const work = f.pending;
+    try f.service.completeWork(f.permanent, work, .not_sent);
+    const store = &f.namespace.store;
+    try std.testing.expect((try store.recordBytes(
+        f.permanent,
+        "capture",
+        work.attempt,
+        f.task,
+    )) != null);
+    _ = try f.service.message(f.permanent, "edit", f.task, .{
+        .message = .{ .bytes = amendment },
+    });
+    try retryProjectedNotSent(&f, (try f.service.task(f.permanent, f.task)).value);
+    try f.service.completeWork(f.permanent, f.pending, .not_sent);
+    try validateArchive(&f);
+    try importRejected(&f, null);
+    try validateArchive(&f);
+}
+
 test "late projected preparation rejection survives archive and recovers without dispatch charge" {
     requireHistoricalAvailability() catch |err| {
         std.debug.print("historical view availability: {s}\n", .{@errorName(err)});

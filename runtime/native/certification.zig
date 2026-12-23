@@ -1421,6 +1421,7 @@ pub const RequestHolds = struct {
     const Progress = struct {
         key: Key,
         binding: StageBinding,
+        started: bool = false,
         waiting: bool = false,
         run: Replays.Run = .{},
         verdict: ?Verdict = null,
@@ -1456,7 +1457,7 @@ pub const RequestHolds = struct {
 
     pub fn comparingRoot(self: *const RequestHolds, task: state.TaskId) bool {
         const held = self.stages.getPtr(.{ .task = task }) orelse return false;
-        return held.run.live or held.verdict != null;
+        return held.started;
     }
 
     pub fn finish(self: *RequestHolds, accepted: bool) void {
@@ -2858,6 +2859,7 @@ pub const Owner = struct {
         }
         if (held.verdict == null) {
             const started = self.now();
+            held.started = true;
             const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
             held.wall +|= self.now() -| started;
             const compared: Compared = switch (replayed) {
@@ -2916,6 +2918,7 @@ pub const Owner = struct {
             held.waiting = !self.verifier.vacant();
             return true;
         };
+        held.started = true;
         held.run.live = true;
         launched.ticket.setup = self.cpu() -| started;
         return true;

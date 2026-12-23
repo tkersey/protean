@@ -286,6 +286,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .owner = owner,
                 .allocator = a,
                 .recording = manifest.build,
+                .hold = manifest.certification.hold,
                 .carried = manifest.certification.fences.items,
             };
             defer view.deinit();
