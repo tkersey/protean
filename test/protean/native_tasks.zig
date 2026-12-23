@@ -14996,19 +14996,18 @@ fn expectResidualReopens(
 var publish_fence: ?struct {
     fixture: *ControllerMicroprogressFixture,
     id: [16]u8,
-    executing: ?*native.certification.Pair = null,
+    pair: ?native.certification.Pair = null,
 } = null;
 
 fn fenceOnPublish() anyerror!void {
     const held = publish_fence orelse return;
     publish_fence = null;
-    if (held.executing) |pair| {
+    if (held.pair) |pair| {
         const active = held.fixture.service.residents.active orelse return error.MissingRoot;
         try std.testing.expectEqual(held.id, active.task);
         const driver = evaluator.rootDriver(active.driver.root);
-        try std.testing.expect(try driver.rewritten());
-        pair.* = (try driver.description()).pair orelse return error.MissingPair;
-        return fencePair(held.fixture, pair.*);
+        try std.testing.expect(!try driver.rewritten());
+        return fencePair(held.fixture, pair);
     }
     try fenceAttempt(held.fixture, held.id);
 }
@@ -18034,7 +18033,12 @@ fn s6cCarried(
         .id = id,
         .key = carried.dropped.?.key,
         .bytes = carried.dropped.?.bytes,
-        .pair = if (changed) carried.pair else null,
+        .pair = if (fenced)
+            carried.pair
+        else if (changed)
+            row.pending.?.omission.?.pair
+        else
+            null,
     };
 }
 
@@ -18153,11 +18157,11 @@ fn s6cSavedDrop(
     return row;
 }
 
-fn s6cGateRestart(home: evaluator.Realization, saved: SavedDrop, discard: bool) !void {
+fn s6cGateRestart(home: evaluator.Realization, discard: bool) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
-    const row = try s6cSavedDrop(&fixture, saved);
+    const row = try s6cSavedDrop(&fixture, .foreign);
     const id = row.task;
     const frame = fixture.frame;
     const service = &fixture.service;
@@ -18168,25 +18172,16 @@ fn s6cGateRestart(home: evaluator.Realization, saved: SavedDrop, discard: bool) 
     var walk: S6bWalk = try .of(&fixture, id);
     const pending = walk.row.pending.?;
     const revision = (try walk.record(pending.capsule)).outer_revision;
-    try std.testing.expectEqual(saved == .unpaired, S6bWalk.turns.pendingPair(pending) == null);
-    var pair: native.certification.Pair = undefined;
-    publish_fence = .{ .fixture = &fixture, .id = id, .executing = &pair };
-    defer publish_fence = null;
-    service.root_drive_probe = fenceOnPublish;
-    defer service.root_drive_probe = null;
-    for (0..4096) |_| {
-        try std.testing.expectEqual(.progressed, try service.pump(frame));
-        if (publish_fence == null) break;
-    } else return error.MissingPublication;
-    try std.testing.expect(try service.certifier.?.fenced(pair));
-    if (saved == .foreign) try std.testing.expect(!contracts.eql(pair, omission.pair));
-    try std.testing.expect(!try S6bWalk.Refusals.fencedOperation(service, pending));
+    try s6cFencePublication(&fixture, id, omission.pair);
+    try std.testing.expect(try S6bWalk.Refusals.fencedOperation(service, pending));
     const kept = try rootRow(&fixture.namespace, frame, id);
     try std.testing.expectEqualDeep(walk.row, kept);
     const active = service.residents.active orelse return error.MissingRoot;
     const driver = evaluator.rootDriver(active.driver.root);
     const carried = driver.omission() orelse return error.MissingOmission;
     try std.testing.expectEqualDeep(dropped, carried.dropped.?);
+    const selected = (try driver.description()).pair orelse return error.MissingPair;
+    try std.testing.expect(!contracts.eql(selected, omission.pair));
     try std.testing.expect(try driver.outerRevision() > revision);
     try std.testing.expectEqual(pending.guest_quantum, active.root_quantum);
     const control = try fixture.namespace.store.object(frame, pending.control, null);
@@ -18204,6 +18199,49 @@ fn s6cGateRestart(home: evaluator.Realization, saved: SavedDrop, discard: bool) 
         try std.testing.expectEqualDeep(kept.pending, resumed.pending);
     }
     try s6cResolveRestart(&fixture, id, dropped);
+}
+
+fn s6cFencePublication(
+    fixture: *ControllerMicroprogressFixture,
+    id: [16]u8,
+    pair: native.certification.Pair,
+) !void {
+    const service = &fixture.service;
+    try std.testing.expect(!try service.certifier.?.fenced(pair));
+    publish_fence = .{ .fixture = fixture, .id = id, .pair = pair };
+    defer publish_fence = null;
+    service.root_drive_probe = fenceOnPublish;
+    defer service.root_drive_probe = null;
+    for (0..4096) |_| {
+        try std.testing.expectEqual(.progressed, try service.pump(fixture.frame));
+        if (publish_fence == null) break;
+    } else return error.MissingPublication;
+    try std.testing.expect(try service.certifier.?.fenced(pair));
+}
+
+fn s6cUnpairedGate() !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const row = try s6cSavedDrop(&fixture, .unpaired);
+    const id = row.task;
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    try std.testing.expectEqual(null, S6bWalk.turns.pendingPair(row.pending));
+    const owner = service.certifier.?;
+    const Cert = native.kosmos.Diagnostics.Certification;
+    const prepared = service.roots.source().prepared;
+    const planned = try Cert.planned(owner.host, prepared) orelse return error.PairNotPlanned;
+    try resumeParked(service, frame, id);
+    const before = try owner.statistics(frame);
+    try s6cFencePublication(&fixture, id, planned);
+    const after = try owner.statistics(frame);
+    try std.testing.expectEqual(before.base_publications + 1, after.base_publications);
+    try std.testing.expectEqual(before.publications, after.publications);
+    try std.testing.expectEqual(1, (try service.task(frame, id)).value.execution_revision);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, frame, id)).pending);
+    try std.testing.expectEqual(0, (try s6cOmitted(&fixture, id)).rows);
+    try service.validateWorkspace(frame, id);
 }
 
 fn s6cResolveRestart(
@@ -18233,8 +18271,9 @@ fn s6cResolveRestart(
 }
 
 test "root cut refusal: L3 a gate restart carries foreign and unpaired drops" {
-    try s6cGateRestart(.core, .foreign, false);
-    try s6cGateRestart(.direct, .unpaired, true);
+    try s6cGateRestart(.core, false);
+    try s6cGateRestart(.direct, true);
+    try s6cUnpairedGate();
 }
 
 test "root cut refusal: L3 a restart snapshot failure leaves the dropped turn retryable" {
@@ -18312,16 +18351,22 @@ test "root cut refusal: L3 a dropped report survives fenced recovery away from t
     }
 }
 
-fn s6cRefusalSettlement(saved: SavedDrop, paired: bool, restart: bool, cause: evaluator.Cut) !void {
+fn s6cRefusalSettlement(
+    saved: SavedDrop,
+    planned: bool,
+    restart: bool,
+    cause: evaluator.Cut,
+) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
     const row = try s6cSavedDrop(&fixture, saved);
     const id = row.task;
-    const dropped = row.pending.?.omission.?.dropped.?;
+    const omission = row.pending.?.omission.?;
+    const dropped = omission.dropped.?;
     if (restart) try restartOwner(&fixture);
     const service = &fixture.service;
-    if (!paired) {
+    if (!planned) {
         const support = @import("workspace_test_support.zig");
         try support.requireUnpairedReference(service, service.roots.source().prepared);
     }
@@ -18335,9 +18380,10 @@ fn s6cRefusalSettlement(saved: SavedDrop, paired: bool, restart: bool, cause: ev
     const after = try rootRow(&fixture.namespace, fixture.frame, id);
     const pending = after.pending orelse return error.MissingPendingTurn;
     const reported = try s6cOmitted(&fixture, id);
-    if (paired) {
+    if (saved == .foreign) {
         try std.testing.expectEqual(1, reported.rows);
         try std.testing.expectEqual(.refusal, reported.outcome.?);
+        try std.testing.expectEqualDeep(omission.pair, reported.pair.?);
         try std.testing.expectEqualDeep(dropped.key, reported.key.?);
         try std.testing.expectEqual(dropped.bytes, reported.bytes);
         try std.testing.expectEqual(null, pending.omission);

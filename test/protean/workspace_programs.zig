@@ -21626,14 +21626,7 @@ fn checkBootRefusal(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !boo
             return true;
         }
         if (attempt == 1 and fixture.scenario == .boot_refused) {
-            try reconstructionBootRestart(fixture, frame);
-            var reopened = try fixture.service.task(frame, fixture.task);
-            defer reopened.deinit();
-            const resumed = "resume-restarted-boot";
-            const revision = reopened.value.revision;
-            _ = try fixture.service.resumeTask(frame, resumed, fixture.task, revision);
-            if (runnableUntil(fixture.service, fixture.task)) |entry|
-                try std.testing.expectEqual(0, entry.*);
+            try resumeDelayedBoot(fixture, frame);
             const kept = try reconstructionRecord(Succession, fixture, frame, kind, id);
             try std.testing.expectEqual(1, kept.cut.?.refusals);
             try std.testing.expectEqual(1, kept.cut.?.reopens);
@@ -21678,6 +21671,23 @@ fn runnableUntil(service: anytype, task: [16]u8) ?*i96 {
         if (contracts.eql(item, subject)) return &service.runnable.items(.until)[index];
     }
     return null;
+}
+
+fn resumeDelayedBoot(fixture: anytype, frame: std.mem.Allocator) !void {
+    const services = &fixture.namespace.services;
+    const index = services.delayed(.{ .task = fixture.task }) orelse return error.MissingDelay;
+    const deadline = std.math.maxInt(i96);
+    services.delays.items[index].until = deadline;
+    try reconstructionBootRestart(fixture, frame);
+    var reopened = try fixture.service.task(frame, fixture.task);
+    defer reopened.deinit();
+    const revision = reopened.value.revision;
+    _ = try fixture.service.resumeTask(frame, "resume-restarted-boot", fixture.task, revision);
+    const until = runnableUntil(fixture.service, fixture.task) orelse return error.MissingRunnable;
+    try std.testing.expectEqual(deadline, until.*);
+    const retained = services.delayed(.{ .task = fixture.task }) orelse return error.MissingDelay;
+    services.delays.items[retained].until = 0;
+    until.* = 0;
 }
 
 fn reconstructionBootRestart(fixture: anytype, frame: std.mem.Allocator) !void {
