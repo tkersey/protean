@@ -2056,7 +2056,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
-        ) !Admission {
+        ) !Stepped {
             const epoch = self.scheduling.retained_epoch;
             try retire(self, a);
             var latest = parent;
@@ -2082,12 +2082,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             value.schedule = .parked;
             value.blocker = blocker;
+            if (operation_id == null and command == null and blocker == .certification_deferred and
+                value.cancellation != null and contracts.eql(value, saved.value))
+            {
+                try requireCustody(self, a, value.task, value.id);
+                Scheduling.deferComparison(self, .{ .task = value.task, .work = value.id });
+                return null;
+            }
             value.event_watermark = try std.math.add(u64, latest.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.task, value.id);
             try writeWorkspaceWork(self, &value, .hold);
-            return workspaceCommit(
+            return try workspaceCommit(
                 self,
                 a,
                 latest,

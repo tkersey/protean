@@ -150,7 +150,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             var decided = try cuts.decide(self, a, published);
             defer decided.deinit();
-            var refused = cuts.refusal(&decided, published) orelse return null;
+            var refused = cuts.refusal(&decided, published, .absent) orelse return null;
             refused.settlement = root.rejected(publication.certified);
             return refused;
         }

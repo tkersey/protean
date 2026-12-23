@@ -318,10 +318,22 @@ pub const Stage = struct {
     }
 
     fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !void {
+        self.putSized(a, store, publisher) catch |err| switch (err) {
+            error.RowTooLarge => return error.Capacity,
+            else => return err,
+        };
+    }
+
+    fn putSized(
+        self: Stage,
+        a: std.mem.Allocator,
+        store: *storage.Store,
+        publisher: Publisher,
+    ) !void {
         const raw = try contracts.encodeOwned(Stage, a, self);
         defer a.free(raw);
         const id = Address.of(publisher);
-        try store.putCertification(stage_kind, id.slice(), raw);
+        try store.putSizedCertification(stage_kind, id.slice(), raw);
     }
 
     pub fn certified(self: Stage, observed: ?cert.Certified) cert.Certified {
@@ -425,7 +437,7 @@ pub fn saveFor(
     try owner.adoptHold(subject.task);
     if (value.certified.?.evidence()) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
     const prior = try stagedKey(owner.allocator, &namespace.store, publisher);
-    try capture.put(owner.allocator, &namespace.store, publisher);
+    try capture.putSized(owner.allocator, &namespace.store, publisher);
     try replaceOuter(&namespace.store, publisher, outer);
     try retireStaged(owner, subject, prior, capture.key);
     try namespace.commit("certification.request-staged");
@@ -625,7 +637,7 @@ fn replaceOuter(store: *storage.Store, publisher: Publisher, outer: ?Outer) !voi
     }
     const id = Address.of(publisher);
     if (outer) |held|
-        try store.putCertification(outer_kind, id.slice(), held.bytes)
+        try store.putSizedCertification(outer_kind, id.slice(), held.bytes)
     else
         try store.deleteCertification(outer_kind, id.slice());
 }

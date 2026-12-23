@@ -5135,7 +5135,7 @@ test "native_certification. a refused cleanup retains its control after losing a
     try service.validateWorkspace(a, task);
 }
 
-fn startCleanup(service: *OwnerService, a: std.mem.Allocator, task: [16]u8) !Started {
+pub fn startCleanup(service: anytype, a: std.mem.Allocator, task: [16]u8) !Started {
     var builder = horos.source.Builder.init(a);
     defer builder.deinit();
     const source = try native.source_records.encode(a, try workspace_sources.yieldingDisposal(
@@ -7750,6 +7750,45 @@ test "native_certification. R16.2 cold reopened suspended work matches staged se
     }
 }
 
+test "native_certification. a held request must fit including the storage row" {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const owner = fixture.service.certifier.?;
+    owner.hold = true;
+    const store = &fixture.namespace.store;
+    const source = try fixture.start("measure");
+    const subject = try fixture.start("test-limit");
+    const before = try fixture.work(subject);
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    const measured = try fixture.advance(source, "defer");
+    owner.probe.replay_allocator = null;
+    try expectDeferredAt(measured, before.execution_revision);
+    const stage = certification.request_stage;
+    const ref: certification.Subject = .{ .task = fixture.task, .work = source };
+    const body = try stage.bytes(a, store, ref) orelse return error.MissingStage;
+    var trial = try stage.load(a, store, ref) orelse return error.MissingStage;
+    defer trial.deinit();
+    try std.testing.expect(body.len > trial.value.outcome.bytes.len);
+    try std.testing.expect(body.len > trial.value.checkpoint.bytes.len);
+    const limit = try store.database.blobLimit();
+    try store.database.limitLength(@intCast(body.len + 1));
+    const after = try fixture.advance(subject, "request");
+    try store.database.limitLength(@intCast(limit));
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    const refusal = after.cut.?;
+    try std.testing.expectEqual(.deterministic, refusal.class.?);
+    try std.testing.expectEqualStrings("Capacity", try refusal.@"error".text());
+    try std.testing.expect(!store.fenced);
+    try std.testing.expectEqual(null, try stage.bytes(a, store, .{
+        .task = fixture.task,
+        .work = subject,
+    }));
+    try fixture.service.validateWorkspace(a, fixture.task);
+}
+
 test "native_certification. a deferred workspace start agrees once capacity returns" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
@@ -7910,6 +7949,63 @@ fn deferChildCancel(
     try std.testing.expectEqual(before.control_revision + 1, held.control_revision);
     try std.testing.expectEqualStrings("stop", held.cancellation.?.bytes);
     return held;
+}
+
+const CleanupComparison = struct {
+    var attempts: u32 = 0;
+
+    fn count(_: []u8) void {
+        attempts += 1;
+    }
+
+    fn advance(fixture: *DeferredQuestion) !void {
+        const before = attempts;
+        const service = &fixture.service;
+        for (0..32) |i| {
+            if (i == 12 or i == 24) try service.io.sleep(.fromMilliseconds(125), .awake);
+            _ = try service.pump(fixture.arena.allocator());
+            if (attempts != before) return;
+        }
+        return error.MissingCleanupComparison;
+    }
+};
+
+test "native_certification. automatic cleanup retries preserve an unchanged deferred cut" {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const task = fixture.task;
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const id = (try startCleanup(service, a, task)).work;
+    _ = try service.requestCancel(a, "stop-parent", task, "stop");
+    const ack = try deferChildCancel(&fixture, try fixture.work(id));
+    observeComparison(owner);
+    owner.probe.tamper = CleanupComparison.count;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    try CleanupComparison.advance(&fixture);
+    const held = try fixture.work(id);
+    try expectDeferredAt(held, ack.execution_revision);
+    const before = (try service.task(a, task)).value;
+    try std.testing.expect(before.terminal());
+    const stage = certification.request_stage;
+    const publisher = stage.Publisher.of(.{ .task = task, .work = id }, .work);
+    const key = try stage.stagedKey(a, &fixture.namespace.store, publisher);
+    try std.testing.expect(key != null);
+    try CleanupComparison.advance(&fixture);
+    try std.testing.expect(service.shutdownWaiting());
+    const after = (try service.task(a, task)).value;
+    try std.testing.expectEqual(before.event_high, after.event_high);
+    try std.testing.expectEqual(before.revision, after.revision);
+    try std.testing.expectEqualDeep(held, try fixture.work(id));
+    owner.probe.replay_allocator = null;
+    try CleanupComparison.advance(&fixture);
+    try expectPublishedAt(try fixture.work(id), held.execution_revision + 1);
+    try std.testing.expectEqual(key, compared_key);
+    try fixture.expectSettled();
+    try service.validateWorkspace(a, task);
 }
 
 test "native_certification. deferred cleanup resumes unless explicitly parked" {

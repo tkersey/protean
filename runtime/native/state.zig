@@ -792,6 +792,7 @@ pub const RootHistory = struct {
     previous_revision: u64 = 0,
     advance: enum { committed, abandoned } = .committed,
     wakes_only: bool = false,
+    cancellation_requested: bool = false,
 
     pub fn init(task: Task) RootHistory {
         return .{
@@ -829,12 +830,12 @@ pub const RootHistory = struct {
         const subjects = event.subject_publications.items;
         if (!self.wakes_only) {
             if (self.advance == .abandoned) {
-                if (event.kind != .cancellation_requested or subjects.len != 0)
-                    return error.InvalidArchive;
-                self.wakes_only = true;
-                return;
-            }
-            if (subjects.len == 0) return switch (event.kind) {
+                if (event.kind == .cancellation_requested and subjects.len == 0) {
+                    self.wakes_only = true;
+                    return;
+                }
+                if (!self.cancellation_requested) return error.InvalidArchive;
+            } else if (subjects.len == 0) return switch (event.kind) {
                 .message_consumed, .message_not_consumed, .completed, .failed, .cancelled => {},
                 else => error.InvalidArchive,
             };
@@ -899,6 +900,7 @@ pub const RootHistory = struct {
             self.advance_revision = event.revision;
         } else if (event.revision == self.advance_revision) try self.followAdvance(event);
 
+        if (event.kind == .cancellation_requested) self.cancellation_requested = true;
         self.previous_revision = event.revision;
         self.event_watermark = event.seq;
     }

@@ -58,7 +58,12 @@ pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Public
     return decided;
 }
 
-pub fn refusal(decided: *const Decided, publication: Driver.Publication) ?Driver.Refused {
+pub fn refusal(
+    decided: *Decided,
+    publication: Driver.Publication,
+    staging: Staging,
+) ?Driver.Refused {
+    if (staging == .oversize) decided.refuse(.oversize, error.Capacity);
     const cause = decided.cause orelse return null;
     return .{
         .origin = .{ .cut = .{
@@ -213,12 +218,12 @@ pub fn beginCut(
     decided: *Decided,
 ) !Decision {
     const store = &service.namespace.store;
-    const storable = decided.cause == null;
+    const eligible = decided.cause == null;
     const requested = if (decided.outcome) |held| held.value == .requested else false;
     var cut = Released.init(publication);
     defer cut.deinit();
     const prepared = if (basis) |b|
-        prepare(service, a, publisher, &cut, b, source, requested, storable) catch |err| {
+        prepare(service, a, publisher, &cut, b, source, requested, eligible) catch |err| {
             if (certification.deferrable(err)) return .retry;
             return err;
         }
@@ -226,6 +231,8 @@ pub fn beginCut(
         Staging.absent;
     if (prepared == .hold) return .{ .hold = prepared.hold };
     if (prepared == .refused) return .{ .refused = prepared.refused };
+    const rejected = refusal(decided, publication, prepared);
+    const storable = rejected == null;
     const staged = prepared == .staged;
     const gate = try beginGate(
         Types,
@@ -248,7 +255,7 @@ pub fn beginCut(
         if (staged and gate == .fenced) return .{ .hold = .certification_mismatch };
         return denied(gate);
     }
-    if (refusal(decided, publication)) |refused| return .{ .refused = refused };
+    if (rejected) |refused| return .{ .refused = refused };
     errdefer store.rollback();
     if (staged) try stage.consumeFor(store, publisher);
     return cut.take(gate.release, decided);
@@ -257,6 +264,7 @@ pub fn beginCut(
 const Staging = union(enum) {
     absent,
     staged,
+    oversize,
     hold: state.Blocker,
     refused: evaluator.Driver.Refused,
 };
@@ -286,7 +294,7 @@ fn prepare(
     basis: stage.Basis,
     source: evaluator.Source,
     requested: bool,
-    storable: bool,
+    eligible: bool,
 ) !Staging {
     const subject = publisher.subject();
     const store = &service.namespace.store;
@@ -308,10 +316,9 @@ fn prepare(
         if (existing) try stage.discardFor(service.namespace, service.certifier, publisher);
         return .absent;
     }
-    if (missing) return .{ .hold = if (state.Blocker.certification(basis.blocker))
-        basis.blocker.?
-    else
-        .certification_incomplete };
+    const decided = state.Blocker.certificationDecided(basis.blocker);
+    const work = publisher.child != null and publisher.roleOf() == .work;
+    if (missing) return .{ .hold = if (decided) basis.blocker.? else .certification_incomplete };
     var staged = cut.recovered != null or stale;
     if (service.certifier) |owner| if (!basis.foundation) {
         if (cut.recovered) |saved| {
@@ -328,15 +335,16 @@ fn prepare(
                 &cut.outer,
             )) return .{ .hold = .certification_incomplete };
             cut.publication.certified = saved.value.certified(cut.publication.certified);
-        } else if (!stale and state.Blocker.certificationDecided(basis.blocker) and
-            (publisher.child == null or publisher.roleOf() != .work))
-        {
+        } else if (!stale and decided and !work) {
             return .{ .hold = basis.blocker.? };
-        } else if (storable and requested and cut.publication.certified != null and
+        } else if (eligible and requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))
         {
             if (try captureOuter(service, a, subject, cut)) |why| return .{ .refused = why };
-            try stage.saveFor(owner, publisher, basis, source, cut.publication, cut.outer);
+            stage.saveFor(owner, publisher, basis, source, cut.publication, cut.outer) catch |err| {
+                if (err == error.RowTooLarge) return .oversize;
+                return err;
+            };
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
             staged = true;
         } else if (stale) {

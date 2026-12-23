@@ -1307,13 +1307,13 @@ pub const Driver = opaque {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
         const baseline = @max(1, try self.checkpointFloor());
-        const origin_revision = try self.outerRevision();
-        if (origin_revision < baseline) return error.Overflow;
         if (try self.arm()) |refused| return .{ .refused = refused };
         switch (try self.call(advanceCall, .{ control, guest_quantum })) {
             .ok => {},
             .refused => |refused| return .{ .refused = refused },
         }
+        const origin_revision = try std.math.sub(u64, try self.outerRevision(), 1);
+        if (origin_revision < baseline) return error.Overflow;
         try self.clearReceipt();
         owner.advance = .{ .advancing = .{ .origin = origin_revision, .baseline = baseline } };
         if (owner.segment_origin) |*origin| origin.begun = .{

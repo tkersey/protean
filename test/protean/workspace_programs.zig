@@ -18139,6 +18139,7 @@ pub const ReconstructionCase = enum {
     residual_wait_complete,
     residual_wait_cancel,
     residual_wait_commit,
+    residual_wait_abandon,
     residual_mutation,
     residual_cancel,
     residual_custody,
@@ -20698,7 +20699,7 @@ fn runReconstruction(
     const residual_wait = scenario == .residual_wait or
         scenario == .residual_wait_park or
         scenario == .residual_wait_cancel or
-        scenario == .residual_wait_commit or
+        doubleYieldWait(scenario) or
         scenario == .residual_wait_complete;
     const cleanup_command: ?contracts.workspace.Command = if (residual_wait) .{
         .work = .{ .wait = .{ .works = .{ .items = &.{} }, .after = std.math.maxInt(u64) } },
@@ -25182,6 +25183,10 @@ fn reconstructionResidualReplies(
     try std.testing.expectEqual(@as(usize, 1), count);
 }
 
+fn doubleYieldWait(scenario: ReconstructionCase) bool {
+    return scenario == .residual_wait_commit or scenario == .residual_wait_abandon;
+}
+
 fn yieldingSuccessor(b: *source.Builder, original: source.Module) !source.Module {
     const entry = &b.functions.items[@intCast(original.entry)];
     entry.body = try b.term(.{ .yield_then = entry.body.? });
@@ -25213,6 +25218,8 @@ fn wakeWaitingResidual(
     } else return error.SuccessorDidNotYield;
     if (fixture.scenario == .residual_wait_commit)
         return commitWaitingResidual(fixture, a, waiting);
+    if (fixture.scenario == .residual_wait_abandon)
+        return abandonWaitingResidual(fixture, a, waiting);
     const refusals = native.evaluator.refusals();
     defer refusals.* = .{};
     refusals.* = .{ .cause = .producer, .times = 1 };
@@ -25286,10 +25293,77 @@ fn checkCancellationSuffix(
     try std.testing.expectError(error.InvalidArchive, history.observe(empty));
     try history.observe(wake);
     try history.finish(suffix);
+
+    var prior = cancelled;
+    prior.seq = abandoned.seq - 1;
+    prior.revision -= 1;
+    suffix.event_floor = prior.seq;
+    var repeated: native.testing.state.RootHistory = .init(suffix);
+    try repeated.observe(prior);
+    try repeated.observe(abandoned);
+    try repeated.observe(cancelled);
+    try repeated.observe(wake);
+    try repeated.finish(suffix);
 }
 
 test "WORK-C09 cancelling a refused successor wakes the waiting retired controller" {
     try reconstructionContinuity(null, .residual_wait_cancel);
+}
+
+fn abandonWaitingResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    waiting: native.testing.state.ControllerResidual,
+) !void {
+    const State = native.testing.state;
+    const service = fixture.service;
+    const task = fixture.task;
+    service.roots.pace(1);
+    try pumpCancellationSubject(fixture, a, null);
+    try s6eReopen(fixture);
+    const id = State.controllerExecutionIdentity(task);
+    const row = try reconstructionRecord(State.RootOperation, fixture, a, "root_operation", id);
+    try std.testing.expect(row.cut == null);
+    const control = try fixture.namespace.store.object(a, row.pending.?.control, null);
+    const accepted = (try contracts.decodeOwned(data.invocation.Control, a, control)).value;
+    try std.testing.expect(accepted == .resume_yield);
+
+    const peer = (try service.submit(a, "idle-peer", .{ .items = &.{2} })).receipt.task;
+    try service.park(a);
+    try std.testing.expectEqual(1, service.owned.items.len);
+    try std.testing.expectEqual(peer, service.owned.items[service.cleanup_cursor]);
+    _ = try service.requestCancel(a, "cancel-suspended", task, "stop");
+    const before = (try service.task(a, task)).value;
+    try std.testing.expectEqual(row.execution_revision, before.execution_revision);
+    try std.testing.expect(before.cancellation != null and !before.cancellation_applied);
+    try service.validateWorkspace(a, task);
+
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.Busy, .site = .pump, .times = 1 };
+    try pumpCancellationSubject(fixture, a, null);
+    try std.testing.expectEqual(1, faults.fired);
+    const after = (try service.task(a, task)).value;
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(before.revision + 1, after.revision);
+    try std.testing.expect(contracts.eql(before.checkpoint, after.checkpoint));
+    const events = try fixture.namespace.store.eventsAfter(a, task, before.event_high - 1, 4);
+    try std.testing.expectEqual(3, events.len);
+    const prior = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    const abandoned = (try contracts.decodeOwned(State.Event, a, events[1])).value;
+    const wake = (try contracts.decodeOwned(State.Event, a, events[2])).value;
+    try std.testing.expectEqual(.cancellation_requested, prior.kind);
+    try std.testing.expectEqual(before.revision, prior.revision);
+    try std.testing.expectEqual(.execution, abandoned.kind);
+    try std.testing.expect(abandoned.root_publication.?.outcome == .abandoned);
+    try std.testing.expectEqual(after.revision, abandoned.revision);
+    try std.testing.expectEqual(after.revision, wake.revision);
+    try expectResidualWake(waiting, wake);
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C09 refusing a successor after cancellation wakes a retired controller" {
+    try reconstructionContinuity(null, .residual_wait_abandon);
 }
 
 fn commitWaitingResidual(
@@ -25351,7 +25425,7 @@ fn reconstructionPumpResidualRead(
     var controller_read_checked = false;
     var completed: usize = 0;
     const yielding = fixture.scenario == .residual_wait_cancel or
-        fixture.scenario == .residual_wait_commit;
+        doubleYieldWait(fixture.scenario);
     for (0..128) |_| {
         const residual = try reconstructionRecord(
             native.testing.state.ControllerResidual,
@@ -26486,7 +26560,7 @@ fn reconstructionPrograms(
             scratch,
             if (i == 0 and scenario == .residual_wait_cancel)
                 try yieldingSuccessor(&b, module)
-            else if (i == 0 and scenario == .residual_wait_commit)
+            else if (i == 0 and doubleYieldWait(scenario))
                 try yieldingSuccessor(&b, try yieldingSuccessor(&b, module))
             else
                 module,

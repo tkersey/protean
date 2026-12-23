@@ -178,6 +178,7 @@ pub const Runnable = struct {
     subject: workspace.Subject,
     authored_wait: ?state.Digest = null,
     policy_denied: bool = false,
+    comparison_after: i96 = 0,
     until: i96 = 0,
     pair: ?state.CutPair = null,
 };

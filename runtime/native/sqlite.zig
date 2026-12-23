@@ -34,6 +34,19 @@ fn result(code: c_int) Error!void {
 pub const Param = union(enum) { text: []const u8, blob: []const u8, integer: i64, null };
 
 const Step = enum { row, done };
+const RowError = Error || error{RowTooLarge};
+
+fn rowResult(code: c_int) RowError!void {
+    if (code & 0xff == c.SQLITE_TOOBIG) return error.RowTooLarge;
+    return result(code);
+}
+
+fn storageError(err: RowError) Error {
+    return switch (err) {
+        error.RowTooLarge => error.Capacity,
+        else => |remaining| remaining,
+    };
+}
 
 const Storage = struct {
     allocator: std.mem.Allocator,
@@ -51,6 +64,10 @@ const Storage = struct {
     }
 
     fn step(self: *Storage, statement: *c.sqlite3_stmt) Error!Step {
+        return self.stepRow(statement) catch |err| return storageError(err);
+    }
+
+    fn stepRow(self: *Storage, statement: *c.sqlite3_stmt) RowError!Step {
         const mutex = self.lock();
         defer c.sqlite3_mutex_leave(mutex);
         if (self.fenced and c.sqlite3_stmt_readonly(statement) == 0)
@@ -60,7 +77,7 @@ const Storage = struct {
             c.SQLITE_ROW => return .row,
             c.SQLITE_DONE => return .done,
             else => {
-                try result(code);
+                try rowResult(code);
                 return error.StorageUnavailable;
             },
         }
@@ -375,7 +392,7 @@ pub const Database = opaque {
     ) Error!Statement {
         var statement = try self.lease(sql);
         errdefer statement.deinit();
-        try bindParams(statement.handle, params);
+        bindParams(statement.handle, params) catch |err| return storageError(err);
         return statement;
     }
 
@@ -412,18 +429,27 @@ pub const Database = opaque {
     }
 
     pub fn run(self: *Database, comptime sql: [:0]const u8, params: []const Param) Error!void {
-        var statement = try self.prepare(sql, params);
+        self.runRow(sql, params) catch |err| return storageError(err);
+    }
+
+    pub fn runRow(
+        self: *Database,
+        comptime sql: [:0]const u8,
+        params: []const Param,
+    ) RowError!void {
+        var statement = try self.lease(sql);
         defer statement.deinit();
-        if (try statement.step() != .done) return error.StorageUnavailable;
+        try bindParams(statement.handle, params);
+        if (try statement.owner.stepRow(statement.handle) != .done) return error.StorageUnavailable;
     }
 };
 
-fn bindParams(stmt: *c.sqlite3_stmt, params: []const Param) Error!void {
+fn bindParams(stmt: *c.sqlite3_stmt, params: []const Param) RowError!void {
     if (c.sqlite3_bind_parameter_count(stmt) != @as(c_int, @intCast(params.len)))
         return error.StorageUnavailable;
     for (params, 1..) |param, i| {
         const index: c_int = @intCast(i);
-        try result(switch (param) {
+        try rowResult(switch (param) {
             .text => |bytes| c.sqlite3_bind_text64(
                 stmt,
                 index,

@@ -235,11 +235,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (queue.find(subject, 0)) |i| clearDeadline(queue, i);
             }
         }
+        pub fn deferComparison(self: *Self, subject: workspace.Subject) void {
+            const deadline = now(self) + 100 * std.time.ns_per_ms;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                const index = queue.find(subject, 0) orelse continue;
+                if (index < queue.len) queue.items(.comparison_after)[index] = deadline;
+            }
+        }
+        fn automaticWait(self: *Self, index: usize) bool {
+            const deadline = self.runnable.items(.comparison_after)[index];
+            return (deadline != 0 and now(self) < deadline) or waitingAt(self, index);
+        }
         pub fn shutdownWaiting(self: *Self) bool {
             if (self.shutdown_pending.count() != 0) return true;
             for (self.runnable.items(.subject), 0..) |id, index| {
                 if (self.preparations.blocks(id) or self.realizations.blocks(id) or
-                    self.verifying(id) or waitingAt(self, index)) return true;
+                    self.verifying(id) or automaticWait(self, index)) return true;
             }
             return false;
         }
@@ -276,7 +289,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return true;
             if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
                 return true;
-            return waitingAt(self, index);
+            return automaticWait(self, index);
         }
         fn rootAllowed(self: *Self, a: std.mem.Allocator, id: state.TaskId) !bool {
             var parent = try self.task(a, id);

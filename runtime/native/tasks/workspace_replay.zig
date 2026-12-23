@@ -173,7 +173,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 origins: []const state.Origin = &.{},
                 latest_build: ?state.Reference = null,
                 initial_root_checkpoint: ?state.Digest = null,
-                root_cancelled: bool = false,
 
                 fn recorded(validation: *@This(), executable: state.Digest) !void {
                     if (validation.executable) |prior| {
@@ -534,7 +533,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const runtime = try controllerRuntimeAt(service, a, parent, event_value.seq);
                     var at = parent;
                     at.checkpoint.digest = try validation.rootCheckpoint(event_value.seq);
-                    if (parent.event_floor == 1 and !validation.root_cancelled)
+                    if (parent.event_floor == 1 and !validation.root_history.cancellation_requested)
                         at.cancellation = null;
                     at.controller_runtime = runtime.runtime;
                     at.realization_revision = runtime.realization_revision;
@@ -546,7 +545,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const blocks = try blocksAfter(blocked, after, moment);
                     validation.root_turn.hold = if (blocks) .fixed else .open;
                     if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
-                        validation.root_cancelled)
+                        validation.root_history.cancellation_requested)
                     {
                         if (row.execution_revision == 0 and !after.cancel)
                             return error.InvalidArchive;
@@ -676,8 +675,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             },
                         }
                     }
-                    if (event_value.kind == .cancellation_requested)
-                        validation.root_cancelled = true;
                     if (event_value.kind == .imported) try validation.imported(event_value);
                     errdefer std.debug.print("workspace publication: {s} at {d}\n", .{
                         @tagName(event_value.kind),

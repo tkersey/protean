@@ -2958,6 +2958,65 @@ fn applyCleanup(
     return observed;
 }
 
+test "native_certification. a moved cleanup cannot retry comparison from a marker" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const original = try route.at(0);
+    original.owner().hold = true;
+    try original.service.park(a);
+    const id = (try base.startCleanup(&original.service, a, task)).work;
+    const child = (try original.service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(child.cancellation_applied);
+    original.owner().probe.replay_allocator = std.testing.failing_allocator;
+    _ = try original.service.workspaceControl(
+        a,
+        "request-cleanup",
+        task,
+        id,
+        child.execution_revision,
+        child.control_revision,
+        .advance,
+    );
+    original.owner().probe.replay_allocator = null;
+    const held = (try original.service.workspaceWork(a, task, id)).value;
+    try base.expectDeferredAt(held, child.execution_revision);
+    const stage = certification.request_stage;
+    const publisher = stage.Publisher.of(.{ .task = task, .work = id }, .work);
+    const key = try stage.stagedKey(a, &original.namespace.store, publisher);
+    try std.testing.expect(key != null);
+    try route.moveChild(0, 1, .{ .task = task, .work = id }, 1, 3);
+    route.peers[1].channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = "home" };
+    const home = &(try route.at(0)).service;
+    const parent = (try home.task(a, task)).value;
+    _ = try home.resumeTask(a, "finish-parent", task, parent.revision);
+    try base.finish(home, fixture.parent, task);
+    for (0..2) |i| {
+        const command = try nextCleanup(&route, task) orelse return error.MissingCleanup;
+        if (i == 0) {
+            try std.testing.expect(command.value.command == .inspect);
+        } else try std.testing.expect(command.value.command == .pump);
+        const remote = try route.at(1);
+        const bytes = try remote.service.placementExecuteControl(a, "home", command);
+        const report = (try Wire.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+        try std.testing.expectEqual(.observed, report.value.reply.disposition);
+        const controller = try route.at(0);
+        try controller.service.placementApplyReport(a, task, p.controlId(command.value), report);
+    }
+    try std.testing.expectEqual(null, try nextCleanup(&route, task));
+    try std.testing.expect(try (try route.at(0)).service.shutdownIncomplete(a));
+    const remote = try route.at(1);
+    const stopped = (try remote.service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_incomplete, stopped.blocker.?);
+    try std.testing.expectEqual(held.execution_revision, stopped.execution_revision);
+    try std.testing.expectEqual(key, try stage.stagedKey(a, &remote.namespace.store, publisher));
+    try remote.service.validateWorkspace(a, task);
+}
+
 test "native_certification. remote cleanup waits on a decision and retries a deferral" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

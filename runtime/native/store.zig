@@ -1885,6 +1885,17 @@ pub const Store = struct {
         id: []const u8,
         body: []const u8,
     ) !void {
+        self.putSizedCertification(kind, id, body) catch |err| switch (err) {
+            error.RowTooLarge => return error.Capacity,
+            else => return err,
+        };
+    }
+    pub inline fn putSizedCertification(
+        self: *Store,
+        kind: u8,
+        id: []const u8,
+        body: []const u8,
+    ) !void {
         if (kind == @backingInt(@import("certification.zig").Kind.request_stage)) {
             try self.writing();
             const publisher = try request_stage.publisherOf(id);
@@ -1907,7 +1918,7 @@ pub const Store = struct {
             try cert.JobTotals.replacing(self, id, body)
         else
             null;
-        try self.database.run(
+        try self.database.runRow(
             "INSERT OR REPLACE INTO certification VALUES(?,?,?)",
             &.{ .{ .integer = kind }, .{ .blob = id }, .{ .blob = body } },
         );
