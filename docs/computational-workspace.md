@@ -94,8 +94,10 @@ alongside the retained reference; explicit expansion reports `Overflow`.
 The operation remains admitted. These reads use the existing task-owned records.
 
 All authoritative workspace mutations commit through `workspaceCommit` or the
-existing occurrence transaction. Kernel publication happens before durable
-receipt transfer; failure after publication fences the owner. Receipt replay
+existing occurrence transaction. Kernel publication precedes durable receipt
+transfer. If Kosmos refuses trace capture, the owner rejects a new start or
+records the refusal against the existing work, preserving its last committed
+guest cut. A storage failure after publication fences the owner. Receipt replay
 returns the original immutable work and occurrence observation even if either
 has since advanced. Ordinary workspace replies retain the inputs to their
 projection: immutable content, historical work/checkpoint observations, or the

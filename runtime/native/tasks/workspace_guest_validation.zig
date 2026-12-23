@@ -151,34 +151,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                 }
 
-                fn authorizeUnknownCancellation(
-                    ctx: *@This(),
-                    prior: workspace.WorkObservation,
-                ) !void {
-                    const pending = prior.occurrence orelse return error.InvalidArchive;
-                    if (pending.state != .unknown) return error.InvalidArchive;
-                    const command = ctx.command orelse {
-                        _ = Execution.unknownCancellationEvent(
-                            ctx.self,
-                            ctx.a,
-                            prior.work,
-                            pending.id,
-                            pending.state.unknown.id,
-                            ctx.work.event_watermark,
-                        ) catch |err| switch (err) {
-                            error.StaleOccurrence => return error.InvalidArchive,
-                            else => return err,
-                        };
-                        return;
-                    };
-                    if (command != .control or command.control.command != .cancel_unknown)
-                        return error.InvalidArchive;
-                    const selected = command.control.command.cancel_unknown;
-                    if (!contracts.eql(selected.occurrence, pending.id) or
-                        !contracts.eql(selected.attempt, pending.state.unknown.id))
-                        return error.InvalidArchive;
-                }
-
                 fn initialControl(ctx: *@This(), before: state.WorkPublication, slice: bool) !void {
                     ctx.initial_checkpoint = try store(ctx.self).object(
                         ctx.a,
@@ -194,8 +166,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ))
                         return error.InvalidArchive;
                     const pending = initial.work.outer_operation;
-                    if (before.control.delivery == .unknown and pending == null)
-                        try ctx.authorizeUnknownCancellation(initial.*);
+                    const unknown = before.control.delivery == .unknown and pending == null;
+                    if (unknown and !try Execution.authorizesUnknown(
+                        ctx.self,
+                        ctx.a,
+                        initial.*,
+                        ctx.command,
+                        ctx.work.event_watermark,
+                    )) return error.InvalidArchive;
                     const cancellation = ctx.item.control.cancellation;
                     const cancel_requested = if (ctx.command) |selected|
                         selected == .control and (selected.control.command == .cancel or
@@ -219,7 +197,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.quantum = 0;
                         }
                     } else if (cancellation != null and
-                        (!before.control.cancellation_applied or cancel_requested))
+                        (!before.control.cancellation_applied or cancel_requested or unknown))
                     {
                         ctx.control = .{ .cancel = .{ .text = cancellation.?.bytes } };
                     } else if (before.control.outcome == .yielded) ctx.control = .resume_yield;

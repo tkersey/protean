@@ -955,8 +955,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(event_data);
             try ensureOwnershipCapacity(self, cut.task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            const epoch = self.scheduling.retained_epoch;
             try retire(self, a);
             var value = cut.parent;
+            try Refusals.syncParent(self, a, &value, epoch);
+            if (value.revision != cut.expected_revision) return error.StaleRevision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.controller_succession = cut.succession_id;
             value.schedule = .queued;

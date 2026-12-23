@@ -531,8 +531,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return false;
             }
             if (try Refusals.cancelBlocked(self, a, parent, &child.value)) return false;
-            if (child.value.cancellation != null and
-                !try workspaceCancellationPending(self, a, parent.id, id)) return false;
+            if (child.value.cancellation != null) switch (try cancellationIntent(
+                self,
+                a,
+                child.value,
+                parent.event_high,
+            )) {
+                .stopped => return false,
+                .retry => {
+                    try subjectAdd(self, .{ .task = parent.id, .work = id });
+                    return false;
+                },
+                .pending => {},
+            };
             const operation_id = try std.fmt.allocPrint(a, "task-cancel-{s}-{d}", .{
                 std.fmt.bytesToHex(id, .lower),
                 child.value.control_revision,
@@ -583,39 +594,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             return true;
         }
-        fn workspaceCancellationPending(
+        pub fn cancellationIntent(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            work_id: state.Digest,
-        ) !bool {
+            child: workspace.Work,
+            watermark: u64,
+        ) !enum { pending, retry, stopped } {
             // Only a newer parent cancellation overrides an explicit child park.
             // Capture and execution publications do not acknowledge that intent.
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? ORDER BY e.seq DESC",
-                &.{.{ .blob = &task_id }},
+                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
+                &.{ .{ .blob = &child.task }, .{
+                    .integer = std.math.cast(i64, watermark) orelse return error.InvalidArchive,
+                } },
             );
             defer query.deinit();
+            var acknowledged = false;
+            var deferred = child.blocker == .certification_deferred;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested) return true;
-                const concerns_child = for (saved.value.workspace_publications.items) |item| {
-                    if (std.meta.eql(item.work, work_id)) break true;
-                } else false;
-                if (!concerns_child) continue;
+                if (saved.value.kind == .cancellation_requested)
+                    return if (acknowledged) .retry else .pending;
+                if (acknowledged) continue;
+                const publication = for (saved.value.workspace_publications.items) |item| {
+                    if (contracts.eql(item.work, child.id)) break item;
+                } else continue;
+                if (state.Blocker.certificationDecided(publication.control.blocker))
+                    deferred = false;
                 const ref = saved.value.workspace_command orelse continue;
                 const bytes = try store(self).object(a, ref, null);
                 defer a.free(bytes);
                 var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
                 defer command.deinit();
-                if (command.value != .control or (command.value.control.command != .park and
-                    command.value.control.command != .cancel))
-                    continue;
-                return false;
+                if (command.value != .control) continue;
+                switch (command.value.control.command) {
+                    .park => return .stopped,
+                    .cancel, .cancel_unknown => {
+                        if (!deferred) return .stopped;
+                        acknowledged = true;
+                    },
+                    else => {},
+                }
             }
-            return false;
+            return .stopped;
         }
         pub fn recover(self: *Self, a: std.mem.Allocator, selected: ?state.TaskId) !void {
             const ids = try store(self).taskIds(a, true);

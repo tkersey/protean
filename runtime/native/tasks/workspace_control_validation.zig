@@ -34,6 +34,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Refusals = turn_verdict.Operations(Types, Self);
+        const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Guards = @import("workspace_guards.zig").Operations(Types, Self);
@@ -131,6 +132,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 cut_rule: enum { carried, refused, reopened },
                 executable: ?state.Digest = null,
                 abandoned_pending: bool,
+                retrying_cleanup: bool = false,
                 fn sliced(ctx: *@This()) !bool {
                     if (ctx.sliced_work == null) ctx.sliced_work =
                         try slicedWork(ctx.self, ctx.a, ctx.parent.id, ctx.item.runtime);
@@ -178,6 +180,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const before = ctx.prior orelse return;
                     if (ctx.command != null or before.control.schedule != .parked) return;
                     const prior = ctx.initial.?.work;
+                    if (prior.blocker == .certification_deferred and prior.cancellation != null and
+                        ctx.event_value.kind == .workspace_progress and
+                        ctx.item.control_revision == before.control_revision and
+                        try Recovery.cancellationIntent(
+                            ctx.self,
+                            ctx.a,
+                            prior,
+                            ctx.event_value.seq - 1,
+                        ) == .retry)
+                    {
+                        ctx.retrying_cleanup = true;
+                        return;
+                    }
                     var carried = ctx.observed.work;
                     carried.event_watermark = prior.event_watermark;
                     carried.blocker = prior.blocker;
@@ -191,6 +206,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn run(ctx: *@This()) !void {
                     try ctx.checkParkedTurn();
+                    try ctx.checkDisposition();
                     if (!try ctx.carriesDeferredCancel())
                         try refusedUnderCancel(ctx.self, ctx.a, ctx.item, ctx.observed, ctx.prefix);
                     if (try validateObserverSuccessionPublication(
@@ -251,6 +267,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.command,
                         ctx.prefix,
                     );
+                }
+
+                fn checkDisposition(ctx: *@This()) !void {
+                    const command = ctx.command orelse return;
+                    if (command != .control or command.control.command != .cancel_unknown) return;
+                    const prior = ctx.initial orelse return error.InvalidArchive;
+                    if (prior.work.outer_operation != null or !try Execution.authorizesUnknown(
+                        ctx.self,
+                        ctx.a,
+                        prior.*,
+                        command,
+                        ctx.event_value.seq,
+                    )) return error.InvalidArchive;
                 }
 
                 fn lifted(ctx: *@This()) !bool {
@@ -802,7 +831,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
                     if (ctx.event_value.kind == .resumed) return ctx.reopened(before);
-                    if (before.control.schedule == .parked) {
+                    if (before.control.schedule == .parked and !ctx.retrying_cleanup) {
                         if (ctx.observer_progress) return;
                         if (before.control.delivery != .dispatching) return error.InvalidArchive;
                         return ctx.deliveryProgress(before);
@@ -941,6 +970,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return previous.class != null and previous.cancel;
                     }
                     if (ctx.actual.cancellation == null) return false;
+                    if (ctx.actual.delivery == .unknown) {
+                        if (try ctx.priorCancel()) |cancel| return cancel;
+                        return Execution.authorizesUnknown(
+                            ctx.self,
+                            ctx.a,
+                            ctx.initial.?.*,
+                            ctx.command,
+                            ctx.event_value.seq,
+                        );
+                    }
                     const explicit = if (ctx.command) |issued|
                         issued == .control and (issued.control.command == .cancel or
                             issued.control.command == .cancel_unknown)
@@ -950,29 +989,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (try ctx.priorCancel()) |cancel| return cancel;
                         if (!explicit) return false;
                     }
-                    if (ctx.actual.delivery != .unknown)
-                        return turn_verdict.deliveryCanCancel(ctx.actual.delivery);
-                    const pending = ctx.observed.occurrence orelse return error.InvalidArchive;
-                    if (pending.state != .unknown) return error.InvalidArchive;
-                    if (ctx.command) |issued| {
-                        if (issued != .control or issued.control.command != .cancel_unknown)
-                            return false;
-                        const control = issued.control.command.cancel_unknown;
-                        return contracts.eql(pending.id, control.occurrence) and
-                            contracts.eql(pending.state.unknown.id, control.attempt);
-                    }
-                    _ = Execution.unknownCancellationEvent(
-                        ctx.self,
-                        ctx.a,
-                        ctx.observed.work,
-                        pending.id,
-                        pending.state.unknown.id,
-                        ctx.event_value.seq,
-                    ) catch |err| switch (err) {
-                        error.StaleOccurrence => return false,
-                        else => return err,
-                    };
-                    return true;
+                    return turn_verdict.deliveryCanCancel(ctx.actual.delivery);
                 }
 
                 fn refusal(ctx: *@This(), prior: ?state.CutRecord, after: state.CutRecord) !bool {
@@ -1227,23 +1244,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.actual.schedule != .queued) return .parked;
                     const prior = ctx.initial.?;
                     const pending = prior.occurrence orelse return error.InvalidArchive;
-                    if (prior.work.cancellation == null or prior.work.cancellation_applied or
-                        prior.work.outer_operation != null or pending.state != .unknown or
+                    if (prior.work.outer_operation != null or pending.state != .unknown or
                         !contracts.eql(prior.work.current_occurrence, pending.id) or
                         !contracts.eql(ctx.observed.work.current_occurrence, pending.id) or
                         !contracts.eql(prior.occurrence, ctx.observed.occurrence))
                         return error.InvalidArchive;
-                    _ = Execution.unknownCancellationEvent(
+                    if (!try Execution.cancelDelivery(
                         ctx.self,
                         ctx.a,
                         prior.work,
-                        pending.id,
-                        pending.state.unknown.id,
+                        pending,
                         ctx.event_value.seq,
-                    ) catch |err| switch (err) {
-                        error.StaleOccurrence => return error.InvalidArchive,
-                        else => return err,
-                    };
+                    )) return error.InvalidArchive;
                     ctx.expected.blocker = null;
                     return .queued;
                 }

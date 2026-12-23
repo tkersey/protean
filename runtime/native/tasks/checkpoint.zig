@@ -609,6 +609,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .suspect,
                 .policy,
                 .request_stage,
+                .request_outer,
                 .ledger,
                 .adaptive_selection,
                 .adaptive_arrival,

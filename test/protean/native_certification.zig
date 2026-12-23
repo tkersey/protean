@@ -7143,6 +7143,102 @@ test "native_certification. a terminal parent retires a staged explicit child re
     try service.validateWorkspace(a, held.task);
 }
 
+test "native_certification. a deferred pump releases the original traced capsule on advance" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(service, a, task, true);
+    _ = try drain(service);
+    const start = try service.workspaceStart(a, "yield", task, program, &.{}, .{
+        .stop = .terminal,
+        .continuation = .explicit_only,
+    });
+    const plain: Started = .{ .task = task, .work = start.receipt.workspace.? };
+    const bytes = try raw_kosmos.Compiler.compile(a, null, .{
+        .hooks = .{ .control = true, .storage = true },
+    });
+    fixture.roots[0] = native.testing.digest(bytes);
+    const runtime = try service.workspaceInstallRoot(a, task, program, bytes, fixture.roots[0]);
+    const traced = try selectedWork(service, a, plain, "traced", program, runtime.digest);
+    const yielded = try fixture.work(traced);
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    try requestPump(service, a, "pump", yielded, 1048576);
+    owner.probe.replay_allocator = null;
+    const deferred = try fixture.work(traced);
+    try expectDeferredAt(deferred, yielded.execution_revision);
+    var saved = try certification.request_stage.load(a, &fixture.namespace.store, .{
+        .task = task,
+        .work = traced.work,
+    }) orelse return error.MissingStagedEvidence;
+    defer saved.deinit();
+    const kind = @backingInt(certification.Kind.request_outer);
+    const rows = try fixture.namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(1, rows.len);
+    try std.testing.expectEqual(saved.value.outer.?, native.testing.digest(rows[0]));
+    try fixture.reopen();
+    observeComparison(service.certifier.?);
+    try advanceWork(service, a, traced, 1);
+    const result = try fixture.work(traced);
+    try std.testing.expectEqual(saved.value.key.?, compared_key.?);
+    try std.testing.expect(result.current_occurrence != null);
+    try std.testing.expectEqual(yielded.execution_revision + 1, result.execution_revision);
+    const trace = result.runtime_trace.?;
+    try std.testing.expectEqualDeep(saved.value.trace.?, trace.output);
+    const published = try fixture.namespace.store.object(a, trace.capsule, null);
+    try std.testing.expectEqualSlices(u8, rows[0], published);
+    try std.testing.expectEqual(0, (try fixture.namespace.store.certifications(a, kind)).len);
+    try service.validateWorkspace(a, task);
+}
+
+test "native_certification. a base retry survives interruption after stale stage removal" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(owned.parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try exportHeldArchive(&owned, a, .mismatch);
+    const work = held.first;
+    const plain: Started = .{ .task = work.task, .work = work.id };
+    try std.testing.expectEqual(.certification_mismatch, work.blocker.?);
+    for (0..2) |attempt| {
+        var ns = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+        defer expectCleanup(ns.close());
+        var service = try owned.service(&ns);
+        defer expectCleanup(service.close(owned.parent));
+        const owner = service.certifier.?;
+        owner.hold = true;
+        if (attempt == 0) {
+            owner.probe.releasing = failDrive;
+            try std.testing.expectError(error.InjectedOwnerFailure, advanceWork(
+                &service,
+                a,
+                plain,
+                1,
+            ));
+            continue;
+        }
+        const prior = (try service.workspaceWork(a, work.task, work.id)).value;
+        try std.testing.expectEqualDeep(work, prior);
+        try std.testing.expectEqual(null, try certification.request_stage.bytes(a, &ns.store, .{
+            .task = work.task,
+            .work = work.id,
+        }));
+        observeComparison(owner);
+        try advanceWork(&service, a, plain, 1);
+        const after = (try service.workspaceWork(a, work.task, work.id)).value;
+        try std.testing.expect(after.current_occurrence != null);
+        try expectPublishedAt(after, work.execution_revision + 1);
+        try std.testing.expectEqual(null, compared_key);
+        try service.validateWorkspace(a, work.task);
+    }
+}
+
 test "native_certification. a work request retried after a crash compares its original attempt" {
     try retryWorkRequest(null, false);
 }
@@ -7791,6 +7887,87 @@ pub fn expectDeferredAt(work: native.workspace.Work, revision: u64) !void {
 pub fn expectPublishedAt(work: native.workspace.Work, revision: u64) !void {
     try std.testing.expectEqual(revision, work.execution_revision);
     try std.testing.expectEqual(null, work.blocker);
+}
+
+fn deferChildCancel(
+    fixture: *DeferredQuestion,
+    before: native.workspace.Work,
+) !native.workspace.Work {
+    release_failures = 1;
+    defer release_failures = 0;
+    _ = try fixture.service.workspaceControl(
+        fixture.arena.allocator(),
+        "defer-cancel",
+        fixture.task,
+        before.id,
+        before.execution_revision,
+        before.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    try std.testing.expectEqual(0, release_failures);
+    const held = try fixture.work(before.id);
+    try expectDeferredAt(held, before.execution_revision);
+    try std.testing.expectEqual(before.control_revision + 1, held.control_revision);
+    try std.testing.expectEqualStrings("stop", held.cancellation.?.bytes);
+    return held;
+}
+
+test "native_certification. deferred cleanup resumes unless explicitly parked" {
+    for ([_]bool{ false, true }) |park| {
+        var fixture: DeferredQuestion = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const a = fixture.arena.allocator();
+        const service = &fixture.service;
+        service.certifier.?.hold = true;
+        const task = fixture.task;
+        const id = (try startCleanup(service, a, task)).work;
+        const cleaning = try fixture.work(id);
+        try std.testing.expect(cleaning.cancellation_applied and cleaning.outcome_kind == .yielded);
+        _ = try service.requestCancel(a, "stop-parent", task, "stop");
+        const held = try deferChildCancel(&fixture, cleaning);
+        if (park) _ = try service.workspaceControl(
+            a,
+            "park",
+            task,
+            id,
+            held.execution_revision,
+            held.control_revision,
+            .park,
+        );
+        const before = try fixture.work(id);
+        for (0..16) |_| _ = try service.pump(a);
+        const after = try fixture.work(id);
+        if (park) {
+            try std.testing.expectEqualDeep(before, after);
+        } else {
+            try expectPublishedAt(after, held.execution_revision + 1);
+            try std.testing.expectEqual(held.control_revision, after.control_revision);
+            try std.testing.expectEqual(.requested, after.outcome_kind);
+            try std.testing.expect(after.cancellation_applied and after.current_occurrence != null);
+        }
+        try service.validateWorkspace(a, task);
+    }
+}
+
+test "native_certification. advance retries a deferred cancellation of a ready request" {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const id = try fixture.start("start");
+    const ready = try fixture.advance(id, "ask");
+    try std.testing.expectEqual(.requested, ready.outcome_kind);
+    try std.testing.expectError(error.WaitingInput, fixture.advance(id, "before-cancel"));
+    const held = try deferChildCancel(&fixture, ready);
+    try std.testing.expectEqual(ready.current_occurrence, held.current_occurrence);
+    try std.testing.expect(!held.cancellation_applied);
+    const after = try fixture.advance(id, "retry-cancel");
+    try expectPublishedAt(after, held.execution_revision + 1);
+    try std.testing.expectEqual(held.control_revision, after.control_revision);
+    try std.testing.expectEqual(.cancelled, after.outcome_kind);
+    try std.testing.expect(after.cancellation_applied and after.current_occurrence == null);
+    try fixture.expectSettled();
+    try fixture.service.validateWorkspace(fixture.arena.allocator(), fixture.task);
 }
 
 test "native_certification. an unstaged deferred workspace start publishes on its next advance" {
@@ -8603,6 +8780,66 @@ const SwitchFixture = struct {
         return (try self.service.workspaceWork(scratch, started.task, started.work)).value;
     }
 };
+
+test "native_certification. runtime receipts and pages describe a work trace refusal" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(service, a, task, true);
+    _ = try drain(service);
+    const start = try service.workspaceStart(a, "yield", task, program, &.{}, .{
+        .stop = .terminal,
+        .continuation = .explicit_only,
+    });
+    const plain: Started = .{ .task = task, .work = start.receipt.workspace.? };
+    const hooks: contracts.workspace.RuntimeHooks = .{ .control = true, .storage = true };
+    const built = try service.workspaceSpecializeWithHooks(a, "hooks", task, program, hooks);
+    const cached = service.runtime_cache.latest() orelse return error.MissingRuntime;
+    fixture.roots[0] = try service.roots.host().approvedRootIdentity(cached.artifact);
+    const runtime = built.receipt.workspace.?;
+    const replay = try service.workspaceCommand(a, "hooks", task, .{
+        .program = .{ .specialize = .{
+            .program = try workspace_support.workspaceRef(a, .program, program),
+            .hooks = hooks,
+        } },
+    });
+    const bytes = replay.observation_json.bytes;
+    const receipt = (try native.json.parseAsset(a, bytes, bytes.len)).value;
+    try std.testing.expect(receipt.object.get("replayed").?.bool);
+    const policy = try native.json.text(receipt.object.get("trace_failure_policy").?);
+    try std.testing.expectEqualStrings(
+        "A Kosmos refusal rejects a start or preserves the work's last committed guest cut. " ++
+            "Storage failure after publication fences the owner.",
+        policy,
+    );
+    const ref = try workspace_support.workspaceRef(a, .runtime, runtime);
+    const inspect = try service.workspaceCommand(a, "inspect", task, .{
+        .program = .{ .inspect = .{ .target = .{ .program = ref }, .page = .{} } },
+    });
+    const read = inspect.observation_json.bytes;
+    const page = (try native.json.parseAsset(a, read, read.len)).value;
+    const body = try native.json.text(page.object.get("text").?);
+    const row = (try native.json.parseAsset(a, body, body.len)).value;
+    try std.testing.expectEqualStrings(policy, try native.json.text(
+        row.object.get("trace_failure_policy").?,
+    ));
+    const selected = try selectedWork(service, a, plain, "traced", program, runtime);
+    const before = try fixture.work(selected);
+    try std.testing.expect(before.runtime_trace != null);
+    evaluator.kosmos_refusals = .{ .site = .capsule, .err = error.InvalidInput, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try advanceWork(service, a, selected, 1);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const after = try fixture.work(selected);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try std.testing.expectEqualDeep(before.checkpoint, after.checkpoint);
+    try std.testing.expectEqualDeep(before.runtime_trace, after.runtime_trace);
+    try service.namespace.barrier();
+    try service.validateWorkspace(a, task);
+}
 
 test "native_concurrency. a switch queued before session detach is delivered once" {
     var fixture: SwitchFixture = undefined;

@@ -529,9 +529,13 @@ publication leaves no stage behind.
 A turn retried under the same control revision, after a deferred comparison or
 a crash, compares the original attempt. A fence prevents reinstating a
 retained attempt. The turn restarts from its durable state. After a traced
-publication, held work begins its next turn at the committed checkpoint so
-that a retry after restart can reproduce the outer capsule. A suspended turn
-continues from its recorded operation. Retiring the
+publication, held work begins its next turn at the committed checkpoint.
+The stage keeps the original trace and outer capsule in private storage.
+If pumping or adopting a compiled plan changes the revision counters on
+retry, the owner checks each trace against its own guest revision and
+compares the entire decoded capsules apart from their guest and outer
+revisions. The original capsule and trace are the ones released on agreement.
+A suspended turn continues from its recorded operation. Retiring the
 attempt inside that turn's transaction returns any selection it holds and
 leaves its key to no later turn. A guarded workspace turn may publish despite
 a fence when its segment agrees with the reference and the turn sends no

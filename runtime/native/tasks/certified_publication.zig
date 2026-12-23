@@ -319,11 +319,18 @@ fn prepare(
             if (store.batch != null) try owner.namespace.barrier();
             if (requested) if (try captureOuter(service, a, subject, cut)) |why|
                 return .{ .refused = why };
-            const image = source.image.digest;
-            if (!requested or !saved.value.matches(basis, image, cut.publication, cut.outer))
-                return .{ .hold = .certification_incomplete };
+            if (!requested or !try saved.value.recover(
+                store,
+                publisher,
+                basis,
+                source.image.digest,
+                &cut.publication,
+                &cut.outer,
+            )) return .{ .hold = .certification_incomplete };
             cut.publication.certified = saved.value.certified(cut.publication.certified);
-        } else if (!stale and state.Blocker.certificationDecided(basis.blocker)) {
+        } else if (!stale and state.Blocker.certificationDecided(basis.blocker) and
+            (publisher.child == null or publisher.roleOf() != .work))
+        {
             return .{ .hold = basis.blocker.? };
         } else if (storable and requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))

@@ -83,6 +83,7 @@ pub const Roots = struct {
 };
 
 const stage_kind = @backingInt(cert.Kind.request_stage);
+const outer_kind = @backingInt(cert.Kind.request_outer);
 pub const Role = @FieldType(state.ArchivePublisher, "role");
 
 pub const Publisher = struct {
@@ -173,6 +174,29 @@ pub const Outer = struct {
         return if (self) |outer| storage.digest(outer.bytes) else null;
     }
 
+    fn sameCut(
+        self: Outer,
+        trace: kosmos.Instrumentation.Output,
+        current: Outer,
+        observed: kosmos.Instrumentation.Output,
+    ) !bool {
+        var expected = observed;
+        expected.guest_revision = trace.guest_revision;
+        if (!contracts.eql(trace, expected)) return false;
+        const read = @import("types.zig").readCapsule;
+        var saved = try read(self.allocator, self.bytes);
+        defer saved.deinit();
+        var fresh = try read(self.allocator, current.bytes);
+        defer fresh.deinit();
+        const original = saved.value.record;
+        const replay = &fresh.value.record;
+        if (original.guest_revision != trace.guest_revision or
+            replay.guest_revision != observed.guest_revision) return false;
+        replay.guest_revision = original.guest_revision;
+        replay.outer_revision = original.outer_revision;
+        return contracts.eql(saved.value, fresh.value);
+    }
+
     pub fn deinit(self: Outer) void {
         self.allocator.free(self.bytes);
     }
@@ -259,6 +283,38 @@ pub const Stage = struct {
         if (!contracts.eql(self.outer, Outer.identity(outer))) return false;
         return std.mem.eql(u8, self.checkpoint.bytes, value.checkpoint) and
             std.mem.eql(u8, self.outcome.bytes, value.outcome);
+    }
+
+    pub fn recover(
+        self: Stage,
+        store: *storage.Store,
+        publisher: Publisher,
+        basis: Basis,
+        image: state.Digest,
+        value: *evaluator.Driver.Publication,
+        outer: *?Outer,
+    ) !bool {
+        if (self.matches(basis, image, value.*, outer.*)) return true;
+        const current = outer.* orelse return false;
+        const observed = value.trace orelse return false;
+        const trace = self.trace orelse return false;
+        const a = current.allocator;
+        const id = Address.of(publisher);
+        const saved: Outer = .{
+            .allocator = a,
+            .bytes = try store.certification(a, outer_kind, id.slice()) orelse return false,
+        };
+        var adopted = false;
+        defer if (!adopted) saved.deinit();
+        var candidate = value.*;
+        candidate.trace = trace;
+        if (!self.matches(basis, image, candidate, saved)) return false;
+        if (!try saved.sameCut(trace, current, observed)) return false;
+        current.deinit();
+        outer.* = saved;
+        value.trace = trace;
+        adopted = true;
+        return true;
     }
 
     fn put(self: Stage, a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !void {
@@ -370,6 +426,7 @@ pub fn saveFor(
     if (value.certified.?.evidence()) |attempt| try owner.bindOrigin(attempt.pair.artifact, source);
     const prior = try stagedKey(owner.allocator, &namespace.store, publisher);
     try capture.put(owner.allocator, &namespace.store, publisher);
+    try replaceOuter(&namespace.store, publisher, outer);
     try retireStaged(owner, subject, prior, capture.key);
     try namespace.commit("certification.request-staged");
 }
@@ -558,6 +615,19 @@ pub fn consume(store: *storage.Store, subject: cert.Subject) !void {
 pub fn consumeFor(store: *storage.Store, publisher: Publisher) !void {
     const id = Address.of(publisher);
     try store.deleteCertification(stage_kind, id.slice());
+    try replaceOuter(store, publisher, null);
+}
+
+fn replaceOuter(store: *storage.Store, publisher: Publisher, outer: ?Outer) !void {
+    if (publisher.child == null) {
+        std.debug.assert(outer == null);
+        return;
+    }
+    const id = Address.of(publisher);
+    if (outer) |held|
+        try store.putCertification(outer_kind, id.slice(), held.bytes)
+    else
+        try store.deleteCertification(outer_kind, id.slice());
 }
 
 fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !bool {
@@ -735,8 +805,10 @@ pub fn importParked(
         previous = id;
     }
     for (stages) |stage| {
-        const id = Address.of(.{ .task = task, .child = stage.child });
+        const publisher: Publisher = .{ .task = task, .child = stage.child };
+        const id = Address.of(publisher);
         const marker: []const u8 = if (stage.key) |*key| std.mem.asBytes(key) else &.{};
         try store.putCertification(stage_kind, id.slice(), marker);
+        try replaceOuter(store, publisher, null);
     }
 }

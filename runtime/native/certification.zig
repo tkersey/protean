@@ -64,6 +64,7 @@ pub const Kind = enum(u8) {
     pending_manifest = 24,
     exposure_window = 25,
     adaptive_arrival = 27,
+    request_outer = 28,
 };
 
 pub const ExportState = extern struct {

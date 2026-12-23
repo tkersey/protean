@@ -16963,7 +16963,11 @@ test "WORK-14 a fresh parent cancel retries the exact unknown trial disposition"
     try reconstructionContinuity(null, .unknown_trial);
 }
 
-fn retryUnknownTrial(service: anytype, a: std.mem.Allocator) !void {
+test "WORK-14 an advance retries only the selected unknown trial disposition" {
+    try reconstructionContinuity(null, .advance_unknown_trial);
+}
+
+fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !void {
     errdefer if (service.attempts.first()) |pending|
         support.expectCleanup(service.notSent(a, pending));
     const task = (try service.submit(a, "unknown-trial", .{ .items = &.{} })).receipt.task;
@@ -16982,6 +16986,10 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator) !void {
     const parked = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.parked, parked.schedule);
     try std.testing.expectEqualDeep(occurrence, parked.current_occurrence.?);
+    if (advance) try std.testing.expectError(
+        error.WaitingInput,
+        controlWork(service, a, task, id, .advance, "before-selection"),
+    );
     {
         const owner = service.certifier.?;
         owner.hold = true;
@@ -16997,6 +17005,11 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator) !void {
     const held = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(held.blocker == .certification_deferred);
     try std.testing.expect(!held.cancellation_applied and held.outer_operation == null);
+    if (advance) {
+        try controlWork(service, a, task, id, .advance, "retry-disposition");
+        try service.validateWorkspace(a, task);
+        return finishUnknownTrial(service, a, held, attempt);
+    }
     _ = try service.requestCancel(a, "fresh-cancel", task, "Dispose trial");
     try std.testing.expect(try service.pump(a) != .work);
     const queued = (try service.workspaceWork(a, task, id)).value;
@@ -18125,6 +18138,7 @@ pub const ReconstructionCase = enum {
     residual_wait_park,
     residual_wait_complete,
     residual_wait_cancel,
+    residual_wait_commit,
     residual_mutation,
     residual_cancel,
     residual_custody,
@@ -18133,6 +18147,7 @@ pub const ReconstructionCase = enum {
     traced_residual_retry,
     denied_controller,
     unknown_trial,
+    advance_unknown_trial,
     residual_request_retry_alias,
     residual_selected_alias,
     boot_hold,
@@ -18165,6 +18180,7 @@ pub const ReconstructionCase = enum {
     residual_cleanup_park,
     residual_retain_refused,
     residual_retain_published,
+    residual_retain_adopt,
     late_placement,
     model_mobility,
     invalid_offer,
@@ -20682,6 +20698,7 @@ fn runReconstruction(
     const residual_wait = scenario == .residual_wait or
         scenario == .residual_wait_park or
         scenario == .residual_wait_cancel or
+        scenario == .residual_wait_commit or
         scenario == .residual_wait_complete;
     const cleanup_command: ?contracts.workspace.Command = if (residual_wait) .{
         .work = .{ .wait = .{ .works = .{ .items = &.{} }, .after = std.math.maxInt(u64) } },
@@ -22128,6 +22145,10 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
     if (current.value.controller_epoch > fixture.progress.epochs) {
         try reconstructionEpochIdentity(fixture, frame, current);
         if (fixture.progress.epochs == 1) {
+            if (fixture.scenario == .residual_retain_adopt) {
+                try adoptRetiringResidual(fixture, frame);
+                return true;
+            }
             if (fixture.residual_order) |order| {
                 try order.check(fixture, frame);
                 return true;
@@ -22780,6 +22801,7 @@ fn refusedResidualCase(scenario: ReconstructionCase) bool {
         .residual_cleanup_park,
         .residual_retain_refused,
         .residual_retain_published,
+        .residual_retain_adopt,
         => true,
         else => false,
     };
@@ -24977,7 +24999,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     );
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
-    if (scenario == .unknown_trial) return retryUnknownTrial(&service, scratch);
+    if (scenario == .unknown_trial or scenario == .advance_unknown_trial)
+        return retryUnknownTrial(&service, scratch, scenario == .advance_unknown_trial);
     if (scenario == .residual_outer or refusedResidualCase(scenario))
         service.roots.pace(residual_outer_pace);
     if (scenario == .operator and process == null)
@@ -25174,7 +25197,7 @@ fn pumpCancellationSubject(fixture: anytype, a: std.mem.Allocator, id: ?[32]u8) 
     if (try fixture.service.pump(a) == .work) return error.UnexpectedDispatch;
 }
 
-fn cancelWaitingResidual(
+fn wakeWaitingResidual(
     fixture: anytype,
     a: std.mem.Allocator,
     waiting: native.testing.state.ControllerResidual,
@@ -25188,6 +25211,8 @@ fn cancelWaitingResidual(
         if ((try service.task(a, task)).value.outcome_kind == .yielded) break;
         try pumpCancellationSubject(fixture, a, null);
     } else return error.SuccessorDidNotYield;
+    if (fixture.scenario == .residual_wait_commit)
+        return commitWaitingResidual(fixture, a, waiting);
     const refusals = native.evaluator.refusals();
     defer refusals.* = .{};
     refusals.* = .{ .cause = .producer, .times = 1 };
@@ -25216,17 +25241,24 @@ fn cancelWaitingResidual(
     try std.testing.expectEqual(.execution, abandoned.kind);
     try std.testing.expect(abandoned.root_publication.?.outcome == .abandoned);
     try std.testing.expectEqual(.cancellation_requested, cancelled.kind);
+    try expectResidualWake(waiting, wake);
+    try service.validateWorkspace(a, task);
+    try checkCancellationSuffix(after, abandoned, cancelled, wake);
+}
+
+fn expectResidualWake(
+    waiting: native.testing.state.ControllerResidual,
+    wake: native.testing.state.Event,
+) !void {
     try std.testing.expectEqual(.workspace_progress, wake.kind);
     try std.testing.expectEqual(1, wake.subject_publications.items.len);
     const item = wake.subject_publications.items[0].residual;
-    var expected = State.ControllerResidualObservation.from(waiting);
+    var expected = native.testing.state.ControllerResidualObservation.from(waiting);
     expected.schedule = .queued;
     expected.blocker = null;
     try std.testing.expect(contracts.eql(expected, item.value));
     try std.testing.expectEqual(waiting.current_occurrence.?, item.occurrence.?.id);
     try std.testing.expect(item.occurrence.?.state == .ready);
-    try service.validateWorkspace(a, task);
-    try checkCancellationSuffix(after, abandoned, cancelled, wake);
 }
 
 fn checkCancellationSuffix(
@@ -25260,6 +25292,56 @@ test "WORK-C09 cancelling a refused successor wakes the waiting retired controll
     try reconstructionContinuity(null, .residual_wait_cancel);
 }
 
+fn commitWaitingResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    waiting: native.testing.state.ControllerResidual,
+) !void {
+    const State = native.testing.state;
+    const service = fixture.service;
+    const task = fixture.task;
+    try s6eReopen(fixture);
+    _ = try service.message(a, "unowned-message", task, .{ .bytes = "wake" });
+    const queued = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "claim-wait", task, queued.revision);
+    const before = (try service.task(a, task)).value;
+    for (0..256) |_| {
+        try pumpCancellationSubject(fixture, a, null);
+        const current = (try service.task(a, task)).value;
+        if (current.execution_revision != before.execution_revision) break;
+    } else return error.MissingSecondYield;
+    const after = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.yielded, after.outcome_kind);
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(before.revision + 1, after.revision);
+    try std.testing.expectEqual(1, after.messages.items.len);
+    const events = try fixture.namespace.store.eventsAfter(a, task, before.event_high, 3);
+    try std.testing.expectEqual(2, events.len);
+    const commit = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    const wake = (try contracts.decodeOwned(State.Event, a, events[1])).value;
+    try std.testing.expectEqual(.execution, commit.kind);
+    try std.testing.expect(commit.root_publication.?.outcome == .committed);
+    try std.testing.expectEqual(after.revision, commit.revision);
+    try std.testing.expectEqual(after.revision, wake.revision);
+    try expectResidualWake(waiting, wake);
+    try service.validateWorkspace(a, task);
+    var suffix = after;
+    suffix.event_floor = commit.seq;
+    var history: State.RootHistory = .init(suffix);
+    try history.observe(commit);
+    try history.observe(wake);
+    try history.finish(suffix);
+    var late = wake;
+    late.seq += 1;
+    late.kind = .message_consumed;
+    late.subject_publications.items = &.{};
+    try std.testing.expectError(error.InvalidArchive, history.observe(late));
+}
+
+test "WORK-C09 a committed successor wakes a retired controller after unowned input" {
+    try reconstructionContinuity(null, .residual_wait_commit);
+}
+
 fn reconstructionPumpResidualRead(
     fixture: anytype,
     frame: std.mem.Allocator,
@@ -25268,6 +25350,8 @@ fn reconstructionPumpResidualRead(
     var woke = !fixture.residual_wait;
     var controller_read_checked = false;
     var completed: usize = 0;
+    const yielding = fixture.scenario == .residual_wait_cancel or
+        fixture.scenario == .residual_wait_commit;
     for (0..128) |_| {
         const residual = try reconstructionRecord(
             native.testing.state.ControllerResidual,
@@ -25277,9 +25361,9 @@ fn reconstructionPumpResidualRead(
             residual_id,
         );
         if (residual.outcome_kind == .cancelled) break;
-        if (fixture.scenario == .residual_wait_cancel) {
+        if (yielding) {
             if (residual.schedule == .parked)
-                return cancelWaitingResidual(fixture, frame, residual);
+                return wakeWaitingResidual(fixture, frame, residual);
             try pumpCancellationSubject(fixture, frame, residual_id);
             continue;
         }
@@ -26402,6 +26486,8 @@ fn reconstructionPrograms(
             scratch,
             if (i == 0 and scenario == .residual_wait_cancel)
                 try yieldingSuccessor(&b, module)
+            else if (i == 0 and scenario == .residual_wait_commit)
+                try yieldingSuccessor(&b, try yieldingSuccessor(&b, module))
             else
                 module,
         );
@@ -27367,6 +27453,77 @@ fn blockedAbandonForged(fixture: anytype) !void {
 
 test "T-N3 an outer-and-cut-cleared cancel on a row the verdict blocks is rejected" {
     try withContextOwner(blockedAbandonForged);
+}
+
+fn adoptRetiringResidual(fixture: anytype, a: std.mem.Allocator) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    const operation = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const id = operation.residual.?;
+    for (0..512) |_| {
+        const parent = (try service.task(a, task)).value;
+        if (parent.controller_interaction) |interaction| {
+            const row = try reconstructionRecord(
+                native.testing.state.ControllerInteraction,
+                fixture,
+                a,
+                "controller_interaction",
+                interaction,
+            );
+            if (row.model != null and contracts.eql(row.model, parent.current_occurrence)) break;
+        }
+        try pumpCancellationSubject(fixture, a, null);
+    } else return error.MissingSuccessorRequest;
+    for (0..256) |_| {
+        try pumpCancellationSubject(fixture, a, id);
+        const active = service.residents.active orelse continue;
+        if (active.subject != .residual or !active.advanced) continue;
+        try std.testing.expectEqual(id, active.subject.residual);
+        try std.testing.expect(active.driver.work.advancing());
+        break;
+    } else return error.NoSuspendedCancellation;
+    var current = try service.task(a, task);
+    defer current.deinit();
+    const command = (try reconstructionResponse(fixture, a, &current)).adopt;
+    const before = current.value;
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .site = .retain, .err = error.OutOfMemory, .times = 2 };
+    const name = "adopt-during-retirement";
+    const result = service.adoptController(a, name, task, before.revision, command);
+    try std.testing.expectEqual(2, faults.fired);
+    faults.* = .{};
+    try std.testing.expectError(error.StaleRevision, result);
+    const after = (try service.task(a, task)).value;
+    var expected = before;
+    expected.revision += 1;
+    expected.event_high += 1;
+    try std.testing.expect(contracts.eql(expected, after));
+    const residual = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    try std.testing.expectEqual(.transient, residual.cut.?.class.?);
+    try std.testing.expect(residual.cut.?.cancel and !residual.cancellation_applied);
+    try service.validateWorkspace(a, task);
+    const admitted = try service.adoptController(a, name, task, after.revision, command);
+    try std.testing.expect(!admitted.replayed);
+    try std.testing.expectEqual(.accepted, admitted.receipt.disposition);
+    try std.testing.expectEqual(after.revision + 1, admitted.receipt.revision);
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C09 operator adoption rechecks its revision after a residual retain refusal" {
+    try reconstructionContinuity(null, .residual_retain_adopt);
 }
 
 fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !void {

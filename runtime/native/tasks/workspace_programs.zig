@@ -581,7 +581,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 result,
                 "trace_failure_policy",
-                json.string("publication-fences-owner-and-retains-prior-durable-cut"),
+                json.string("A Kosmos refusal rejects a start or preserves the work's last " ++
+                    "committed guest cut. Storage failure after publication fences the owner."),
             );
         }
         pub fn workspaceSpecialize(
@@ -807,6 +808,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             expected: wc.Expected,
         ) !contracts.Decoded(workspace.Work) {
+            return runtimeWorkFor(self, a, task_id, expected, .runtime);
+        }
+        pub fn runtimeWorkFor(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            expected: wc.Expected,
+            operation_kind: enum { runtime, pump },
+        ) !contracts.Decoded(workspace.Work) {
+            const Execution = @import("workspace_execution.zig").Operations(Types, Self);
             try requireCustody(self, a, task_id, try wp.identity(expected.work, .work));
             var work = try workspaceWork(self, a, task_id, try wp.identity(expected.work, .work));
             errdefer work.deinit();
@@ -817,7 +828,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var pending =
                     try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
                 defer pending.deinit();
-                if (pending.value.state == .dispatching or pending.value.state == .unknown)
+                if (pending.value.state == .dispatching) return error.UnresolvedDelivery;
+                if (pending.value.state == .unknown and (operation_kind != .pump or
+                    !try Execution.cancelDelivery(self, a, work.value, pending.value, null)))
                     return error.UnresolvedDelivery;
             }
             return work;

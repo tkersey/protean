@@ -51,7 +51,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const retainObservedOuter = Observers.retainObservedOuter;
         const retire = Lifecycle.retire;
         const runtimeProvenance = Guards.runtimeProvenance;
-        const runtimeWork = Programs.runtimeWork;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
         const subjectRemove = Scheduling.subjectRemove;
@@ -69,6 +68,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
+        const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
@@ -913,27 +913,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
             defer pending.deinit();
-            if (value.cancellation != null and !value.cancellation_applied and
-                (pending.value.state == .ready or pending.value.state == .awaiting or
-                    pending.value.state == .not_sent or pending.value.state == .refused))
+            if (try cancelDelivery(self, a, value, pending.value, null))
                 return workspaceCancel(self, a, parent, value);
-            if (value.cancellation != null and !value.cancellation_applied and
-                pending.value.state == .unknown)
-            {
-                if (unknownCancellationEvent(
-                    self,
-                    a,
-                    value,
-                    id,
-                    pending.value.state.unknown.id,
-                    null,
-                )) |_| {
-                    return workspaceCancel(self, a, parent, value);
-                } else |err| switch (err) {
-                    error.StaleOccurrence => {},
-                    else => return err,
-                }
-            }
             if (try pumpWorkspaceDelivery(
                 self,
                 a,
@@ -1018,12 +999,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 subjectRemove(self, subject);
                 return .progressed;
             }
-            if (saved.value.terminal() or saved.value.schedule == .parked) {
+            var parent = try self.task(a, task_id);
+            defer parent.deinit();
+            if (saved.value.terminal() or
+                !try workspaceScheduled(self, a, parent.value, saved.value))
+            {
                 subjectRemove(self, subject);
                 return .progressed;
             }
-            var parent = try self.task(a, task_id);
-            defer parent.deinit();
             if ((parent.value.cancellation != null or parent.value.terminal()) and
                 saved.value.cancellation == null)
             {
@@ -1060,6 +1043,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null,
             );
             return .progressed;
+        }
+        fn workspaceScheduled(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+        ) !bool {
+            if (work.schedule != .parked) return true;
+            if (work.blocker != .certification_deferred or work.cancellation == null or
+                parent.cancellation == null or !try hasLocalCustody(self, a, parent.id, null))
+                return false;
+            return try Recovery.cancellationIntent(self, a, work, parent.event_high) == .retry;
         }
         pub fn workspaceContinuation(value: workspace.Work) data.invocation.Control {
             if (value.cancellation != null and !value.cancellation_applied) return .{ .cancel = .{
@@ -1101,7 +1096,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             try compatible(self, parent.value);
-            var work = try runtimeWork(self, a, task_id, command.expected);
+            var work = try Programs.runtimeWorkFor(self, a, task_id, command.expected, .pump);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
             const verdict =
@@ -1206,6 +1201,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return admitted;
         }
+        pub fn cancelDelivery(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            pending: occurrence.Occurrence,
+            before: ?u64,
+        ) !bool {
+            if (work.cancellation == null or !contracts.eql(work.current_occurrence, pending.id) or
+                !contracts.eql(work.task, pending.task) or !contracts.eql(pending.work, work.id))
+                return false;
+            if (pending.state != .unknown) return !work.cancellation_applied and
+                turn_verdict.deliveryCanCancel(std.meta.activeTag(pending.state));
+            _ = unknownCancellationEvent(
+                self,
+                a,
+                work,
+                pending.id,
+                pending.state.unknown.id,
+                before,
+            ) catch |err| switch (err) {
+                error.StaleOccurrence => return false,
+                else => return err,
+            };
+            return true;
+        }
+        pub fn nextWorkControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            reply: *?[]u8,
+        ) !data.invocation.Control {
+            const id = work.current_occurrence orelse return workspaceContinuation(work);
+            var pending = try record(self, occurrence.Occurrence, a, "occurrence", id, work.task);
+            defer pending.deinit();
+            if (pending.value.state == .settled_reply) {
+                const ref = pending.value.state.settled_reply.reply;
+                reply.* = try store(self).acquiredObject(a, ref, null);
+                return .{ .reply = reply.*.? };
+            }
+            if (!try cancelDelivery(self, a, work, pending.value, null)) return error.WaitingInput;
+            return .{ .cancel = .{ .text = work.cancellation.?.bytes } };
+        }
         fn workspacePumpQuantum(
             self: *Self,
             a: std.mem.Allocator,
@@ -1213,29 +1250,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: *data.invocation.Control,
             reply_bytes: *?[]u8,
         ) !u64 {
-            return if (initial.outer_operation) |pending|
-                pending.guest_quantum
-            else blk: {
-                if (initial.current_occurrence) |id| {
-                    var occurrence_value =
-                        try record(self, occurrence.Occurrence, a, "occurrence", id, initial.task);
-                    defer occurrence_value.deinit();
-                    if (occurrence_value.value.state == .settled_reply) {
-                        reply_bytes.* = try store(self).acquiredObject(
-                            a,
-                            occurrence_value.value.state.settled_reply.reply,
-                            null,
-                        );
-                        control.* = .{ .reply = reply_bytes.*.? };
-                    } else if (control.* != .cancel or
-                        (occurrence_value.value.state != .ready and
-                            occurrence_value.value.state != .awaiting and
-                            occurrence_value.value.state != .not_sent and
-                            occurrence_value.value.state != .refused))
-                        return error.WaitingInput;
-                }
-                break :blk try advanceQuantum(self, a, initial, control.*);
-            };
+            if (initial.outer_operation) |pending| return pending.guest_quantum;
+            control.* = try nextWorkControl(self, a, initial, reply_bytes);
+            return advanceQuantum(self, a, initial, control.*);
         }
         fn workspaceSuspendPump(
             self: *Self,
@@ -1772,6 +1789,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             };
             return null;
+        }
+        pub fn authorizesUnknown(
+            self: *Self,
+            a: std.mem.Allocator,
+            prior: workspace.WorkObservation,
+            command: ?workspace.PublicationCommand,
+            before: u64,
+        ) !bool {
+            const pending = prior.occurrence orelse return false;
+            if (pending.state != .unknown or
+                !contracts.eql(prior.work.current_occurrence, pending.id)) return false;
+            if (command) |issued| {
+                if (unknownIssued(issued)) {
+                    const selected = issued.control.command.cancel_unknown;
+                    return contracts.eql(selected.occurrence, pending.id) and
+                        contracts.eql(selected.attempt, pending.state.unknown.id);
+                }
+                if (issued != .pump and
+                    (issued != .control or issued.control.command != .advance)) return false;
+            }
+            return cancelDelivery(self, a, prior.work, pending, before);
         }
         fn unknownIssued(command: ?workspace.PublicationCommand) bool {
             const issued = command orelse return false;

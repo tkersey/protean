@@ -23,7 +23,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const store = Lifecycle.store;
         const workspaceAdvance = Execution.workspaceAdvance;
         const workspaceCommit = Publication.workspaceCommit;
-        const workspaceContinuation = Execution.workspaceContinuation;
         const workspaceParentStopped = Access.workspaceParentStopped;
         const workspacePumpWork = Execution.workspacePumpWork;
         const writeWorkspaceWork = Publication.writeWorkspaceWork;
@@ -101,21 +100,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .dispatching => .active,
                     else => .parked,
                 };
-                if (pending.state == .unknown and !value.cancellation_applied) {
-                    if (Execution.unknownCancellationEvent(
-                        self,
-                        a,
-                        value,
-                        pending.id,
-                        pending.state.unknown.id,
-                        null,
-                    )) |_| {
-                        value.schedule = .queued;
-                        value.blocker = null;
-                    } else |err| switch (err) {
-                        error.StaleOccurrence => {},
-                        else => return err,
-                    }
+                if (pending.state == .unknown and
+                    try Execution.cancelDelivery(self, a, value, pending, null))
+                {
+                    value.schedule = .queued;
+                    value.blocker = null;
                 }
                 value.event_watermark = try std.math.add(u64, parent.event_high, 1);
                 try self.runnable.ensureUnusedCapacity(self.allocator, 2);
@@ -224,34 +213,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 publication_command,
             )) |admitted| return admitted;
-            if (value.current_occurrence) |id| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
-                defer pending.deinit();
-                if (pending.value.state != .settled_reply) return error.WaitingInput;
-                const reply = try store(self).acquiredObject(
-                    a,
-                    pending.value.state.settled_reply.reply,
-                    null,
-                );
-                defer a.free(reply);
-                return try workspaceAdvance(
-                    self,
-                    a,
-                    parent,
-                    value,
-                    .{ .reply = reply },
-                    operation_id,
-                    request,
-                    publication_command,
-                ) orelse error.InvalidState;
-            }
+            var reply: ?[]u8 = null;
+            defer if (reply) |bytes| a.free(bytes);
             return try workspaceAdvance(
                 self,
                 a,
                 parent,
                 value,
-                workspaceContinuation(value),
+                try Execution.nextWorkControl(self, a, value, &reply),
                 operation_id,
                 request,
                 publication_command,
