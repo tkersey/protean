@@ -603,12 +603,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) catch return error.InvalidArchive;
                     }
                     const refused = if (before.occurrence) |old|
-                        old.state == .refused and selected.residual.command != .dispose
+                        old.state == .refused and command != .dispose
                     else
                         false;
-                    ctx.expected.schedule =
-                        if (selected.residual.command == .park or refused) .parked else .queued;
-                    ctx.expected.blocker = if (refused) .unavailable_environment else null;
+                    ctx.expected.schedule = if (command == .park or refused) .parked else .queued;
+                    ctx.expected.blocker =
+                        Residuals.controlledBlocker(before.value.blocker, command, refused);
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
                     if (selected.residual.command == .dispose and before.occurrence == null)
                         return error.InvalidArchive;

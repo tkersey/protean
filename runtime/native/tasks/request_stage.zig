@@ -361,6 +361,12 @@ pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publ
     }
 }
 
+pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publisher) !void {
+    const raw = try bytesFor(namespace.allocator, &namespace.store, publisher) orelse return;
+    defer namespace.allocator.free(raw);
+    if (!isMarker(raw)) try discardStaged(namespace, owner, publisher);
+}
+
 pub fn consumeSettled(store: *storage.Store, publisher: Publisher, key: cert.Id) !void {
     if (publisher.child == null and !try store.root_stages.contains(store, publisher.task)) return;
     const saved = try stagedKey(store.allocator, store, publisher) orelse return;

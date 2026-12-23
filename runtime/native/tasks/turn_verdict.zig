@@ -1861,7 +1861,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .task = task.id, .child = .{ .role = .boot, .work = row.id } },
                 ),
                 .work, .residual => try discardRequest(self, turn.subject(task.id)),
-            } else if (staged.superseded) try discardRequest(self, turn.subject(task.id));
+            } else if (staged.superseded) try certification.request_stage.supersedeStaged(
+                self.namespace,
+                self.certifier,
+                publisherFor(turn.subject(task.id)),
+            );
             try putRow(self, a, task, turn);
             switch (turn) {
                 .root => |row| if (v == .abandons) try abandonedEvent(self, task, row.floor),
@@ -1889,10 +1893,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn discardRequest(self: *Self, subject: workspace.Subject) !void {
-            try certification.request_stage.discardStaged(self.namespace, self.certifier, .of(.{
+            try certification.request_stage.discardStaged(
+                self.namespace,
+                self.certifier,
+                publisherFor(subject),
+            );
+        }
+        fn publisherFor(subject: workspace.Subject) certification.request_stage.Publisher {
+            return .of(.{
                 .task = subject.task,
                 .work = subject.work orelse subject.residual,
-            }, if (subject.residual != null) .residual else .work));
+            }, if (subject.residual != null) .residual else .work);
         }
 
         fn abandonedEvent(self: *Self, task: *state.Task, floor: ?u64) !void {

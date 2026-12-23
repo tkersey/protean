@@ -408,6 +408,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 rearmed,
             );
         }
+        pub fn controlledBlocker(
+            prior: ?state.Blocker,
+            command: workspace.ResidualCommand,
+            refused: bool,
+        ) ?state.Blocker {
+            if (refused) return .unavailable_environment;
+            return if (command == .park and state.Blocker.certification(prior)) prior else null;
+        }
         fn rearmControllerResidual(
             self: *Self,
             a: std.mem.Allocator,
@@ -548,7 +556,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             const refused = if (rearmed) |pending| pending.state == .refused else false;
             value.schedule = if (command == .park or refused) .parked else .queued;
-            value.blocker = if (refused) .unavailable_environment else null;
+            value.blocker = controlledBlocker(initial.blocker, command, refused);
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
             if (command == .cancel and verdict == .abandons) {
                 var task = parent;

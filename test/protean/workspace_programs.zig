@@ -24013,9 +24013,31 @@ fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
             try std.testing.expect(!contracts.eql(queued.residual, @as(?[32]u8, id)));
         try fixture.service.validateWorkspace(a, fixture.task);
         try s6bHoldFloor(fixture, a, before, held);
+        try parkHeldResidual(fixture, a, id);
         return true;
     }
     return error.ResidualRequestWasNotHeld;
+}
+
+fn parkHeldResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !void {
+    const Residual = native.testing.state.ControllerResidual;
+    const store = &fixture.namespace.store;
+    const publisher = StagePublisher.of(.{ .task = fixture.task, .work = id }, .residual);
+    const held = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expect(try RequestStages.bytesFor(a, store, publisher) != null);
+    try RequestStages.requireParked(a, store, fixture.task);
+    _ = try fixture.service.workspaceCommand(a, "park-held-residual", fixture.task, .{
+        .work = .{ .park = .{
+            .work = try workspaceRef(a, .residual, id),
+            .execution_revision = held.execution_revision,
+            .control_revision = held.control_revision,
+        } },
+    });
+    const parked = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(held.blocker, parked.blocker);
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try RequestStages.requireParked(a, store, fixture.task);
+    try fixture.service.validateWorkspace(a, fixture.task);
 }
 
 const ResidualRetry = struct {

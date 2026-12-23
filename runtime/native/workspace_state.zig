@@ -278,7 +278,7 @@ pub const Observer = struct {
         revision: u64,
         source: state.Reference,
         runtime_code: state.Reference,
-        diagnostic: enum { invalid_disclosure, outer_cut_unavailable },
+        diagnostic: enum { invalid_disclosure, outer_cut_unavailable, publication_refused },
     };
 
     stopped: bool = false,

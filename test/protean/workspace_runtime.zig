@@ -13024,7 +13024,7 @@ fn incompleteObserverTamper(
     var facts = try service.prepareWorkspaceValidation(work.task);
     defer facts.deinit();
     try service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, &facts);
-    for (0..4) |attack| {
+    for (0..5) |attack| {
         try service.namespace.store.begin();
         defer service.namespace.store.rollback();
         var forged = work;
@@ -13032,6 +13032,7 @@ fn incompleteObserverTamper(
             0 => forged.observer.?.incomplete.?.revision += 1,
             1 => forged.observer.?.incomplete.?.runtime_code = work.observer.?.source,
             2 => forged.observer.?.incomplete.?.diagnostic = .outer_cut_unavailable,
+            4 => forged.observer.?.incomplete.?.diagnostic = .publication_refused,
             3 => {
                 const custody = try native.workspace.custodyId(
                     a,

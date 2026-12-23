@@ -8,6 +8,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const Admission = task_types.Admission;
 const Step = task_types.Step;
 const Work = task_types.Work;
@@ -413,15 +414,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(operation_id);
             _ = workspaceObserve(self, a, operation_id, work.task, selection) catch |err| {
                 const diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic") =
-                    switch (@import("kosmos").Scope.code(err)) {
+                    if (turn_verdict.recordedRefusal(&self.scheduling, err) != null)
+                        .publication_refused
+                    else switch (@import("kosmos").Scope.code(err)) {
                         error.InvalidDisclosure => .invalid_disclosure,
                         error.OuterCutUnavailable => .outer_cut_unavailable,
                         else => return err,
                     };
+                var current = try self.task(a, work.task);
+                defer current.deinit();
                 return recordObserverIncomplete(
                     self,
                     a,
-                    parent.value,
+                    current.value,
                     work,
                     source.value,
                     revision,
@@ -619,12 +624,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .disclosure = observer.selection.source.disclosure,
                 .runtime_code = incomplete.runtime_code,
             }) catch |err| switch (@import("kosmos").Scope.code(err)) {
-                error.InvalidDisclosure => return,
+                error.InvalidDisclosure => return if (incomplete.diagnostic != .invalid_disclosure)
+                    error.InvalidArchive,
                 else => return err,
             };
             a.free(disclosed.schema);
             a.free(disclosed.value);
-            return error.InvalidArchive;
+            if (incomplete.diagnostic != .publication_refused) return error.InvalidArchive;
         }
         pub fn observerAdvanceAllowed(
             self: *Self,

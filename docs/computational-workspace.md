@@ -312,8 +312,9 @@ fold finishes; `work.stop_observing` explicitly ends the subscription. A later
 explicit source park remains parked after the fold finishes. An observer failure
 does not become a guest-language failure. Failed successor preparation retains the
 last completed fold and an `incomplete` diagnostic bound to the source publication
-and runtime. It does not retry that source revision automatically or release a
-lossless subscription. Sampling can continue when the source revision advances.
+and runtime. A refused successor start reports `publication_refused` there. It
+does not retry that source revision automatically or release a lossless
+subscription. Sampling can continue when the source revision advances.
 Historical replies retain the blocking state of their original event prefix.
 The envelope reports `one_guest_step` only for an observed segment containing at
 most one guest step; an already pending larger segment retains its actual scope.
