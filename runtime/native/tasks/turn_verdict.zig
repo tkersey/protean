@@ -834,7 +834,7 @@ const Staged = struct {
     settling: ?evaluator.Settling,
     role: certification.request_stage.Role = .work,
     origin: ?certification.ReservedOrigin = null,
-    superseded: bool = false,
+    lapsed: bool = false,
 
     const none: Staged = .{ .settlement = null, .settling = null };
 
@@ -1591,14 +1591,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
         pub fn refuseFirst(self: *Self, value: Refused) anyerror {
             store(self).rollback();
-            const resident = self.residents.active.?.driver;
+            const active = self.residents.active.?;
+            const publisher: certification.request_stage.Publisher = switch (active.subject) {
+                .root => .{ .task = active.task },
+                .work => |id| .{ .task = active.task, .child = .{ .role = .work, .work = id } },
+                .preparation => |id| .{
+                    .task = active.task,
+                    .child = .{ .role = .boot, .work = id },
+                },
+                .residual => |id| .{
+                    .task = active.task,
+                    .child = .{ .role = .residual, .work = id },
+                },
+            };
             var staged: Staged = .{
                 .settlement = value.settlement,
-                .settling = resident.settling(),
-                .role = if (self.residents.active.?.subject == .preparation) .boot else .work,
+                .settling = active.driver.settling(),
+                .role = publisher.roleOf(),
             };
             defer staged.deinit();
-            settleFirst(self, resident, &staged) catch |err| {
+            settleFirst(self, active.driver, publisher, &staged) catch |err| {
                 self.namespace.fence();
                 return err;
             };
@@ -1614,18 +1626,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return error.PublicationRefused;
         }
 
-        fn settleFirst(self: *Self, resident: task_types.Resident, staged: *Staged) !void {
+        fn settleFirst(
+            self: *Self,
+            resident: task_types.Resident,
+            publisher: certification.request_stage.Publisher,
+            staged: *Staged,
+        ) !void {
             if (staged.settlement != null)
                 try staged.prepare(self.certifier, try resident.source());
             try Lifecycle.endActive(self, .discard);
-            if (staged.settlement == null or self.certifier == null) return;
+            const settles = staged.settlement != null and self.certifier != null;
+            if (!settles and
+                !try certification.request_stage.present(store(self), publisher)) return;
             try store(self).begin();
             defer store(self).rollback();
-            if (staged.settling) |held|
-                if (contracts.eql(held.image, self.application.image.reference.digest)) {
-                    _ = try store(self).putContent(self.application.image);
-                };
-            try staged.stage(self.certifier);
+            if (settles) {
+                if (staged.settling) |held|
+                    if (contracts.eql(held.image, self.application.image.reference.digest)) {
+                        _ = try store(self).putContent(self.application.image);
+                    };
+                try staged.stage(self.certifier);
+            }
+            try certification.request_stage.supersedeStaged(
+                self.namespace,
+                self.certifier,
+                publisher,
+            );
             try self.namespace.commit("certification.refusal");
         }
 
@@ -1781,10 +1807,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (retire) settle(turn, value.settlement, request);
             var task = parent;
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
-            const parked = turn == .work and state.Blocker.certification(turn.work.blocker);
+            const prior_hold = heldTurn(turn);
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
             var settled = staged;
-            settled.superseded = parked and !state.Blocker.certification(turn.work.blocker);
+            settled.lapsed = prior_hold;
             return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
         }
 
@@ -1809,7 +1835,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             if (v.blocked()) |held| try blockedEvent(self, a, task, held);
-            const admitted = try put(self, a, parent, task, turn, v, staged, command);
+            const admitted = try put(self, a, parent, task, turn, moment, v, staged, command);
             if (persists) {
                 const transition = switch (v) {
                     .blocks => if (moment == .reopen)
@@ -1848,6 +1874,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             task: *state.Task,
             turn: Turn,
+            moment: Moment,
             v: Verdict,
             staged: Staged,
             command: Command,
@@ -1855,16 +1882,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try staged.stage(self.certifier);
             if (v == .abandons) switch (turn) {
                 .root => {},
-                .succession => |row| try certification.request_stage.discardStaged(
+                .succession, .work, .residual => try certification.request_stage.discardStaged(
                     self.namespace,
                     self.certifier,
-                    .{ .task = task.id, .child = .{ .role = .boot, .work = row.id } },
+                    stagePublisher(turn, task.id),
                 ),
-                .work, .residual => try discardRequest(self, turn.subject(task.id)),
-            } else if (staged.superseded) try certification.request_stage.supersedeStaged(
+            } else if (v == .blocks or staged.lapsed)
+                try releaseRequest(self, turn, task.id)
+            else if (moment == .refusal) try certification.request_stage.supersedeStale(
                 self.namespace,
                 self.certifier,
-                publisherFor(turn.subject(task.id)),
+                stagePublisher(turn, task.id),
+                switch (turn) {
+                    .root, .succession => task.revision,
+                    inline .work, .residual => |row| row.control_revision,
+                },
             );
             try putRow(self, a, task, turn);
             switch (turn) {
@@ -1898,6 +1930,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.certifier,
                 publisherFor(subject),
             );
+        }
+        fn releaseRequest(self: *Self, turn: Turn, task: state.TaskId) !void {
+            if (!heldTurn(turn)) try certification.request_stage.supersedeStaged(
+                self.namespace,
+                self.certifier,
+                stagePublisher(turn, task),
+            );
+        }
+        fn heldTurn(turn: Turn) bool {
+            return switch (turn) {
+                .root, .succession => false,
+                inline .work, .residual => |row| state.Blocker.certification(row.blocker),
+            };
+        }
+        fn stagePublisher(turn: Turn, task: state.TaskId) certification.request_stage.Publisher {
+            return switch (turn) {
+                .succession => |row| .{
+                    .task = task,
+                    .child = .{ .role = .boot, .work = row.id },
+                },
+                .root, .work, .residual => publisherFor(turn.subject(task)),
+            };
         }
         fn publisherFor(subject: workspace.Subject) certification.request_stage.Publisher {
             return .of(.{
@@ -2230,6 +2284,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
             try apply(parent, turn, .reopen, v, next, null, floor);
             if (v.blocked()) |held| {
+                try releaseRequest(self, turn, parent.id);
                 try blockedEvent(self, a, parent, held);
                 try rows.retired.append(a, .{ .subject = subject, .blocked = true });
             }
@@ -2258,6 +2313,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (v == .abandons) try discardRequest(self, turn.subject(parent.id));
             if (v.blocked()) |held| {
                 try Lifecycle.dropTurn(self, subject);
+                try releaseRequest(self, turn, parent.id);
                 try blockedEvent(self, a, parent, held);
             }
             try Controller.putResidual(self, row.*);

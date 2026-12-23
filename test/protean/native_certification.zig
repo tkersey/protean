@@ -3161,6 +3161,31 @@ fn checkResumedRoot(name: []const u8, point: Interruption) !void {
     try std.testing.expectEqual(.completed, (try service.task(a, task)).value.outcome_kind);
 }
 
+test "native_certification. a refused resumed root leaves no staged attempt behind" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const path = try fixture.path("state");
+    const task = try interruptHeldRoot(&fixture, path, "refused-root", .staged);
+    var ns = try native.Namespace.open(parent, std.testing.io, path);
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    const initial = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "resume-refused", task, initial.revision);
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try std.testing.expectEqual(.waiting, try service.pump(a));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const blocked = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const stages = certification.request_stage;
+    try std.testing.expectEqual(null, try stages.bytes(a, &ns.store, .{ .task = task }));
+    try stages.requireParked(a, &ns.store, task);
+}
+
 test "native_certification. an unresumed held root releases its original attempt" {
     const parent = std.testing.allocator;
     var fixture: FairFixture = undefined;
@@ -6664,6 +6689,89 @@ test "native_certification. a private staged workspace request resumes its exact
     const rows = try namespace.store.certifications(a, kind);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
     try std.testing.expectEqual(@as(u64, 1), (try owner.statistics(a)).holds);
+}
+
+var refused_restart: @TypeOf(evaluator.kosmos_refusals) = .{};
+
+fn refuseRestart() anyerror!void {
+    evaluator.kosmos_refusals = refused_restart;
+    return error.OutOfMemory;
+}
+
+test "native_certification. a refused start leaves no staged request behind" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, false);
+    const kind = @backingInt(certification.Kind.request_stage);
+    defer evaluator.kosmos_refusals = .{};
+    for ([_]@TypeOf(evaluator.kosmos_refusals.err){ error.InvalidInput, error.OutOfMemory }) |err| {
+        refused_restart = .{ .err = err, .site = .publish, .times = std.math.maxInt(u32) };
+        owner.probe.releasing = refuseRestart;
+        try std.testing.expectError(
+            error.PublicationRefused,
+            service.workspaceStart(a, "refused-question", task, program, &.{}, .{}),
+        );
+        try std.testing.expect(evaluator.kosmos_refusals.fired != 0);
+        try std.testing.expectEqual(0, (try ns.store.certifications(a, kind)).len);
+        try certification.request_stage.requireParked(a, &ns.store, task);
+        evaluator.kosmos_refusals = .{};
+    }
+    owner.probe.releasing = null;
+    const started = try service.workspaceStart(a, "refused-question", task, program, &.{}, .{});
+    const work = (try service.workspaceWork(a, task, started.receipt.workspace.?)).value;
+    try std.testing.expect(work.current_occurrence != null);
+    try service.validateWorkspace(a, task);
+}
+
+test "native_certification. a newer task cancellation resumes a held child cleanup" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    owner.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const started = try startCleanup(&service, a, task);
+    const cleaning = (try service.workspaceWork(a, task, started.work)).value;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    _ = try service.workspaceControl(
+        a,
+        "request-cleanup",
+        task,
+        started.work,
+        cleaning.execution_revision,
+        cleaning.control_revision,
+        .advance,
+    );
+    const held = (try service.workspaceWork(a, task, started.work)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null);
+    owner.probe.replay_allocator = null;
+    _ = try service.requestCancel(a, "cancel-parent", task, "Cancel");
+    for (0..64) |_| _ = try service.pump(a);
+    const resumed = (try service.workspaceWork(a, task, started.work)).value;
+    try std.testing.expect(resumed.control_revision > held.control_revision);
+    try std.testing.expect(resumed.current_occurrence != null);
+    try service.validateWorkspace(a, task);
 }
 
 test "native_certification. parent completion releases a funded interrupted start" {

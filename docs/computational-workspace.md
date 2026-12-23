@@ -122,8 +122,9 @@ not resume execution, and explicit controller parks remain parked. Task
 cancellation also reaches unfinished children after the root has completed,
 without replacing its saved result. A new cancellation request after reopening
 can continue already admitted cleanup.
-A fresh parent cancellation also resumes cleanup explicitly parked before that
-request; a later child park remains respected until another cancellation.
+A fresh parent cancellation also resumes cleanup that was explicitly parked or
+held for certification before that request; a later child park remains respected
+until another cancellation.
 Cancellation may retain pending cleanup or unknown delivery. Neither is rendered
 as successful disposal. Independent work is interleaved; alternative tokens stay
 inside their work's checkpoint and do not imply parallel parent agents.

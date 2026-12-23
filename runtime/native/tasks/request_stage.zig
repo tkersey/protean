@@ -308,6 +308,12 @@ pub fn bytesFor(a: std.mem.Allocator, store: *storage.Store, publisher: Publishe
     return store.certification(a, stage_kind, id.slice());
 }
 
+pub fn present(store: *storage.Store, publisher: Publisher) !bool {
+    const raw = try bytesFor(store.allocator, store, publisher) orelse return false;
+    store.allocator.free(raw);
+    return true;
+}
+
 pub fn save(
     owner: *cert.Owner,
     subject: cert.Subject,
@@ -365,6 +371,22 @@ pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Pu
     const raw = try bytesFor(namespace.allocator, &namespace.store, publisher) orelse return;
     defer namespace.allocator.free(raw);
     if (!isMarker(raw)) try discardStaged(namespace, owner, publisher);
+}
+
+pub fn supersedeStale(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    publisher: Publisher,
+    control_revision: u64,
+) !void {
+    const a = namespace.allocator;
+    const raw = try bytesFor(a, &namespace.store, publisher) orelse return;
+    defer a.free(raw);
+    if (isMarker(raw)) return;
+    var saved = try contracts.decodeBorrowed(Stage, a, raw);
+    defer saved.deinit();
+    try checkSubject(&saved.value, publisher);
+    if (saved.value.stale(control_revision)) try discardStaged(namespace, owner, publisher);
 }
 
 pub fn consumeSettled(store: *storage.Store, publisher: Publisher, key: cert.Id) !void {

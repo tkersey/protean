@@ -500,9 +500,11 @@ no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
 
 A resume, message, park or other revision advance before release makes a stage
-stale. So does running the work parked by its hold, even if that run is refused
-and retried. A stage that import marked unavailable stays held instead.
-Otherwise the re-executed turn stages its own attempt and waits for agreement
+stale. A refusal that blocks a root, boot, work or residual, or ends its hold,
+deletes that subject's stage. A refused turn that retries keeps only a stage that
+is not stale. A start refused before its first publication
+deletes the stage it saved. A stage that import marked unavailable stays held
+instead. Otherwise the re-executed turn stages its own attempt and waits for agreement
 before sending. An attached session can compare a root request asynchronously. Direct comparisons and asynchronous
 runs share the staged attempt's history. While a queued root is comparing or
 has a verdict to apply, automatic turns for its children wait across services

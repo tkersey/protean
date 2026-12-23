@@ -24038,6 +24038,32 @@ fn parkHeldResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !void {
     try std.testing.expectEqual(.parked, parked.schedule);
     try RequestStages.requireParked(a, store, fixture.task);
     try fixture.service.validateWorkspace(a, fixture.task);
+    _ = try fixture.service.requestCancel(a, "cancel-parked-residual", fixture.task, "Cancel");
+    for (0..64) |_| _ = try fixture.service.pump(a);
+    const again = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(parked.control_revision + 1, again.control_revision);
+    try std.testing.expectEqual(held.blocker, again.blocker);
+    try RequestStages.requireParked(a, store, fixture.task);
+    try fixture.service.validateWorkspace(a, fixture.task);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    _ = try fixture.service.workspaceCommand(a, "advance-held-residual", fixture.task, .{
+        .work = .{ .advance = .{
+            .work = try workspaceRef(a, .residual, id),
+            .execution_revision = again.execution_revision,
+            .control_revision = again.control_revision,
+        } },
+    });
+    for (0..64) |_| {
+        if (refusals.fired != 0) break;
+        _ = try fixture.service.pump(a);
+    } else return error.UnrefusedResidual;
+    const refused = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    try std.testing.expectEqual(null, try RequestStages.bytesFor(a, store, publisher));
+    try RequestStages.requireParked(a, store, fixture.task);
+    try fixture.service.validateWorkspace(a, fixture.task);
 }
 
 const ResidualRetry = struct {
