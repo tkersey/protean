@@ -1894,11 +1894,23 @@ fn bindGuestGuard(
             .candidate = try workspaceRef(a, .runtime, other.selector.digest),
         } },
     ));
-    _ = try service.workspaceGuard(a, "bound-guard", task, .{ .guard = .{
+    const command: @FieldType(contracts.workspace.Work, "guard") = .{
         .expected = expected,
         .realization_revision = work.value.realization_revision,
         .candidate = try workspaceRef(a, .runtime, guest.selector.digest),
-    } });
+    };
+    {
+        const policy = service.profile.semantic_construction;
+        defer service.profile.semantic_construction = policy;
+        service.profile.semantic_construction.?.guard = false;
+        try std.testing.expectError(error.GuardPolicyDenied, service.workspaceGuard(
+            a,
+            "guard-policy-denied",
+            task,
+            .{ .guard = command },
+        ));
+    }
+    _ = try service.workspaceGuard(a, "bound-guard", task, .{ .guard = command });
 }
 
 fn checkBoundGuest(
@@ -13407,6 +13419,10 @@ fn sampledObserverWitness(
     selection.policy.continuation = .owner_scheduled;
     const second = try service.workspaceObserve(a, "sample-second", task, selection);
     try observerCompleted(service, a, task, second.receipt.workspace.?);
+    try std.testing.expectError(
+        error.ScheduledObserverMobilityUnsupported,
+        service.placementCompatibility(a, .{ .task = task }),
+    );
     var folded = try service.workspaceWork(a, task, second.receipt.workspace.?);
     defer folded.deinit();
     try std.testing.expectEqual(

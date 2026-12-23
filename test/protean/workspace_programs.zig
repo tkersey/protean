@@ -16959,6 +16959,101 @@ fn capturedCleanupController(b: *source.Builder) !source.Module {
     return b.module(entry, unit);
 }
 
+test "WORK-14 a fresh parent cancel retries the exact unknown trial disposition" {
+    try reconstructionContinuity(null, .unknown_trial);
+}
+
+fn retryUnknownTrial(service: anytype, a: std.mem.Allocator) !void {
+    errdefer if (service.attempts.first()) |pending|
+        support.expectCleanup(service.notSent(a, pending));
+    const task = (try service.submit(a, "unknown-trial", .{ .items = &.{} })).receipt.task;
+    try service.park(a);
+    const id = try startCapturedCleanupTrial(service, a, task);
+    const body = for (0..128) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.TrialBodyDidNotDispatch;
+    try std.testing.expectEqualDeep(id, body.subject_work.?);
+    try std.testing.expect(!body.cleanup and body.entry.declaration.inference);
+    const occurrence = body.occurrence;
+    const attempt = body.attempt;
+    try service.unknown(a, body);
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "Stop trial" } }, "stop");
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expectEqualDeep(occurrence, parked.current_occurrence.?);
+    {
+        const owner = service.certifier.?;
+        owner.hold = true;
+        defer owner.hold = false;
+        owner.probe.suspect_read_failure = error.OutOfMemory;
+        defer owner.probe.suspect_read_failure = null;
+        try controlWork(service, a, task, id, .{ .cancel_unknown = .{
+            .occurrence = occurrence,
+            .attempt = attempt,
+            .reason = .{ .bytes = "Dispose unknown attempt" },
+        } }, "dispose-attempt");
+    }
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(held.blocker == .certification_deferred);
+    try std.testing.expect(!held.cancellation_applied and held.outer_operation == null);
+    _ = try service.requestCancel(a, "fresh-cancel", task, "Dispose trial");
+    try std.testing.expect(try service.pump(a) != .work);
+    const queued = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.queued, queued.schedule);
+    try std.testing.expect(queued.blocker == null and !queued.cancellation_applied);
+    try std.testing.expectEqualDeep(occurrence, queued.current_occurrence.?);
+    try service.validateWorkspace(a, task);
+    try finishUnknownTrial(service, a, held, attempt);
+}
+
+fn finishUnknownTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    held: native.workspace.Work,
+    attempt: [32]u8,
+) !void {
+    const id = held.id;
+    const task = held.task;
+    var cleaned = false;
+    for (0..128) |_| {
+        const child = (try service.workspaceWork(a, task, id)).value;
+        if (child.terminal()) {
+            try std.testing.expect(cleaned and child.cancellation_applied);
+            try std.testing.expectEqual(.cancelled, child.outcome_kind);
+            const prior = try reconstructionRecord(
+                native.testing.occurrence.Occurrence,
+                .{ .namespace = service.namespace, .task = task },
+                a,
+                "occurrence",
+                held.current_occurrence.?,
+            );
+            try std.testing.expect(prior.state == .admitted);
+            try std.testing.expect(prior.state.admitted == .cancelled_unknown);
+            const disposed = prior.state.admitted.cancelled_unknown;
+            try std.testing.expectEqualDeep(attempt, disposed.id);
+            try std.testing.expectEqual(held.event_watermark, disposed.publication);
+            return service.validateWorkspace(a, task);
+        }
+        const step = try service.pump(a);
+        if (step != .work) continue;
+        const work = step.work;
+        if (work.subject_work == null) {
+            try std.testing.expect(!work.entry.declaration.inference);
+            try service.acquire(a, work, &.{});
+            continue;
+        }
+        try std.testing.expectEqualDeep(id, work.subject_work.?);
+        try std.testing.expect(!cleaned and work.cleanup);
+        try std.testing.expect(!contracts.eql(attempt, work.attempt));
+        try std.testing.expect(!contracts.eql(held.current_occurrence.?, work.occurrence));
+        const reply = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+        try service.acquire(a, work, reply);
+        cleaned = true;
+    }
+    return error.TrialCleanupDidNotDispatch;
+}
+
 fn reconstructionPostterminalCleanup(owner: anytype) !void {
     const service = owner.service;
     const a = owner.scratch.*;
@@ -18029,6 +18124,7 @@ pub const ReconstructionCase = enum {
     residual_wait,
     residual_wait_park,
     residual_wait_complete,
+    residual_wait_cancel,
     residual_mutation,
     residual_cancel,
     residual_custody,
@@ -18036,6 +18132,7 @@ pub const ReconstructionCase = enum {
     residual_request_retry,
     traced_residual_retry,
     denied_controller,
+    unknown_trial,
     residual_request_retry_alias,
     residual_selected_alias,
     boot_hold,
@@ -20584,6 +20681,7 @@ fn runReconstruction(
         scenario == .refused_cleanup;
     const residual_wait = scenario == .residual_wait or
         scenario == .residual_wait_park or
+        scenario == .residual_wait_cancel or
         scenario == .residual_wait_complete;
     const cleanup_command: ?contracts.workspace.Command = if (residual_wait) .{
         .work = .{ .wait = .{ .works = .{ .items = &.{} }, .after = std.math.maxInt(u64) } },
@@ -24879,6 +24977,7 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     );
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
+    if (scenario == .unknown_trial) return retryUnknownTrial(&service, scratch);
     if (scenario == .residual_outer or refusedResidualCase(scenario))
         service.roots.pace(residual_outer_pace);
     if (scenario == .operator and process == null)
@@ -25060,6 +25159,107 @@ fn reconstructionResidualReplies(
     try std.testing.expectEqual(@as(usize, 1), count);
 }
 
+fn yieldingSuccessor(b: *source.Builder, original: source.Module) !source.Module {
+    const entry = &b.functions.items[@intCast(original.entry)];
+    entry.body = try b.term(.{ .yield_then = entry.body.? });
+    return b.module(original.entry, original.failure);
+}
+
+fn pumpCancellationSubject(fixture: anytype, a: std.mem.Allocator, id: ?[32]u8) !void {
+    const queue = fixture.service.runnable;
+    const pos = queue.find(.{ .task = fixture.task, .residual = id }, 0) orelse
+        return error.MissingRunnable;
+    if (pos >= queue.len) return error.SubjectSuspended;
+    queue.cursor = pos;
+    if (try fixture.service.pump(a) == .work) return error.UnexpectedDispatch;
+}
+
+fn cancelWaitingResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    waiting: native.testing.state.ControllerResidual,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    try std.testing.expectEqual(.waiting_workspace, waiting.blocker.?);
+    try std.testing.expect(waiting.cancellation_applied);
+    fixture.stage.* = "yield successor at the retired controller wait";
+    for (0..256) |_| {
+        if ((try service.task(a, task)).value.outcome_kind == .yielded) break;
+        try pumpCancellationSubject(fixture, a, null);
+    } else return error.SuccessorDidNotYield;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    for (0..256) |_| {
+        if (refusals.fired != 0) break;
+        try pumpCancellationSubject(fixture, a, null);
+    } else return error.MissingPublicationRefusal;
+    const before = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.publication_refused, before.blocker.?);
+    try std.testing.expectEqual(.yielded, before.outcome_kind);
+    try std.testing.expectEqual(null, before.current_occurrence);
+    try service.validateWorkspace(a, task);
+    fixture.stage.* = "abandon successor and wake retired controller";
+    _ = try service.requestCancel(a, "stop-successor", task, "stop");
+    const after = (try service.task(a, task)).value;
+    try std.testing.expectEqual(before.revision + 1, after.revision);
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expect(contracts.eql(before.checkpoint, after.checkpoint));
+    try std.testing.expect(after.cancellation != null and !after.cancellation_applied);
+    const events = try fixture.namespace.store.eventsAfter(a, task, before.event_high, 4);
+    try std.testing.expectEqual(3, events.len);
+    const State = native.testing.state;
+    const abandoned = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    const cancelled = (try contracts.decodeOwned(State.Event, a, events[1])).value;
+    const wake = (try contracts.decodeOwned(State.Event, a, events[2])).value;
+    try std.testing.expectEqual(.execution, abandoned.kind);
+    try std.testing.expect(abandoned.root_publication.?.outcome == .abandoned);
+    try std.testing.expectEqual(.cancellation_requested, cancelled.kind);
+    try std.testing.expectEqual(.workspace_progress, wake.kind);
+    try std.testing.expectEqual(1, wake.subject_publications.items.len);
+    const item = wake.subject_publications.items[0].residual;
+    var expected = State.ControllerResidualObservation.from(waiting);
+    expected.schedule = .queued;
+    expected.blocker = null;
+    try std.testing.expect(contracts.eql(expected, item.value));
+    try std.testing.expectEqual(waiting.current_occurrence.?, item.occurrence.?.id);
+    try std.testing.expect(item.occurrence.?.state == .ready);
+    try service.validateWorkspace(a, task);
+    try checkCancellationSuffix(after, abandoned, cancelled, wake);
+}
+
+fn checkCancellationSuffix(
+    after: native.testing.state.Task,
+    abandoned: native.testing.state.Event,
+    cancelled: native.testing.state.Event,
+    wake: native.testing.state.Event,
+) !void {
+    var suffix = after;
+    suffix.event_floor = abandoned.seq;
+    var history: native.testing.state.RootHistory = .init(suffix);
+    try std.testing.expectEqual(after.revision, abandoned.revision);
+    try std.testing.expectEqual(after.revision, cancelled.revision);
+    try std.testing.expectEqual(after.revision, wake.revision);
+    try history.observe(abandoned);
+    var early = wake;
+    early.seq = cancelled.seq;
+    try std.testing.expectError(error.InvalidArchive, history.observe(early));
+    try history.observe(cancelled);
+    var duplicate = cancelled;
+    duplicate.seq = wake.seq;
+    try std.testing.expectError(error.InvalidArchive, history.observe(duplicate));
+    var empty = wake;
+    empty.subject_publications.items = &.{};
+    try std.testing.expectError(error.InvalidArchive, history.observe(empty));
+    try history.observe(wake);
+    try history.finish(suffix);
+}
+
+test "WORK-C09 cancelling a refused successor wakes the waiting retired controller" {
+    try reconstructionContinuity(null, .residual_wait_cancel);
+}
+
 fn reconstructionPumpResidualRead(
     fixture: anytype,
     frame: std.mem.Allocator,
@@ -25077,6 +25277,12 @@ fn reconstructionPumpResidualRead(
             residual_id,
         );
         if (residual.outcome_kind == .cancelled) break;
+        if (fixture.scenario == .residual_wait_cancel) {
+            if (residual.schedule == .parked)
+                return cancelWaitingResidual(fixture, frame, residual);
+            try pumpCancellationSubject(fixture, frame, residual_id);
+            continue;
+        }
         if (fixture.scenario == .residual_read and !controller_read_checked) {
             if (residual.current_occurrence) |current_occurrence|
                 controller_read_checked = try expectControllerReadBound(
@@ -26192,7 +26398,13 @@ fn reconstructionPrograms(
             i == 1 and scenario != .conversion_schema,
             variant,
         );
-        const text = try native.source_records.encode(scratch, module);
+        const text = try native.source_records.encode(
+            scratch,
+            if (i == 0 and scenario == .residual_wait_cancel)
+                try yieldingSuccessor(&b, module)
+            else
+                module,
+        );
         if (i == 0) indexed_source.* = text;
         const built = try service.workspaceCommand(
             scratch,

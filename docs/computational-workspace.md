@@ -122,9 +122,12 @@ not resume execution, and explicit controller parks remain parked. Task
 cancellation also reaches unfinished children after the root has completed,
 without replacing its saved result. A new cancellation request after reopening
 can continue already admitted cleanup.
-A fresh parent cancellation also resumes cleanup that was explicitly parked or
-held for certification before that request; a later child park remains respected
-until another cancellation.
+A fresh parent cancellation resumes cleanup that was explicitly parked or
+held for certification. A pending cancellation can reach the child once even
+if a certification hold intervenes. After acknowledgement, a later park or
+certification decision stops automatic cleanup until a new cancellation.
+An unresolved delivery still needs a disposition for that exact occurrence
+and attempt. A retry can use an existing matching disposition.
 Cancellation may retain pending cleanup or unknown delivery. Neither is rendered
 as successful disposal. Independent work is interleaved; alternative tokens stay
 inside their work's checkpoint and do not imply parallel parent agents.
@@ -420,10 +423,11 @@ writes the slice it runs; between the owner's own slices the turn stays in memor
 and is written only at its cut, or as a pending outer operation at host park,
 close or shutdown. A crash, or any other write of the work such as a park, ends a
 turn held in memory, and the work runs it again from its last written state. The
-owner parks the works of a finished task, so there each `advance` or `pump` runs
-one more slice. Cancelling a work whose turn is still unpublished abandons that
-turn and runs the cancellation from the last published checkpoint; a program that
-loops inside its own cancellation still never stops. Archive import and export,
+owner parks unfinished work when its task finishes. Ordinary `advance` and
+`pump` cannot restart that work. Cancellation can still initiate cleanup,
+and a `pump` can continue it. Cancelling a work whose turn is still unpublished
+abandons that turn and runs the cancellation from the last published checkpoint.
+A program that loops inside its own cancellation still never stops. Archive import and export,
 offline commands, replay such a turn in the same slices. A placement freeze or
 accept instead queues it for the owner, which replays one slice per step between
 its other work, taking the queued re-checks in turn so that one that never ends

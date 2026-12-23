@@ -111,7 +111,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value);
             if (self.certifier) |owner|
-                try @import("request_stage.zig").retireStarts(owner, task_id, .stop);
+                try @import("request_stage.zig").retireStopped(owner, task_id, .stop);
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,

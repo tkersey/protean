@@ -7041,6 +7041,15 @@ fn interruptWorkRequest(
     a: std.mem.Allocator,
     roots: ?*[1][32]u8,
 ) !InterruptedRequest {
+    return interruptChild(owned, a, roots, .owner_scheduled);
+}
+
+fn interruptChild(
+    owned: *Owned,
+    a: std.mem.Allocator,
+    roots: ?*[1][32]u8,
+    continuation: @FieldType(native.workspace.RunPolicy, "continuation"),
+) !InterruptedRequest {
     var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
@@ -7052,7 +7061,7 @@ fn interruptWorkRequest(
     _ = try drain(&service);
     const started = try service.workspaceStart(a, "yield", task, program, &.{}, .{
         .stop = .terminal,
-        .continuation = .owner_scheduled,
+        .continuation = continuation,
     });
     const plain: Started = .{ .task = task, .work = started.receipt.workspace.? };
     const id = if (roots) |selected| traced: {
@@ -7107,6 +7116,33 @@ fn releasedOnce(
     return compared_key orelse error.MissingStagedEvidence;
 }
 
+test "native_certification. a terminal parent retires a staged explicit child request" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try interruptChild(&owned, a, null, .explicit_only);
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const task = (try service.task(a, held.task)).value;
+    _ = try service.resumeTask(a, "resume-parent", held.task, task.revision);
+    try finish(&service, parent, held.task);
+    const child = (try service.workspaceWork(a, held.task, held.work)).value;
+    try std.testing.expectEqual(.parked, child.schedule);
+    try std.testing.expectEqual(null, child.current_occurrence);
+    try std.testing.expectEqual(null, try certification.request_stage.bytes(a, &ns.store, .{
+        .task = held.task,
+        .work = held.work,
+    }));
+    try certification.request_stage.requireParked(a, &ns.store, held.task);
+    try service.validateWorkspace(a, held.task);
+}
+
 test "native_certification. a work request retried after a crash compares its original attempt" {
     try retryWorkRequest(null, false);
 }
@@ -7139,6 +7175,49 @@ test "native_certification. a refused retry preserves the staged request and its
     try retryRefusedWork(&service, a, refused);
     try std.testing.expectEqual(held.key, try releasedOnce(&service, a, held));
     try service.validateWorkspace(a, held.task);
+}
+
+test "native_certification. a park can occupy the revision of an interrupted pump" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const work = (try interruptObservedPump(&owned, a)).source;
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+    var saved = try certification.request_stage.load(a, &ns.store, subject) orelse
+        return error.MissingStagedEvidence;
+    defer saved.deinit();
+    const key = saved.value.key orelse return error.MissingStagedEvidence;
+    _ = try service.workspaceControl(
+        a,
+        "park",
+        work.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .park,
+    );
+    const parked = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(saved.value.control_revision.?, parked.control_revision);
+    observeComparison(service.certifier.?);
+    _ = try service.workspaceControl(
+        a,
+        "resume",
+        work.task,
+        work.id,
+        parked.execution_revision,
+        parked.control_revision,
+        .advance,
+    );
+    try std.testing.expect(!contracts.eql(key, compared_key.?));
+    try service.validateWorkspace(a, work.task);
 }
 
 test "native_certification. a stopped observer preserves the staged one-step allowance" {
@@ -7725,6 +7804,37 @@ test "native_certification. an unstaged deferred workspace start publishes on it
     try expectPublishedAt(yielded, 2);
     try std.testing.expectEqual(.yielded, yielded.outcome_kind);
     try fixture.expectSettled();
+}
+
+test "native_certification. a deferred advance retains its agreement across observer changes" {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const owner = service.certifier.?;
+    owner.hold = true;
+    _ = try drain(service);
+    const id = try fixture.start("start");
+    const work = try fixture.work(id);
+    observeComparison(owner);
+    hold_comparisons = 0;
+    owner.probe.verdict = trackComparison;
+    staged_saves = 0;
+    owner.probe.staged = countStagedSave;
+    release_failures = 1;
+    const held = try fixture.advance(id, "defer");
+    try expectDeferredAt(held, work.execution_revision);
+    const key = compared_key orelse return error.MissingStagedEvidence;
+    _ = try observeInterruptedWork(service, a, held, one_step_sample);
+    const requested = try fixture.advance(id, "retry");
+    try expectPublishedAt(requested, work.execution_revision + 1);
+    try std.testing.expect(requested.current_occurrence != null);
+    try std.testing.expectEqual(key, compared_key.?);
+    try std.testing.expectEqual(1, staged_saves);
+    try std.testing.expectEqual(1, hold_comparisons);
+    try fixture.expectSettled();
+    try service.validateWorkspace(a, work.task);
 }
 
 test "native_certification. an unstaged deferred workspace request publishes on its next advance" {
@@ -15124,7 +15234,7 @@ fn abandonedResidual(stop: bool, newer: bool, id: u8) !void {
     try held.namespace.commit("test.abandoned-residual");
     if (stop) try store.begin();
     const stages = certification.request_stage;
-    try stages.retireStarts(owner, task, if (stop) .stop else .recovery);
+    try stages.retireStopped(owner, task, if (stop) .stop else .recovery);
     try std.testing.expectEqual(null, try store.certification(a, kind, initial));
     try std.testing.expectEqualSlices(u8, body, (try store.certification(a, kind, &stale)).?);
     try std.testing.expectEqual(.residual, (try stages.publisherOf(&stale)).roleOf());
@@ -15132,7 +15242,7 @@ fn abandonedResidual(stop: bool, newer: bool, id: u8) !void {
         store.rollback();
         try std.testing.expect(try store.certification(a, kind, initial) != null);
     }
-    try stages.retireStarts(owner, task, .recovery);
+    try stages.retireStopped(owner, task, .recovery);
     try std.testing.expectEqual(null, try store.certification(a, kind, initial));
 }
 

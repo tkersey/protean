@@ -1322,6 +1322,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .request = operation_value.request,
                 .command = operation_value.command,
                 .work = initial,
+                .execution = .forWork(initial, control),
             })).admitted;
         }
         fn workspacePumpDriver(
@@ -1523,7 +1524,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 if (suspended == .refused) {
                     const cancel = control.value == .cancel;
-                    const command: Refusals.Command = .{ .work = saved.value };
+                    const command: Refusals.Command = .{
+                        .work = saved.value,
+                        .execution = .forWork(saved.value, control.value),
+                    };
                     const refused = suspended.refused;
                     _ = try Refusals.refuseCut(self, a, subject, refused, cancel, command);
                     consumed = true;
@@ -1935,8 +1939,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             control: data.invocation.Control,
         ) !?u64 {
-            if (!self.namespace.hasHold(work.task) or state.Blocker.certification(work.blocker) or
-                work.outer_operation != null)
+            if (!self.namespace.hasHold(work.task) or work.outer_operation != null)
                 return null;
             const stage = @import("request_stage.zig");
             const subject: evaluator.Subject = .{ .task = work.task, .work = work.id };
@@ -2045,7 +2048,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.task, value.id);
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .hold);
             return workspaceCommit(
                 self,
                 a,
@@ -2073,13 +2076,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decision = try cuts.begin(Types, self, a, .{
                 .task = initial.task,
                 .child = .{ .role = .work, .work = initial.id },
-            }, initial.id, publication, initial.guard != null, .{
-                .revision = initial.execution_revision,
-                .control = evaluator.recordDigest(data.invocation.Control, control),
-                .control_revision = initial.control_revision,
-                .blocker = initial.blocker,
-                .cancel = control == .cancel,
-            });
+            }, initial.id, publication, initial.guard != null, .forWork(initial, control));
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .hold or decision == .retry) return try holdWorkspace(

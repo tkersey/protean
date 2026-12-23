@@ -2871,6 +2871,122 @@ fn incompleteStaged(verdict: certification.Verdict) certification.Verdict {
     };
 }
 
+fn cancelMovedChild(route: *Route, task: [16]u8) !p.Signed(p.Control) {
+    const support = @import("workspace_test_support.zig");
+    const a = route.fixture.arena.allocator();
+    const service = &(try route.at(0)).service;
+    var builder = @import("horos").source.Builder.init(a);
+    defer builder.deinit();
+    const program = try @import("workspace_sources.zig").requestingDisposal(&builder);
+    const encoded = try native.source_records.encode(a, program);
+    const built = try service.workspaceCommand(a, "build", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
+        } },
+    });
+    const id = try support.nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(a, "start", task, id, &.{}, .{});
+    const work = (try service.workspaceWork(a, task, started.receipt.workspace.?)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    try base.finish(service, route.fixture.parent, task);
+    try route.moveChild(0, 1, .{ .task = task, .work = work.id }, 1, 3);
+    route.peers[1].channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = "home" };
+    const home = &(try route.at(0)).service;
+    const bytes = try home.placementControl(a, "cancel-child", task, .{ .cancel = .{
+        .expected = .{
+            .work = try support.workspaceRef(a, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .reason = .{ .bytes = "stop" },
+    } });
+    return (try Wire.decodeOwned(p.Signed(p.Control), a, bytes)).value;
+}
+
+fn nextCleanup(route: *Route, task: [16]u8) !?p.Signed(p.Control) {
+    const a = route.fixture.arena.allocator();
+    const home = try route.at(0);
+    for (0..4) |_| {
+        _ = try home.service.pump(a);
+        const queue = home.service.placement_pending.items;
+        if (queue.len == 0) continue;
+        try std.testing.expectEqual(1, queue.len);
+        const id = queue[0].id;
+        const bytes = try home.namespace.store.recordBytes(a, "placement_control", id, task);
+        const pending = (try Wire.decodeOwned(p.ControlRecord, a, bytes.?)).value;
+        try std.testing.expectEqual(null, pending.report);
+        return pending.control;
+    }
+    return null;
+}
+
+fn applyCleanup(
+    route: *Route,
+    command: p.Signed(p.Control),
+    comparison: enum { incomplete, deferred, agreement },
+) !p.WorkState {
+    const a = route.fixture.arena.allocator();
+    const task = command.value.subject.task;
+    const remote = try route.at(1);
+    const owner = remote.owner();
+    owner.hold = true;
+    switch (comparison) {
+        .incomplete => owner.probe.verdict = incompleteStaged,
+        .deferred => owner.probe.replay_allocator = std.testing.failing_allocator,
+        .agreement => {},
+    }
+    const bytes = try remote.service.placementExecuteControl(a, "home", command);
+    owner.probe.verdict = null;
+    owner.probe.replay_allocator = null;
+    const report = (try Wire.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+    try std.testing.expectEqual(.observed, report.value.reply.disposition);
+    const observed = report.value.work_state.?;
+    const work = (try remote.service.workspaceWork(a, task, command.value.subject.work.?)).value;
+    try std.testing.expectEqual(.parked, work.schedule);
+    switch (comparison) {
+        .incomplete => try std.testing.expectEqual(.certification_incomplete, work.blocker.?),
+        .deferred => try std.testing.expectEqual(.certification_deferred, work.blocker.?),
+        .agreement => try std.testing.expect(work.current_occurrence != null),
+    }
+    try std.testing.expect(observed.cancellation != null and !observed.cleanup_complete);
+    try remote.service.validateWorkspace(a, task);
+    const home = &(try route.at(0)).service;
+    for (0..2) |_| try home.placementApplyReport(a, task, p.controlId(command.value), report);
+    try std.testing.expect(try home.shutdownIncomplete(a));
+    return observed;
+}
+
+test "native_certification. remote cleanup waits on a decision and retries a deferral" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const stop = try cancelMovedChild(&route, task);
+    var held = try applyCleanup(&route, stop, .incomplete);
+    for ([_][]const u8{ "cancel-parent", "cancel-again" }, 0..) |id, i| {
+        try std.testing.expect(held.explicitly_parked and !held.parkSettled());
+        try std.testing.expectEqual(null, try nextCleanup(&route, task));
+        const home = &(try route.at(0)).service;
+        try std.testing.expect(try home.shutdownIncomplete(a));
+        _ = try home.requestCancel(a, id, task, "stop");
+        const cancel = (try nextCleanup(&route, task)) orelse return error.MissingCancellation;
+        try std.testing.expect(cancel.value.command == .cancel);
+        try std.testing.expect(cancel.value.cleanup_request != null);
+        held = try applyCleanup(&route, cancel, if (i == 0) .incomplete else .deferred);
+    }
+    try std.testing.expect(!held.explicitly_parked);
+    const pump = (try nextCleanup(&route, task)) orelse return error.MissingCleanupPump;
+    try std.testing.expect(pump.value.command == .pump);
+    const resumed = try applyCleanup(&route, pump, .agreement);
+    try std.testing.expect(resumed.execution_revision > held.execution_revision);
+    try std.testing.expectEqual(.requested, resumed.outcome);
+}
+
 test "native_certification. a PrivateStageUnavailable import refused at its cut is recorded" {
     try refusedPrivateStage(false);
     try refusedPrivateStage(true);

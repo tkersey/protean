@@ -218,7 +218,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn writeWorkspaceWork(
             self: *Self,
             work: *workspace.Work,
-            mode: enum { create, replace },
+            mode: enum { create, replace, hold, refusal },
         ) !void {
             try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
@@ -230,10 +230,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.task,
                     work.*,
                 ),
-                .replace => try putWorkspaceWork(self, work.*),
+                .replace => try putWorkspaceWork(self, work.*, .ordinary),
+                .hold => try putWorkspaceWork(self, work.*, .hold),
+                .refusal => try putWorkspaceWork(self, work.*, .refusal),
             }
         }
-        pub fn putWorkspaceWork(self: *Self, work: workspace.Work) !void {
+        pub fn putWorkspaceWork(
+            self: *Self,
+            work: workspace.Work,
+            mode: enum { ordinary, hold, refusal },
+        ) !void {
             const Row = workspace.Work;
             const a = self.allocator;
             var prior: ?contracts.Decoded(Row) = if (self.certifier != null)
@@ -243,6 +249,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (prior) |*held| held.deinit();
             try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
             const stored = prior orelse return;
+            const superseded = switch (mode) {
+                .ordinary => stored.value.control_revision != work.control_revision,
+                .hold => state.Blocker.certificationDecided(work.blocker),
+                .refusal => false,
+            };
+            if (superseded) try certification.request_stage.supersedeWork(self.certifier.?, work);
             const keys = certification.workAttempts;
             const before = keys(stored.value);
             const after = keys(work);

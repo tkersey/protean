@@ -1219,9 +1219,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return switch (ctx.actual.delivery orelse return error.InvalidArchive) {
                         .dispatching => .active,
                         .captured => .queued,
-                        .unknown => .parked,
+                        .unknown => try ctx.unknownCancelSchedule(),
                         else => error.InvalidArchive,
                     };
+                }
+                fn unknownCancelSchedule(ctx: *@This()) !state.Schedule {
+                    if (ctx.actual.schedule != .queued) return .parked;
+                    const prior = ctx.initial.?;
+                    const pending = prior.occurrence orelse return error.InvalidArchive;
+                    if (prior.work.cancellation == null or prior.work.cancellation_applied or
+                        prior.work.outer_operation != null or pending.state != .unknown or
+                        !contracts.eql(prior.work.current_occurrence, pending.id) or
+                        !contracts.eql(ctx.observed.work.current_occurrence, pending.id) or
+                        !contracts.eql(prior.occurrence, ctx.observed.occurrence))
+                        return error.InvalidArchive;
+                    _ = Execution.unknownCancellationEvent(
+                        ctx.self,
+                        ctx.a,
+                        prior.work,
+                        pending.id,
+                        pending.state.unknown.id,
+                        ctx.event_value.seq,
+                    ) catch |err| switch (err) {
+                        error.StaleOccurrence => return error.InvalidArchive,
+                        else => return err,
+                    };
+                    ctx.expected.blocker = null;
+                    return .queued;
                 }
                 fn deliveryProgress(ctx: *@This(), before: state.WorkPublication) !void {
                     if (ctx.item.execution_revision != before.execution_revision or

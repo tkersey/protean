@@ -500,12 +500,23 @@ no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
 
 A resume, message, park or other revision advance before release makes a stage
-stale. A refusal that blocks a root, boot, work or residual, or ends its hold,
-deletes that subject's stage. A refused turn that retries keeps only a stage that
-is not stale. A start refused before its first publication
-deletes the stage it saved. A stage that import marked unavailable stays held
-instead. Otherwise the re-executed turn stages its own attempt and waits for agreement
-before sending. An attached session can compare a root request asynchronously. Direct comparisons and asynchronous
+stale. A park can commit the same revision an interrupted pump proposed. It
+still supersedes that pump. A certification decision ends the attempt's
+eligibility for retry. A deferred release keeps its attempt and allowance,
+even if an observer joins or stops before the retry. When a task finishes,
+the same commit retires local stages of unfinished work that has neither a
+certification hold nor a pending cancellation.
+
+A refusal that blocks a root, boot, work or residual deletes its local stage.
+A refused cut request that leaves a work's certification hold in place keeps
+the stage with it. A retry can reuse a staged attempt only for the same turn.
+For example, cancelling with a saved reply uses a zero allowance and cannot
+reuse a pump that used that reply with a positive allowance. A start refused
+before its first publication deletes the stage it saved. A refusal preserves
+an imported marker for an unavailable stage. A turn without a reusable stage
+must stage its own attempt and wait for agreement before sending.
+
+An attached session can compare a root request asynchronously. Direct comparisons and asynchronous
 runs share the staged attempt's history. While a queued root is comparing or
 has a verdict to apply, automatic turns for its children wait across services
 in the namespace. Other tasks can run and explicit controls can still supersede
@@ -1096,7 +1107,9 @@ blocked work or a blocked residual in the same revision belongs to that child.
 An owner cleanup refusal names its residual directly. Neither changes the
 root's hold, and both can occur after root completion. Import marks exactly the
 listed stages unavailable, so those subjects stay held, and refuses a listed
-stage whose subject is not held.
+stage whose subject is not held. If a later refusal replaces the certification
+hold, the imported marker remains. Export and placement then fail with
+`UnsettledOccurrence` until the subject regains a hold or consumes the marker.
 
 Authenticated placement transfers work and controller custody through signed
 offers and decisions. Runtime selection, canonical guest cuts and exact outer

@@ -433,6 +433,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                         const position_row = try validation.residuals.getOrPut(item.value.id);
                         if (!position_row.found_existing) position_row.value_ptr.* = .{};
+                        if (validation.root_history.waking(event_value.revision))
+                            try position_row.value_ptr.requireWake(item);
                         const writer = try ResidualValidation.validateResidualPublication(
                             validation.service,
                             validation.a,
@@ -817,11 +819,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     for (validation.captured_reads[validation.captured_read..]) |read|
                         try validation.root_history.observeRead(read);
                     try validation.root_history.finish(validation.parent);
-                    if (validation.root_history.abandoned) try Controller.validateAbandonedRoot(
-                        validation.service,
-                        validation.a,
-                        validation.parent,
-                    );
+                    if (validation.root_history.advance != .committed)
+                        try Controller.validateAbandonedRoot(
+                            validation.service,
+                            validation.a,
+                            validation.parent,
+                        );
                 }
                 fn workEvent(
                     validation: *@This(),

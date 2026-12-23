@@ -101,7 +101,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .dispatching => .active,
                     else => .parked,
                 };
-                value.event_watermark = parent.event_high + 1;
+                if (pending.state == .unknown and !value.cancellation_applied) {
+                    if (Execution.unknownCancellationEvent(
+                        self,
+                        a,
+                        value,
+                        pending.id,
+                        pending.state.unknown.id,
+                        null,
+                    )) |_| {
+                        value.schedule = .queued;
+                        value.blocker = null;
+                    } else |err| switch (err) {
+                        error.StaleOccurrence => {},
+                        else => return err,
+                    }
+                }
+                value.event_watermark = try std.math.add(u64, parent.event_high, 1);
                 try self.runnable.ensureUnusedCapacity(self.allocator, 2);
                 try store(self).begin();
                 defer store(self).rollback();

@@ -354,6 +354,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub const History = struct {
             publication: ?state.ResidualPublication = null,
             turn: turn_verdict.TurnHistory = .{},
+
+            pub fn requireWake(history: *const History, item: state.ResidualPublication) !void {
+                var expected = history.publication orelse return error.InvalidArchive;
+                if (expected.value.schedule != .parked or
+                    expected.value.blocker != .waiting_workspace) return error.InvalidArchive;
+                expected.value.schedule = .queued;
+                expected.value.blocker = null;
+                if (!contracts.eql(expected, item)) return error.InvalidArchive;
+            }
         };
 
         pub fn validateResidualPublication(

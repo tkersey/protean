@@ -790,7 +790,7 @@ pub const RootHistory = struct {
     current: ?RootCut = null,
     advance_revision: u64 = 0,
     previous_revision: u64 = 0,
-    abandoned: bool = false,
+    advance: enum { committed, abandoned, cancelling } = .committed,
 
     pub fn init(task: Task) RootHistory {
         return .{
@@ -814,6 +814,36 @@ pub const RootHistory = struct {
     pub fn observeRead(self: *RootHistory, read: ControllerReadCut) !void {
         if (read.event_watermark != self.event_watermark) return error.InvalidArchive;
         try self.observeRevision(read.execution_revision);
+    }
+
+    pub fn waking(self: *const RootHistory, revision: u64) bool {
+        return self.advance == .cancelling and revision == self.advance_revision;
+    }
+
+    fn followAdvance(self: *RootHistory, event: Event) !void {
+        if (self.advance == .committed) return switch (event.kind) {
+            .message_consumed, .message_not_consumed, .completed, .failed, .cancelled => {},
+            else => error.InvalidArchive,
+        };
+        if (self.previous_revision != event.revision or event.controller_read != null or
+            event.workspace_command != null or event.workspace_publications.items.len != 0)
+            return error.InvalidArchive;
+        const subjects = event.subject_publications.items;
+        if (self.advance == .abandoned) {
+            if (event.kind != .cancellation_requested or subjects.len != 0)
+                return error.InvalidArchive;
+            self.advance = .cancelling;
+            return;
+        }
+        if (event.kind != .workspace_progress or subjects.len != 1) return error.InvalidArchive;
+        const item = subjects[0].residualOf() orelse return error.InvalidArchive;
+        const pending = item.occurrence orelse return error.InvalidArchive;
+        const value = item.value;
+        if (value.schedule != .queued or value.blocker != null or !value.cancellation_applied or
+            pending.state != .ready or pending.work != null or
+            !contracts.eql(value.current_occurrence, pending.id) or
+            !contracts.eql(pending.residual, value.id) or !contracts.eql(value.task, event.task) or
+            !contracts.eql(pending.task, event.task)) return error.InvalidArchive;
     }
 
     pub fn observe(self: *RootHistory, event: Event) !void {
@@ -857,15 +887,11 @@ pub const RootHistory = struct {
             }
             try self.observeCut(publication.before);
             self.current = publication.after();
-            self.abandoned = publication.outcome == .abandoned;
+            self.advance = if (publication.outcome == .abandoned) .abandoned else .committed;
             self.advances = std.math.add(u64, self.advances, 1) catch
                 return error.InvalidArchive;
             self.advance_revision = event.revision;
-        } else if (event.revision == self.advance_revision) switch (event.kind) {
-            .message_consumed, .message_not_consumed, .completed, .failed, .cancelled => {},
-            .cancellation_requested => if (!self.abandoned) return error.InvalidArchive,
-            else => return error.InvalidArchive,
-        };
+        } else if (event.revision == self.advance_revision) try self.followAdvance(event);
 
         self.previous_revision = event.revision;
         self.event_watermark = event.seq;

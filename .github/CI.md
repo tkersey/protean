@@ -159,7 +159,7 @@ lanes compile only their selected tests. The hosted `owner-tasks` and
 suite, the runner requires every compiled test to belong to exactly one group.
 On Linux x86-64 it checks the full owner inventory against the declarations and
 checks the laws and concurrency binaries against the names selected by their
-lane filters. Locally and on hosted runners, `zig build qualify -- --group owner-tasks`
+lane filters. On Linux x86-64, `zig build qualify -- --group owner-tasks`
 executes the remaining default-core tests on the self-hosted backend.
 `zig build qualify -- --group owner-tasks,laws,concurrency` covers the full
 default-core inventory, with laws on the self-hosted backend and concurrency on
@@ -780,8 +780,10 @@ at quantum 256 change their cut at 128, and all 5 at quantum 0 change theirs at
 groups run it on theirs.
 
 The fallback is a separate workflow and check, so it never replaces or hides a
-hosted result. It does not exercise Linux x86-64 or the direct backend; the next
-hosted run does. The runner keeps a persistent cache directory, advertised as
+hosted result. Only Linux x86-64 defines the `owner-tasks` and `workspace-general`
+qualification groups. The macOS fallback omits those full suites and the direct
+backend. The standalone `zig build check-workspace-runtime` runs outside both
+qualification workflows. The runner keeps a persistent cache directory, advertised as
 `PROTEAN_CI_CACHE`, for Zig's global and local caches. It executes the
 dispatched commit directly on the Mac as its owner. A run with an empty cache can
 exceed its budget. Its checkout sets `set-safe-directory: false`: the

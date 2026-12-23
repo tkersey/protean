@@ -154,7 +154,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } } else .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
                 } else {
                     if (current.explicitly_parked) {
-                        if (current.parkSettled()) return null;
+                        if (current.cancellation != null or current.parkSettled()) return null;
                     } else command = if (current.cancellation == null) .{
                         .park = expected,
                     } else .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };

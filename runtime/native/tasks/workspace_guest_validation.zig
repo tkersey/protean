@@ -248,7 +248,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const current = ctx.prefix.guestQuantum(ctx.item.work);
                     const used = ctx.recordedQuantum() orelse return current;
                     if (used == current or before.outer_operation != null or
-                        state.Blocker.certification(before.control.blocker) or
                         !ctx.prefix.offered(ctx.item.work, used)) return current;
                     if (ctx.self.carried_fences) |view| if (view.hold) |held|
                         return if (held) used else current;

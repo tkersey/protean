@@ -477,7 +477,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 settled.held,
             );
             if (terminal) {
-                try certification.request_stage.retireStarts(owner, value.id, .stop);
+                try certification.request_stage.retireStopped(owner, value.id, .terminal);
                 try owner.close(value.id);
             }
         }

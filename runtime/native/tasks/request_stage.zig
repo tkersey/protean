@@ -14,6 +14,22 @@ pub const Basis = struct {
     blocker: ?state.Blocker = null,
     cancel: bool = false,
     foundation: bool = false,
+    cancelling_reply: bool = false,
+
+    pub fn forWork(
+        work: @import("../workspace_state.zig").Work,
+        control: @import("horos_data").invocation.Control,
+    ) Basis {
+        return .{
+            .revision = work.execution_revision,
+            .control = evaluator.recordDigest(@import("horos_data").invocation.Control, control),
+            .control_revision = work.control_revision,
+            .blocker = work.blocker,
+            .cancel = control == .cancel,
+            .cancelling_reply = control == .reply and work.cancellation != null and
+                !work.cancellation_applied,
+        };
+    }
 };
 
 pub const Head = struct {
@@ -216,6 +232,18 @@ pub const Stage = struct {
         return !contracts.eql(self.control_revision, control_revision);
     }
 
+    pub fn superseded(self: *const Stage, publisher: Publisher, basis: Basis) bool {
+        if (self.stale(basis.control_revision)) return true;
+        if (publisher.child == null or publisher.roleOf() != .work)
+            return state.Blocker.certification(basis.blocker);
+        if (!contracts.eql(self.control, basis.control)) return true;
+        if (basis.cancelling_reply) {
+            const segment = self.segment orelse return true;
+            return segment.quantum != 0;
+        }
+        return false;
+    }
+
     pub fn matches(
         self: Stage,
         basis: Basis,
@@ -373,11 +401,32 @@ pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Pu
     if (!isMarker(raw)) try discardStaged(namespace, owner, publisher);
 }
 
+pub fn supersedeWork(
+    owner: *cert.Owner,
+    work: @import("../workspace_state.zig").Work,
+) !void {
+    if (!owner.holds(work.task)) return;
+    const subject: cert.Subject = .{ .task = work.task, .work = work.id };
+    const publisher: Publisher = .of(subject, .work);
+    if (!state.Blocker.certification(work.blocker))
+        return supersedeStaged(owner.namespace, owner, publisher);
+    const store = &owner.namespace.store;
+    var saved = load(owner.allocator, store, subject) catch |err| switch (err) {
+        error.PrivateStageUnavailable => return,
+        else => return err,
+    } orelse return;
+    defer saved.deinit();
+    if (saved.value.control_revision == null) return;
+    saved.value.control_revision = null;
+    try saved.value.put(owner.allocator, store, publisher);
+}
+
 pub fn supersedeStale(
     namespace: *Namespace,
     owner: ?*cert.Owner,
     publisher: Publisher,
     control_revision: u64,
+    execution: ?Basis,
 ) !void {
     const a = namespace.allocator;
     const raw = try bytesFor(a, &namespace.store, publisher) orelse return;
@@ -386,7 +435,9 @@ pub fn supersedeStale(
     var saved = try contracts.decodeBorrowed(Stage, a, raw);
     defer saved.deinit();
     try checkSubject(&saved.value, publisher);
-    if (saved.value.stale(control_revision)) try discardStaged(namespace, owner, publisher);
+    if (saved.value.stale(control_revision) or
+        (execution != null and saved.value.superseded(publisher, execution.?)))
+        try discardStaged(namespace, owner, publisher);
 }
 
 pub fn consumeSettled(store: *storage.Store, publisher: Publisher, key: cert.Id) !void {
@@ -407,26 +458,40 @@ fn retireStaged(owner: *cert.Owner, subject: cert.Subject, prior: ?cert.Id, kept
     try owner.retireAttempt(subject, held);
 }
 
-pub fn retireStarts(
+fn closedWork(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+    id: state.Digest,
+) !bool {
+    const raw = try store.recordBytes(a, "workspace_work", id, task) orelse return false;
+    defer a.free(raw);
+    var row = try contracts.decodeBorrowed(storage.Record("workspace_work"), a, raw);
+    defer row.deinit();
+    return row.value.cancellation == null and !state.Blocker.certification(row.value.blocker);
+}
+
+pub fn retireStopped(
     owner: *cert.Owner,
     task: state.TaskId,
-    at: enum { stop, recovery },
+    at: enum { stop, terminal, recovery },
 ) !void {
     if (!owner.holds(task)) return;
     const store = &owner.namespace.store;
-    std.debug.assert(store.transaction == (at == .stop));
+    std.debug.assert(store.transaction == (at != .recovery));
     const a = owner.allocator;
     const last = task ++ @as([33]u8, @splat(255));
     var query = try store.database.prepare(
         "SELECT c.id FROM certification c WHERE c.kind=? AND c.id BETWEEN ? AND ? " ++
-            "AND length(c.id)=49 AND length(c.body)>? AND NOT EXISTS (" ++
+            "AND length(c.id)=49 AND length(c.body)>? AND (? OR NOT EXISTS (" ++
             "SELECT 1 FROM records r WHERE r.task=? AND r.id=substr(c.id,17,32) " ++
-            "AND r.kind='workspace_work')",
+            "AND r.kind='workspace_work'))",
         &.{
             .{ .integer = @backingInt(cert.Kind.request_stage) },
             .{ .blob = &task },
             .{ .blob = &last },
             .{ .integer = @sizeOf(cert.Id) },
+            .{ .integer = @intFromBool(at == .terminal) },
             .{ .blob = &task },
         },
     );
@@ -445,7 +510,8 @@ pub fn retireStarts(
         const subject: cert.Subject = .{ .task = task, .work = work };
         var saved = try load(a, store, subject) orelse return error.CorruptState;
         defer saved.deinit();
-        if (!saved.value.initial()) continue;
+        if (!saved.value.initial() and
+            (at != .terminal or !try closedWork(a, store, task, work))) continue;
         try consume(store, subject);
         try retireStaged(owner, subject, saved.value.key, null);
         retired = true;
@@ -472,7 +538,8 @@ pub fn bindInitialCheckpoint(
         return error.CorruptState;
     const key = value.key;
     value.revision = work.execution_revision;
-    value.control_revision = work.control_revision;
+    if (!state.Blocker.certificationDecided(blocker))
+        value.control_revision = work.control_revision;
     value.control = evaluator.recordDigest(@import("horos_data").invocation.Control, .none);
     if (value.segment) |*segment| {
         if (!segment.initial or !contracts.eql(segment.control, value.control))

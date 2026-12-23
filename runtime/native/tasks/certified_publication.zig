@@ -296,8 +296,7 @@ fn prepare(
         missing = true;
         break :blk null;
     };
-    const stale = if (cut.recovered) |saved| saved.value.stale(basis.control_revision) or
-        state.Blocker.certification(basis.blocker) else false;
+    const stale = if (cut.recovered) |saved| saved.value.superseded(publisher, basis) else false;
     if (stale) {
         cut.recovered.?.deinit();
         cut.recovered = null;

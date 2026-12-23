@@ -713,6 +713,7 @@ const CutCommand = struct {
     request: state.Digest = @splat(0),
     command: ?workspace.PublicationCommand = null,
     work: ?workspace.Work = null,
+    execution: ?certification.request_stage.Basis = null,
 
     fn kind(self: CutCommand) ?std.meta.Tag(workspace.PublicationCommand) {
         return std.meta.activeTag(self.command orelse return null);
@@ -1810,7 +1811,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior_hold = heldTurn(turn);
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
             var settled = staged;
-            settled.lapsed = prior_hold;
+            settled.lapsed = prior_hold and turn == .residual;
             return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
         }
 
@@ -1880,16 +1881,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: Command,
         ) !?task_types.Admission {
             try staged.stage(self.certifier);
+            const stages = certification.request_stage;
             if (v == .abandons) switch (turn) {
                 .root => {},
-                .succession, .work, .residual => try certification.request_stage.discardStaged(
+                .succession, .work, .residual => try stages.discardStaged(
                     self.namespace,
                     self.certifier,
                     stagePublisher(turn, task.id),
                 ),
             } else if (v == .blocks or staged.lapsed)
                 try releaseRequest(self, turn, task.id)
-            else if (moment == .refusal) try certification.request_stage.supersedeStale(
+            else if (moment == .refusal and !heldTurn(turn)) try stages.supersedeStale(
                 self.namespace,
                 self.certifier,
                 stagePublisher(turn, task.id),
@@ -1897,6 +1899,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .root, .succession => task.revision,
                     inline .work, .residual => |row| row.control_revision,
                 },
+                command.execution,
             );
             try putRow(self, a, task, turn);
             switch (turn) {
@@ -1984,7 +1987,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .work => |row| {
                     try Lifecycle.requireCustody(self, a, task.id, row.id);
                     row.event_watermark = try std.math.add(u64, task.event_high, 1);
-                    try Publication.writeWorkspaceWork(self, row, .replace);
+                    try Publication.writeWorkspaceWork(self, row, .refusal);
                 },
             }
         }

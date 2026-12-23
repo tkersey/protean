@@ -137,7 +137,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const stages = @import("request_stage.zig");
                     if (self.certifier) |owner| {
                         if (owner.holds(task_id) and try hasLocalCustody(self, a, task_id, null))
-                            try stages.retireStarts(owner, task_id, .recovery);
+                            try stages.retireStopped(owner, task_id, .recovery);
                     }
                 }
                 const ids = try controllerResidualIds(self, a, task_id);
@@ -451,6 +451,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             child: workspace.Work,
         ) !bool {
             if (child.schedule != .parked) return false;
+            if (child.cancellation != null and state.Blocker.certificationDecided(child.blocker))
+                return true;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
