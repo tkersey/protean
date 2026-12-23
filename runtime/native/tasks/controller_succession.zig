@@ -1,5 +1,6 @@
 const kosmos = @import("kosmos");
 const std = @import("std");
+const turn_verdict = @import("turn_verdict.zig");
 const certification = @import("../certification.zig");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -110,12 +111,38 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (err == error.OutOfMemory or err == error.StorageUnavailable or
                 err == error.CorruptState or err == error.CorruptObject)
                 return err;
+            return endControllerPreparation(self, a, parent, operation_value, .of(report));
+        }
+        const PreparationEnd = struct {
+            phase: @FieldType(state.ControllerSuccession, "phase") = .failed,
+            code: []const u8,
+            reason: []const u8,
+
+            fn of(report: kosmos.Report) PreparationEnd {
+                return .{
+                    .phase = switch (report.failure) {
+                        error.Canceled, error.StaleInstructions, error.StaleController => .aborted,
+                        else => .failed,
+                    },
+                    .code = report.name(),
+                    .reason = report.reason orelse "",
+                };
+            }
+        };
+        fn endControllerPreparation(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            operation_value: state.ControllerSuccession,
+            end: PreparationEnd,
+        ) !Step {
             var next = operation_value;
-            next.phase = if (err == error.Canceled or err == error.StaleInstructions or
-                err == error.StaleController) .aborted else .failed;
-            next.diagnostic = .{ .operation = next.id, .code = .{
-                .bytes = report.name(),
-            }, .observation = .{ .bytes = report.reason orelse report.name() } };
+            next.phase = end.phase;
+            next.diagnostic = .{
+                .operation = next.id,
+                .code = .{ .bytes = end.code },
+                .observation = .{ .bytes = if (end.reason.len != 0) end.reason else end.code },
+            };
             if (next.conversion_work) |id| {
                 var work = try self.workspaceWork(a, parent.id, id);
                 defer work.deinit();
@@ -251,7 +278,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .none = .{} },
                 operation_value,
                 null,
-            ) catch |err|
+            ) catch |err| {
+                if (turn_verdict.recordedRefusal(&self.scheduling, err)) |refused|
+                    return endControllerPreparation(self, a, parent, operation_value, .{
+                        .code = try refused.@"error".text(),
+                        .reason = try refused.reason.text(),
+                    });
                 return controllerPreparationFailure(
                     self,
                     a,
@@ -259,6 +291,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     operation_value,
                     kosmos.Scope.report(err),
                 );
+            };
             return .progressed;
         }
         fn pumpControllerConversion(
@@ -446,7 +479,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .cut => .{ .failure = failure },
             };
-            return controllerPreparationFailure(self, a, parent, operation_value, report);
+            return endControllerPreparation(self, a, parent, operation_value, .of(report));
         }
         fn parkControllerBoot(
             self: *Self,

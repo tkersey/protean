@@ -7012,11 +7012,176 @@ test "native_certification. a new observer preserves the staged request and its 
     try retryWorkRequest(null, true);
 }
 
+test "native_certification. a refused retry preserves the staged request and its allowance" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try interruptWorkRequest(&owned, a, null);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    _ = try observeInterruptedWork(&service, a, held.yielded);
+    observeComparison(service.certifier.?);
+    const refused = try refuseWorkRetry(&service, a, held.yielded);
+    try service.validateWorkspace(a, held.task);
+    try retryRefusedWork(&service, a, refused);
+    try std.testing.expectEqual(held.key, try releasedOnce(&service, a, held));
+    try service.validateWorkspace(a, held.task);
+}
+
+test "native_certification. a stopped observer preserves the staged one-step allowance" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const observed = try interruptObservedPump(&owned, a);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const task = observed.source.task;
+    const observer = (try service.workspaceWork(a, task, observed.observer)).value;
+    _ = try service.workspaceStopObserving(a, "stop", task, .{
+        .work = try workspace_support.workspaceRef(a, .work, observer.id),
+        .execution_revision = observer.execution_revision,
+        .control_revision = observer.control_revision,
+    });
+    try requestPump(&service, a, "resume", observed.source, 1);
+    const suspended = (try service.workspaceWork(a, task, observed.source.id)).value;
+    try std.testing.expectEqual(1, suspended.outer_operation.?.guest_quantum);
+    try service.validateWorkspace(a, task);
+    try requestPump(&service, a, "finish", suspended, 65536);
+    const finished = (try service.workspaceWork(a, task, observed.source.id)).value;
+    try std.testing.expect(finished.current_occurrence != null);
+    try service.validateWorkspace(a, task);
+}
+
+test "native_certification. a refused advance still replaces the parked attempt" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const held = try exportHeldArchive(&owned, a, .incomplete);
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const subject: certification.Subject = .{ .task = held.task, .work = held.work };
+    var saved = try certification.request_stage.load(a, &namespace.store, subject) orelse
+        return error.MissingStagedEvidence;
+    defer saved.deinit();
+    const parked = saved.value.key orelse return error.MissingStagedEvidence;
+    observeComparison(service.certifier.?);
+    const refused = try refuseWorkRetry(&service, a, held.first);
+    try std.testing.expectEqual(null, refused.blocker);
+    const kind = @backingInt(certification.Kind.request_stage);
+    try std.testing.expectEqual(0, (try namespace.store.certifications(a, kind)).len);
+    try retryRefusedWork(&service, a, refused);
+    const released = (try service.workspaceWork(a, held.task, held.work)).value;
+    try std.testing.expect(released.current_occurrence != null);
+    const compared = compared_key orelse return error.MissingStagedEvidence;
+    try std.testing.expect(!contracts.eql(parked, compared));
+    try service.validateWorkspace(a, held.task);
+}
+
+fn refuseWorkRetry(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+) !native.workspace.Work {
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    _ = try service.workspaceControl(
+        a,
+        "refused-request",
+        work.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .advance,
+    );
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const refused = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(1, refused.cut.?.refusals);
+    try std.testing.expectEqual(work.execution_revision, refused.execution_revision);
+    try std.testing.expectEqual(work.control_revision, refused.control_revision);
+    return refused;
+}
+
+fn retryRefusedWork(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    refused: native.workspace.Work,
+) !void {
+    try waitForWork(service, refused);
+    for (0..256) |_| {
+        const work = (try service.workspaceWork(a, refused.task, refused.id)).value;
+        if (work.current_occurrence != null) return;
+        _ = try service.pump(a);
+    }
+    return error.UnfinishedWork;
+}
+
+const ObservedPump = struct { source: native.workspace.Work, observer: [32]u8 };
+
+fn interruptObservedPump(owned: *Owned, a: std.mem.Allocator) !ObservedPump {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    service.certifier.?.hold = true;
+    const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, true);
+    _ = try drain(&service);
+    const started = try service.workspaceStart(a, "yield", task, program, &.{}, .{
+        .stop = .terminal,
+        .continuation = .explicit_only,
+    });
+    const id = started.receipt.workspace.?;
+    const yielded = (try service.workspaceWork(a, task, id)).value;
+    const observer = try observeInterruptedWork(&service, a, yielded);
+    service.certifier.?.probe.staged = failDrive;
+    for (0..64) |round| {
+        const source = (try service.workspaceWork(a, task, id)).value;
+        const operation = try label(a, "observed", round);
+        requestPump(&service, a, operation, source, 65536) catch |err| {
+            if (err != error.InjectedOwnerFailure) return err;
+            return .{ .source = source, .observer = observer };
+        };
+    }
+    return error.MissingStagedEvidence;
+}
+
+fn requestPump(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    operation: []const u8,
+    work: native.workspace.Work,
+    base_quantum: u64,
+) !void {
+    _ = try service.workspacePump(a, operation, work.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .base_quantum = base_quantum,
+    });
+}
+
 fn observeInterruptedWork(
     service: *OwnerService,
     a: std.mem.Allocator,
     work: native.workspace.Work,
-) !void {
+) ![32]u8 {
     var seed = horos.source.Builder.init(a);
     defer seed.deinit();
     const number = try seed.scalar(u64);
@@ -7037,7 +7202,7 @@ fn observeInterruptedWork(
         "observer",
         try workspace_sources.cutObserver(&builder, false),
     );
-    _ = try workspace_support.observeSourceWork(
+    return workspace_support.observeSourceWork(
         service,
         a,
         "observe",
@@ -7062,7 +7227,7 @@ fn retryWorkRequest(roots: ?*[1][32]u8, attach: bool) !void {
     var service = try owned.service(&namespace);
     defer expectCleanup(service.close(owned.parent));
     if (roots) |selected| selectedPolicy(&service, selected);
-    if (attach) try observeInterruptedWork(&service, a, held.yielded);
+    if (attach) _ = try observeInterruptedWork(&service, a, held.yielded);
     observeComparison(service.certifier.?);
     const yielded = held.yielded;
     _ = try service.workspaceControl(

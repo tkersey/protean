@@ -18054,6 +18054,8 @@ pub const ReconstructionCase = enum {
     boot_refused_cancel,
     boot_retry_cancel,
     boot_refused_lift,
+    conversion_refused,
+    conversion_refused_memory,
     residual_outer,
     residual_refused,
     residual_refused_cancel,
@@ -18190,6 +18192,14 @@ test "WORK-C07 a controller boot's transient refusals back off and never fail th
 
 test "WORK-C07 a controller boot's deterministic refusal fails its succession with the reason" {
     try reconstructionContinuity(null, .boot_refused_deterministic);
+}
+
+test "WORK-C07 a refused conversion start fails its succession with the reason" {
+    try reconstructionContinuity(null, .conversion_refused);
+}
+
+test "WORK-C07 a memory refusal at a conversion start never fails the host" {
+    try reconstructionContinuity(null, .conversion_refused_memory);
 }
 
 test "WORK-C07 a blocked boot resumes, counts reopens and reports its refusal" {
@@ -20851,6 +20861,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try s6cBootCell(fixture, frame, &current)) return true;
         if (try s6eBootCell(fixture, frame, &current)) return true;
         if (try reconstructionBootRefused(fixture, frame, &current)) return true;
+        if (try reconstructionConversionRefused(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
         try reconstructionProcessCrash(fixture, frame, &current);
@@ -21644,6 +21655,43 @@ fn checkBootRefusal(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !boo
         .boot_refused_lift => try reconstructionBootLift(fixture, frame, id),
         else => {},
     }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn reconstructionConversionRefused(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    current: anytype,
+) !bool {
+    const memory = fixture.scenario == .conversion_refused_memory;
+    if (!memory and fixture.scenario != .conversion_refused) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.conversion_work != null) return false;
+    try std.testing.expect(succession.converter != null);
+    fixture.stage.* = "refused conversion start";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{
+        .err = if (memory) error.OutOfMemory else error.InvalidInput,
+        .site = .publish,
+        .times = std.math.maxInt(u32),
+    };
+    for (0..4096) |_| {
+        _ = try fixture.service.pump(frame);
+        if (refusals.fired != 0) break;
+    } else return error.UnrefusedConversion;
+    refusals.* = .{};
+    const failed = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.failed, failed.phase);
+    try std.testing.expectEqual(null, failed.conversion_work);
+    const code = if (memory) "OutOfMemory" else "InvalidInput";
+    try std.testing.expectEqualStrings(code, failed.diagnostic.?.code.bytes);
+    try expectDistinctReason(failed.diagnostic.?);
+    try std.testing.expect(!fixture.namespace.store.fenced);
     try fixture.service.validateWorkspace(frame, fixture.task);
     return true;
 }
@@ -24405,6 +24453,8 @@ fn reconstructionFinished(fixture: anytype) !void {
         .boot_refused_cancel,
         .boot_retry_cancel,
         .boot_refused_lift,
+        .conversion_refused,
+        .conversion_refused_memory,
         => return error.UnheldControllerBoot,
         else => {},
     }

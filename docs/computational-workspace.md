@@ -319,7 +319,10 @@ The envelope reports `one_guest_step` only for an observed segment containing at
 most one guest step; an already pending larger segment retains its actual scope.
 Archive admission checks the count by privately executing the retained segment
 with its original control and guest allowance, comparing the resulting checkpoint
-and outcome. This execution does not dispatch external effects. Publications
+and outcome. A held request retried after an interruption keeps the allowance of
+its original attempt when a `one_guest_step` observer has since attached or
+stopped. Admission accepts that allowance only if it was available at the
+source's current execution revision. This execution does not dispatch external effects. Publications
 retain their immutable work observations through collection and transfer.
 
 Logical annotations can be ordinary immutable `{domain, key, metadata}` values

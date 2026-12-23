@@ -834,6 +834,7 @@ const Staged = struct {
     settling: ?evaluator.Settling,
     role: certification.request_stage.Role = .work,
     origin: ?certification.ReservedOrigin = null,
+    superseded: bool = false,
 
     const none: Staged = .{ .settlement = null, .settling = null };
 
@@ -1780,8 +1781,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (retire) settle(turn, value.settlement, request);
             var task = parent;
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
+            const parked = turn == .work and state.Blocker.certification(turn.work.blocker);
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
-            return commit(self, a, parent, &task, turn, .refusal, v, record, staged, command);
+            var settled = staged;
+            settled.superseded = parked and !state.Blocker.certification(turn.work.blocker);
+            return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
         }
 
         fn commit(
@@ -1857,7 +1861,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .task = task.id, .child = .{ .role = .boot, .work = row.id } },
                 ),
                 .work, .residual => try discardRequest(self, turn.subject(task.id)),
-            };
+            } else if (staged.superseded) try discardRequest(self, turn.subject(task.id));
             try putRow(self, a, task, turn);
             switch (turn) {
                 .root => |row| if (v == .abandons) try abandonedEvent(self, task, row.floor),

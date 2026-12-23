@@ -246,22 +246,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn guestQuantum(ctx: *@This(), before: state.WorkPublication) !u64 {
                     const current = ctx.prefix.guestQuantum(ctx.item.work);
-                    if (current != 1 or before.outer_operation != null or
+                    const used = ctx.recordedQuantum() orelse return current;
+                    if (used == current or before.outer_operation != null or
                         state.Blocker.certification(before.control.blocker) or
-                        !ctx.prefix.hadFullTurn(ctx.item.work)) return current;
-                    if (!ctx.needsFullTurn()) return current;
+                        !ctx.prefix.offered(ctx.item.work, used)) return current;
                     if (ctx.self.carried_fences) |view| if (view.hold) |held|
-                        return if (held) 256 else current;
+                        return if (held) used else current;
                     const kind = @backingInt(@import("../certification.zig").Kind.policy);
                     const saved = try store(ctx.self).certification(ctx.a, kind, &ctx.task_id);
-                    return if (saved != null) 256 else current;
+                    return if (saved != null) used else current;
                 }
 
-                fn needsFullTurn(ctx: *@This()) bool {
-                    if (ctx.work.outer_operation) |pending| return pending.guest_quantum == 256;
+                fn recordedQuantum(ctx: *@This()) ?u64 {
+                    if (ctx.work.outer_operation) |pending| return pending.guest_quantum;
                     if (ctx.work.guard) |guard| if (guard.pending_control != null)
-                        return guard.guest_quantum == 256;
-                    return ctx.work.outcome_kind == .requested and ctx.item.guest_work > 1;
+                        return guard.guest_quantum;
+                    const spans = ctx.work.outcome_kind == .requested and ctx.item.guest_work > 1;
+                    return if (spans) 256 else null;
                 }
 
                 fn continuePending(

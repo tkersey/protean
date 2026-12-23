@@ -500,8 +500,9 @@ no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
 
 A resume, message, park or other revision advance before release makes a stage
-stale. So does running the work parked by its hold. The re-executed turn stages
-its own attempt and waits for agreement before sending. An attached session
+stale. So does running the work parked by its hold, even if that run is refused
+and retried. The re-executed turn stages its own attempt and waits for agreement
+before sending. An attached session
 can compare a root request asynchronously. Direct comparisons and asynchronous
 runs share the staged attempt's history. While a queued root is comparing or
 has a verdict to apply, automatic turns for its children wait across services
@@ -942,9 +943,11 @@ the turn clears its record, as does a cancel that ends it. A denial or restart
 that preserves the turn keeps its record. A change of premises or a fence can
 lift the refusal without ending the turn. A refusal of task
 admission or work start fails that request with the refusal's `error`, `class`
-and `reason`, and blocks no row. A controller boot retries transient refusals
-as above and fails its succession with the reason on any other refusal. A guest
-that loops is not refused; it keeps running.
+and `reason`, and blocks no row. A refused controller conversion start fails its
+succession the same way, `OutOfMemory` included, and leaves the host running. A
+controller boot retries transient refusals as above and fails its succession
+with the reason on any other refusal. A guest that loops is not refused; it
+keeps running.
 
 Orderly shutdown discloses every owned recovery task in order through bounded
 `server.recovery` notifications followed by one `server.closed` notification.

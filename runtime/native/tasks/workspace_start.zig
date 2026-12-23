@@ -493,7 +493,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
             if (try workspacePublication(self, a, &saved, released)) |why|
-                return refuseStartedPublication(self, start, released, why);
+                return refuseStartedPublication(self, released, why);
             if (sliced and blocker == null) saved.schedule = .queued;
             if (blocker) |reason|
                 try stage.bindInitialCheckpoint(a, store(self), request, &saved, reason);
@@ -578,21 +578,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn refuseStartedPublication(
             self: *Self,
-            start: WorkspaceStartAdmission,
             released: cuts.Released,
             why: evaluator.Driver.Refused,
         ) anyerror {
             store(self).rollback();
             const driver = self.residents.active.?.driver.work;
-            return refuseStart(self, start, released.reject(driver, why));
-        }
-        fn refuseStart(
-            self: *Self,
-            start: WorkspaceStartAdmission,
-            refused: evaluator.Driver.Refused,
-        ) anyerror {
-            if (start.preparation != null) return Refusals.refuseFirst(self, refused);
-            return Refusals.refuseRequest(self, refused);
+            return Refusals.refuseRequest(self, released.reject(driver, why));
         }
         fn workspacePublishStartedDriver(
             self: *Self,
@@ -618,7 +609,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const sliced = driver.sliced();
             var publication = switch (try driver.publish(a, .none, startQuantum(driver, null))) {
                 .published => |value| value,
-                .refused => |refused| return refuseStart(self, start, refused),
+                .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
             defer a.free(publication.outcome);
             const basis: stage.Basis =
@@ -628,7 +619,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .refused)
-                return refuseStartedCut(self, start, driver, decision, publication);
+                return refuseStartedCut(self, driver, decision, publication);
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);
@@ -666,14 +657,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn refuseStartedCut(
             self: *Self,
-            start: WorkspaceStartAdmission,
             driver: *evaluator.Driver,
             decision: cuts.Decision,
             publication: evaluator.Driver.Publication,
         ) anyerror {
             var refused = decision.refused;
             if (refused.settles()) refused.settlement = driver.rejected(publication.certified);
-            return refuseStart(self, start, refused);
+            return Refusals.refuseRequest(self, refused);
         }
         fn restartInitialPublication(
             self: *Self,
@@ -696,7 +686,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 blocker,
             )) {
                 .published => |value| value,
-                .refused => |refused| return refuseStart(self, start, refused),
+                .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
             try Refusals.syncParent(self, a, parent, epoch);
             a.free(publication.outcome);
@@ -713,7 +703,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const driver = self.residents.active.?.driver.work;
                     refused.settlement = driver.rejected(publication.certified);
                 }
-                return refuseStart(self, start, refused);
+                return Refusals.refuseRequest(self, refused);
             }
             if (decision != .release) return error.InvalidInitialCheckpoint;
             return decision;
