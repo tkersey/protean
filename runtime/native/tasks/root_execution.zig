@@ -17,7 +17,8 @@ const same = task_types.same;
 const root_turns = @import("../root_turns.zig");
 const certification = @import("../certification.zig");
 const cuts = @import("certified_publication.zig");
-const holdReason = @import("request_stage.zig").rootHoldReason;
+const turn_verdict = @import("turn_verdict.zig");
+const denial = @import("request_stage.zig").rootHoldReason;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -35,7 +36,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
+        const Refusals = turn_verdict.Operations(Types, Self);
         const publication_ops = @import("workspace_publication.zig").Operations(Types, Self);
         const Decoded = contracts.Decoded;
         const blocked = Messages.blocked;
@@ -175,7 +176,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .release => |released| released,
                 .restart => return restartRoot(self, a, initial, root, ending),
                 .retry => return retryRoot(self, a, root, ending),
-                .hold => |b| return rejectRoot(self, a, initial, root, ending, holdReason(b)),
+                .hold => |b| return rejectRoot(self, a, initial, root, control, ending, denial(b)),
                 .refused => |cut_refused| {
                     var refused = cut_refused;
                     if (refused.settles())
@@ -186,7 +187,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const outcome = cut.outcome();
             validateRootResult(self, a, initial, checked.output, checked.failure) catch |err| {
                 if (err != error.InvalidResultReference) return err;
-                return rejectRoot(self, a, initial, root, .close, "InvalidResultReference");
+                const reason = "InvalidResultReference";
+                return rejectRoot(self, a, initial, root, control, .close, reason);
             };
             return publishRootCut(
                 self,
@@ -517,6 +519,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             initial: state.Task,
             root: *evaluator.Root,
+            control: data.invocation.Control,
             ending: task_types.Release,
             reason: []const u8,
         ) !Step {
@@ -537,9 +540,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (held.value.execution_revision == value.execution_revision) held.value else null
             else
                 null;
-            try store(self).begin();
-            defer store(self).rollback();
-            try putRootOperation(self, a, .{
+            var operation: state.RootOperation = .{
                 .id = rootIdentity(value.id),
                 .task = value.id,
                 .execution_revision = value.execution_revision,
@@ -549,11 +550,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try Refusals.floorOf(self, a, row.floor, row.pending)
                 else
                     null,
-            });
+            };
+            const turn: turn_verdict.Turn = .{ .root = &operation };
+            const ends = replacing: {
+                if (operation.cut == null or value.cancellation == null) break :replacing false;
+                const scoped = try Refusals.current(self, a, value, turn, .{
+                    .turn_cancel = control == .cancel,
+                    .in_flight = true,
+                });
+                break :replacing turn_verdict.Verdict.plan(scoped, .reopen) == .abandons;
+            };
+            try store(self).begin();
+            defer store(self).rollback();
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});
             defer a.free(detail);
             try event(self, &value, .blocked, detail);
-            try persist(self, a, value, latest.revision, "task.blocked", .preserve);
+            var previous = latest.revision;
+            if (ends) {
+                try store(self).putTask(value, previous);
+                previous = value.revision;
+                value.revision = try std.math.add(u64, previous, 1);
+                try turn_verdict.abandon(&value, turn, operation.floor);
+                try Refusals.cancelRoot(self, a, &value, &operation);
+            } else try putRootOperation(self, a, operation);
+            try persist(self, a, value, previous, "task.blocked", .preserve);
             runnableRemove(self, value.id);
             return .waiting;
         }

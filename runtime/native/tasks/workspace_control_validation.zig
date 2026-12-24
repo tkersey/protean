@@ -327,9 +327,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (unknown and (before.control.delivery != .unknown or
                         before.outer_operation != null)) return false;
                     const record = ctx.initial.?.work.cut;
-                    if (record == null or record.?.class == null)
-                        return !unknown and try ctx.pendingNonCancel(before) and
-                            ctx.cancelAbandoned(before, control);
+                    if (record == null or record.?.class == null) {
+                        const replaces = ctx.replacesTurn(before, unknown) or
+                            (!unknown and try ctx.pendingNonCancel(before));
+                        return replaces and ctx.cancelAbandoned(before, control);
+                    }
                     const can_cancel = !before.control.cancellation_applied and
                         (turn_verdict.deliveryCanCancel(before.control.delivery) or
                             (unknown and before.control.delivery == .unknown));
@@ -341,6 +343,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.actual.blocker == .observation_blocked) return false;
                     if (!ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
                     return true;
+                }
+                fn replacesTurn(ctx: *@This(), before: state.WorkPublication, unknown: bool) bool {
+                    const record = ctx.initial.?.work.cut orelse return false;
+                    return record.class == null and before.outer_operation == null and
+                        before.control.cancellation == null and
+                        !before.control.cancellation_applied and
+                        (turn_verdict.deliveryCanCancel(before.control.delivery) or
+                            (unknown and before.control.delivery == .unknown));
                 }
                 fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
                     if (before.outer_operation == null or
@@ -1215,13 +1225,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
                             } else if (ctx.actual.blocker == .observation_blocked) {
-                                if (ctx.actual.delivery != before.control.delivery or
-                                    !std.meta.eql(ctx.item.outer_operation, before.outer_operation))
-                                    return error.InvalidArchive;
-                                if (!try observationBlockedAt(before, ctx.prefix))
-                                    return error.InvalidArchive;
-                                ctx.expected.schedule = .queued;
-                                ctx.expected.blocker = .observation_blocked;
+                                try ctx.deferCancellation(before);
                             } else {
                                 if (ctx.actual.delivery != before.control.delivery)
                                     return error.InvalidArchive;
@@ -1230,6 +1234,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         },
                         .advance => unreachable,
                     }
+                }
+                fn deferCancellation(ctx: *@This(), before: state.WorkPublication) !void {
+                    if (ctx.actual.delivery != before.control.delivery or
+                        !std.meta.eql(ctx.item.outer_operation, before.outer_operation))
+                        return error.InvalidArchive;
+                    if (!try observationBlockedAt(before, ctx.prefix))
+                        return error.InvalidArchive;
+                    if (ctx.observed.work.cut == null and ctx.replacesTurn(before, false))
+                        ctx.abandoned_pending = true;
+                    ctx.expected.schedule = .queued;
+                    ctx.expected.blocker = .observation_blocked;
                 }
                 fn pendingCancelSchedule(ctx: *@This()) !state.Schedule {
                     if (ctx.item.outer_operation != null) return .queued;

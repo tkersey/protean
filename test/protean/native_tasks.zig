@@ -16731,6 +16731,62 @@ test "T-m6 root Cancel abandons a refused turn after a deny" {
     try fixture.service.validateWorkspace(frame, id);
 }
 
+fn deniedCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const when = try tape.choose(3);
+    const pending = when == 1;
+    const last: u8 = if (pending) 6 else 7;
+    const count = 1 + try tape.choose(std.math.clamp(steps, 1, last));
+    try ScheduleHistory.reopen(service, a, id, count);
+    if (pending) _ = try service.requestCancel(a, "pending", id, "stop");
+    const prior = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expect(prior.pending != null and prior.cut.?.class == null);
+    try std.testing.expectEqual(count + @as(usize, @intFromBool(pending)), prior.cut.?.reopens);
+    const denied = try s6bDeny(&fixture, id);
+    if (!pending) {
+        const held = try rootRow(&fixture.namespace, a, id);
+        try std.testing.expectEqual(null, held.pending);
+        try std.testing.expectEqual(count, held.cut.?.reopens);
+        const saved = service.profile.runtime_identity;
+        defer service.profile.runtime_identity = saved;
+        if (when == 2) service.profile.runtime_identity[0] ^= 1;
+        _ = try service.requestCancel(a, "stop", id, "stop");
+        if (when == 2) {
+            const parked = (try service.task(a, id)).value;
+            try std.testing.expectEqual(.incompatible_profile, parked.blocker.?);
+        }
+    }
+    if (when != 0) {
+        if (try tape.choose(2) == 0) {
+            try s6bResume(&fixture, id);
+        } else _ = try service.requestCancel(a, "stop-again", id, "stop");
+    }
+    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.Busy, .times = 1 };
+    for (0..32) |_| {
+        _ = try service.pump(a);
+        if (injectedFired() != 0) break;
+    } else return error.MissingRefusal;
+    clearInjections();
+    const refused = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expect(refused.floor.? > denied.seen);
+    try std.testing.expectEqual(prior.execution_revision + 1, refused.execution_revision);
+    try std.testing.expect(refused.cut.?.cancel and refused.cut.?.reopens == 0);
+    try ScheduleHistory.reopen(service, a, id, 1);
+    const retried = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expectEqual(1, retried.cut.?.reopens);
+    try service.validateWorkspace(a, id);
+}
+
+test "T-m6 root cancellation has its own reopen count on either side of a denial" {
+    try ScheduleHistory.check(deniedCancelHistory, .root_cancel, 7, &.{ 60, 40, 14 });
+}
+
 test "T-m6 root a premise change after a deny lifts the kept cut and keeps its at" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();

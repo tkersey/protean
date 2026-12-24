@@ -942,8 +942,16 @@ If the position names a capsule, the provenance must also match and the
 guest revision must not decrease. Replaying earlier or equal slices keeps
 the count even when a restart raises the revision floor. A refused boot
 restarts from scratch, so each subsequent reopen counts until the boot
-ends. A cancel
-ends a root, residual or work turn that carries a refusal, including the cancel
+ends. When cancellation replaces a recorded turn, it starts with its own
+reopen count. This applies when cancellation discards a guard reference
+or takes over after a denial or certification hold removed the capsule.
+When a queued cancellation takes over a recorded root turn at denial,
+the owner records denial and abandonment in successive revisions of one
+transaction.
+A retained operation still carries its count, as does a retry of the same
+cancellation.
+
+A cancel ends a root, residual or work turn that carries a refusal, including the cancel
 the owner issues to a residual when its task is cancelled. Its attempt key is
 decided, its commit advances the turn's execution revision, and the
 cancellation runs from the last committed checkpoint. A cancel is refused when
@@ -1154,11 +1162,13 @@ remain local diagnostics, as do `check-workspace-semantics` and
 `check-recurrence-driver`.
 
 `check-native-recovery-crash`, included in `check-native`, kills the owner process
-at 16 original-acquisition and receipt-lookup boundaries. Two fresh processes
-reopen each surviving namespace and check occurrence state, interruption status,
-exact capture retention, receipt replay, private evidence access, and token
-accounting. Recovery never repeats an original invocation or starts a lookup
-without a new explicit admission.
+at the [crash points](../test/protean/native_recovery_crash.mjs) for original
+acquisition, receipt lookup, control submission, lease issuance, child work
+and controller execution. Two fresh processes reopen each surviving namespace
+and check occurrence state, interruption status, exact capture retention,
+receipt replay, private evidence access, and token accounting. Recovery never
+repeats an original invocation or starts a lookup without a new explicit
+admission.
 
 `node test/protean/installations.mjs` drives a clean public downstream build. Node
 stays outside the product boundary; absolute Node/Python launches are denied

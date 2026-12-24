@@ -54,6 +54,14 @@ pub const Turn = union(enum) {
             .succession => !task.cancellation_applied,
         };
     }
+    fn replacedByCancel(self: Turn, task: state.Task) bool {
+        if (self.stored() == null) return false;
+        return switch (self) {
+            .root => |row| row.pending == null and task.cancellation == null,
+            .work => |row| row.outer_operation == null and row.cancellation == null,
+            .succession, .residual => false,
+        };
+    }
     fn facts(
         self: Turn,
         task: state.Task,
@@ -72,7 +80,7 @@ pub const Turn = union(enum) {
         return .{
             .cancelling = cancelling,
             .cancel = input.turn_cancel orelse record.cancel,
-            .in_flight = input.in_flight,
+            .in_flight = input.in_flight or (input.cancel_command and self.replacedByCancel(task)),
             .restarts = self == .succession,
         };
     }
@@ -2016,7 +2024,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn reopenTask(self: *Self, a: std.mem.Allocator, value: *state.Task) !Reopened {
-            var root = try reopenRoot(self, a, value, false);
+            var root = try reopenRoot(self, a, value, .reopen);
             errdefer if (root) |*held| held.deinit();
             return .{ .root = root, .boot = try reopenBoot(self, a, value) };
         }
@@ -2045,18 +2053,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (saved.value.phase == .preparing) return saved;
             saved.deinit();
             return null;
-        }
-
-        pub fn cancelVerdict(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-            value: *workspace.Work,
-        ) !Verdict {
-            if (value.cut == null) return .runs;
-            const input: Input = .{ .cancel_command = true };
-            const scoped = try current(self, a, parent, .{ .work = value }, input);
-            return Verdict.plan(scoped, .reopen);
         }
 
         pub fn cancelBlocked(
@@ -2176,13 +2172,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: *state.Task,
-            cancel: bool,
+            command: enum { reopen, cancel, defer_cancel },
         ) !?contracts.Decoded(state.RootOperation) {
             var saved = try Controller.rootOperation(self, a, value.*) orelse return null;
             errdefer saved.deinit();
             const turn: Turn = .{ .root = &saved.value };
-            const input: Input = .{ .cancel_command = cancel };
-            if (cancel) _ = try admit(self, a, value, turn, input);
+            if (command == .defer_cancel) {
+                if (turn.replacedByCancel(value.*) and saved.value.cut.?.class == null) {
+                    const delivery = try occurrenceDelivery(
+                        store(self),
+                        a,
+                        value.id,
+                        value.current_occurrence,
+                    );
+                    if (turn.canCancel(value.*, delivery, false)) {
+                        try abandon(value, turn, saved.value.floor);
+                        return saved;
+                    }
+                }
+                saved.deinit();
+                return null;
+            }
+            const input: Input = .{ .cancel_command = command == .cancel };
+            if (input.cancel_command) _ = try admit(self, a, value, turn, input);
             if (try reopenTurn(self, a, value, turn, input)) return saved;
             saved.deinit();
             return null;
@@ -2201,7 +2213,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 next_input.turn_cancel = try pendingCancel(store(self), a, held);
             };
             const scoped = try current(self, a, value.*, turn, next_input);
-            if (pending == null and scoped.record.class == null) return false;
+            if (pending == null and scoped.record.class == null and
+                Verdict.plan(scoped, .reopen) != .abandons) return false;
             const next = try reopenedTurn(self, a, scoped.record, pending);
             const v = Verdict.reopening(scoped, next);
             if (v == .abandons and !input.cancel_command) {

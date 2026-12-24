@@ -95,8 +95,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 break :compatible true;
             };
-            var root = if (executable and !value.terminal())
-                try Refusals.reopenRoot(self, a, &value, true)
+            var root = if (!value.terminal())
+                try Refusals.reopenRoot(self, a, &value, if (executable) .cancel else .defer_cancel)
             else
                 null;
             defer if (root) |*held| held.deinit();

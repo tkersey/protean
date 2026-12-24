@@ -6274,7 +6274,19 @@ fn liveWorkReopens(fixture: anytype) !void {
     try service.validateWorkspace(a, task);
 }
 
+test "workspace commands start cancellation with a fresh count after a guard reference" {
+    try withContextOwner(cancelGuardReference);
+}
+
+fn cancelGuardReference(fixture: anytype) !void {
+    try queuedGuardReference(fixture, true);
+}
+
 fn queuedWorkReopens(fixture: anytype) !void {
+    try queuedGuardReference(fixture, false);
+}
+
+fn queuedGuardReference(fixture: anytype, cancel: bool) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const profile = service.profile;
@@ -6308,6 +6320,12 @@ fn queuedWorkReopens(fixture: anytype) !void {
     try std.testing.expect(ready.guard.?.reference_operation != null);
     try expectGuardExclusion(ready);
     const probe = native.evaluator.kosmosRefusals();
+    if (cancel) {
+        try History.reopen(service, a, task, 7);
+        const counted = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(7, counted.cut.?.reopens);
+        return History.cancelRecordedWork(service, a, counted, probe);
+    }
     defer probe.* = .{};
     probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
     try pumpQuantum(service, a, task, input.id, "early-refusal", 65536);

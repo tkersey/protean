@@ -42,20 +42,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
             reason: state.Reason,
             issued: Refusals.Command,
+            abandons: bool,
         ) !?Admission {
-            try task_types.validReason(reason);
-            const observation_waiting = waiting: {
-                observerAdvanceAllowed(self, a, initial) catch |err| switch (err) {
-                    error.ObservationBlocked => break :waiting true,
-                    else => return err,
-                };
-                break :waiting false;
-            };
-            if (!observation_waiting) return null;
             var value = initial;
             if (value.cancellation == null) value.cancellation = reason;
             value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
             value.guard = null;
+            if (abandons and value.cut.?.class == null)
+                @import("turn_verdict.zig").endOuter(&value, value.floor);
             value.schedule = .queued;
             value.blocker = .observation_blocked;
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
@@ -312,14 +306,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: *workspace.Work,
             reason: state.Reason,
             issued: Refusals.Command,
+            abandons: bool,
         ) !?Admission {
-            const cancelled =
-                try workspaceObservationCancellation(self, a, parent, value.*, reason, issued);
-            if (cancelled) |admitted| return admitted;
-            if (try Refusals.cancelVerdict(self, a, parent, value) == .abandons)
+            try task_types.validReason(reason);
+            observerAdvanceAllowed(self, a, value.*) catch |err| switch (err) {
+                error.ObservationBlocked => return workspaceObservationCancellation(
+                    self,
+                    a,
+                    parent,
+                    value.*,
+                    reason,
+                    issued,
+                    abandons,
+                ),
+                else => return err,
+            };
+            if (abandons)
                 return try Refusals.abandonWork(self, a, parent, value.*, reason, issued);
             if (value.outer_operation == null) return null;
-            try task_types.validReason(reason);
             if (value.cancellation == null) value.cancellation = reason;
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             return null;
@@ -341,9 +345,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .request = request,
                 .command = publication_command,
             };
-            if (command == .cancel)
-                if (try cancelFirst(self, a, parent, &value, command.cancel, issued)) |admitted|
-                    return admitted;
+            if (command == .cancel) {
+                const ends = verdict == .abandons;
+                if (try cancelFirst(self, a, parent, &value, command.cancel, issued, ends)) |done|
+                    return done;
+            }
             if (command == .advance and verdict == .abandons) {
                 try observerAdvanceAllowed(self, a, value);
                 return Refusals.abandonWork(self, a, parent, value, value.cancellation.?, issued);

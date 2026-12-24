@@ -7721,16 +7721,16 @@ test "native_certification. a work parked by a control before release takes its 
     try std.testing.expect(!contracts.eql(held.key, try releasedOnce(&service, a, held)));
 }
 
-fn interruptSuspendedWork(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest {
-    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
-    defer expectCleanup(namespace.close());
-    var service = try owned.service(&namespace);
-    defer expectCleanup(service.close(owned.parent));
+fn suspendQuestion(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    quantum: u32,
+) !native.workspace.Work {
     const owner = service.certifier.?;
     owner.hold = true;
     const task = (try service.submit(a, "parent", .{ 25, 5 })).receipt.task;
-    const program = try workspaceQuestion(&service, a, task, true);
-    _ = try drain(&service);
+    const program = try workspaceQuestion(service, a, task, true);
+    _ = try drain(service);
     const started = try service.workspaceStart(a, "yield", task, program, &.{}, .{
         .stop = .terminal,
         .continuation = .owner_scheduled,
@@ -7745,11 +7745,61 @@ fn interruptSuspendedWork(owned: *Owned, a: std.mem.Allocator) !InterruptedReque
             .execution_revision = yielded.execution_revision,
             .control_revision = yielded.control_revision,
         },
-        .base_quantum = 1,
+        .base_quantum = quantum,
     });
     const suspended = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(suspended.outer_operation != null);
     try std.testing.expect(service.residents.active != null);
+    return suspended;
+}
+
+fn heldCancelHistory(tape: *History.Tape, steps: u8) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(owned.parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const first = try suspendQuestion(&service, a, if (try tape.choose(2) == 0) 1 else 3);
+    const count = 1 + try tape.choose(std.math.clamp(steps, 1, 7));
+    try History.reopen(&service, a, first.task, count);
+    const counted = (try service.workspaceWork(a, first.task, first.id)).value;
+    try std.testing.expectEqual(count, counted.cut.?.reopens);
+    const owner = service.certifier.?;
+    owner.probe.verdict = incompleteComparison;
+    _ = try service.workspacePump(a, "hold", first.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, first.id),
+            .execution_revision = counted.execution_revision,
+            .control_revision = counted.control_revision,
+        },
+        .base_quantum = 65536,
+    });
+    owner.probe.verdict = null;
+    const held = (try service.workspaceWork(a, first.task, first.id)).value;
+    try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+    try std.testing.expectEqual(count, held.cut.?.reopens);
+    try History.cancelRecordedWork(&service, a, held, &evaluator.kosmos_refusals);
+}
+
+test "native_certification. cancellation replaces a counted work turn after a hold" {
+    try History.check(heldCancelHistory, .held_cancel, 7, &.{17});
+}
+
+fn interruptSuspendedWork(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    const suspended = try suspendQuestion(&service, a, 1);
+    const task = suspended.task;
+    const id = suspended.id;
+    const work_ref = try workspace_support.workspaceRef(a, .work, id);
     owner.probe.staged = failDrive;
     try std.testing.expectError(error.InjectedOwnerFailure, service.workspacePump(a, "cut", task, .{
         .expected = .{

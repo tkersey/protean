@@ -584,15 +584,17 @@ Materializing or querying a view does not advance the inspected work.
 The selection's `level` distinguishes `guest_cut` from `outer_execution`;
 unfinished physical evaluator progress is not a new committed guest cut.
 
-The native controller also advances in bounded physical steps. Its guest
-execution revision changes only when a guest cut is published. On the core,
-parking, eviction, export, or placement retains an unfinished operation as an
-outer capsule with its exact accepted control. Recovery resumes that operation
-before applying newer cancellation intent; an acquired response is consumed once.
-A controller on another Kosmos realization publishes a cut at every turn, so it
-never leaves an outer capsule. A saved outer capsule always finishes on the core.
-Controller realization is a declared core episode: the root continues on the
-core until its next cut and then returns to its selected realization.
+The [native controller](native-single-binary.md) chooses how to advance a root
+from its origin and whether Kosmos already holds the turn. A fresh turn of the
+packaged program with its packaged runtime publishes one guest cut in a single
+operation on every realization. Selected roots and turns already handed to
+Kosmos run in bounded physical steps on the core. Parking, eviction, export or
+placement can preserve an unfinished turn as an outer capsule with its exact
+accepted control. Recovery resumes a retained operation before applying newer
+cancellation intent and consumes an acquired response once. The next fresh
+turn follows the root's current program and runtime. Physical steps leave the
+guest execution revision unchanged. Publication of a guest cut or abandonment
+of the turn advances it.
 
 ### Optional native placement
 

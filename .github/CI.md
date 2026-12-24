@@ -931,8 +931,14 @@ PROTEAN_HISTORY=workspace,12,1270 zig build check-workspace-general -Dnative=tru
 
 The owner suite covers `owner` (admission and deferred work), `accounting`
 (publication credit), `queue` (two services), `placement` (controller moves),
-`joint` (remote child and delayed reports) and `realization` (interrupted
-turns). The workspace suite covers `workspace` (sibling cleanup). Leave
+`joint` (remote child and delayed reports), `realization` (interrupted turns),
+`root_cancel` (cancellation before or after denial, including a profile change)
+and `held_cancel` (cancellation after a certification hold). For the two
+cancellation walks, depth bounds the number of prior resumes, from one to
+seven. The generator reserves a reopen for a cancellation that arrives
+while the original root operation is pending.
+
+The workspace suite covers `workspace` (sibling cleanup). Leave
 the variable unset for qualification.
 
 Steps count generated operations or transfer legs, up to 255. Each walk also

@@ -57,7 +57,77 @@ pub const Tape = struct {
     }
 };
 
-pub const Family = enum { owner, placement, workspace, queue, realization, joint, accounting };
+pub const Family = enum {
+    owner,
+    placement,
+    workspace,
+    queue,
+    realization,
+    joint,
+    accounting,
+    root_cancel,
+    held_cancel,
+};
+
+pub fn reopen(service: anytype, a: std.mem.Allocator, task: [16]u8, count: usize) !void {
+    for (0..count) |_| {
+        const parent = (try service.task(a, task)).value;
+        const op = try std.fmt.allocPrint(a, "reopen-{d}", .{parent.revision});
+        _ = try service.resumeTask(a, op, task, parent.revision);
+    }
+}
+
+pub fn cancelRecordedWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: anytype,
+    probe: anytype,
+) !void {
+    try std.testing.expect(before.cut.?.class == null and before.cut.?.reopens != 0);
+    try std.testing.expect(before.outer_operation == null);
+    defer probe.* = .{};
+    _ = try service.workspaceControl(
+        a,
+        "cancel-recorded",
+        before.task,
+        before.id,
+        before.execution_revision,
+        before.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const queued = (try service.workspaceWork(a, before.task, before.id)).value;
+    try std.testing.expect(queued.cancellation != null and !queued.cancellation_applied);
+    try std.testing.expect(queued.cut == null and queued.guard == null);
+    try std.testing.expectEqual(before.execution_revision + 1, queued.execution_revision);
+    try std.testing.expectEqual(before.control_revision + 1, queued.control_revision);
+    try std.testing.expectEqualDeep(before.checkpoint, queued.checkpoint);
+    try std.testing.expect(queued.floor.? >= (before.floor orelse 0));
+    try service.validateWorkspace(a, before.task);
+    probe.* = .{
+        .err = error.Busy,
+        .site = if (before.guard == null) .publish else .advance,
+        .times = 1,
+    };
+    _ = try service.workspaceControl(
+        a,
+        "advance-cancel",
+        before.task,
+        before.id,
+        queued.execution_revision,
+        queued.control_revision,
+        .advance,
+    );
+    try std.testing.expectEqual(1, probe.fired);
+    probe.* = .{};
+    const refused = (try service.workspaceWork(a, before.task, before.id)).value;
+    const cut = refused.cut orelse return error.MissingRefusal;
+    try std.testing.expect(cut.cancel and cut.reopens == 0);
+    try reopen(service, a, before.task, 1);
+    const resumed = (try service.workspaceWork(a, before.task, before.id)).value;
+    try std.testing.expectEqual(1, resumed.cut.?.reopens);
+    try std.testing.expect(resumed.blocker != .publication_refused);
+    try service.validateWorkspace(a, before.task);
+}
 
 fn exercise(
     comptime walk: anytype,
