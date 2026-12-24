@@ -688,10 +688,11 @@ saved cursor. Acceptance restores that right at the destination. Aborting an
 unsent offer or accepting a signed refusal restores it at the source. Work-only moves and
 offline copies carry no spending authority. Disconnected time earns
 no credit. The controller owner can continue its selected comparison while
-workspace execution runs on a different site. A ledger whose recorded
-spend already exceeds its earnings keeps the historical charge. Controller
-freeze refuses that account until earnings cover its spend and reservations.
-A closed overdrawn account remains at the original site.
+workspace execution runs on a different site. Controller freeze requires
+earnings to cover the ledger's `spent` and `reserved` amounts. A replay that
+runs past its budget incurs a separate `overrun`. That charge travels with
+the ledger even when the account is closed. It counts toward consumption
+and reduces the credit available for later comparisons.
 
 When controller activation copies a pending publication to another work
 record, the frozen archive marks the original and each copy with the same

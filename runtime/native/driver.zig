@@ -580,6 +580,13 @@ const TurnStart = struct {
     origin: u64,
     baseline: u64,
     prior: ?Certification.Pair = null,
+    before_publish: ?u64 = null,
+
+    fn position(self: *const TurnStart, revision: u64) !u64 {
+        const closing = try std.math.sub(u64, revision, self.before_publish orelse revision);
+        const adoption = closing % 2;
+        return std.math.sub(u64, revision - adoption, self.origin - self.baseline);
+    }
 };
 
 const Storage = struct {
@@ -1045,11 +1052,7 @@ pub const Driver = opaque {
         const revision = try self.outerRevision();
         return switch (self.storage().advance) {
             .ready, .published => |floor| @max(1, floor),
-            .advancing, .published_advance => |begun| std.math.sub(
-                u64,
-                revision,
-                begun.origin - begun.baseline,
-            ),
+            .advancing, .published_advance => |*begun| begun.position(revision),
         };
     }
     pub fn readyAt(self: *Driver, floor: ?u64) bool {
@@ -1657,6 +1660,8 @@ pub const Driver = opaque {
             .quantum = if (origin.begun) |turn| turn.quantum else quantum,
         } else null;
         if (try self.arm()) |refused| return .{ .refused = refused };
+        if (owner.advance == .advancing and owner.advance.advancing.before_publish == null)
+            owner.advance.advancing.before_publish = try self.outerRevision();
         var published = switch (try self.call(publishCall, .{ output, control, quantum })) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
@@ -3361,6 +3366,21 @@ fn destroyHost(host: *kosmos.Host) void {
     host.destroy() catch |err| {
         std.debug.panic("test host destruction failed: {s}", .{@errorName(err)});
     };
+}
+
+test "turn progress keeps observations and excludes late plan adoption" {
+    const max = std.math.maxInt(u64);
+    for ([_]u64{ 1, 9, max - 7 }) |origin| {
+        var turn: TurnStart = .{ .origin = origin, .baseline = 1 };
+        try std.testing.expectEqual(2, try turn.position(origin + 1));
+        try std.testing.expectEqual(4, try turn.position(origin + 3));
+        turn.before_publish = origin + 3;
+        try std.testing.expectError(error.Overflow, turn.position(origin + 2));
+        for (0..4) |delta| {
+            const expected: u64 = if (delta < 2) 4 else 6;
+            try std.testing.expectEqual(expected, try turn.position(origin + 3 + delta));
+        }
+    }
 }
 
 test "a drive's segment digests allocate nothing from the driver" {

@@ -307,7 +307,10 @@ observer through the witness their launch returned.
 
 `tools/check_kosmos_calls.sh` allows `Driver.outerRevision` to read the
 resident revision under a Kosmos lease. The read allocates no memory.
-The driver reads it before handing off an advance and after a refusal.
+After a successful advance submission the driver subtracts the submission's
+one revision to recover the origin. This includes any plan adoption before
+submission. The driver also reads the revision before publishing a completed
+advance and when measuring a refusal.
 A root changing evaluators
 passes the turn's checkpoint floor to its replacement driver. For a ready
 driver this is the stored floor. An advancing driver reads the resident revision.
@@ -318,8 +321,13 @@ without a pending capsule. Before handoff the position is the checkpoint
 floor, at least one. At handoff the driver records how far the live resident
 is already above that starting position. Subtracting this offset on later
 reads counts progress made in the turn even when the resident served earlier
-turns. Publication preserves that position through a possible scheduler
-refusal. The next accepted begin or revision acknowledgment clears it.
+turns. Once the pump reaches a cut, a zero-quantum publication can adopt
+a plan before its transaction begins. Adoption adds one revision even if
+publication rolls back. Each committed observation exchange adds two,
+one for submission and one for execution. The driver counts complete
+exchanges since the first publication attempt and excludes the single
+adoption revision. It keeps this position through a scheduler refusal.
+The next accepted begin or revision acknowledgment clears it.
 A pending capsule supplies its own revision and provenance. Its operation
 stores the resident revision at handoff. A driver restored from the capsule
 keeps that origin and the absolute revision history with zero offset.

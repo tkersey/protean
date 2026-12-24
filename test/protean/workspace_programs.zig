@@ -30697,7 +30697,8 @@ fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, c
     }
     if (cold) try Lifecycle.endActive(service, .discard);
     try pumpQuantum(service, a, task, id, "after-report", 1);
-    const current = (try service.workspaceWork(a, task, id)).value.outer_operation.?;
+    var restarted = (try service.workspaceWork(a, task, id)).value;
+    const current = restarted.outer_operation.?;
     try std.testing.expectEqual(prior.control, current.control);
     try std.testing.expectEqual(prior.guest_quantum, current.guest_quantum);
     if (drop) {
@@ -30710,6 +30711,11 @@ fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, c
     try validateCutHistory(checks, task);
     const Refusals = native.testing.turn_verdict.Operations(ContextTypes, @TypeOf(service.*));
     try std.testing.expect(!try Refusals.fencedOperation(service, current));
+    if (fence) {
+        try std.testing.expectEqual(cap.value.record.outer_revision + 1, current.origin);
+        restarted.outer_operation.?.origin += 1;
+        try rejectForgedWork(checks, restarted);
+    }
 }
 
 fn bootMarkerRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !void {

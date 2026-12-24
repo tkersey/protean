@@ -553,10 +553,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     prior: kosmos.Capsule.Record,
                     next: kosmos.Capsule.Record,
                 ) !void {
-                    const floor = ctx.initial.?.work.floor orelse 0;
+                    const floor = @max(ctx.initial.?.work.floor orelse 0, prior.outer_revision + 1);
                     if (next.guest_revision != 0 or
-                        next.outer_revision - prior.outer_revision <= 1 or
-                        current.origin != @max(floor, prior.outer_revision + 1) or
+                        current.origin < floor or current.origin - floor > 1 or
+                        next.outer_revision -| current.origin != 2 or
                         !try Refusals.fencedOperation(ctx.self, previous) or
                         !contracts.eql(current.control, previous.control) or
                         current.guest_quantum != previous.guest_quantum)
