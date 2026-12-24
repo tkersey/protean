@@ -1508,6 +1508,7 @@ pub const Owner = struct {
     epoch: [16]u8 = @splat(0),
     verifier: Verifier,
     stale_holds: u64 = 0,
+    selection_failures: u64 = 0,
 
     pub fn init(
         a: std.mem.Allocator,
@@ -1579,6 +1580,7 @@ pub const Owner = struct {
                 source: Source,
             ) anyerror!evaluator.CaptureSelection {
                 const owner: *Owner = @ptrCast(@alignCast(context));
+                errdefer owner.selection_failures +%= 1;
                 return owner.selectAttempt(.of(subject, role), pair, source);
             }
         };

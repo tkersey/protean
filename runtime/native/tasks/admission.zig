@@ -93,9 +93,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = 0,
                 .driver = .{ .root = root },
             });
+            const first = try Refusals.firstTurn(self, evaluator.Root.completed, .{
+                root, a, root_turns.admission,
+            });
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
-            const publication = switch (try root.completed(a, root_turns.admission)) {
+            const publication = switch (first) {
                 .turned => |value| value,
                 .refused => |refused| return refuseSubmission(self, task_id, refused),
             };
@@ -103,7 +106,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(outcome);
             if (try firstCut(self, a, root, publication)) |refused|
                 return refuseSubmission(self, task_id, refused);
-            const checkpoint = publication.checkpoint;
             const resources = try a.alloc(state.Reference, self.profile.resources.len);
             defer a.free(resources);
             try store(self).begin();
@@ -123,7 +125,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 controller_id,
                 resources,
                 input_bytes,
-                checkpoint,
+                publication.checkpoint,
                 outcome,
             );
         }

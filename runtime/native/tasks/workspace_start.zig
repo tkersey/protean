@@ -576,6 +576,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
             return if (blocker != null or driver.sliced()) 0 else 256;
         }
+        fn firstPublication(
+            self: *Self,
+            a: std.mem.Allocator,
+            driver: *evaluator.Driver,
+        ) !evaluator.Driver.Published {
+            return Refusals.firstTurn(self, evaluator.Driver.publish, .{
+                driver, a, .none, startQuantum(driver, null),
+            });
+        }
         fn refuseStartedPublication(
             self: *Self,
             released: cuts.Released,
@@ -603,11 +612,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const execution = self.execution(subject, start_revision);
             var latest = parent;
             const driver = try workspaceStartDriver(self, a, start, id, image, execution);
-            const fallback = Refusals.guardPublication(self);
-            errdefer fallback.failed();
             const native_started = std.Io.Clock.awake.now(self.io);
             const sliced = driver.sliced();
-            var publication = switch (try driver.publish(a, .none, startQuantum(driver, null))) {
+            const first = try firstPublication(self, a, driver);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            var publication = switch (first) {
                 .published => |value| value,
                 .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
@@ -618,8 +628,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decision = try cuts.begin(Types, self, a, work, null, publication, false, basis);
             defer decision.deinit();
             defer store(self).rollback();
-            if (decision == .refused)
-                return refuseStartedCut(self, driver, decision, publication);
+            if (decision == .refused) return refuseStartedCut(self, driver, decision, publication);
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);

@@ -1589,6 +1589,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn guardPublication(self: *Self) PublicationGuard(Self) {
             return .{ .service = self, .epoch = self.scheduling.refusal_epoch };
         }
+        pub fn firstTurn(
+            self: *Self,
+            comptime run: anytype,
+            args: anytype,
+        ) @TypeOf(@call(.auto, run, args)) {
+            const before = if (self.certifier) |owner| owner.selection_failures else 0;
+            return @call(.auto, run, args) catch |err| {
+                const after = if (self.certifier) |owner| owner.selection_failures else 0;
+                if (before == after or !evaluator.Failure.of(err).deferrable()) {
+                    self.namespace.fence();
+                    return err;
+                }
+                if (store(self).fenced) return err;
+                const active = self.residents.active.?;
+                if (active.subject == .root)
+                    self.namespace.accounts.remove(self.namespace.allocator, active.task);
+                kosmos.Scope.unrecorded(Lifecycle.endActive, .{ self, .discard }) catch |failure| {
+                    self.namespace.fence();
+                    return failure;
+                };
+                return err;
+            };
+        }
 
         pub fn refuseFirst(self: *Self, value: Refused) anyerror {
             store(self).rollback();

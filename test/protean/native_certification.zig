@@ -1292,6 +1292,81 @@ fn failStartRefusal(_: *Store, transition: []const u8) anyerror!void {
     return error.InjectedFault;
 }
 
+const InitialRequest = struct {
+    service: *OwnerService,
+    frame: std.mem.Allocator,
+    work: ?struct { task: [16]u8, program: [32]u8, input: []const u8 } = null,
+
+    fn submit(self: InitialRequest, id: []const u8) !native.tasks.Admission {
+        if (self.work) |w| return self.service.workspaceStart(
+            self.frame,
+            id,
+            w.task,
+            w.program,
+            w.input,
+            .{},
+        );
+        return self.service.submit(self.frame, id, .{ 30, 6 });
+    }
+
+    fn failSelection(self: InitialRequest, id: []const u8, expected: anyerror) !void {
+        const owner = self.service.certifier.?;
+        const allocator = owner.allocator;
+        var fault = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        owner.allocator = fault.allocator();
+        defer owner.allocator = allocator;
+        evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+        defer evaluator.kosmos_refusals = .{};
+        try std.testing.expectError(expected, self.submit(id));
+        try std.testing.expect(fault.has_induced_failure);
+        try std.testing.expectEqual(0, evaluator.kosmos_refusals.fired);
+    }
+};
+
+test "native_certification. failed initial selection permits retry unless discard fails" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const started = try startWorkspace(&service, &owned, a);
+    const work = (try service.workspaceWork(a, started.task, started.work)).value;
+    const root: InitialRequest = .{ .service = &service, .frame = a };
+    const child: InitialRequest = .{ .service = &service, .frame = a, .work = .{
+        .task = started.task,
+        .program = work.program,
+        .input = try namespace.store.object(a, work.input, null),
+    } };
+    for ([_]InitialRequest{ root, child }, [_][]const u8{ "new-root", "new-child" }) |request, id| {
+        try namespace.barrier();
+        const head = namespace.store.head;
+        const accounts = namespace.accounts.tasks.count();
+        const custody = namespace.custody.count();
+        try request.failSelection(id, error.OutOfMemory);
+        try std.testing.expect(!namespace.store.fenced);
+        try std.testing.expect(service.residents.active == null);
+        try std.testing.expectEqualDeep(head, namespace.store.head);
+        try std.testing.expectEqual(accounts, namespace.accounts.tasks.count());
+        try std.testing.expectEqual(custody, namespace.custody.count());
+        try std.testing.expect(!(try request.submit(id)).replayed);
+        try std.testing.expect((try request.submit(id)).replayed);
+    }
+    try root.failSelection("discard", error.OutOfMemory);
+    try std.testing.expect(service.residents.active == null);
+    evaluator.teardown_faults = .{ .times = 1 };
+    defer evaluator.teardown_faults = .{};
+    try root.failSelection("discard", error.Busy);
+    try std.testing.expectEqual(1, evaluator.teardown_faults.fired);
+    try std.testing.expect(namespace.store.fenced);
+    try service.roots.reaper().drain();
+}
+
 test "native_certification. a start refusal whose settlement fails keeps its record" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
