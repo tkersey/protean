@@ -218,6 +218,7 @@ test/protean/executor_transcripts.zig
 test/protean/guest_primitives.zig
 test/protean/https_probe.zig
 test/protean/invocation.zig
+test/protean/lifecycle_history.zig
 test/protean/model_custody.zig
 test/protean/model_noncanonical_temperature.zig
 test/protean/model_runtime_callback.zig

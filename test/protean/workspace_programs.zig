@@ -1,6 +1,7 @@
 //! Independent execution witnesses for the source-record transport. Algorithms
 //! are authored records; no build-time result or native callback is supplied.
 const support = @import("workspace_test_support.zig");
+const History = @import("lifecycle_history.zig");
 const std = @import("std");
 const horos = @import("horos");
 const data = @import("horos_data");
@@ -10849,7 +10850,7 @@ const AuthoredWaitCase = struct {
         );
         try std.testing.expectEqual(.cancelled, disposed.value.outcome_kind);
     }
-    fn restoreWaitingOwner(self: *AuthoredWaitCase) !void {
+    fn reopenOwner(self: *AuthoredWaitCase) !void {
         try self.fixture.service.close(self.fixture.scratch);
         self.fixture.service_open = false;
         try self.fixture.namespace.close();
@@ -10870,6 +10871,9 @@ const AuthoredWaitCase = struct {
             self.fixture.profile,
         );
         self.fixture.service_open = true;
+    }
+    fn restoreWaitingOwner(self: *AuthoredWaitCase) !void {
+        try self.reopenOwner();
         _ = try self.fixture.service.message(
             self.fixture.scratch,
             "wait-amendment",
@@ -32088,4 +32092,254 @@ test "WORK-C07 a residual parked by a peer rejoins behind queued tasks" {
 
 test "WORK-C07 a queued residual keeps its turn across another advance" {
     try ResidualOrder.run(.{ .peer = false, .park = false, .replay = true });
+}
+
+const CleanupHistory = struct {
+    const Child = struct {
+        saved: native.workspace.Work,
+        reason: []const u8,
+        phase: enum { pending, yielded, disposed } = .pending,
+        enabled: bool = false,
+
+        fn advance(child: *Child, next: native.workspace.Work, cancel_command: bool) !void {
+            const prior = child.saved;
+            try std.testing.expect(child.phase != .disposed);
+            const repeated = child.phase == .yielded and cancel_command;
+            if (!repeated) child.phase = if (child.phase == .pending) .yielded else .disposed;
+            child.enabled = child.phase != .disposed;
+            try std.testing.expectEqual(prior.execution_revision + 1, next.execution_revision);
+            const bump: u64 = @intFromBool(cancel_command);
+            try std.testing.expectEqual(prior.control_revision + bump, next.control_revision);
+            try std.testing.expectEqual(repeated, contracts.eql(prior.checkpoint, next.checkpoint));
+            if (repeated) try std.testing.expect(contracts.eql(prior.outcome, next.outcome));
+            try std.testing.expectEqual(null, next.cut);
+            if (child.enabled) {
+                try std.testing.expectEqual(.queued, next.schedule);
+            } else try std.testing.expectEqual(.parked, next.schedule);
+            child.saved = next;
+        }
+
+        fn check(child: Child, actual: native.workspace.Work) !void {
+            try std.testing.expect(contracts.eql(child.saved, actual));
+            const cancellation = actual.cancellation orelse return error.LostCancellation;
+            try std.testing.expectEqualStrings(child.reason, cancellation.bytes);
+            try std.testing.expectEqual(child.phase != .pending, actual.cancellation_applied);
+            try std.testing.expectEqual(child.phase == .disposed, actual.terminal());
+            if (child.phase == .disposed) {
+                try std.testing.expectEqual(.cancelled, actual.outcome_kind);
+            } else try std.testing.expectEqual(.yielded, actual.outcome_kind);
+        }
+    };
+
+    waiter: *AuthoredWaitCase,
+    children: [2]Child,
+    first: native.tasks.Admission,
+
+    fn begin(
+        fixture: *AuthoredWaitFixture,
+        initial: native.workspace.Work,
+        reason: []const u8,
+        abandon: bool,
+    ) !Child {
+        const service = &fixture.service;
+        const a = fixture.scratch;
+        const refusal = native.evaluator.kosmosRefusals();
+        defer refusal.* = .{};
+        refusal.* = .{
+            .err = if (abandon) error.InvalidInput else error.Busy,
+            .site = .publish,
+            .times = 1,
+        };
+        const task = initial.task;
+        const id = initial.id;
+        const cancel: native.workspace.Command = .{ .cancel = .{ .bytes = reason } };
+        try controlWork(service, a, task, id, if (abandon) .advance else cancel, reason);
+        try std.testing.expectEqual(1, refusal.fired);
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(initial.execution_revision, refused.execution_revision);
+        try std.testing.expect(contracts.eql(initial.checkpoint, refused.checkpoint));
+        try std.testing.expectEqual(!abandon, refused.cut.?.cancel);
+        try std.testing.expectEqual(1, refused.cut.?.refusals);
+        if (abandon) {
+            try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+            try controlWork(service, a, task, id, cancel, "cancel-refused-sibling");
+        } else {
+            try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+            try awaitWorkRetry(service, refused);
+        }
+        const pending = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.queued, pending.schedule);
+        try std.testing.expectEqual(null, pending.blocker);
+        try std.testing.expectEqual(!abandon, pending.cut != null);
+        try std.testing.expect(contracts.eql(initial.checkpoint, pending.checkpoint));
+        const child: Child = .{ .saved = pending, .reason = reason };
+        try child.check(pending);
+        return child;
+    }
+
+    fn park(fixture: *AuthoredWaitFixture, child: *Child, op: []const u8) !void {
+        const prior = child.saved;
+        const service = &fixture.service;
+        const a = fixture.scratch;
+        try controlWork(service, a, prior.task, prior.id, .park, op);
+        const after = (try service.workspaceWork(a, prior.task, prior.id)).value;
+        try std.testing.expectEqual(.parked, after.schedule);
+        try std.testing.expectEqual(prior.control_revision + 1, after.control_revision);
+        try std.testing.expectEqual(prior.execution_revision, after.execution_revision);
+        try std.testing.expect(contracts.eql(prior.checkpoint, after.checkpoint));
+        try std.testing.expect(contracts.eql(prior.cut, after.cut));
+        child.saved = after;
+        child.enabled = false;
+    }
+
+    fn check(self: *CleanupHistory) !void {
+        const fixture = self.waiter.fixture;
+        const service = &fixture.service;
+        const a = fixture.scratch;
+        const finished = self.waiter.finished.value;
+        const now = (try service.task(a, finished.id)).value;
+        try std.testing.expectEqual(.completed, now.outcome_kind);
+        try std.testing.expect(contracts.eql(finished.result, now.result));
+        try std.testing.expect(contracts.eql(finished.outcome, now.outcome));
+        try std.testing.expect(!now.cancellation_applied);
+        var complete = true;
+        for (self.children) |child| {
+            try child.check((try service.workspaceWork(a, now.id, child.saved.id)).value);
+            complete = complete and child.phase == .disposed;
+        }
+        try std.testing.expectEqual(complete, try service.associatedWorkDisposed(a, now.id));
+        try std.testing.expectEqual(complete, try service.taskCleanupComplete(a, now));
+    }
+
+    fn pump(self: *CleanupHistory) !bool {
+        const fixture = self.waiter.fixture;
+        const service = &fixture.service;
+        const a = fixture.scratch;
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        var changed = false;
+        for (&self.children) |*child| {
+            const prior = child.saved;
+            const next = (try service.workspaceWork(a, prior.task, prior.id)).value;
+            if (next.execution_revision == prior.execution_revision) continue;
+            try std.testing.expect(!changed and child.enabled);
+            try child.advance(next, prior.schedule == .parked);
+            changed = true;
+        }
+        if (step == .idle) for (self.children) |child| try std.testing.expect(!child.enabled);
+        try self.check();
+        return step != .idle;
+    }
+
+    fn request(self: *CleanupHistory, op: []const u8) !void {
+        const fixture = self.waiter.fixture;
+        const task = self.first.receipt.task;
+        const fresh = try fixture.service.requestCancel(fixture.scratch, op, task, "fresh");
+        try std.testing.expect(!fresh.replayed);
+        for (&self.children) |*child| child.enabled = child.phase != .disposed;
+    }
+
+    fn replay(self: *CleanupHistory) !void {
+        const fixture = self.waiter.fixture;
+        const task = self.first.receipt.task;
+        const old = try fixture.service.requestCancel(fixture.scratch, "stop-all", task, "first");
+        try std.testing.expect(old.replayed and contracts.eql(old.receipt, self.first.receipt));
+    }
+
+    fn stepHistory(self: *CleanupHistory, tape: *History.Tape, index: usize) !void {
+        const fixture = self.waiter.fixture;
+        const a = fixture.scratch;
+        const op = try std.fmt.allocPrint(a, "cleanup-{d}", .{index});
+        const both = self.children[0].phase != .disposed and self.children[1].phase != .disposed;
+        const action = try tape.choose(if (both) 8 else 6);
+        const which: usize = @intFromBool(action >= 6 or self.children[0].phase == .disposed);
+        const child = &self.children[which];
+        switch (action) {
+            0 => _ = try self.pump(),
+            1 => try self.replay(),
+            2 => try self.request(op),
+            3 => {
+                try self.waiter.reopenOwner();
+                try self.replay();
+                try std.testing.expectEqual(.idle, try fixture.service.pump(a));
+                try self.check();
+                try self.request(op);
+            },
+            4, 6 => try park(fixture, child, op),
+            5, 7 => {
+                const prior = child.saved;
+                const cancel = native.workspace.Command{ .cancel = .{ .bytes = "retry" } };
+                try controlWork(&fixture.service, a, prior.task, prior.id, cancel, op);
+                const next = (try fixture.service.workspaceWork(a, prior.task, prior.id)).value;
+                try child.advance(next, true);
+            },
+            else => unreachable,
+        }
+        try self.check();
+    }
+};
+
+fn workspaceHistory(tape: *History.Tape, steps: u8) !void {
+    const protean = @import("protean");
+    var compiled = try protean.compile(std.testing.allocator, protean.system(.{
+        .InitialArgs = void,
+        .Result = WaitTypes.Output,
+        .Failure = void,
+        .application = WaitApplication,
+    }));
+    defer compiled.deinit();
+    var fixture: AuthoredWaitFixture = .{};
+    defer fixture.deinit();
+    try fixture.initImage(&compiled);
+    try fixture.initHandlers();
+    try fixture.initProfile();
+    try fixture.initOwner();
+    const a = fixture.scratch;
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const module = try @import("workspace_sources.zig").yieldingCancellation(&b);
+    fixture.document = try native.source_records.encode(a, module);
+    fixture.input = &.{};
+    var waiter: AuthoredWaitCase = .{ .fixture = &fixture, .scenario = .owned_message, .index = 0 };
+    defer waiter.deinit();
+    try waiter.submit();
+    try waiter.selectAndWait();
+    const task = waiter.parent.receipt.task;
+    const service = &fixture.service;
+    const program = waiter.initial.value.program;
+    const second = try service.workspaceStart(a, "sibling", task, program, &.{}, .{});
+    const initial = (try service.workspaceWork(a, task, second.receipt.workspace.?)).value;
+    const abandon = try tape.choose(2) == 0;
+    var sibling = try CleanupHistory.begin(&fixture, initial, "sibling-stop", abandon);
+    try CleanupHistory.park(&fixture, &sibling, "sleep-sibling");
+    try waiter.restoreWaitingOwner();
+    try waiter.observeCompletion();
+    try sibling.check((try service.workspaceWork(a, task, initial.id)).value);
+    const selected = try CleanupHistory.begin(&fixture, waiter.child.value, "selected-stop", false);
+    var history: CleanupHistory = .{
+        .waiter = &waiter,
+        .children = .{ selected, sibling },
+        .first = try service.requestCancel(a, "stop-all", task, "first"),
+    };
+    for (&history.children) |*child| child.enabled = true;
+    try history.check();
+    for (0..steps) |i| {
+        if (history.children[0].phase == .disposed and
+            history.children[1].phase == .disposed) break;
+        try history.stepHistory(tape, i);
+    }
+    try waiter.reopenOwner();
+    try history.replay();
+    try std.testing.expectEqual(.idle, try service.pump(a));
+    try history.check();
+    try history.request("finish-cleanup");
+    for (0..16) |_| {
+        if (!try history.pump()) break;
+    } else return error.UnfinishedWork;
+    try std.testing.expect(try service.associatedWorkDisposed(a, task));
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands preserve cleanup across refusal and restart" {
+    try History.check(workspaceHistory, .workspace, 12, &.{ 0xdecade, 1270 });
 }

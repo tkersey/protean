@@ -918,6 +918,47 @@ extended diagnostics still include them.
 
 ## Local feedback
 
+### Replaying lifecycle histories
+
+The native tests run fixed histories on every invocation. To add a local
+history, set `PROTEAN_HISTORY` to `family,steps,plan` for the suite containing
+that family. These runs add a peer schedule and a cleanup walk.
+
+```sh
+PROTEAN_HISTORY=queue,4,x000400 zig build check-native-owner-tasks -Dnative=true
+PROTEAN_HISTORY=workspace,12,1270 zig build check-workspace-general -Dnative=true
+```
+
+The owner suite covers `owner` (admission and deferred work), `accounting`
+(publication credit), `queue` (two services), `placement` (controller moves),
+`joint` (remote child and delayed reports) and `realization` (interrupted
+turns). The workspace suite covers `workspace` (sibling cleanup). Leave
+the variable unset for qualification.
+
+Steps count generated operations or transfer legs, up to 255. Each walk also
+has setup and a completion check under restored resources and continued
+service. A decimal plan seeds the generator. Use `all` at depth 0, 1 or 2 to
+enumerate choices, including setup choices, within that walk. A choice can
+change the next menu. The emitted `choices` and `widths` give the index and
+menu size as one hex byte each. Replay on the same revision with `x` followed
+by the choices. Missing suffix choices default to zero. Unused or invalid
+choices fail the run.
+
+Use `PROTEAN_HISTORY=owner,32,cover` to exercise each reachable owner
+model transition within 32 generated steps of setup. The search uses task
+admission, child phase, deferral and execution revision to distinguish
+states. It extends a walk to the nearest untested action and starts from
+setup again when necessary. Replay one emitted path with its actual length
+in steps, one per choice byte. This covers the model's transitions. Two
+paths to the same state can still leave different durable records or
+resources, so seeded walks and short exhaustive histories remain useful.
+
+To reduce a failure, shorten the walk and delete choices, keeping the same
+first failed assertion and checking the preceding observations. Replay a
+neighbor that omits the triggering action. Compare the observed histories
+before counting a new behavior. Equal seeds alone cannot establish that
+two builds exercised the same transitions.
+
 ### Native storage recovery
 
 On macOS arm64, `zig build check-storage-power -Dnative=true` exercises effect

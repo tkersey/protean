@@ -18469,9 +18469,11 @@ test "T-m6 root later, follows, refusalOf and reopenOf enforce invariants" {
     var next = prior;
     next.refusals += 1;
     const other_premises: [32]u8 = @splat(0x5a);
+    try std.testing.expect(S6bWalk.turns.refusalOf(prior, next, prior.premises));
     try std.testing.expect(!S6bWalk.turns.refusalOf(prior, next, other_premises));
     var reopen = prior;
     reopen.reopens += 1;
+    try std.testing.expect(S6bWalk.turns.reopenOf(prior, reopen, prior.premises));
     try std.testing.expect(!S6bWalk.turns.reopenOf(prior, reopen, other_premises));
     var blocked = prior;
     blocked.class = .deterministic;
@@ -18483,6 +18485,18 @@ test "T-m6 root later, follows, refusalOf and reopenOf enforce invariants" {
     var bad_name = prior;
     bad_name.@"error" = .of("Bad\"Json");
     try std.testing.expect(!S6bWalk.turns.refusalOf(null, bad_name, prior.premises));
+    var first = try walk.refused(lives.before[1], 0);
+    try std.testing.expect(S6bWalk.turns.refusalOf(null, first, prior.premises));
+    first.class = .deterministic;
+    first.@"error" = .of("BadJson");
+    try std.testing.expect(S6bWalk.turns.refusalOf(null, first, prior.premises));
+    for ([_]u8{ '"', '\\', '\n', '\r', '\t' }) |byte| {
+        for (0..first.@"error".len) |index| {
+            var changed = first;
+            changed.@"error".bytes[index] = byte;
+            try std.testing.expect(!S6bWalk.turns.refusalOf(null, changed, prior.premises));
+        }
+    }
 }
 
 test "public session failed deinit detaches so service close does not wedge" {
@@ -19643,4 +19657,236 @@ fn restartRecovery(options: struct {
     );
     try std.testing.expect(!fixture.admitted.replayed);
     try finishQueuedRecovery(&fixture);
+}
+
+const ScheduleHistory = @import("lifecycle_history.zig");
+
+const SchedulingModel = struct {
+    const Service = native.tasks.Service(FairTypes);
+    const Owners = [2]*Service;
+    const Root = struct {
+        id: [16]u8,
+        kind: enum { yielding, waiting, answered, completed },
+        cuts: u64 = 0,
+        claimed: [2]bool = @splat(false),
+        ticket: [2]u16 = @splat(0),
+    };
+    const Action = struct {
+        actor: usize,
+        op: enum { pump, park, submit, resume_task, answer, message },
+        index: usize = 0,
+    };
+
+    roots: [4]Root = undefined,
+    count: usize = 0,
+    clock: u16 = 0,
+    parked: bool = false,
+
+    fn head(self: *SchedulingModel, actor: usize) ?*Root {
+        var first: ?*Root = null;
+        for (self.roots[0..self.count]) |*root| {
+            const stamp = root.ticket[actor];
+            if (stamp != 0 and (first == null or stamp < first.?.ticket[actor])) first = root;
+        }
+        return first;
+    }
+
+    fn choose(self: *SchedulingModel, tape: *ScheduleHistory.Tape) !Action {
+        var options: [2 * (self.roots.len + 4)]Action = undefined;
+        var n: usize = 0;
+        for (0..2) |actor| {
+            if (self.head(actor) != null) {
+                options[n] = .{ .op = .pump, .actor = actor };
+                n += 1;
+                if (actor == 0 and !self.parked) {
+                    options[n] = .{ .op = .park, .actor = actor };
+                    n += 1;
+                }
+            }
+            if (self.count < self.roots.len) {
+                options[n] = .{ .op = .submit, .actor = actor };
+                n += 1;
+            }
+            for (self.roots[0..self.count], 0..) |root, index| {
+                switch (root.kind) {
+                    .completed => continue,
+                    .waiting => {
+                        options[n] = .{ .op = .message, .actor = actor, .index = index };
+                        n += 1;
+                        options[n] = .{ .op = .answer, .actor = actor, .index = index };
+                    },
+                    .yielding, .answered => {
+                        if (root.ticket[actor] != 0) continue;
+                        if (root.kind == .answered and root.ticket[1 - actor] != 0) continue;
+                        options[n] = .{ .op = .resume_task, .actor = actor, .index = index };
+                    },
+                }
+                n += 1;
+            }
+        }
+        return options[try tape.choose(n)];
+    }
+
+    fn run(self: *SchedulingModel, a: std.mem.Allocator, owners: Owners, action: Action) !void {
+        const actor = action.actor;
+        const service = owners[actor];
+        self.clock += 1;
+        const operation = try std.fmt.allocPrint(a, "turn-{d}", .{self.clock});
+        switch (action.op) {
+            .submit => {
+                const admitted = try service.submit(a, operation, 0);
+                const root = &self.roots[self.count];
+                root.* = .{ .id = admitted.receipt.task, .kind = .yielding };
+                root.claimed[actor] = true;
+                root.ticket[actor] = self.clock;
+                self.count += 1;
+            },
+            .resume_task => {
+                const root = &self.roots[action.index];
+                var row = try service.task(a, root.id);
+                defer row.deinit();
+                _ = try service.resumeTask(a, operation, root.id, row.value.revision);
+                root.claimed[actor] = true;
+                root.ticket[actor] = self.clock;
+            },
+            .message => {
+                _ = try service.message(a, operation, self.roots[action.index].id, self.clock);
+            },
+            .answer => {
+                const root = &self.roots[action.index];
+                var q = (try service.pendingQuestion(a, root.id)) orelse return error.LostQuestion;
+                defer q.deinit();
+                _ = try service.respond(
+                    a,
+                    operation,
+                    root.id,
+                    q.value.id,
+                    q.value.revision,
+                    q.value.request_digest,
+                    "fair.answer.v1",
+                    .{ .number_string = "73" },
+                );
+                root.kind = .answered;
+                root.claimed[actor] = true;
+                root.ticket[actor] = self.clock;
+            },
+            .park => {
+                try service.park(a);
+                self.parked = true;
+                for (self.roots[0..self.count]) |*root| {
+                    if (root.claimed[actor]) root.ticket = @splat(0);
+                }
+            },
+            .pump => {
+                if (self.head(actor)) |root| {
+                    try std.testing.expectEqual(.progressed, try service.pump(a));
+                    root.cuts += 1;
+                    if (root.kind == .answered) root.kind = .completed;
+                    root.ticket[actor] = if (root.kind == .completed) 0 else self.clock;
+                } else try std.testing.expectEqual(.idle, try service.pump(a));
+            },
+        }
+        try self.observe(a, owners);
+    }
+
+    fn observe(self: *SchedulingModel, a: std.mem.Allocator, owners: Owners) !void {
+        for (self.roots[0..self.count]) |root| {
+            var task = try owners[0].task(a, root.id);
+            defer task.deinit();
+            try std.testing.expectEqual(root.cuts, task.value.execution_revision);
+            const kind = task.value.outcome_kind;
+            switch (root.kind) {
+                .yielding => {
+                    const expected: @TypeOf(kind) = if (root.cuts == 0) .progressed else .yielded;
+                    try std.testing.expectEqual(expected, kind);
+                },
+                .waiting, .answered => try std.testing.expectEqual(.requested, kind),
+                .completed => try std.testing.expectEqual(.completed, kind),
+            }
+            for (owners, 0..) |service, actor| {
+                const status = try service.status(a, task.value);
+                switch (root.kind) {
+                    .waiting => try std.testing.expectEqual(.waiting_input, status),
+                    .completed => try std.testing.expectEqual(.completed, status),
+                    else => if (root.ticket[actor] == 0)
+                        try std.testing.expectEqual(.parked, status)
+                    else
+                        try std.testing.expect(status == .queued or status == .running),
+                }
+            }
+        }
+    }
+
+    fn progress(self: *SchedulingModel, a: std.mem.Allocator, owners: Owners) !void {
+        for (self.roots[0..self.count], 0..) |root, i| {
+            if (root.kind == .completed or root.ticket[0] != 0 or root.ticket[1] != 0) continue;
+            try self.run(a, owners, .{
+                .op = if (root.kind == .waiting) .answer else .resume_task,
+                .index = i,
+                .actor = i % 2,
+            });
+        }
+        for (owners, 0..) |_, actor| {
+            var turns: usize = 0;
+            for (self.roots[0..self.count]) |root| turns += @intFromBool(root.ticket[actor] != 0);
+            for (0..@max(turns, 1)) |_| try self.run(a, owners, .{ .op = .pump, .actor = actor });
+        }
+        try std.testing.expectEqual(.completed, self.roots[0].kind);
+    }
+};
+
+fn queueHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    var model: SchedulingModel = .{};
+    for (0..2) |round| {
+        if (round == 1) {
+            try sessionPublicationReopen(&fixture);
+            for (model.roots[0..model.count]) |*root| {
+                root.ticket = @splat(0);
+                root.claimed = @splat(false);
+            }
+            model.parked = false;
+        }
+        var peer = try peerService(&fixture);
+        defer expectCleanup(peer.close(a));
+        const owners: SchedulingModel.Owners = .{ &fixture.service, &peer };
+        if (round == 0) {
+            const sender = owners[try tape.choose(2)];
+            const admission = try sender.submit(a, "question", 2);
+            if (sender != &peer) {
+                const id = admission.receipt.task;
+                var row = try peer.task(a, id);
+                defer row.deinit();
+                _ = try peer.resumeTask(a, "present", id, row.value.revision);
+            }
+            try std.testing.expectEqual(.progressed, try peer.pump(a));
+            try std.testing.expectEqual(.waiting, try peer.pump(a));
+            model.roots[0] = .{ .id = admission.receipt.task, .kind = .waiting, .cuts = 1 };
+            model.roots[0].claimed = .{ sender != &peer, true };
+            model.count = 1;
+            try model.run(a, owners, .{ .op = .submit, .actor = 0 });
+            try model.run(a, owners, .{ .op = .submit, .actor = 1 });
+            try model.run(a, owners, .{ .op = .resume_task, .actor = 1, .index = 1 });
+        } else {
+            const replay = try peer.submit(a, "question", 2);
+            try std.testing.expect(replay.replayed);
+            try std.testing.expectEqual(model.roots[0].id, replay.receipt.task);
+            for (0..2) |actor| try model.run(a, owners, .{ .op = .pump, .actor = actor });
+        }
+        const count = if (round == 0) steps / 2 else steps - steps / 2;
+        for (0..count) |_| try model.run(a, owners, try model.choose(tape));
+        if (round == 0) {
+            if (!model.parked) try model.run(a, owners, .{ .op = .park, .actor = 0 });
+            try model.run(a, owners, .{ .op = .pump, .actor = 1 });
+        } else try model.progress(a, owners);
+    }
+}
+
+test "round robin progresses shared yields and answered questions across restart" {
+    try ScheduleHistory.check(queueHistory, .queue, 18, &.{ 810024, 810031, 41 });
 }

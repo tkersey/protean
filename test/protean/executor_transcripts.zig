@@ -4,6 +4,7 @@ const kosmos = @import("kosmos");
 const horos = @import("horos");
 const evaluator = @import("protean_launch");
 const law_options = @import("law_options");
+const History = @import("lifecycle_history.zig");
 
 const protocol = horos.data.invocation;
 const Origin = evaluator.Origin;
@@ -1610,4 +1611,197 @@ fn restartSelected(lane: *Lane, state: []const u8, floor: u64) !*evaluator.Root 
         .reference,
         floor,
     );
+}
+
+const InterruptedTurn = struct {
+    lane: *Lane,
+    root: *evaluator.Root,
+    runtime: Runtime,
+    baseline: u64 = 1,
+    origin: ?u64 = null,
+    distance: u64 = 0,
+    cut: bool = false,
+
+    const request = req(.none, 256).value();
+    const Action = enum { interrupt, restore, restart, slice, reach_cut, commit, reject };
+    const waiting = [_]Action{ .interrupt, .restore, .restart };
+    const advancing = waiting ++ [_]Action{ .slice, .reach_cut };
+    const requested = advancing ++ [_]Action{ .commit, .reject };
+
+    fn checkPosition(self: InterruptedTurn) !void {
+        try std.testing.expectEqual(self.baseline, self.root.turnBaseline());
+        try std.testing.expectEqual(self.baseline + self.distance, try self.root.outerRevision());
+        try std.testing.expectEqual(self.cut, self.root.awaitingPublication());
+    }
+
+    fn move(
+        self: *InterruptedTurn,
+        env: *Env,
+        tape: *History.Tape,
+        a: std.mem.Allocator,
+        checkpoint: []const u8,
+    ) !void {
+        const choices: []const Action = if (self.cut)
+            &waiting
+        else if (self.origin != null) &advancing else &requested;
+        const action = choices[try tape.choose(choices.len)];
+        const root = self.root;
+        if (action == .commit or action == .reject) {
+            const target: Runtime = if (self.runtime == .foreign) .packaged else .foreign;
+            var publication: Publication = .{
+                .decision = if (action == .commit) .committed else .rejected,
+            };
+            const result = try root.realize(env.artifact(self.lane, target), provenance, .{
+                .context = &publication,
+                .publish = Publication.publish,
+            });
+            if (action == .commit) {
+                try std.testing.expectEqual(.committed, result);
+                self.runtime = target;
+            } else try std.testing.expectEqual(.rejected, result);
+            return;
+        }
+        const previous = evaluator.kosmos_refusals;
+        defer evaluator.kosmos_refusals = previous;
+        if (action == .interrupt) {
+            evaluator.kosmos_refusals = .{ .times = 1, .site = if (self.cut)
+                .publish
+            else if (self.origin != null)
+                .pump
+            else if (self.runtime == .foreign) .advance else .publish };
+            try std.testing.expectError(error.Busy, root.step(a));
+            return std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        }
+        const held = try retainedTurn(root, a, provenance);
+        defer held.deinit(a);
+        if (self.origin == null) {
+            self.origin = held.origin;
+            self.distance = 1;
+        }
+        try self.checkPosition();
+        const record = (try kosmos.Capsule.read(a, held.capsule)).record;
+        const host = self.lane.launched.roots.host();
+        const identity = try host.artifactIdentity(env.artifact(self.lane, self.runtime));
+        try std.testing.expectEqual(identity, record.artifact.digest);
+        try std.testing.expect(held.origin >= self.baseline);
+        try std.testing.expectEqual(self.origin.?, held.origin);
+        try std.testing.expectEqual(held.origin + self.distance, record.outer_revision);
+        try std.testing.expectEqual(self.cut, record.operation == null);
+        try std.testing.expectEqualDeep(request.control, held.control);
+        try std.testing.expectEqual(request.quantum, held.quantum);
+        if (action == .restore or action == .restart) {
+            const next = &env.lanes[try tape.choose(forms.len)];
+            return self.reopen(next, env.artifact(next, self.runtime), held, checkpoint, action);
+        }
+        self.lane.launched.roots.pace(if (action == .slice) 1 else std.math.maxInt(u64));
+        evaluator.kosmos_refusals = .{ .times = 1, .site = .publish };
+        if (root.step(a)) |value| {
+            try std.testing.expect(value == null and action == .slice);
+        } else |err| {
+            if (err != error.Busy) return err;
+            try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+            self.cut = true;
+        }
+        self.distance += 1;
+    }
+
+    fn reopen(
+        self: *InterruptedTurn,
+        lane: *Lane,
+        runtime: kosmos.RuntimeArtifact,
+        held: evaluator.Suspension,
+        checkpoint: []const u8,
+        action: Action,
+    ) !void {
+        const roots = lane.launched.roots;
+        const prior = self.root;
+        if (action == .restore) {
+            self.root = try roots.restore(
+                std.testing.allocator,
+                @splat(1),
+                .of(&yielding_image),
+                runtime,
+                held.capsule,
+                .{ .context = self, .claim = acceptCapsule },
+                .{
+                    .origin = held.origin,
+                    .control = held.control,
+                    .quantum = held.quantum,
+                    .cut_ready = self.cut,
+                },
+                .reference,
+            );
+            self.baseline = held.origin;
+        } else {
+            self.baseline = held.origin + self.distance + 1;
+            self.root = try roots.startSelectedFloored(
+                std.testing.allocator,
+                @splat(1),
+                .of(&yielding_image),
+                .{ .state = checkpoint },
+                runtime,
+                .reference,
+                self.baseline,
+            );
+            self.origin = null;
+            self.distance = 0;
+            self.cut = false;
+        }
+        discardFlooredRoot(prior);
+        self.lane = lane;
+        if (action == .restart) try self.root.begin(request);
+    }
+};
+
+fn realizationHistory(tape: *History.Tape, steps: u8) !void {
+    const a = std.testing.allocator;
+    var env = try Env.init(a);
+    defer env.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const lane = &env.lanes[try tape.choose(forms.len)];
+    const runtime: Runtime = if (try tape.choose(2) == 0) .foreign else .packaged;
+    const first = try lane.launched.roots.startSelected(
+        a,
+        @splat(1),
+        .of(&yielding_image),
+        .{ .initial_args = start_args },
+        env.artifact(lane, runtime),
+        .reference,
+    );
+    var turn: InterruptedTurn = .{ .root = first, .lane = lane, .runtime = runtime };
+    defer discardFlooredRoot(turn.root);
+    const admitted = try first.complete(scratch, req(.none, 0).value());
+    first.revise(1);
+    const checkpoint = try scratch.dupe(u8, admitted.checkpoint);
+    const reference = try env.lanes[0].launched.roots.start(
+        a,
+        @splat(1),
+        .{ .state = checkpoint },
+        .reference,
+    );
+    defer discardFlooredRoot(reference);
+    try first.begin(InterruptedTurn.request);
+    try turn.checkPosition();
+    for (0..steps) |_| {
+        var frame = std.heap.ArenaAllocator.init(a);
+        defer frame.deinit();
+        try turn.move(&env, tape, frame.allocator(), checkpoint);
+        try turn.checkPosition();
+    }
+    turn.lane.launched.roots.pace(large_pace);
+    const turns = [_]evaluator.Request{ InterruptedTurn.request, req(.resume_yield, 256).value() };
+    for (turns) |turn_req| {
+        const want = try reference.complete(scratch, turn_req);
+        if (turn_req.control == .resume_yield) try turn.root.begin(turn_req);
+        const have = try finished(turn.root, scratch);
+        try std.testing.expectEqualSlices(u8, want.outcome, have.outcome);
+        try std.testing.expectEqualSlices(u8, want.checkpoint, have.checkpoint);
+        try std.testing.expectEqual(want.owned, have.owned);
+    }
+}
+
+test "executor transcripts agree through interrupted turns across launches" {
+    try History.check(realizationHistory, .realization, 16, &.{2055});
 }

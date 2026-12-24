@@ -1,6 +1,7 @@
 const std = @import("std");
 const native = @import("protean_native");
 const base = @import("native_certification.zig");
+const History = @import("lifecycle_history.zig");
 const any_pair = base.any_pair;
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 const certification = native.certification;
@@ -739,6 +740,236 @@ const Route = struct {
         );
     }
 };
+
+const PlacementHistory = struct {
+    const Outcome = enum { accept, delay, refuse, abort };
+    const Restart = enum { frozen, offered, decided, applied };
+    const Pending = struct {
+        from: usize,
+        to: usize,
+        epoch: u64,
+        offered: p.Signed(p.Offer),
+        signed: p.Signed(p.Decision),
+        restart: Restart,
+    };
+
+    route: *Route,
+    subject: p.Subject,
+    initial: p.Cut,
+    holder: usize = 0,
+    epoch: u64 = 0,
+    pending: ?Pending = null,
+
+    fn observe(
+        self: *PlacementHistory,
+        a: std.mem.Allocator,
+        index: usize,
+        epoch: u64,
+        phase: @FieldType(p.Custody, "phase"),
+        owner: usize,
+    ) !p.Custody {
+        const site = try self.route.at(index);
+        const service = &site.service;
+        const status = try service.placementStatus(a, self.subject) orelse
+            return error.MissingCustody;
+        try std.testing.expectEqual(phase, status.phase);
+        try std.testing.expectEqualDeep(self.route.peers[owner].site, status.owner);
+        try std.testing.expectEqual(epoch + @as(u64, @intFromBool(phase == .away)), status.epoch);
+        const task = self.subject.task;
+        var row = try service.task(a, task);
+        defer row.deinit();
+        try std.testing.expect(!row.value.terminal());
+        try std.testing.expectEqual(epoch, row.value.controller_epoch);
+        var expected = self.initial;
+        expected.control += epoch;
+        try std.testing.expectEqualDeep(expected, try service.placementCut(a, self.subject));
+        const authority = try site.owner().budgetAuthority(task);
+        try std.testing.expectEqual(phase == .local, authority.local());
+        if (phase != .local) try std.testing.expectError(
+            error.CustodyNotLocal,
+            service.resumeTask(a, "resume-copy", task, row.value.revision),
+        );
+        return status;
+    }
+
+    fn acknowledge(self: *PlacementHistory, a: std.mem.Allocator) !void {
+        const sent = self.pending orelse return;
+        const before = try self.observe(a, sent.from, sent.epoch, .frozen, sent.from);
+        try std.testing.expectEqualDeep(sent.offered, before.offer.?);
+        try std.testing.expectEqual(null, before.decision);
+        const sender = try self.route.at(sent.from);
+        try sender.service.placementApplyDecision(a, self.subject, sent.signed);
+        if (sent.restart == .applied) self.route.close();
+        const source = try self.route.at(sent.from);
+        const head = try source.namespace.sealedHead();
+        try source.service.placementApplyDecision(a, self.subject, sent.signed);
+        try std.testing.expectEqual(head, try source.namespace.sealedHead());
+        const accepted = sent.signed.value.verdict == .accepted;
+        const after = try self.observe(
+            a,
+            sent.from,
+            sent.epoch,
+            if (accepted) .away else .local,
+            if (accepted) sent.to else sent.from,
+        );
+        try std.testing.expectEqualDeep(sent.signed, after.decision.?);
+        self.pending = null;
+    }
+
+    fn decide(
+        self: *PlacementHistory,
+        a: std.mem.Allocator,
+        to: usize,
+        id: []const u8,
+        packet: Offered,
+        outcome: Outcome,
+        restart: Restart,
+    ) !void {
+        const from = self.holder;
+        const peer = Route.names[from];
+        const sent = packet.offer;
+        if (self.pending != null and self.pending.?.from == to and outcome != .refuse) {
+            const waiting = try self.route.at(to);
+            const head = try waiting.namespace.sealedHead();
+            try std.testing.expectError(
+                error.NonEmptyNamespace,
+                waiting.service.placementAccept(a, id, peer, sent, packet.bundle),
+            );
+            try std.testing.expectEqual(head, try waiting.namespace.sealedHead());
+        }
+        try self.acknowledge(a);
+        const receiver = &(try self.route.at(to)).service;
+        const signed = if (outcome == .refuse)
+            try receiver.placementRefuse(a, peer, sent, .withdrawn)
+        else
+            try receiver.placementAccept(a, id, peer, sent, packet.bundle);
+        try std.testing.expectEqual(self.epoch + 1, signed.value.epoch);
+        try std.testing.expectEqualDeep(sent.value.intent.transfer, signed.value.transfer);
+        if (restart == .decided) self.route.close();
+        const target = try self.route.at(to);
+        const head = try target.namespace.sealedHead();
+        const retry = if (outcome == .refuse)
+            try target.service.placementAccept(a, id, peer, sent, packet.bundle)
+        else
+            try target.service.placementRefuse(a, peer, sent, .withdrawn);
+        try std.testing.expectEqualDeep(signed, retry);
+        try std.testing.expectEqual(head, try target.namespace.sealedHead());
+        self.pending = .{
+            .from = from,
+            .to = to,
+            .epoch = self.epoch,
+            .offered = sent,
+            .signed = signed,
+            .restart = restart,
+        };
+        if (outcome == .refuse) {
+            try std.testing.expect(signed.value.verdict == .refused);
+            try std.testing.expectEqual(.withdrawn, signed.value.verdict.refused);
+        } else {
+            try std.testing.expect(signed.value.verdict == .accepted);
+            self.holder = to;
+            self.epoch += 1;
+            const arrived = try self.observe(a, to, self.epoch, .local, to);
+            try std.testing.expectEqualDeep(signed, arrived.decision.?);
+        }
+        if (outcome != .delay) try self.acknowledge(a);
+    }
+
+    fn leg(self: *PlacementHistory, tape: *History.Tape, number: u8) !void {
+        var frame = std.heap.ArenaAllocator.init(self.route.fixture.parent);
+        defer frame.deinit();
+        const a = frame.allocator();
+        const from = self.holder;
+        const path = try tape.choose(8);
+        const to = (from + 1 + path % 2) % Route.names.len;
+        const restart: Restart = @fromBackingInt(@intCast(path / 2));
+        const outcome: Outcome = @fromBackingInt(@intCast(try tape.choose(4)));
+        const peer = Route.names[to];
+        const transfer: p.Digest = @splat(number);
+        const source = &(try self.route.at(from)).service;
+        const cut = try source.placementCut(a, self.subject);
+        const intent = try source.placementFreeze(a, self.subject, peer, cut, transfer);
+        try std.testing.expectEqualDeep(self.subject, intent.subject);
+        try std.testing.expectEqualDeep(cut, intent.cut);
+        try std.testing.expectEqual(self.epoch, intent.epoch);
+        if (restart == .frozen) self.route.close();
+        const frozen = try self.observe(a, from, self.epoch, .frozen, from);
+        try std.testing.expectEqual(null, frozen.offer);
+        const sender = &(try self.route.at(from)).service;
+        try std.testing.expectEqualDeep(
+            intent,
+            try sender.placementFreeze(a, self.subject, peer, cut, transfer),
+        );
+        if (outcome == .abort) {
+            try sender.placementAbortUnsent(a, self.subject, transfer);
+            if (restart == .applied) self.route.close();
+            const local = try self.observe(a, from, self.epoch, .local, from);
+            try std.testing.expectEqual(null, local.intent);
+            return;
+        }
+        const id = try std.fmt.allocPrint(a, "leg-{d}", .{number});
+        const bundle = try self.route.fixture.path(id);
+        const sent = try sender.placementOffer(a, self.subject, peer, bundle);
+        try std.testing.expectEqualDeep(intent, sent.value.intent);
+        if (restart == .offered) self.route.close();
+        const offered = try self.observe(a, from, self.epoch, .frozen, from);
+        try std.testing.expectEqualDeep(sent, offered.offer.?);
+        const waiting = &(try self.route.at(from)).service;
+        try std.testing.expectError(
+            error.InvalidTransfer,
+            waiting.placementAbortUnsent(a, self.subject, transfer),
+        );
+        try std.testing.expectEqualDeep(
+            sent,
+            try waiting.placementOffer(a, self.subject, peer, bundle),
+        );
+        try self.decide(a, to, id, .{ .offer = sent, .bundle = bundle }, outcome, restart);
+    }
+};
+
+fn placementHistory(tape: *History.Tape, legs: u8) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const subject: p.Subject = .{ .task = task };
+    var history: PlacementHistory = .{
+        .route = &route,
+        .subject = subject,
+        .initial = try route.site.service.placementCut(a, subject),
+    };
+    for (0..legs) |index| try history.leg(tape, @intCast(index + 1));
+    try history.acknowledge(a);
+    const holder = try route.at(history.holder);
+    const archive = try exportTask(&fixture, holder, task, "copy");
+    const revision = history.initial.control + history.epoch;
+    _ = try holder.service.resumeTask(a, "resume-holder", task, revision);
+    try base.finish(&holder.service, fixture.parent, task);
+    var output = (try holder.service.applicationValue(a, task, .result)) orelse
+        return error.MissingResult;
+    defer output.deinit();
+    const parsed = try native.json.parse(a, output.bytes, .{});
+    defer parsed.deinit();
+    const result = try native.values.fromJson(base.Types.Output, a, parsed.value);
+    try std.testing.expectEqualStrings("carried", result.bytes);
+    route.close();
+    var copy: Site = undefined;
+    try copy.open(&fixture, "offline", false);
+    defer copy.close(&fixture);
+    try importTask(&fixture, &copy, archive);
+    try std.testing.expect(!(try copy.owner().budgetAuthority(task)).local());
+    try std.testing.expectError(
+        error.CustodyNotLocal,
+        copy.service.resumeTask(a, "resume-copy", task, revision + 1),
+    );
+}
+
+test "native_certification. generated placement histories preserve execution custody" {
+    try History.check(placementHistory, .placement, 3, &.{44675});
+}
 
 fn earnedAway(site: *Site, task: [16]u8) !certification.Ledger {
     const owner = site.owner();
@@ -3893,4 +4124,221 @@ test "native_certification. shared counts at the limit keep independent revision
     try archiveAtLimit(std.math.maxInt(u64), true, 3, 0);
     try archiveAtLimit(std.math.maxInt(u64), false, 1, 9);
     try archiveAtLimit(std.math.maxInt(u64) - 1, true, 3, 9);
+}
+
+const JointHistory = struct {
+    const Exchange = struct { command: p.Signed(p.Control), report: p.Signed(p.Report) };
+    const workspaceRef = @import("workspace_test_support.zig").workspaceRef;
+
+    route: *Route,
+    child: p.Subject,
+    executor: usize = 0,
+    model: History.Model = .{},
+    checkpoint: ?native.testing.state.Reference = null,
+    occurrence: ?p.Digest = null,
+
+    fn controlRevision(self: *const JointHistory) u64 {
+        return if (self.model.work == .cancelling or self.model.work == .cancelled) 2 else 1;
+    }
+
+    fn observe(self: *JointHistory, a: std.mem.Allocator, published: bool) !void {
+        const site = try self.route.at(self.executor);
+        const row = (try site.service.workspaceWork(a, self.child.task, self.child.work.?)).value;
+        const m = self.model;
+        const asking = m.work == .asked or m.work == .cancelling;
+        const done = m.work == .cancelled;
+        const outcome: @FieldType(p.WorkState, "outcome") = if (done)
+            .cancelled
+        else if (asking)
+            .requested
+        else
+            .yielded;
+        try std.testing.expectEqual(outcome, row.outcome_kind);
+        try std.testing.expectEqual(self.controlRevision(), row.control_revision);
+        try std.testing.expectEqual(done, row.cancellation_applied);
+        try std.testing.expectEqual(asking, row.current_occurrence != null);
+        try std.testing.expectEqual(m.work == .cancelling or done, row.cancellation != null);
+        if (row.cancellation) |reason| try std.testing.expectEqualStrings("stop", reason.bytes);
+        if (m.deferred) {
+            try base.expectDeferredAt(row, m.revision);
+        } else try base.expectPublishedAt(row, m.revision);
+        if (!published) {
+            try std.testing.expectEqualDeep(self.checkpoint.?, row.checkpoint);
+            try std.testing.expectEqual(self.occurrence, row.current_occurrence);
+        }
+        self.checkpoint = row.checkpoint;
+        self.occurrence = row.current_occurrence;
+    }
+
+    fn exchange(
+        self: *JointHistory,
+        a: std.mem.Allocator,
+        name: []const u8,
+        work: Wire.workspace.Work,
+    ) !Exchange {
+        const home = &(try self.route.at(0)).service;
+        const wire = try home.placementControl(a, name, self.child.task, work);
+        const command = (try Wire.decodeOwned(p.Signed(p.Control), a, wire)).value;
+        try std.testing.expectEqualDeep(self.child, command.value.subject);
+        const executor = self.route.peers[self.executor].site;
+        try std.testing.expectEqualDeep(executor, command.value.executor);
+        try std.testing.expectEqual(1, command.value.custody_epoch);
+        const remote = try self.route.at(self.executor);
+        remote.owner().probe.releasing = base.exhaustRelease;
+        defer remote.owner().probe.releasing = null;
+        const bytes = try remote.service.placementExecuteControl(a, "home", command);
+        const report = (try Wire.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+        try p.matchReport(a, command.value, &.{}, report);
+        try std.testing.expectEqual(.observed, report.value.reply.disposition);
+        const state = report.value.work_state orelse return error.MissingWorkState;
+        try std.testing.expectEqual(self.model.revision, state.execution_revision);
+        try std.testing.expectEqual(self.controlRevision(), state.control_revision);
+        try std.testing.expectEqual(self.model.work == .cancelled, state.cleanup_complete);
+        const row = (try remote.service.workspaceWork(a, self.child.task, self.child.work.?)).value;
+        try std.testing.expectEqual(row.outcome_kind, state.outcome);
+        try std.testing.expectEqualDeep(row.cancellation, state.cancellation);
+        return .{ .command = command, .report = report };
+    }
+
+    fn apply(self: *JointHistory, a: std.mem.Allocator, pair: Exchange, done: bool) !void {
+        const site = try self.route.at(0);
+        const home = &site.service;
+        const id = p.controlId(pair.command.value);
+        try home.placementApplyReport(a, self.child.task, id, pair.report);
+        const head = try site.namespace.sealedHead();
+        try home.placementApplyReport(a, self.child.task, id, pair.report);
+        try std.testing.expectEqual(head, try site.namespace.sealedHead());
+        try std.testing.expectEqual(done, try home.associatedWorkDisposed(a, self.child.task));
+    }
+
+    fn transfer(self: *JointHistory, a: std.mem.Allocator, to: usize) !Exchange {
+        const task = self.child.task;
+        const id = self.child.work.?;
+        const before = try self.route.site.service.placementCut(a, self.child);
+        try self.route.moveChild(0, to, self.child, 1, 3);
+        self.executor = to;
+        const home = &(try self.route.at(0)).service;
+        try std.testing.expectError(error.CustodyNotLocal, home.workspaceControl(
+            a,
+            "departed",
+            task,
+            id,
+            self.model.revision,
+            self.controlRevision(),
+            .advance,
+        ));
+        try self.observe(a, false);
+        const remote = &(try self.route.at(to)).service;
+        try std.testing.expectEqualDeep(before, try remote.placementCut(a, self.child));
+        const parent = (try remote.task(a, task)).value;
+        try std.testing.expectError(
+            error.CustodyNotLocal,
+            remote.resumeTask(a, "copy", task, parent.revision),
+        );
+        const delayed = try self.exchange(a, "inspect", .{ .inspect = .{
+            .work = try workspaceRef(a, .work, id),
+        } });
+        const controller = &(try self.route.at(0)).service;
+        const root: p.Subject = .{ .task = task };
+        const cut = try controller.placementCut(a, root);
+        try std.testing.expectError(
+            error.UnsettledRemoteControl,
+            controller.placementFreeze(a, root, Route.names[3 - to], cut, @splat(4)),
+        );
+        return delayed;
+    }
+
+    fn turn(self: *JointHistory, action: History.Action, index: usize) !void {
+        var arena = std.heap.ArenaAllocator.init(self.route.fixture.parent);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const name = try std.fmt.allocPrint(a, "turn-{d}", .{index});
+        const expected: Wire.workspace.Expected = .{
+            .work = try workspaceRef(a, .work, self.child.work.?),
+            .execution_revision = self.model.revision,
+            .control_revision = self.controlRevision(),
+        };
+        const cancel = action == .cancel or action == .defer_cancel;
+        const command: Wire.workspace.Work = if (cancel)
+            .{ .cancel = .{ .expected = expected, .reason = .{ .bytes = "stop" } } }
+        else
+            .{ .advance = expected };
+        self.model.completed(action);
+        base.release_failures = @intFromBool(self.model.deferred);
+        defer base.release_failures = 0;
+        if (self.executor == 0) {
+            const site = try self.route.at(0);
+            site.owner().probe.releasing = base.exhaustRelease;
+            defer site.owner().probe.releasing = null;
+            const reply = try site.service.workspaceCommand(a, name, self.child.task, .{
+                .work = command,
+            });
+            try std.testing.expectEqual(.observed, reply.disposition);
+        } else {
+            const pair = try self.exchange(a, name, command);
+            try self.apply(a, pair, false);
+        }
+        try std.testing.expectEqual(0, base.release_failures);
+        try self.observe(a, !self.model.deferred);
+    }
+};
+
+fn jointHistory(tape: *History.Tape, steps: u8) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const child = try startYieldingChild(&route, task, true);
+    var walk: JointHistory = .{ .route = &route, .child = child };
+    walk.model.completed(.start);
+    try walk.observe(a, true);
+    var delayed: ?JointHistory.Exchange = null;
+    for (0..@as(usize, steps) + 3) |index| {
+        const options: []const ?History.Action = switch (walk.model.work) {
+            .yielded => if (delayed == null)
+                &.{ null, .advance, .defer_turn }
+            else
+                &.{ .advance, .defer_turn },
+            .asked => if (delayed == null)
+                &.{ null, .defer_cancel }
+            else
+                &.{ .cancel, .defer_cancel },
+            .cancelling => if (delayed == null) &.{null} else &.{.advance},
+            .cancelled => break,
+            else => unreachable,
+        };
+        const pick = if (index < steps and options.len > 1) try tape.choose(options.len) else 0;
+        if (options[pick]) |action| {
+            try walk.turn(action, index);
+        } else delayed = try walk.transfer(a, 1 + try tape.choose(2));
+    }
+    try std.testing.expectEqual(.cancelled, walk.model.work);
+    const old = delayed.?;
+    route.close();
+    const remote = &(try route.at(walk.executor)).service;
+    const bytes = try remote.placementExecuteControl(a, "home", old.command);
+    const replay = (try Wire.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+    try std.testing.expectEqualDeep(old.report, replay);
+    try walk.observe(a, false);
+    try remote.validateWorkspace(a, task);
+    try walk.apply(a, old, true);
+    route.close();
+    const home = &(try route.at(0)).service;
+    try std.testing.expect(try home.associatedWorkDisposed(a, task));
+    const parent = (try home.task(a, task)).value;
+    _ = try home.resumeTask(a, "continue", task, parent.revision);
+    try base.finish(home, fixture.parent, task);
+    const finished = (try home.task(a, task)).value;
+    try std.testing.expectEqual(.completed, finished.outcome_kind);
+    try std.testing.expect(try home.taskCleanupComplete(a, finished));
+}
+
+test "native_certification. generated child histories preserve custody through progress" {
+    var tape = History.Tape.replay(&.{ 2, 0, 1, 0, 1 });
+    errdefer tape.report();
+    try jointHistory(&tape, 5);
+    try History.check(jointHistory, .joint, 5, &.{810001});
 }

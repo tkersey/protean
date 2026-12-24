@@ -15393,7 +15393,7 @@ fn publishForkJob(owner: *certification.Owner, job: certification.Job) !void {
         .has_work = job.has_work,
         .work = job.work,
     };
-    row.uses += 1;
+    row.uses +|= 1;
     try owner.inheritExposure(subject, pair, &row, .{}, job);
 }
 
@@ -16544,4 +16544,360 @@ test "native_certification. a peer retires only the completed probation retry" {
 
 test "native_certification. detached probation retires a failed preparation on incomplete" {
     try probationRetryLifetime(true, true, false, true);
+}
+
+const History = @import("lifecycle_history.zig");
+
+const OwnerHistory = struct {
+    fixture: *DeferredQuestion,
+    model: History.Model = .{},
+    root: ?native.testing.state.Receipt = null,
+    child: ?native.testing.state.Receipt = null,
+    checkpoint: ?native.testing.state.Reference = null,
+
+    fn reopen(self: *OwnerHistory) !void {
+        const f = self.fixture;
+        f.shut();
+        f.owned.launches.close();
+        f.namespace = try native.Namespace.open(f.owned.parent, std.testing.io, f.owned.path);
+        errdefer expectCleanup(f.namespace.close());
+        f.service = try f.owned.service(&f.namespace);
+        f.service.certifier.?.probe.releasing = exhaustRelease;
+        f.running = true;
+    }
+
+    fn command(self: *OwnerHistory, child: bool) InitialRequest {
+        const f = self.fixture;
+        return .{
+            .service = &f.service,
+            .frame = f.arena.allocator(),
+            .work = if (child) .{
+                .task = f.task,
+                .program = f.program,
+                .input = &.{},
+            } else null,
+        };
+    }
+
+    fn admit(self: *OwnerHistory, child: bool) !void {
+        const saved = if (child) &self.child else &self.root;
+        const admitted = try self.command(child).submit(if (child) "child" else "task");
+        try std.testing.expectEqual(saved.* != null, admitted.replayed);
+        if (saved.*) |prior| return std.testing.expectEqualDeep(prior, admitted.receipt);
+        saved.* = admitted.receipt;
+    }
+
+    fn failCommit(_: *Store, transition: []const u8) !void {
+        if (std.mem.eql(u8, transition, "task.submit")) return error.InjectedFault;
+    }
+
+    fn interrupt(self: *OwnerHistory, action: History.Action) !void {
+        const f = self.fixture;
+        const child = action == .exhaust_work or action == .refuse_work;
+        const request = self.command(child);
+        const id = if (child) "child" else "task";
+        switch (action) {
+            .fail_commit => {
+                f.namespace.store.observe_transition = failCommit;
+                defer f.namespace.store.observe_transition = null;
+                try std.testing.expectError(error.InjectedFault, request.submit(id));
+                try std.testing.expect(f.namespace.store.fenced);
+            },
+            .exhaust_task, .exhaust_work => try request.failSelection(id, error.OutOfMemory),
+            .refuse_task, .refuse_work => {
+                evaluator.kosmos_refusals = .{
+                    .err = error.InvalidInput,
+                    .site = .publish,
+                    .times = 1,
+                };
+                defer evaluator.kosmos_refusals = .{};
+                try std.testing.expectError(error.PublicationRefused, request.submit(id));
+                try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+            },
+            else => unreachable,
+        }
+        if (action == .fail_commit) return self.reopen();
+        try std.testing.expect(f.service.residents.active == null);
+    }
+
+    fn turn(self: *OwnerHistory, action: History.Action, index: usize) !void {
+        const f = self.fixture;
+        const a = f.arena.allocator();
+        const id = try std.fmt.allocPrint(a, "turn-{d}", .{index});
+        const current = try f.work(self.child.?.workspace.?);
+        const cancel = action == .cancel or action == .defer_cancel;
+        var first: ?native.testing.state.Receipt = null;
+        for (0..2) |_| {
+            const result = try f.service.workspaceControl(
+                a,
+                id,
+                f.task,
+                current.id,
+                self.model.revision,
+                current.control_revision,
+                if (cancel) .{ .cancel = .{ .bytes = "stop" } } else .advance,
+            );
+            try std.testing.expectEqual(first != null, result.replayed);
+            if (first) |prior| try std.testing.expectEqualDeep(prior, result.receipt);
+            first = result.receipt;
+        }
+    }
+
+    fn step(self: *OwnerHistory, action: History.Action, index: usize) !void {
+        const f = self.fixture;
+        defer release_failures = 0;
+        release_failures = switch (action) {
+            .defer_start, .defer_turn, .defer_cancel => 1,
+            else => 0,
+        };
+        switch (action) {
+            .submit => try self.admit(false),
+            .start, .defer_start => try self.admit(true),
+            .conflict => try std.testing.expectError(
+                error.OperationConflict,
+                f.service.submit(f.arena.allocator(), "task", .{ 3, 2 }),
+            ),
+            .reopen => try self.reopen(),
+            .advance, .cancel, .defer_cancel, .defer_turn => try self.turn(action, index),
+            else => try self.interrupt(action),
+        }
+        try std.testing.expectEqual(0, release_failures);
+        self.model.completed(action);
+        try self.observe();
+    }
+
+    fn observe(self: *OwnerHistory) !void {
+        const f = self.fixture;
+        const a = f.arena.allocator();
+        try std.testing.expect(!f.namespace.store.fenced);
+        const issued = try f.service.operationLookup(a, "task");
+        const started = try f.service.operationLookup(a, "child");
+        try std.testing.expectEqual(self.model.task, issued != null);
+        try std.testing.expectEqual(self.model.work != .absent, started != null);
+        if (issued) |receipt| try std.testing.expectEqualDeep(self.root.?, receipt.value);
+        if (started) |receipt| {
+            try std.testing.expectEqualDeep(self.child.?, receipt.value);
+            try std.testing.expectEqual(f.task, receipt.value.task);
+            try self.checkWork(try f.work(receipt.value.workspace.?));
+        }
+        try workspace_support.expectKeyLinearity(&f.service, a);
+    }
+
+    fn checkWork(self: *OwnerHistory, work: native.workspace.Work) !void {
+        const m = self.model;
+        try std.testing.expectEqual(m.revision, work.execution_revision);
+        try std.testing.expectEqual(m.deferred, work.blocker == .certification_deferred);
+        try std.testing.expectEqual(m.work == .cancelled, work.cancellation_applied);
+        const waiting = m.work == .asked or m.work == .cancelling;
+        try std.testing.expectEqual(waiting, work.current_occurrence != null);
+        if (m.deferred and self.checkpoint != null)
+            try std.testing.expectEqualDeep(self.checkpoint.?, work.checkpoint);
+        self.checkpoint = work.checkpoint;
+        switch (m.work) {
+            .absent => unreachable,
+            .initial => try std.testing.expectEqual(.parked, work.schedule),
+            .yielded => try std.testing.expectEqual(.yielded, work.outcome_kind),
+            .asked, .cancelling => try std.testing.expectEqual(.requested, work.outcome_kind),
+            .cancelled => try std.testing.expectEqual(.cancelled, work.outcome_kind),
+        }
+    }
+};
+
+fn ownerHistory(tape: *History.Tape, steps: u8) !void {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var walk: OwnerHistory = .{ .fixture = &fixture };
+    _ = try walk.command(true).submit("peer");
+    for (0..steps) |i| try walk.step(try walk.model.select(tape), i);
+    try walk.step(.submit, steps);
+    try walk.step(.start, steps);
+    for (0..3) |i| switch (walk.model.work) {
+        .initial, .yielded, .cancelling => try walk.step(.advance, steps + i),
+        .asked => try walk.step(.cancel, steps + i),
+        .cancelled => break,
+        .absent => unreachable,
+    };
+    try std.testing.expectEqual(.cancelled, walk.model.work);
+    try walk.step(.reopen, steps);
+    try walk.step(.submit, steps);
+    try walk.step(.start, steps);
+    try fixture.service.validateWorkspace(fixture.arena.allocator(), fixture.task);
+    try fixture.expectSettled();
+}
+
+test "native_certification. generated owner histories preserve admission and publication" {
+    try History.check(ownerHistory, .owner, 16, &.{ 810053, 810621, 818067 });
+}
+
+const PublicationHistory = struct {
+    const work = [_]?[32]u8{ null, @splat(0), @splat(17) };
+    const Event = struct {
+        job: certification.Job,
+        copies: [work.len]u64 = @splat(0),
+        inherited: [work.len]bool = @splat(false),
+        state: enum { pending, agreed, incomplete } = .pending,
+    };
+
+    owner: *certification.Owner,
+    task: [16]u8,
+    events: [certification.probation]Event = undefined,
+    count: usize = 0,
+    revisions: [work.len]u64 = @splat(0),
+
+    fn publish(self: *PublicationHistory, slot: usize) !void {
+        self.revisions[slot] += 1;
+        var job = forkPublication(self.task, work[slot]);
+        job.ordinal = self.count + 1;
+        job.revision = self.revisions[slot];
+        job.key = .{
+            .issuer = if (slot == 2) 12 else 11,
+            .sequence = job.revision,
+            .origin = @splat(if (slot == 1) 8 else 7),
+        };
+        try publishForkJob(self.owner, job);
+        self.events[self.count] = .{ .job = job };
+        self.events[self.count].copies[slot] = 1;
+        self.count += 1;
+        try self.observe();
+    }
+
+    fn activate(self: *PublicationHistory, residual: usize, boot: usize) !void {
+        try self.owner.activateController(self.task, work[residual].?, work[boot].?);
+        var active: [work.len]bool = @splat(false);
+        for (self.events[0..self.count]) |event| {
+            if (event.state == .agreed) continue;
+            for (event.copies, 0..) |copies, i| active[i] = active[i] or copies != 0;
+        }
+        for (self.events[0..self.count]) |*event| {
+            const before = event.copies;
+            for ([_]usize{ 0, boot }, [_]usize{ residual, 0 }) |from, to| {
+                if (!active[from] or before[from] == 0) continue;
+                if (before[to] == 0 and event.state == .incomplete) event.inherited[to] = true;
+                event.copies[to] +|= before[from];
+            }
+        }
+        try self.observe();
+    }
+
+    fn settle(self: *PublicationHistory, index: usize, agree: bool) !void {
+        const event = &self.events[index];
+        try std.testing.expectEqual(.pending, event.state);
+        try self.owner.releaseExposure(event.job, agree);
+        event.state = if (agree) .agreed else .incomplete;
+        try self.observe();
+    }
+
+    fn projection(
+        self: *const PublicationHistory,
+        slot: usize,
+        selected: ?usize,
+    ) certification.Owner.Projection {
+        var result: certification.Owner.Projection = .{ .fixed = .{}, .shared = 0 };
+        for (self.events[0..self.count], 0..) |event, i| {
+            if (event.copies[slot] == 0 or event.state == .agreed) continue;
+            const revision = event.job.revision;
+            if (selected == i and event.state == .pending) {
+                result.replay = .{ .key = event.job.key, .revision = revision };
+                continue;
+            }
+            if (slot != 0 and event.copies[0] != 0) result.shared += 1;
+            const range = &result.fixed;
+            if (range.count == 0 or revision < range.first) range.first = revision;
+            if (revision > range.last) range.last = revision;
+            range.count += 1;
+        }
+        return result;
+    }
+
+    fn observe(self: *const PublicationHistory) !void {
+        const pair = self.events[0].job.pair;
+        const store = &self.owner.namespace.store;
+        for (work, 0..) |digest, slot| {
+            const subject: certification.Subject = .{ .task = self.task, .work = digest };
+            const actual = try self.owner.exposure(subject, pair.toPair());
+            const all = self.projection(slot, null);
+            var expected: certification.Exposure = .{
+                .task = self.task,
+                .has_work = @intFromBool(digest != null),
+                .work = digest orelse @splat(0),
+                .pair = pair,
+                .first = all.fixed.first,
+                .last = all.fixed.last,
+                .unchecked = all.fixed.count,
+            };
+            for (self.events[0..self.count]) |event| {
+                expected.uses +|= event.copies[slot];
+                expected.inherited += @intFromBool(event.inherited[slot]);
+                if (event.copies[slot] == 0 or event.state != .incomplete) continue;
+                if (slot != 0 and event.copies[0] != 0) expected.shared += 1;
+            }
+            if (expected.uses == 0) {
+                try std.testing.expectEqual(null, actual);
+                continue;
+            }
+            const row = actual orelse return error.MissingPublication;
+            try std.testing.expectEqualDeep(expected, row);
+            try std.testing.expectEqualDeep(all, try certification.Owner.project(store, row, null));
+            for (self.events[0..self.count], 0..) |event, i| {
+                const projected = try certification.Owner.project(store, row, event.job);
+                try std.testing.expectEqualDeep(self.projection(slot, i), projected);
+            }
+        }
+    }
+
+    fn step(self: *PublicationHistory, tape: *History.Tape) !void {
+        var pending: [certification.probation]usize = undefined;
+        var n: usize = 0;
+        for (self.events[0..self.count], 0..) |event, i| {
+            if (event.state != .pending) continue;
+            pending[n] = i;
+            n += 1;
+        }
+        const first_publish = 4 + 2 * n;
+        const available: usize = if (self.count < self.events.len) work.len else 0;
+        const action = try tape.choose(first_publish + available);
+        if (action < 4) return self.activate(1 + action / 2, 1 + action % 2);
+        if (action < first_publish) return self.settle(pending[(action - 4) / 2], action % 2 == 0);
+        return self.publish(action - first_publish);
+    }
+};
+
+fn accountingHistory(tape: *History.Tape, steps: u8) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("publication-history");
+    defer held.deinit();
+    const task = try submit(&held.service, std.testing.allocator, "proofs", text("proofs"));
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    var history: PublicationHistory = .{ .owner = held.service.certifier.?, .task = task };
+    try history.publish(0);
+    try history.publish(1);
+    for (0..steps) |_| try history.step(tape);
+    for (history.events[0..history.count], 0..) |event, i| {
+        if (event.state == .pending) try history.settle(i, i % 2 == 0);
+    }
+}
+
+test "native_certification. generated publication histories preserve exact proof credit" {
+    for ([_][]const u8{
+        &.{ 4, 5 },
+        &.{ 0, 4, 5 },
+        &.{ 4, 0, 5 },
+        &.{ 5, 0, 4 },
+        &.{ 1, 2, 4, 5 },
+        &.{ 10, 1, 2, 0, 4, 7, 5 },
+    }) |prefix| {
+        var tape = History.Tape.replay(prefix);
+        errdefer tape.report();
+        try accountingHistory(&tape, @intCast(prefix.len));
+    }
+    for ([_]usize{ 63, 64 }) |activations| {
+        var choices: [65]u8 = @splat(0);
+        choices[activations] = 8;
+        var tape = History.Tape.replay(choices[0 .. activations + 1]);
+        errdefer tape.report();
+        try accountingHistory(&tape, @intCast(activations + 1));
+    }
+    try History.check(accountingHistory, .accounting, 12, &.{ 17, 101, 733 });
 }
