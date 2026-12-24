@@ -17265,10 +17265,7 @@ test "WORK-14 an advance retries only the selected unknown trial disposition" {
     try reconstructionContinuity(null, .advance_unknown_trial);
 }
 
-fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !void {
-    errdefer if (service.attempts.first()) |pending|
-        support.expectCleanup(service.notSent(a, pending));
-    const task = (try service.submit(a, "unknown-trial", .{ .items = &.{} })).receipt.task;
+fn dispatchTrialBody(service: anytype, a: std.mem.Allocator, task: [16]u8) !native.tasks.Work {
     try service.park(a);
     const id = try startCapturedCleanupTrial(service, a, task);
     const body = for (0..128) |_| {
@@ -17277,6 +17274,96 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !voi
     } else return error.TrialBodyDidNotDispatch;
     try std.testing.expectEqualDeep(id, body.subject_work.?);
     try std.testing.expect(!body.cleanup and body.entry.declaration.inference);
+    return body;
+}
+
+test "WORK-14 cancellation preserves captured input through a refused cut and observation" {
+    try reconstructionContinuity(null, .captured_trial);
+    try reconstructionContinuity(null, .observed_capture);
+}
+
+fn cancelCapturedTrial(service: anytype, a: std.mem.Allocator, observed: bool) !void {
+    errdefer if (service.attempts.first()) |pending|
+        support.expectCleanup(service.notSent(a, pending));
+    const task = (try service.submit(a, "capture-trial", .{ .items = &.{} })).receipt.task;
+    const body = try dispatchTrialBody(service, a, task);
+    const id = body.subject_work.?;
+    const occurrence = body.occurrence;
+    const attempt = body.attempt;
+    const response = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+    try service.acquire(a, body, response);
+    const captured = try trialOccurrence(service, a, task, occurrence);
+    try std.testing.expect(captured.state == .captured);
+    try std.testing.expectEqualDeep(attempt, captured.state.captured.id);
+    try controlWork(service, a, task, id, .park, "park-trial");
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.InvalidInput, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, "trial-cut", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = before.execution_revision,
+                .control_revision = before.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(1, probe.fired);
+    probe.* = .{};
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    if (observed) {
+        try deferTrialCancel(service, a, refused);
+    } else {
+        _ = try service.requestCancel(a, "cancel-parent", task, "stop");
+    }
+    for (0..128) |_| {
+        const child = (try service.workspaceWork(a, task, id)).value;
+        if (child.cut == null) {
+            try std.testing.expect(child.cancellation != null and !child.cancellation_applied);
+            try std.testing.expectEqual(before.execution_revision + 1, child.execution_revision);
+            try std.testing.expectEqual(.queued, child.schedule);
+            try std.testing.expectEqualDeep(occurrence, child.current_occurrence.?);
+            const saved = try trialOccurrence(service, a, task, occurrence);
+            try std.testing.expectEqualDeep(captured, saved);
+            try service.validateWorkspace(a, task);
+            return finishTrialCleanup(service, a, child, attempt, .reply);
+        }
+        try std.testing.expect(try service.pump(a) != .work);
+    }
+    return error.CaptureCancellationNotApplied;
+}
+
+fn deferTrialCancel(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
+    const seed = try reconstructionValue(u64, service, a, work.task, "capture-seed", 0);
+    const id = try blockReplySource(
+        .{ .service = service, .scratch = a },
+        work,
+        try nativeIdentity(seed),
+    );
+    const cancel: native.workspace.Command = .{ .cancel = .{ .bytes = "stop" } };
+    try controlWork(service, a, work.task, work.id, cancel, "cancel-work");
+    const pending = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(.observation_blocked, pending.blocker.?);
+    try std.testing.expectEqualDeep(work.cut, pending.cut);
+    const fold = (try service.workspaceWork(a, work.task, id)).value;
+    _ = try service.workspaceStopObserving(a, "stop-observing", work.task, .{
+        .work = try workspaceRef(a, .work, id),
+        .execution_revision = fold.execution_revision,
+        .control_revision = fold.control_revision,
+    });
+    try service.validateWorkspace(a, work.task);
+}
+
+fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !void {
+    errdefer if (service.attempts.first()) |pending|
+        support.expectCleanup(service.notSent(a, pending));
+    const task = (try service.submit(a, "unknown-trial", .{ .items = &.{} })).receipt.task;
+    const body = try dispatchTrialBody(service, a, task);
+    const id = body.subject_work.?;
     const occurrence = body.occurrence;
     const attempt = body.attempt;
     try service.unknown(a, body);
@@ -17306,7 +17393,7 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !voi
     if (advance) {
         try controlWork(service, a, task, id, .advance, "retry-disposition");
         try service.validateWorkspace(a, task);
-        return finishUnknownTrial(service, a, held, attempt);
+        return finishTrialCleanup(service, a, held, attempt, .cancelled_unknown);
     }
     _ = try service.requestCancel(a, "fresh-cancel", task, "Dispose trial");
     try std.testing.expect(try service.pump(a) != .work);
@@ -17315,14 +17402,15 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !voi
     try std.testing.expect(queued.blocker == null and !queued.cancellation_applied);
     try std.testing.expectEqualDeep(occurrence, queued.current_occurrence.?);
     try service.validateWorkspace(a, task);
-    try finishUnknownTrial(service, a, held, attempt);
+    try finishTrialCleanup(service, a, held, attempt, .cancelled_unknown);
 }
 
-fn finishUnknownTrial(
+fn finishTrialCleanup(
     service: anytype,
     a: std.mem.Allocator,
     held: native.workspace.Work,
     attempt: [32]u8,
+    disposition: enum { cancelled_unknown, reply },
 ) !void {
     const id = held.id;
     const task = held.task;
@@ -17340,10 +17428,18 @@ fn finishUnknownTrial(
                 held.current_occurrence.?,
             );
             try std.testing.expect(prior.state == .admitted);
-            try std.testing.expect(prior.state.admitted == .cancelled_unknown);
-            const disposed = prior.state.admitted.cancelled_unknown;
-            try std.testing.expectEqualDeep(attempt, disposed.id);
-            try std.testing.expectEqual(held.event_watermark, disposed.publication);
+            switch (disposition) {
+                .cancelled_unknown => {
+                    try std.testing.expect(prior.state.admitted == .cancelled_unknown);
+                    const disposed = prior.state.admitted.cancelled_unknown;
+                    try std.testing.expectEqualDeep(attempt, disposed.id);
+                    try std.testing.expectEqual(held.event_watermark, disposed.publication);
+                },
+                .reply => {
+                    try std.testing.expect(prior.state.admitted == .reply);
+                    try std.testing.expectEqualDeep(attempt, prior.state.admitted.reply.attempt);
+                },
+            }
             return service.validateWorkspace(a, task);
         }
         const step = try service.pump(a);
@@ -18490,6 +18586,8 @@ pub const ReconstructionCase = enum {
     operator_failure,
     operator_failure_plain,
     operator_cancel,
+    captured_trial,
+    observed_capture,
 
     fn bootAlias(self: ReconstructionCase) bool {
         return self == .boot_resume_alias or self == .boot_archive_alias or
@@ -25300,6 +25398,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
     if (scenario == .refused_trial) return refusedTrial(&service, scratch);
+    if (scenario == .captured_trial or scenario == .observed_capture)
+        return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
     if (scenario == .unknown_trial or scenario == .advance_unknown_trial)
         return retryUnknownTrial(&service, scratch, scenario == .advance_unknown_trial);
     if (scenario == .residual_outer or refusedResidualCase(scenario))
@@ -29425,6 +29525,73 @@ fn spinCleanup(b: *source.Builder) !source.Module {
 const buildSourceModule = support.buildSourceModule;
 
 const observeSourceWork = support.observeSourceWork;
+
+test "workspace commands keep a cancelled completed observer until explicit stop" {
+    try withContextOwner(cancelCompletingObserver);
+}
+
+fn cancelCompletingObserver(fixture: anytype) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = (try service.submit(a, "observer-parent", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    try service.park(a);
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(service, a, task, "source", try spin(&builder));
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const seed = try service.workspaceStart(a, "running", task, program, input, .{});
+    const initial = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var fold = source.Builder.init(a);
+    defer fold.deinit();
+    const observer = try buildSourceModule(
+        service,
+        a,
+        task,
+        "fold",
+        try @import("workspace_sources.zig").yieldingCutObserver(&fold),
+    );
+    const id = try observeSourceWork(
+        service,
+        a,
+        "observe",
+        initial,
+        observer,
+        try workspaceRef(a, .value, initial.input_value.?.digest),
+        .guest_cut,
+        .{ .delivery = .lossless, .continuation = .owner_scheduled },
+    );
+    try pumpQuantum(service, a, task, id, "one", 1);
+    const pending = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(pending.outer_operation != null and pending.outcome_kind == .yielded);
+    try reopenSharing(fixture);
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "cancel");
+    const completed = try explicitPumps(service, a, task, id, native.workspace.Work.terminal);
+    try std.testing.expectEqual(.completed, completed.outcome_kind);
+    try std.testing.expect(completed.cancellation != null and !completed.cancellation_applied);
+    try controlWork(service, a, task, initial.id, .advance, "source-next");
+    for (0..8) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    } else return error.UnexpectedObserverWork;
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqualDeep(completed, after);
+    try std.testing.expect(!after.observer.?.stopped and after.observer.?.successor == null);
+    try std.testing.expectError(
+        error.ObservationBlocked,
+        controlWork(service, a, task, initial.id, .advance, "remains-blocked"),
+    );
+    _ = try service.workspaceStopObserving(a, "end", task, .{
+        .work = try workspaceRef(a, .work, id),
+        .execution_revision = after.execution_revision,
+        .control_revision = after.control_revision,
+    });
+    try controlWork(service, a, task, initial.id, .advance, "source-again");
+    try service.validateWorkspace(a, task);
+}
 
 fn blockReplySource(
     fixture: anytype,

@@ -1287,6 +1287,14 @@ pub const Reconstruction = struct {
 };
 
 pub fn cutObserver(b: *source.Builder, fails: bool) !source.Module {
+    return cutFold(b, if (fails) .fail else .complete);
+}
+
+pub fn yieldingCutObserver(b: *source.Builder) !source.Module {
+    return cutFold(b, .yield);
+}
+
+fn cutFold(b: *source.Builder, action: enum { fail, complete, yield }) !source.Module {
     const data = @import("horos_data");
     const views = @import("kosmos").Views;
     const view = try data.schema.native.lower(data.schema.native.info(views.GuestView), b);
@@ -1319,10 +1327,11 @@ pub fn cutObserver(b: *source.Builder, fails: bool) !source.Module {
     const list = try b.primitive(nodes, .field, &.{cut}, 2);
     const count = try b.primitive(number, .sequence_length, &.{list}, 0);
     const result = try b.primitive(output, .product, &.{ sum, count }, 0);
-    try b.define(entry, if (fails)
-        try b.term(.{ .fail = try b.constant(void, {}) })
-    else
-        try b.pure(result));
+    try b.define(entry, switch (action) {
+        .fail => try b.term(.{ .fail = try b.constant(void, {}) }),
+        .complete => try b.pure(result),
+        .yield => try b.term(.{ .yield_then = try b.pure(result) }),
+    });
     return b.module(entry, unit);
 }
 

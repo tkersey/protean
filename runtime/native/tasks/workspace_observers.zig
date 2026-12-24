@@ -208,7 +208,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try samePublication(a, before, try workPublication(a, snapshot)))
                 return error.InvalidArchive;
             if (predecessor.observer == null or predecessor.observer.?.successor != null or
-                predecessor.outcome_kind != .completed or predecessor.cancellation != null)
+                !canPrecede(predecessor))
                 return error.InvalidArchive;
             const previous_bytes = try contracts.encodeOwned(workspace.Work, a, predecessor);
             defer a.free(previous_bytes);
@@ -375,15 +375,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return error.InvalidArchive;
             }
         }
+        fn canPrecede(work: workspace.Work) bool {
+            return work.outcome_kind == .completed and work.cancellation == null;
+        }
+        pub fn schedulesSuccessor(self: *Self, parent: state.Task, work: workspace.Work) bool {
+            const observer = work.observer orelse return false;
+            return canPrecede(work) and activeObserver(self, work) and
+                observer.selection.policy.continuation == .owner_scheduled and
+                !workspaceParentStopped(self, parent);
+        }
         pub fn pumpObserver(self: *Self, a: std.mem.Allocator, work: workspace.Work) !Step {
             const observer = work.observer.?;
             const subject: workspace.Subject = .{ .task = work.task, .work = work.id };
             var parent = try self.task(a, work.task);
             defer parent.deinit();
-            if (workspaceParentStopped(self, parent.value) or observer.stopped or
-                observer.selection.policy.continuation != .owner_scheduled or
-                observer.successor != null)
-            {
+            if (!schedulesSuccessor(self, parent.value, work)) {
                 subjectRemove(self, subject);
                 return .progressed;
             }
@@ -1129,7 +1135,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer prior.deinit();
             const before = prior.value.observer orelse return error.InvalidObserverInput;
             const program = try wp.identity(observer.selection.program, .program);
-            if (prior.value.outcome_kind != .completed or prior.value.cancellation != null or
+            if (!canPrecede(prior.value) or
                 !std.meta.eql(prior.value.program, program) or
                 !std.meta.eql(before.source_work, observer.source_work))
                 return error.InvalidObserverInput;
@@ -1275,7 +1281,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(prior.value.task, work.task) or
                     !std.meta.eql(prior.value.id, previous_id) or
                     !std.meta.eql(prior.value.result_value, observer.accumulator) or
-                    prior.value.outcome_kind != .completed or prior.value.cancellation != null)
+                    !canPrecede(prior.value))
                     return error.InvalidArchive;
                 try validateWorkspacePublication(self, a, work.task, .{
                     .work = prior.value,

@@ -90,18 +90,28 @@ pub const Turn = union(enum) {
     }
 };
 
+fn hasResponse(delivery: ?Delivery) bool {
+    return delivery == .captured or delivery == .settled_reply;
+}
+
 pub fn cancelReplaces(
     row: anytype,
     delivery: ?Delivery,
     unknown: bool,
 ) bool {
     if (row.cancellation_applied) return false;
-    if (delivery == .settled_reply) return row.cancellation == null;
+    if (hasResponse(delivery)) return row.cancellation == null;
     return deliveryCanCancel(delivery) or (unknown and delivery == .unknown);
 }
 
-pub fn deferredReply(db: *storage.Store, a: std.mem.Allocator, work: workspace.Work) !bool {
-    if (work.blocker != .observation_blocked or work.cancellation == null or
+pub fn deferredResponse(
+    db: *storage.Store,
+    a: std.mem.Allocator,
+    work: workspace.Work,
+    delivery: ?Delivery,
+) !bool {
+    if (!hasResponse(delivery) or work.blocker != .observation_blocked or
+        work.cancellation == null or
         work.cancellation_applied or work.cut == null) return false;
     var query = try db.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
@@ -117,13 +127,15 @@ pub fn deferredReply(db: *storage.Store, a: std.mem.Allocator, work: workspace.W
         for (event.value.workspace_publications.items) |item| {
             if (!contracts.eql(item.work, work.id)) continue;
             if (item.execution_revision != work.execution_revision or
-                item.control.delivery != .settled_reply) return false;
+                item.control.delivery != delivery) return false;
             const ref = try db.objectReference(item.observation, null);
             const bytes = try db.object(a, ref, null);
             defer a.free(bytes);
             var saved = try contracts.decodeBorrowed(workspace.WorkObservation, a, bytes);
             defer saved.deinit();
-            if (!contracts.eql(saved.value.work.cut, work.cut)) return false;
+            if (!contracts.eql(saved.value.work.cut, work.cut) or
+                !contracts.eql(saved.value.work.current_occurrence, work.current_occurrence))
+                return false;
             if (item.control.cancellation == null) return true;
         }
     }
@@ -1003,8 +1015,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const delivery = try occurrenceDelivery(store(self), a, parent.id, current_occ);
             var facts = turn.facts(parent, input, record, delivery);
-            if (turn == .work and delivery == .settled_reply and record.class != null and
-                try deferredReply(store(self), a, turn.work.*)) facts.cancelling = true;
+            if (turn == .work and record.class != null and
+                try deferredResponse(store(self), a, turn.work.*, delivery))
+                facts.cancelling = true;
             return .{
                 .record = record,
                 .stored = stored,

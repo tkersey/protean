@@ -336,7 +336,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         before.control,
                         before.control.delivery,
                         unknown,
-                    ) or try ctx.endsReply(before);
+                    ) or try ctx.endsResponseTurn(before);
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = can_cancel, .cancel = record.?.cancel };
                     if (turn_verdict.Verdict.validate(record.?, facts, .reopen) != .abandons)
@@ -355,16 +355,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         unknown,
                     );
                 }
-                fn endsReply(ctx: *@This(), before: state.WorkPublication) !bool {
-                    if (before.control.delivery != .settled_reply or
-                        before.control.cancellation_applied) return false;
+                fn endsResponseTurn(ctx: *@This(), before: state.WorkPublication) !bool {
+                    if (before.control.cancellation_applied) return false;
                     const work = ctx.initial.?.work;
-                    if (work.outer_operation) |turn| return turn.guest_quantum != 0;
-                    return turn_verdict.deferredReply(store(ctx.self), ctx.a, work);
+                    const delivery = before.control.delivery;
+                    if (work.outer_operation) |turn|
+                        return turn_verdict.ordinaryReply(delivery, turn);
+                    return turn_verdict.deferredResponse(store(ctx.self), ctx.a, work, delivery);
                 }
                 fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
                     if (before.outer_operation == null) return false;
-                    if (before.control.delivery == .settled_reply) return ctx.endsReply(before);
+                    if (before.control.delivery == .settled_reply)
+                        return ctx.endsResponseTurn(before);
                     if (!turn_verdict.deliveryCanCancel(before.control.delivery)) return false;
                     const pending = ctx.initial.?.work.outer_operation orelse
                         return error.InvalidArchive;
@@ -411,7 +413,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const cancelling = before.control.cancellation != null and
                         !before.control.cancellation_applied and
                         (turn_verdict.deliveryCanCancel(before.control.delivery) or
-                            try ctx.endsReply(before));
+                            try ctx.endsResponseTurn(before));
                     if (!cancelling or ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| bump or
                         !ctx.abandonKeeps(before)) return false;

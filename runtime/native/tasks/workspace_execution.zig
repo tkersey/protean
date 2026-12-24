@@ -1070,12 +1070,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             if (!try hasLocalCustody(self, a, parent.id, child.id)) return false;
             if (!child.terminal()) return child.schedule != .parked;
-            if (child.observer) |observer| {
-                if (child.outcome_kind == .completed and !observer.stopped and
-                    observer.selection.policy.continuation == .owner_scheduled and
-                    !workspaceParentStopped(self, parent))
-                    return observer.successor == null;
-            }
+            if (Observers.schedulesSuccessor(self, parent, child)) return true;
             return child.answer_value != null and try delegationCurrent(self, a, parent, child);
         }
         pub fn workspacePump(
