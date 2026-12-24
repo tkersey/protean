@@ -5723,6 +5723,65 @@ test "public session holds an authorized send until staged work seals" {
     try std.testing.expectEqual(1, try fairCaptures(&fixture, task));
 }
 
+fn progressWithSend(waiting: bool) !void {
+    const input: u32 = 896;
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(GeneratedQuantaApplication);
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    var probe: native.testing.Worker.SendProbe = .{};
+    var session = try SendHandoff.Session.init(&fixture.service);
+    defer SendHandoff.close(&fixture, &session, &probe);
+    const task = try SendHandoff.start(&fixture, &session, &probe);
+    const worker = session.slots[0].worker.?;
+    const a = fixture.frame;
+    const peer = (try fixture.service.submit(a, "pure-peer", input)).receipt.task;
+    const store = &fixture.namespace.store;
+    for (0..16) |_| {
+        try std.testing.expectEqual(.progressed, try session.tick(a));
+        if (store.batch != null) break;
+    } else return error.PeerDidNotStage;
+    const base = store.head.generation;
+    var before = try fixture.service.task(a, peer);
+    defer before.deinit();
+    try std.testing.expectEqual(.progressed, before.value.outcome_kind);
+    try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
+    if (waiting) {
+        probe.proceed.set(fixture.io);
+        try SendHandoff.expectHeld(fixture.io, worker, &probe);
+    }
+    try std.testing.expect(!worker.finished());
+    try std.testing.expectEqual(0, @atomicLoad(usize, &FairCapture.acquisitions, .acquire));
+    const step = try session.tick(a);
+    try std.testing.expectEqual(.progressed, step);
+    var after = try fixture.service.task(a, peer);
+    defer after.deinit();
+    try std.testing.expectEqual(.progressed, after.value.outcome_kind);
+    try std.testing.expectEqual(
+        before.value.execution_revision + 1,
+        after.value.execution_revision,
+    );
+    if (!waiting) {
+        try std.testing.expectEqual(base, store.head.generation);
+        try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
+        try session.barrier();
+        probe.proceed.set(fixture.io);
+    }
+    const sealed = try fixture.namespace.sealedHead();
+    try std.testing.expectEqual(base + 1, sealed.head.generation);
+    try worker.completion().waitTimeout(fixture.io, SendHandoff.timeout);
+    try std.testing.expectEqual(.completed, try session.collect(a, false));
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+    try std.testing.expectEqual(1, try fairCaptures(&fixture, task));
+    try std.testing.expectEqual(0, try fairCaptures(&fixture, peer));
+}
+
+test "public session seals pure progress for a waiting send" {
+    try progressWithSend(false);
+    try progressWithSend(true);
+}
+
 const FencedAttempt = struct { task: [16]u8, occurrence: [32]u8, attempt: [32]u8 };
 
 const Handoff = enum { held, handed };
@@ -12247,6 +12306,33 @@ fn expectConsumedReply(
         1,
         try fixture.namespace.store.capabilityAttempts(id, "fair.leaf.v1"),
     );
+}
+
+test "root cut refusal: cancellation through an incompatible profile preserves the reply" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fairRealizationOwner(&fixture, .direct);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const task = try settledFairReply(&fixture, "owed-reply");
+    const pending = try fairOccurrence(&fixture, task);
+    try refuseShutdownReply(&fixture, task, false);
+    const before = (try service.task(a, task)).value;
+    service.profile.runtime_identity[0] ^= 1;
+    _ = try service.requestCancel(a, "stop", task, "first");
+    const parked = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.incompatible_profile, parked.blocker.?);
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expectEqual(before.execution_revision + 1, parked.execution_revision);
+    try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
+    service.profile.runtime_identity[0] ^= 1;
+    _ = try service.resumeTask(a, "resume", task, parked.revision);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try expectConsumedReply(&fixture, task, pending);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try std.testing.expectEqual(.cancelled, (try service.task(a, task)).value.outcome_kind);
+    try service.validateWorkspace(a, task);
 }
 
 test "root cut refusal: pending cancellation counts reply retries and delivers exactly once" {

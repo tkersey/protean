@@ -435,7 +435,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer frozen.deinit();
             if (item.control.delivery == .settled_reply) {
                 const saved = observed.occurrence orelse return error.InvalidArchive;
-                if (saved.state != .settled_reply or frozen.value != .reply)
+                if (saved.state != .settled_reply or frozen.value != .reply or
+                    pending.guest_quantum != 0)
                     return error.InvalidArchive;
                 const supplied = storage.digest(frozen.value.reply);
                 if (!contracts.eql(supplied, saved.state.settled_reply.reply))

@@ -553,7 +553,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const turn: turn_verdict.Turn = .{ .root = &operation };
             const ends = operation.cut != null and
-                try Refusals.cancellationTakesOver(self, a, value, control);
+                try Refusals.cancellationTakesOver(self, a, value, control, kept.?.pending);
             try store(self).begin();
             defer store(self).rollback();
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});

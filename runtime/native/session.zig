@@ -166,7 +166,10 @@ pub fn Session(comptime Types: type) type {
                 if (!self.service.namespace.store.fenced) try self.barrier();
                 return err;
             };
-            if (progress == .progressed) return progress;
+            if (progress == .progressed) {
+                if (self.service.namespace.store.send_gate.waiting()) try self.barrier();
+                return progress;
+            }
             try self.barrier();
             const started = try self.service.preparations.startQueued();
             const served = prepared or switched or verified.progressed or started;

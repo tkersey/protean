@@ -2076,7 +2076,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (value.guard) |guard| guard.reference_operation else null;
                 value.floor = try Refusals.floorOf(self, a, value.floor, pending);
                 if (value.outer_operation != null and value.cut != null and
-                    try Refusals.cancellationTakesOver(self, a, value, control))
+                    try Refusals.cancellationTakesOver(self, a, value, control, pending))
                 {
                     turn_verdict.endOuter(&value, value.floor);
                 } else value.outer_operation = null;

@@ -45,16 +45,10 @@ pub const Turn = union(enum) {
             .work => |row| .{ .task = task, .work = row.id },
         };
     }
-    fn canCancel(
-        self: Turn,
-        task: state.Task,
-        delivery: ?Delivery,
-        unknown: bool,
-        target: CancelTarget,
-    ) bool {
+    fn canCancel(self: Turn, task: state.Task, delivery: ?Delivery, unknown: bool) bool {
         return switch (self) {
-            .root => cancelReplaces(task, delivery, false, target),
-            .work => |row| cancelReplaces(row.*, delivery, unknown, target),
+            .root => cancelReplaces(task, delivery, false),
+            .work => |row| cancelReplaces(row.*, delivery, unknown),
             .residual => true,
             .succession => !task.cancellation_applied,
         };
@@ -74,9 +68,8 @@ pub const Turn = union(enum) {
         record: state.CutRecord,
         delivery: ?Delivery,
     ) Facts {
-        const target: CancelTarget = if (record.class != null) .refused else .retained;
         const replaces = input.cancel_command and
-            self.canCancel(task, delivery, input.cancel_unknown, target);
+            self.canCancel(task, delivery, input.cancel_unknown);
         const cancelling = replaces or switch (self) {
             .root => supersedes(task, delivery),
             .succession => task.cancellation != null and !task.cancellation_applied,
@@ -88,21 +81,53 @@ pub const Turn = union(enum) {
             .cancel = input.turn_cancel orelse record.cancel,
             .in_flight = input.in_flight or (input.cancel_command and self.replacedByCancel(task)),
             .restarts = self == .succession,
+            .ordinary_reply = ordinaryReply(delivery, self.pending()) and switch (self) {
+                .root => task.cancellation != null and !task.cancellation_applied,
+                .work => |row| row.cancellation != null and !row.cancellation_applied,
+                .residual, .succession => false,
+            },
         };
     }
 };
-
-const CancelTarget = enum { refused, retained };
 
 pub fn cancelReplaces(
     row: anytype,
     delivery: ?Delivery,
     unknown: bool,
-    target: CancelTarget,
 ) bool {
     if (row.cancellation_applied) return false;
-    if (delivery == .settled_reply) return target == .refused and row.cancellation == null;
+    if (delivery == .settled_reply) return row.cancellation == null;
     return deliveryCanCancel(delivery) or (unknown and delivery == .unknown);
+}
+
+pub fn deferredReply(db: *storage.Store, a: std.mem.Allocator, work: workspace.Work) !bool {
+    if (work.blocker != .observation_blocked or work.cancellation == null or
+        work.cancellation_applied or work.cut == null) return false;
+    var query = try db.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+            "WHERE e.task=? AND e.seq<? ORDER BY e.seq DESC",
+        &.{ .{ .blob = &work.task }, .{
+            .integer = std.math.cast(i64, work.event_watermark) orelse return error.InvalidArchive,
+        } },
+    );
+    defer query.deinit();
+    while (try query.step() == .row) {
+        var event = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
+        defer event.deinit();
+        for (event.value.workspace_publications.items) |item| {
+            if (!contracts.eql(item.work, work.id)) continue;
+            if (item.execution_revision != work.execution_revision or
+                item.control.delivery != .settled_reply) return false;
+            const ref = try db.objectReference(item.observation, null);
+            const bytes = try db.object(a, ref, null);
+            defer a.free(bytes);
+            var saved = try contracts.decodeBorrowed(workspace.WorkObservation, a, bytes);
+            defer saved.deinit();
+            if (!contracts.eql(saved.value.work.cut, work.cut)) return false;
+            if (item.control.cancellation == null) return true;
+        }
+    }
+    return false;
 }
 
 pub fn deliveryCanCancel(delivery: ?Delivery) bool {
@@ -441,6 +466,7 @@ pub const Facts = struct {
     cancel: bool,
     in_flight: bool = false,
     restarts: bool = false,
+    ordinary_reply: bool = false,
 };
 
 pub const Scoped = struct {
@@ -500,6 +526,7 @@ pub const Verdict = union(enum) {
 fn decide(stored: ?state.CutRecord, facts: Facts, moment: Moment) Verdict {
     if (facts.cancelling and facts.restarts) return .runs;
     const held = if (stored) |record| record.class != null else false;
+    if (held and facts.ordinary_reply) return .abandons;
     if (facts.cancelling and !facts.cancel and (held or facts.in_flight)) return .abandons;
     const record = stored orelse return .runs;
     return publicationVerdict(record, moment);
@@ -532,6 +559,11 @@ fn retried(record: state.CutRecord) bool {
 fn refuses(record: state.CutRecord) bool {
     const class = record.class orelse return false;
     return class != .transient or record.refusals >= limit or record.reopens >= limit;
+}
+
+pub fn ordinaryReply(delivery: ?Delivery, pending: ?state.OuterOperation) bool {
+    const operation = pending orelse return false;
+    return delivery == .settled_reply and operation.guest_quantum != 0;
 }
 
 fn supersedes(row: anytype, delivery: ?Delivery) bool {
@@ -944,11 +976,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             row: anytype,
             control: data.invocation.Control,
+            pending: ?state.OuterOperation,
         ) !bool {
-            if (control == .cancel or row.cancellation == null) return false;
+            if (control == .cancel or row.cancellation == null or row.cancellation_applied)
+                return false;
             const task = if (@TypeOf(row) == state.Task) row.id else row.task;
             const delivery = try occurrenceDelivery(store(self), a, task, row.current_occurrence);
-            return supersedes(row, delivery);
+            return supersedes(row, delivery) or ordinaryReply(delivery, pending);
         }
 
         pub fn current(
@@ -968,11 +1002,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .residual, .succession => null,
             };
             const delivery = try occurrenceDelivery(store(self), a, parent.id, current_occ);
+            var facts = turn.facts(parent, input, record, delivery);
+            if (turn == .work and delivery == .settled_reply and record.class != null and
+                try deferredReply(store(self), a, turn.work.*)) facts.cancelling = true;
             return .{
                 .record = record,
                 .stored = stored,
-                .facts = turn.facts(parent, input, record, delivery),
-                .can_cancel = turn.canCancel(parent, delivery, input.cancel_unknown, .refused),
+                .facts = facts,
+                .can_cancel = turn.canCancel(parent, delivery, input.cancel_unknown),
             };
         }
 
@@ -1851,7 +1888,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var prior = try current(self, a, parent, turn, .{});
             const request = command.kind() == .request_cut;
             const pending_turn = if (request) turn.work.outer_operation else turn.pending();
-            if (request) prior.facts.cancelling = false;
+            if (request) {
+                prior.facts.cancelling = false;
+                prior.facts.ordinary_reply = false;
+            }
             const refused_cancel = if (request and pending_turn == null)
                 prior.record.class != null and prior.record.cancel
             else
@@ -2209,15 +2249,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer saved.deinit();
             const turn: Turn = .{ .root = &saved.value };
             if (command == .defer_cancel) {
-                if (turn.replacedByCancel(value.*) and saved.value.cut.?.class == null) {
+                if (saved.value.cut) |cut| {
                     const delivery = try occurrenceDelivery(
                         store(self),
                         a,
                         value.id,
                         value.current_occurrence,
                     );
-                    if (turn.canCancel(value.*, delivery, false, .retained)) {
-                        try abandon(value, turn, saved.value.floor);
+                    const dropped = cut.class == null and turn.replacedByCancel(value.*);
+                    const refused_reply = delivery == .settled_reply and cut.class != null;
+                    if ((dropped or refused_reply) and turn.canCancel(value.*, delivery, false)) {
+                        try abandon(value, turn, try abandonFloor(self, a, turn));
                         return saved;
                     }
                 }

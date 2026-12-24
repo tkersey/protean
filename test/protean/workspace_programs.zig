@@ -5437,6 +5437,73 @@ const RefusedWorkReply = struct {
         try deliver(fixture, queued, earned);
     }
 
+    fn interrupted(fixture: anytype) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const work = try settled(fixture);
+        const earned = try occurrence(fixture, work);
+        try pumpQuantum(service, a, work.task, work.id, "start-reply", 1);
+        const before = (try service.workspaceWork(a, work.task, work.id)).value;
+        try std.testing.expect(before.outer_operation.?.guest_quantum > 0);
+        const probe = native.evaluator.kosmosRefusals();
+        defer probe.* = .{};
+        probe.* = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+        try controlWork(service, a, work.task, work.id, cancel, "interrupt-reply");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        const after = (try service.workspaceWork(a, work.task, work.id)).value;
+        try expectAbandonedWork(before, after);
+        try std.testing.expectEqualDeep(earned, try occurrence(fixture, after));
+        try service.validateWorkspace(a, work.task);
+        try deliver(fixture, after, earned);
+    }
+
+    fn blocked(fixture: anytype, prior: bool) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const work = try settled(fixture);
+        const task = work.task;
+        const id = work.id;
+        const earned = try occurrence(fixture, work);
+        const probe = native.evaluator.kosmosRefusals();
+        defer probe.* = .{};
+        probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        try controlWork(service, a, task, id, if (prior) cancel else .advance, "refuse");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try awaitWorkRetry(service, refused);
+        const observer_id = try blockReplySource(fixture, refused, work.input_value.?.digest);
+        try controlWork(service, a, task, id, cancel, "stop-source");
+        const held = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.observation_blocked, held.blocker.?);
+        try std.testing.expectEqual(work.execution_revision, held.execution_revision);
+        try std.testing.expectEqualDeep(refused.cut, held.cut);
+        const observer = (try service.workspaceWork(a, task, observer_id)).value;
+        _ = try service.workspaceStopObserving(a, "stop-fold", task, .{
+            .work = try workspaceRef(a, .work, observer_id),
+            .execution_revision = observer.execution_revision,
+            .control_revision = observer.control_revision,
+        });
+        try reopenSharing(fixture);
+        if (!prior) {
+            try controlWork(service, a, task, id, .advance, "end-turn");
+            const ended = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expectEqual(work.execution_revision + 1, ended.execution_revision);
+            try std.testing.expect(ended.cut == null and ended.blocker == null);
+            try std.testing.expectEqualDeep(earned, try occurrence(fixture, ended));
+        }
+        probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        try controlWork(service, a, task, id, .advance, "delivery-attempt");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        const pending = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(@as(u32, if (prior) 2 else 1), pending.cut.?.refusals);
+        try service.validateWorkspace(a, task);
+        try awaitWorkRetry(service, pending);
+        try deliver(fixture, pending, earned);
+    }
+
     fn deliver(fixture: anytype, pending: Work, earned: Occurrence) !void {
         const service = fixture.service;
         const a = fixture.scratch;
@@ -5464,6 +5531,20 @@ const RefusedWorkReply = struct {
 
 test "workspace commands abandon a refused reply turn once and deliver before cancellation" {
     try withContextOwner(RefusedWorkReply.exercise);
+}
+
+test "workspace commands abandon a suspended ordinary reply only once it refuses" {
+    try withContextOwner(RefusedWorkReply.interrupted);
+}
+
+test "workspace commands preserve the order of cancellation and refusal behind a fold" {
+    inline for (.{ false, true }) |prior| {
+        try withContextOwner(struct {
+            fn exercise(fixture: anytype) !void {
+                try RefusedWorkReply.blocked(fixture, prior);
+            }
+        }.exercise);
+    }
 }
 
 test "workspace commands abandon a refused packaged work's turn on cancel" {
@@ -29345,6 +29426,35 @@ const buildSourceModule = support.buildSourceModule;
 
 const observeSourceWork = support.observeSourceWork;
 
+fn blockReplySource(
+    fixture: anytype,
+    refused: native.workspace.Work,
+    seed: [32]u8,
+) ![32]u8 {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = refused.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const observer_program = try buildSourceModule(
+        service,
+        a,
+        task,
+        "failed-fold",
+        try @import("workspace_sources.zig").cutObserver(&builder, true),
+    );
+    return observeSourceWork(
+        service,
+        a,
+        "subscribe",
+        refused,
+        observer_program,
+        try workspaceRef(a, .value, seed),
+        .guest_cut,
+        .{ .delivery = .lossless, .granularity = .one_guest_step },
+    );
+}
+
 fn refusedObservationSchedule(fixture: anytype) !void {
     const service = fixture.service;
     const a = fixture.scratch;
@@ -29374,25 +29484,7 @@ fn refusedObservationSchedule(fixture: anytype) !void {
     refusals.* = .{ .cause = .producer, .times = 1 };
     const refused = try pumpRefused(service, a, task, id);
     try std.testing.expect(refused.outer_operation != null and !refused.cut.?.cancel);
-    var builder = source.Builder.init(a);
-    defer builder.deinit();
-    const observer_program = try buildSourceModule(
-        service,
-        a,
-        task,
-        "failed-fold",
-        try @import("workspace_sources.zig").cutObserver(&builder, true),
-    );
-    const observer_id = try observeSourceWork(
-        service,
-        a,
-        "subscribe",
-        refused,
-        observer_program,
-        try workspaceRef(a, .value, seeded.input_value.?.digest),
-        .guest_cut,
-        .{ .delivery = .lossless, .granularity = .one_guest_step },
-    );
+    const observer_id = try blockReplySource(fixture, refused, seeded.input_value.?.digest);
     try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "cancel-source");
     const pending = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.observation_blocked, pending.blocker.?);

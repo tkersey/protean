@@ -243,6 +243,10 @@ pub const SendGate = struct {
         self.authorized = send;
     }
 
+    pub fn waiting(self: *const SendGate) bool {
+        return self.signal.load(.acquire) == .waiting;
+    }
+
     pub fn hold(self: *SendGate) void {
         self.publish(staged);
     }
