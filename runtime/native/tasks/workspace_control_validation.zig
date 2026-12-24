@@ -935,6 +935,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!state.Blocker.held(ctx.actual.blocker) or ctx.execution_changed or
                         !ok_turn or
                         ctx.actual.delivery != before.control.delivery) return false;
+                    if (!refused and !deferred and ctx.observed.work.cut == null and
+                        ctx.actual.cancellation != null and !ctx.actual.cancellation_applied)
+                    {
+                        if (ctx.initial.?.work.cut) |record|
+                            ctx.abandoned_pending = record.class == null and
+                                try ctx.pendingNonCancel(before);
+                    }
                     ctx.cut_rule = if (refused) .refused else .carried;
                     ctx.expected.blocker = ctx.actual.blocker;
                     ctx.expected.schedule = .parked;

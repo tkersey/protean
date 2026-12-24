@@ -16731,6 +16731,69 @@ test "T-m6 root Cancel abandons a refused turn after a deny" {
     try fixture.service.validateWorkspace(frame, id);
 }
 
+fn refuseRootPublication(fixture: *ControllerMicroprogressFixture) !void {
+    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.Busy, .times = 1 };
+    defer clearInjections();
+    for (0..32) |_| {
+        _ = try fixture.service.pump(fixture.frame);
+        if (injectedFired() != 0) break;
+    } else return error.MissingRefusal;
+    try std.testing.expectEqual(1, injectedFired());
+}
+
+fn restartCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const held = try heldAttempt(&fixture, id);
+    const early = try tape.choose(2) != 0;
+    if (early) try fencePair(&fixture, held.pair);
+    const count = try tape.choose(std.math.clamp(steps, 1, 7));
+    try ScheduleHistory.reopen(service, a, id, count);
+    _ = try service.requestCancel(a, "stop", id, "stop");
+    if (!early) try fencePair(&fixture, held.pair);
+    var walk = try S6bWalk.of(&fixture, id);
+    const prior = walk.row.cut.?;
+    try std.testing.expectEqual(count + 1, prior.reopens);
+    try std.testing.expectEqual(early, prior.pair == null);
+    _ = try S6bWalk.Refusals.scope(service, a, &walk.parent, .{ .root = &walk.row }, .{});
+    const root = try s6bOpenedRoot(&fixture, id);
+    try std.testing.expect(!root.attemptOpen());
+    try service.validateWorkspace(a, id);
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    if (try tape.choose(2) != 0) {
+        try restartOwner(&fixture);
+        try ScheduleHistory.reopen(service, a, id, 1);
+    }
+    const recovered = try rootRow(&fixture.namespace, a, id);
+    if (recovered.pending) |pending| {
+        try std.testing.expectEqualDeep(walk.row.pending.?.control, pending.control);
+        try refuseRootPublication(&fixture);
+        const abandoned = try rootRow(&fixture.namespace, a, id);
+        try std.testing.expectEqual(null, abandoned.cut);
+        try std.testing.expectEqual(recovered.execution_revision + 1, abandoned.execution_revision);
+    }
+    try refuseRootPublication(&fixture);
+    const refused = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expectEqual(prior.at.?.revision + 1, refused.floor.?);
+    try std.testing.expect(refused.cut.?.cancel and refused.cut.?.reopens == 0);
+    try ScheduleHistory.reopen(service, a, id, 1);
+    const resumed = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expectEqual(1, resumed.cut.?.reopens);
+    try service.validateWorkspace(a, id);
+    for (service.runnable.items(.until)) |*until| until.* = 0;
+    try pumpIdle(&fixture);
+    try expectOutcome(&fixture, id, .cancelled);
+}
+
+test "root cut refusal: cancellation after restart has its own reopen count" {
+    try ScheduleHistory.check(restartCancelHistory, .restart_cancel, 7, &.{32});
+}
+
 fn deniedCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
@@ -16767,12 +16830,7 @@ fn deniedCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
             try s6bResume(&fixture, id);
         } else _ = try service.requestCancel(a, "stop-again", id, "stop");
     }
-    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.Busy, .times = 1 };
-    for (0..32) |_| {
-        _ = try service.pump(a);
-        if (injectedFired() != 0) break;
-    } else return error.MissingRefusal;
-    clearInjections();
+    try refuseRootPublication(&fixture);
     const refused = try rootRow(&fixture.namespace, a, id);
     try std.testing.expect(refused.floor.? > denied.seen);
     try std.testing.expectEqual(prior.execution_revision + 1, refused.execution_revision);
@@ -18565,6 +18623,113 @@ test "public session failed deinit detaches so service close does not wedge" {
     try std.testing.expectError(error.Busy, session.deinit());
     fixture.namespace.store.rollback();
     try std.testing.expect(!fixture.service.session_attached);
+}
+
+fn shutdownWork(
+    fixture: *FairSchedulingFixture,
+    task: [16]u8,
+    prior: bool,
+) ![32]u8 {
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const id = try @import("native_certification.zig").startDisposal(
+        service,
+        a,
+        task,
+        @import("workspace_sources.zig").yieldingCancellation,
+    );
+    if (prior) {
+        _ = try service.requestCancel(a, "earlier", task, "old");
+        const first = (try service.workspaceWork(a, task, id)).value;
+        _ = try service.workspaceControl(
+            a,
+            "cleanup",
+            task,
+            id,
+            first.execution_revision,
+            first.control_revision,
+            .{ .cancel = .{ .bytes = "old" } },
+        );
+    }
+    const work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    try std.testing.expectEqual(prior, work.cancellation_applied);
+    return id;
+}
+
+fn shutdownCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fairRealizationOwner(&fixture, .direct);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const task = try settledFairReply(&fixture, "shutdown-settled");
+    const pending = try fairOccurrence(&fixture, task);
+    try fixture.namespace.barrier();
+    const refuse = try tape.choose(2) != 0;
+    const setup = try tape.choose(4);
+    const prior = setup == 3;
+    const early = switch (setup) {
+        0 => null,
+        1 => try workspace_test_support.startYieldingWork(service, a, task),
+        else => try shutdownWork(&fixture, task, prior),
+    };
+    if (refuse) {
+        service.runnable.cursor = service.runnable.find(.{ .task = task }, 0) orelse
+            return error.MissingRoot;
+        evaluator.kosmos_refusals = .{ .site = .publish, .err = error.InvalidInput, .times = 1 };
+        _ = try service.pump(a);
+        try std.testing.expectEqual(1, injectedFired());
+        clearInjections();
+        const blocked = (try service.task(a, task)).value;
+        try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+        try std.testing.expectEqual(prior, blocked.cancellation != null);
+    }
+    const id = early orelse try workspace_test_support.startYieldingWork(service, a, task);
+    if (try tape.choose(2) != 0) {
+        const child = (try service.workspaceWork(a, task, id)).value;
+        _ = try service.workspaceControl(
+            a,
+            "park",
+            task,
+            id,
+            child.execution_revision,
+            child.control_revision,
+            .park,
+        );
+    }
+    try fixture.namespace.barrier();
+    try service.cancelOwned(a, "local", "host cancel");
+    for (0..try tape.choose(@max(1, steps))) |_|
+        try std.testing.expect(try service.pump(a) != .work);
+    const stopped = (try service.workspaceWork(a, task, id)).value;
+    try service.cancelOwned(a, "local", "host cancel");
+    try std.testing.expectEqualDeep(stopped, (try service.workspaceWork(a, task, id)).value);
+    if (refuse and setup >= 2 and !stopped.terminal())
+        try std.testing.expectError(
+            error.OperationConflict,
+            service.cancelOwned(a, "local", "new"),
+        );
+    for (0..8) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    }
+    try std.testing.expectEqual(refuse, try service.shutdownIncomplete(a));
+    try sessionPublicationReopen(&fixture);
+    const child = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, child.outcome_kind);
+    const reason = if (prior) "old" else "host cancel";
+    try std.testing.expectEqualStrings(reason, child.cancellation.?.bytes);
+    if (refuse) {
+        try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
+    } else try expectConsumedReply(&fixture, task, pending);
+    try service.validateWorkspace(a, task);
+}
+
+test "cancel shutdown settles local work while its parent owes a reply" {
+    try ScheduleHistory.check(shutdownCancelHistory, .shutdown_cancel, 2, &.{ 3, 44, 50 });
 }
 
 test "cancel shutdown settles sibling past publication_refused task" {

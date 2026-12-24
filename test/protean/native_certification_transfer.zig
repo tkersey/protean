@@ -2964,6 +2964,16 @@ fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {
     return requested;
 }
 
+fn stagedAttempt(fixture: *base.DeferredQuestion, id: [32]u8) !?certification.Id {
+    var stage = try certification.request_stage.load(
+        fixture.arena.allocator(),
+        &fixture.namespace.store,
+        .{ .task = fixture.task, .work = id },
+    ) orelse return error.MissingStagedEvidence;
+    defer stage.deinit();
+    return stage.value.key;
+}
+
 fn moveDeferred(case: DeferredCase) !void {
     var fixture: base.DeferredQuestion = undefined;
     try fixture.prepare();
@@ -2977,6 +2987,7 @@ fn moveDeferred(case: DeferredCase) !void {
     };
     try fixture.launch();
     const id = try deferredWork(&fixture, case);
+    const source = if (case == .staged) try stagedAttempt(&fixture, id) else null;
     if (case != .staged) try fixture.expectSettled();
     var placed: Placed = undefined;
     try placed.configure(&fixture, target, fixture.task);
@@ -2995,7 +3006,7 @@ fn moveDeferred(case: DeferredCase) !void {
     try std.testing.expectEqual(.accepted, decision.value.verdict);
     const before = (try destination.workspaceWork(a, fixture.task, id)).value;
     if (case == .staged) {
-        try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch);
+        try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, source);
         return retryUnavailable(&destination, a, before, case.staged);
     }
     try base.expectDeferredAt(before, 1);
@@ -3025,6 +3036,7 @@ fn expectMarkerReport(
     placed: *const Placed,
     subject: p.Subject,
     epoch: u64,
+    source: ?certification.Id,
 ) !void {
     const support = @import("workspace_test_support.zig");
     const stage = certification.request_stage;
@@ -3046,8 +3058,9 @@ fn expectMarkerReport(
     defer report.deinit();
     try p.matchReport(a, command.value, &.{}, report.value);
     const observed = report.value.value.work_state.?.observed_attempt;
-    const expected: p.ObservedAttempt = if (key) |id| .{ .open = id } else .none;
+    const expected: p.ObservedAttempt = if (source) |id| .{ .open = id } else .none;
     try std.testing.expectEqual(expected, observed);
+    try std.testing.expectEqual(source, key);
 }
 
 fn retryUnavailable(

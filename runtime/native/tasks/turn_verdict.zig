@@ -920,6 +920,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub const Command = CutCommand;
         pub const Position = CutPosition;
         pub const Outcome = CutOutcome;
+        pub fn cancellationTakesOver(
+            self: *Self,
+            a: std.mem.Allocator,
+            row: anytype,
+            control: data.invocation.Control,
+        ) !bool {
+            if (control == .cancel or row.cancellation == null) return false;
+            const task = if (@TypeOf(row) == state.Task) row.id else row.task;
+            const delivery = try occurrenceDelivery(store(self), a, task, row.current_occurrence);
+            return supersedes(row, delivery);
+        }
+
         pub fn current(
             self: *Self,
             a: std.mem.Allocator,

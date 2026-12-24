@@ -2052,6 +2052,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             initial: workspace.Work,
+            control: data.invocation.Control,
             blocker: state.Blocker,
             operation_id: ?[]const u8,
             request: state.Digest,
@@ -2074,7 +2075,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const pending = value.outer_operation orelse
                     if (value.guard) |guard| guard.reference_operation else null;
                 value.floor = try Refusals.floorOf(self, a, value.floor, pending);
-                value.outer_operation = null;
+                if (value.outer_operation != null and value.cut != null and
+                    try Refusals.cancellationTakesOver(self, a, value, control))
+                {
+                    turn_verdict.endOuter(&value, value.floor);
+                } else value.outer_operation = null;
                 if (value.guard) |*guard| if (guard.reference_operation != null) {
                     guard.reference_operation = null;
                     guard.revision += 1;
@@ -2129,6 +2134,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 initial,
+                control,
                 if (decision == .hold) decision.hold else .certification_deferred,
                 operation_id,
                 request,

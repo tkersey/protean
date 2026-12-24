@@ -552,14 +552,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     null,
             };
             const turn: turn_verdict.Turn = .{ .root = &operation };
-            const ends = replacing: {
-                if (operation.cut == null or value.cancellation == null) break :replacing false;
-                const scoped = try Refusals.current(self, a, value, turn, .{
-                    .turn_cancel = control == .cancel,
-                    .in_flight = true,
-                });
-                break :replacing turn_verdict.Verdict.plan(scoped, .reopen) == .abandons;
-            };
+            const ends = operation.cut != null and
+                try Refusals.cancellationTakesOver(self, a, value, control);
             try store(self).begin();
             defer store(self).rollback();
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});

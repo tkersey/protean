@@ -570,11 +570,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(id, .lower),
                     });
                     defer a.free(operation_id);
-                    _ = self.requestCancel(a, operation_id, id, reason) catch |err| {
-                        if (turn_verdict.isRefusal(err)) continue;
-                        return err;
-                    };
-                    continue;
+                    const admitted = self.requestCancel(a, operation_id, id, reason) catch |err|
+                        if (turn_verdict.isRefusal(err)) null else return err;
+                    if (admitted != null) continue;
                 }
                 const children = try workspaceIds(self, a, id);
                 defer a.free(children);
@@ -631,9 +629,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ) catch |err| {
                 if (err == error.Overloaded) return false;
                 if (turn_verdict.isRefusal(err)) return true;
+                if (err == error.OperationConflict and try repeatedShutdown(
+                    self,
+                    a,
+                    child,
+                    operation_id,
+                    reason,
+                )) return true;
                 return err;
             };
             return true;
+        }
+        fn repeatedShutdown(
+            self: *Self,
+            a: std.mem.Allocator,
+            child: *const workspace.Work,
+            operation_id: []const u8,
+            reason: []const u8,
+        ) !bool {
+            var saved = try operationLookup(self, a, operation_id) orelse return false;
+            defer saved.deinit();
+            const receipt = saved.value;
+            if (receipt.method != .workspace or receipt.workspace_kind != .work or
+                !contracts.eql(receipt.task, child.task) or
+                !contracts.eql(receipt.workspace, child.id)) return false;
+            const reference = receipt.workspace_observation orelse return false;
+            const bytes = try store(self).object(a, reference, null);
+            defer a.free(bytes);
+            var observation = try contracts.decodeBorrowed(workspace.WorkObservation, a, bytes);
+            defer observation.deinit();
+            const frozen = observation.value.work;
+            if (frozen.control_revision == 0 or frozen.cancellation == null) return false;
+            for ([_]u64{ frozen.execution_revision, frozen.execution_revision -| 1 }) |execution| {
+                const request = try operation(workspace.ControlRequest, a, .{
+                    .task = child.task,
+                    .work = child.id,
+                    .execution = execution,
+                    .control = frozen.control_revision - 1,
+                    .command = .{ .cancel = .{ .bytes = reason } },
+                });
+                if (contracts.eql(receipt.request_digest, request)) return true;
+            }
+            return false;
         }
         pub fn pumpShutdownCancellation(self: *Self, a: std.mem.Allocator) !bool {
             const pending = &self.shutdown_pending;

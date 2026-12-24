@@ -576,7 +576,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (report.dropped != null) report else null
             else
                 null;
-            if (dropped == null) {
+            const keep_control = row.cut != null and
+                try Refusals.cancellationTakesOver(self, a, value, control.value);
+            if (dropped == null and !keep_control) {
                 try store(self).begin();
                 defer store(self).rollback();
                 try Controller.putRootOperation(self, a, .{

@@ -5210,12 +5210,15 @@ test "native_certification. a refused cleanup retains its control after losing a
     try service.validateWorkspace(a, task);
 }
 
-pub fn startCleanup(service: anytype, a: std.mem.Allocator, task: [16]u8) !Started {
+pub fn startDisposal(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    comptime disposal: anytype,
+) ![32]u8 {
     var builder = horos.source.Builder.init(a);
     defer builder.deinit();
-    const source = try native.source_records.encode(a, try workspace_sources.yieldingDisposal(
-        &builder,
-    ));
+    const source = try native.source_records.encode(a, try disposal(&builder));
     const reply = try service.workspaceCommand(a, "build", task, .{
         .program = .{ .build = .{
             .source = .{ .json_text = .{ .bytes = source } },
@@ -5226,7 +5229,11 @@ pub fn startCleanup(service: anytype, a: std.mem.Allocator, task: [16]u8) !Start
     var program: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&program, reply.program.?.id.bytes);
     const start = try service.workspaceStart(a, "start", task, program, &.{}, .{});
-    const id = start.receipt.workspace.?;
+    return start.receipt.workspace.?;
+}
+
+pub fn startCleanup(service: anytype, a: std.mem.Allocator, task: [16]u8) !Started {
+    const id = try startDisposal(service, a, task, workspace_sources.yieldingDisposal);
     const work = (try service.workspaceWork(a, task, id)).value;
     _ = try service.workspaceControl(
         a,
@@ -7769,25 +7776,44 @@ fn heldCancelHistory(tape: *History.Tape, steps: u8) !void {
     try History.reopen(&service, a, first.task, count);
     const counted = (try service.workspaceWork(a, first.task, first.id)).value;
     try std.testing.expectEqual(count, counted.cut.?.reopens);
+    const early = try tape.choose(2) != 0;
     const owner = service.certifier.?;
     owner.probe.verdict = incompleteComparison;
-    _ = try service.workspacePump(a, "hold", first.task, .{
+    if (early) _ = try service.workspaceControl(
+        a,
+        "cancel-before-hold",
+        first.task,
+        first.id,
+        counted.execution_revision,
+        counted.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const prior = (try service.workspaceWork(a, first.task, first.id)).value;
+    if (prior.outer_operation != null) _ = try service.workspacePump(a, "hold", first.task, .{
         .expected = .{
             .work = try workspace_support.workspaceRef(a, .work, first.id),
-            .execution_revision = counted.execution_revision,
-            .control_revision = counted.control_revision,
+            .execution_revision = prior.execution_revision,
+            .control_revision = prior.control_revision,
         },
         .base_quantum = 65536,
     });
     owner.probe.verdict = null;
     const held = (try service.workspaceWork(a, first.task, first.id)).value;
     try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
-    try std.testing.expectEqual(count, held.cut.?.reopens);
-    try History.cancelRecordedWork(&service, a, held, &evaluator.kosmos_refusals);
+    try std.testing.expectEqual(null, held.outer_operation);
+    try std.testing.expectEqualDeep(counted.checkpoint, held.checkpoint);
+    try std.testing.expectEqual(early, held.cancellation != null);
+    const probe = &evaluator.kosmos_refusals;
+    if (!early) {
+        try std.testing.expectEqual(count, held.cut.?.reopens);
+        return History.cancelRecordedWork(&service, a, held, probe);
+    }
+    try std.testing.expect(!held.cancellation_applied and held.cut == null);
+    try History.retryCancelledWork(&service, a, held, false, try tape.choose(2) != 0, probe);
 }
 
 test "native_certification. cancellation replaces a counted work turn after a hold" {
-    try History.check(heldCancelHistory, .held_cancel, 7, &.{17});
+    try History.check(heldCancelHistory, .held_cancel, 7, &.{ 17, 32 });
 }
 
 fn interruptSuspendedWork(owned: *Owned, a: std.mem.Allocator) !InterruptedRequest {
