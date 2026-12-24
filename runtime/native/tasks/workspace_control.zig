@@ -85,7 +85,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Admission {
             var value = initial;
             if (pending.state == .dispatching or pending.state == .unknown or
-                pending.state == .captured)
+                pending.state == .captured or
+                (pending.state == .refused and value.cancellation_applied))
             {
                 if (pending.state == .captured and value.blocker == .publication_refused)
                     value.blocker = null;

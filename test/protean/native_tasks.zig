@@ -18657,6 +18657,20 @@ fn shutdownWork(
     return id;
 }
 
+fn refuseShutdownReply(fixture: *FairSchedulingFixture, task: [16]u8, prior: bool) !void {
+    const service = &fixture.service;
+    const a = fixture.frame;
+    service.runnable.cursor = service.runnable.find(.{ .task = task }, 0) orelse
+        return error.MissingRoot;
+    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.InvalidInput, .times = 1 };
+    _ = try service.pump(a);
+    try std.testing.expectEqual(1, injectedFired());
+    clearInjections();
+    const blocked = (try service.task(a, task)).value;
+    try std.testing.expect(blocked.blocker == .publication_refused);
+    try std.testing.expectEqual(prior, blocked.cancellation != null);
+}
+
 fn shutdownCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -18675,17 +18689,7 @@ fn shutdownCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
         1 => try workspace_test_support.startYieldingWork(service, a, task),
         else => try shutdownWork(&fixture, task, prior),
     };
-    if (refuse) {
-        service.runnable.cursor = service.runnable.find(.{ .task = task }, 0) orelse
-            return error.MissingRoot;
-        evaluator.kosmos_refusals = .{ .site = .publish, .err = error.InvalidInput, .times = 1 };
-        _ = try service.pump(a);
-        try std.testing.expectEqual(1, injectedFired());
-        clearInjections();
-        const blocked = (try service.task(a, task)).value;
-        try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
-        try std.testing.expectEqual(prior, blocked.cancellation != null);
-    }
+    if (refuse) try refuseShutdownReply(&fixture, task, prior);
     const id = early orelse try workspace_test_support.startYieldingWork(service, a, task);
     if (try tape.choose(2) != 0) {
         const child = (try service.workspaceWork(a, task, id)).value;
@@ -18701,6 +18705,9 @@ fn shutdownCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
     }
     try fixture.namespace.barrier();
     try service.cancelOwned(a, "local", "host cancel");
+    const root = (try service.task(a, task)).value;
+    try std.testing.expectEqual(@as(u64, if (refuse and !prior) 2 else 1), root.execution_revision);
+    try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
     for (0..try tape.choose(@max(1, steps))) |_|
         try std.testing.expect(try service.pump(a) != .work);
     const stopped = (try service.workspaceWork(a, task, id)).value;
@@ -18716,13 +18723,13 @@ fn shutdownCancelHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
         try std.testing.expect(step != .work);
         if (step == .idle) break;
     }
-    try std.testing.expectEqual(refuse, try service.shutdownIncomplete(a));
+    try std.testing.expectEqual(refuse and prior, try service.shutdownIncomplete(a));
     try sessionPublicationReopen(&fixture);
     const child = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.cancelled, child.outcome_kind);
     const reason = if (prior) "old" else "host cancel";
     try std.testing.expectEqualStrings(reason, child.cancellation.?.bytes);
-    if (refuse) {
+    if (refuse and prior) {
         try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
     } else try expectConsumedReply(&fixture, task, pending);
     try service.validateWorkspace(a, task);
@@ -18754,21 +18761,202 @@ test "cancel shutdown settles sibling past publication_refused task" {
     try std.testing.expect(sibling.cancellation != null);
 }
 
-test "cancel shutdown settles paced transient refusal and clears task preparation waits" {
+fn retryClock(io: std.Io, comptime elapsed_ns: i96) std.Io.VTable {
+    var table = io.vtable.*;
+    table.now = struct {
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (clock != .awake) return std.testing.io.vtable.now(context, clock);
+            return .{ .nanoseconds = elapsed_ns };
+        }
+    }.now;
+    return table;
+}
+
+test "cancel shutdown settles a parked child after its cancellation retry delay" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fairRealizationOwner(&fixture, .direct);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const task = try settledFairReply(&fixture, "delayed");
+    const pending = try fairOccurrence(&fixture, task);
+    const id = try shutdownWork(&fixture, task, true);
+    const subject: native.workspace.Subject = .{ .task = task, .work = id };
+    try refuseShutdownReply(&fixture, task, true);
+    const work = (try service.workspaceWork(a, task, id)).value;
+    var clock = retryClock(service.io, 0);
+    service.io.vtable = &clock;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "busy-cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "child" } },
+    );
+    try std.testing.expectEqual(1, injectedFired());
+    clearInjections();
+    const paced = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(paced.cut.?.cancel);
+    _ = try service.workspaceControl(
+        a,
+        "park",
+        task,
+        id,
+        paced.execution_revision,
+        paced.control_revision,
+        .park,
+    );
+    try service.cancelOwned(a, "local", "stop");
+    try std.testing.expect(service.shutdown_pending.contains(subject));
+    try std.testing.expect(service.shutdownWaiting());
+    try std.testing.expectEqual(0, service.runnable.len);
+    try std.testing.expect(service.runnableWaits(subject));
+    clock = retryClock(fixture.io, 5 * std.time.ns_per_s);
+    try std.testing.expect(!service.runnableWaits(subject));
+    service.io = fixture.io;
+    try std.testing.expect(service.shutdownWaiting());
+    for (0..8) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    }
+    try std.testing.expect(!service.shutdownWaiting());
+    try std.testing.expect(try service.shutdownIncomplete(a));
+    try sessionPublicationReopen(&fixture);
+    const stopped = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, stopped.outcome_kind);
+    try std.testing.expectEqualStrings("old", stopped.cancellation.?.bytes);
+    try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
+    try service.validateWorkspace(a, task);
+}
+
+fn settlePacedRoot() !void {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();
     defer clearInjections();
     try legacyOwner(&fixture);
-    const first = (try fixture.service.submit(fixture.frame, "paced-shutdown-1", 10)).receipt.task;
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const task = (try service.submit(a, "paced-shutdown-1", 10)).receipt.task;
+    const clock = retryClock(service.io, 0);
+    service.io.vtable = &clock;
     evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
-    _ = try fixture.service.pump(fixture.frame);
+    _ = try service.pump(a);
+    try std.testing.expectEqual(1, injectedFired());
     clearInjections();
-    try std.testing.expect(fixture.service.runnableWaits(.{ .task = first }));
-    try std.testing.expect(fixture.service.shutdownWaiting());
-    fixture.service.preparations.cancelTaskWaits(first);
-    try std.testing.expect(
-        !fixture.service.preparations.blocks(.{ .task = first, .work = @splat(1) }),
-    );
+    try std.testing.expect(service.runnableWaits(.{ .task = task }));
+    try std.testing.expect(service.shutdownWaiting());
+    try service.cancelOwned(a, "paced", "host cancel");
+    try std.testing.expect(!service.runnableWaits(.{ .task = task }));
+    service.io = fixture.io;
+    try std.testing.expect(try service.shutdownIncomplete(a));
+    try pumpIdle(&fixture);
+    try std.testing.expect(!service.shutdownWaiting());
+    try std.testing.expect(!try service.shutdownIncomplete(a));
+    try expectOutcome(&fixture, task, .cancelled);
+    try restartOwner(&fixture);
+    try expectOutcome(&fixture, task, .cancelled);
+}
+
+fn queueShutdownPreparations(
+    fixture: *FairSchedulingFixture,
+    subjects: [3]native.workspace.Subject,
+    deliver: bool,
+) !u64 {
+    const service = &fixture.service;
+    const pool = &service.preparations;
+    const runtime = try workspace_test_support.packagedRuntime(service.roots, fixture.frame);
+    const checks = service.roots.checks();
+    pool.abandon();
+    for (subjects, [_]u8{ 1, 2, 2 }) |subject, key| {
+        pool.current = subject;
+        defer pool.current = null;
+        try pool.request(@splat(key), sourceRequest(checks, runtime, key));
+    }
+    for (subjects) |subject| try std.testing.expect(pool.blocks(subject));
+    try std.testing.expectEqual(2, pool.queued.items.len);
+    try std.testing.expectEqual(2 * runtime.len, pool.budget.?.used.load(.monotonic));
+    try std.testing.expect(service.shutdownWaiting());
+    if (!deliver) return runtime.len;
+    var shared_bytes: u64 = 0;
+    for ([_]u8{ 1, 2 }) |key| {
+        const result = try pool.prepare(@splat(key), sourceRequest(checks, runtime, key));
+        defer result.deinit();
+        try std.testing.expect(result.value == .bytes and result.value.bytes.len > 0);
+        if (key == 2) shared_bytes = result.value.bytes.len;
+    }
+    try std.testing.expectEqual(0, pool.queued.items.len);
+    try std.testing.expectEqual(0, pool.waiting.items.len);
+    try std.testing.expectEqual(3, pool.deliveries.items.len);
+    for (subjects) |subject| {
+        for (pool.deliveries.items) |delivery| {
+            if (contracts.eql(delivery.subject, subject) and !delivery.failed) break;
+        } else return error.MissingPreparationDelivery;
+    }
+    try std.testing.expect(pool.bytes > shared_bytes);
+    try std.testing.expectEqual(pool.bytes, pool.budget.?.used.load(.monotonic));
+    return shared_bytes;
+}
+
+test "cancel shutdown settles paced transient refusal and clears task preparation waits" {
+    try settlePacedRoot();
+    for ([_]bool{ false, true }) |deliver| {
+        var fixture: FairSchedulingFixture = .{};
+        defer fixture.deinit();
+        try fairRealizationOwner(&fixture, .direct);
+        const a = fixture.frame;
+        const service = &fixture.service;
+        const pool = &service.preparations;
+        const task = (try service.submit(a, "waiting-root", 4)).receipt.task;
+        const work = try workspace_test_support.startYieldingWork(service, a, task);
+        const other = (try service.submit(a, "waiting-peer", 4)).receipt.task;
+        const root: native.workspace.Subject = .{ .task = task };
+        const child: native.workspace.Subject = .{ .task = task, .work = work };
+        const peer: native.workspace.Subject = .{ .task = other };
+        const kept = try queueShutdownPreparations(&fixture, .{ root, child, peer }, deliver);
+        _ = try service.requestCancel(a, "stop-root", task, "stop");
+        try std.testing.expect(!pool.blocks(root) and !pool.blocks(child));
+        try std.testing.expectEqual(kept, pool.budget.?.used.load(.monotonic));
+        try std.testing.expectEqual(null, (try service.task(a, other)).value.cancellation);
+        const shared: [32]u8 = @splat(2);
+        if (deliver) {
+            try std.testing.expectEqual(1, pool.deliveries.items.len);
+            try std.testing.expectEqualDeep(peer, pool.deliveries.items[0].subject);
+            try std.testing.expectEqual(shared, pool.deliveries.items[0].key);
+            try std.testing.expectEqual(1, pool.ready.items.len);
+            try std.testing.expectEqual(1, pool.ready.items[0].held);
+            try std.testing.expectEqual(kept, pool.bytes);
+        } else {
+            try std.testing.expect(pool.blocks(peer));
+            try std.testing.expectEqual(1, pool.waiting.items.len);
+            try std.testing.expectEqual(1, pool.queued.items.len);
+            try std.testing.expectEqual(shared, pool.queued.items[0].key);
+        }
+        try service.cancelOwned(a, "remaining", "host cancel");
+        try std.testing.expectEqual(0, pool.waiting.items.len);
+        try std.testing.expectEqual(0, pool.queued.items.len);
+        try std.testing.expectEqual(0, pool.deliveries.items.len);
+        try std.testing.expectEqual(0, pool.ready.items.len);
+        try std.testing.expectEqual(0, pool.bytes);
+        try std.testing.expectEqual(0, pool.budget.?.used.load(.monotonic));
+        for (0..16) |_| {
+            const step = try service.pump(a);
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        } else return error.ShutdownNotSettled;
+        try std.testing.expect(!service.shutdownWaiting());
+        try std.testing.expect(!try service.shutdownIncomplete(a));
+        try sessionPublicationReopen(&fixture);
+        for ([_][16]u8{ task, other }) |id|
+            try std.testing.expectEqual(.cancelled, (try service.task(a, id)).value.outcome_kind);
+        const stopped = (try service.workspaceWork(a, task, work)).value;
+        try std.testing.expectEqual(.cancelled, stopped.outcome_kind);
+        try std.testing.expectEqualStrings("stop", stopped.cancellation.?.bytes);
+    }
 }
 
 test "T-m6 stampAdmitted rejects null at, abandon preserves floor, reopening preserves cancel" {

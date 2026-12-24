@@ -133,7 +133,11 @@ fn bytewiseVersions(e: inspection.Emit) !VersionFunction {
 
 const Subject = enum { count, versions };
 
-fn image(allocator: std.mem.Allocator, comptime subject: Subject, form: Form) ![]u8 {
+fn prepare(
+    allocator: std.mem.Allocator,
+    comptime subject: Subject,
+    form: Form,
+) !invocation.Program {
     var builder = horos.source.Builder.init(allocator);
     defer builder.deinit();
     const c = try a.Context.init(&builder);
@@ -152,25 +156,34 @@ fn image(allocator: std.mem.Allocator, comptime subject: Subject, form: Form) ![
     defer compiled.deinit();
     const length = try horos.data.program_image.encodedLength(compiled.image());
     const bytes = try allocator.alloc(u8, length);
-    errdefer allocator.free(bytes);
+    defer allocator.free(bytes);
     _ = try horos.data.program_image.encode(allocator, compiled.image(), bytes);
-    return bytes;
+    return invocation.Program.init(allocator, bytes);
 }
 
 fn run(
     comptime Result: type,
     allocator: std.mem.Allocator,
-    program: []const u8,
+    program: *const invocation.Program,
     args: anytype,
 ) !?Result {
     const input = try contracts.encodeOwned(@TypeOf(args), allocator, args);
     defer allocator.free(input);
-    var output = try invocation.invoke(allocator, .{
-        .image = program,
-        .instance = .{ .initial_args = input },
-    });
-    defer output.deinit();
-    switch (output.record) {
+    var execution = try invocation.Execution.start(program, allocator, input);
+    defer execution.deinit();
+    const arena = execution.arena.allocator();
+    const published = try program.host.publish(
+        execution.resident,
+        .{ .encoded = arena },
+        .none,
+        .{ .checkpoint = .inline_state },
+    );
+    const output = try horos.data.invocation.decode(
+        horos.data.invocation.Outcome,
+        arena,
+        published.outcome.encoded,
+    );
+    switch (output.value) {
         .completed => |bytes| {
             var decoded = try contracts.decodeOwned(Result, allocator, bytes);
             defer decoded.deinit();
@@ -198,10 +211,10 @@ fn generatedChunk(random: std.Random, buffer: []u8) []u8 {
 
 test "native_owner_tests. guest line-feed spans count what the byte loop counted" {
     const allocator = std.testing.allocator;
-    const primitive = try image(allocator, .count, .primitive);
-    defer allocator.free(primitive);
-    const bytewise = try image(allocator, .count, .bytewise);
-    defer allocator.free(bytewise);
+    var primitive = try prepare(allocator, .count, .primitive);
+    defer primitive.deinit();
+    var bytewise = try prepare(allocator, .count, .bytewise);
+    defer bytewise.deinit();
     var prng = std.Random.DefaultPrng.init(0x6c66_7370_616e);
     const random = prng.random();
     var buffer: [inspection.chunk_bytes]u8 = undefined;
@@ -211,17 +224,17 @@ test "native_owner_tests. guest line-feed spans count what the byte loop counted
         const count = random.uintLessThan(u64, 1 << 32);
         const args: Count = .{ .bytes = .{ .bytes = bytes }, .index = index, .count = count };
         const expected = lineFeeds(bytes, index, count);
-        try std.testing.expectEqual(@as(?u64, expected), try run(u64, allocator, bytewise, args));
-        try std.testing.expectEqual(@as(?u64, expected), try run(u64, allocator, primitive, args));
+        try std.testing.expectEqual(@as(?u64, expected), try run(u64, allocator, &bytewise, args));
+        try std.testing.expectEqual(@as(?u64, expected), try run(u64, allocator, &primitive, args));
     }
 }
 
 test "native_owner_tests. one guest equal compares versions as the element loop did" {
     const allocator = std.testing.allocator;
-    const primitive = try image(allocator, .versions, .primitive);
-    defer allocator.free(primitive);
-    const bytewise = try image(allocator, .versions, .bytewise);
-    defer allocator.free(bytewise);
+    var primitive = try prepare(allocator, .versions, .primitive);
+    defer primitive.deinit();
+    var bytewise = try prepare(allocator, .versions, .bytewise);
+    defer bytewise.deinit();
     var prng = std.Random.DefaultPrng.init(0x7665_7273);
     const random = prng.random();
     for (0..48) |case| {
@@ -232,9 +245,119 @@ test "native_owner_tests. one guest equal compares versions as the element loop 
         if (case % 3 != 0) right[random.uintLessThan(usize, 32)] ^= flip;
         const args: Versions = .{ .left = left, .right = right, .index = 0 };
         const expected = std.mem.eql(u8, &left, &right);
-        const old = try run(bool, allocator, bytewise, args);
-        const new = try run(bool, allocator, primitive, args);
+        const old = try run(bool, allocator, &bytewise, args);
+        const new = try run(bool, allocator, &primitive, args);
         try std.testing.expectEqual(@as(?bool, expected), old);
         try std.testing.expectEqual(@as(?bool, expected), new);
+    }
+}
+
+const InspectionGuest = struct {
+    pub fn emit(c: protean.Context) !horos.source.Module {
+        const b = c.builder;
+        const allocator = b.arena.child_allocator;
+        const object = try inspection.emit(allocator);
+        defer allocator.free(object);
+        const subject = try c.schema(inspection.Subject);
+        const unit = try c.schema(void);
+        const read = try a.interop.operationId(c.author, try c.external(
+            inspection.read_identity,
+            try c.schema(inspection.Read),
+            try c.schema(inspection.Reply),
+            .read,
+        ));
+        const close = try a.interop.operationId(c.author, try c.external(
+            inspection.close_identity,
+            subject,
+            unit,
+            .read,
+        ));
+        const tool = try protean.tools.declareCompiled(c, .{
+            .instance = "text",
+            .object = object,
+            .entry = "inspect",
+            .identity = inspection.name,
+            .payload = try a.interop.schemaId(c.author, subject),
+            .result = try a.interop.schemaId(c.author, try c.schema(inspection.Result)),
+            .effects = &.{
+                .{ .symbol = "read", .effect = read },
+                .{ .symbol = "close", .effect = close },
+            },
+        });
+        const main = try b.declare(&.{tool.payload}, tool.result, &.{ read, close }, &.{});
+        const input = try b.reference(b.parameter(main, 0));
+        try b.define(main, try protean.tools.perform(c, tool, input));
+        return b.module(main, try a.interop.schemaId(c.author, unit));
+    }
+};
+
+fn answerInspection(
+    session: *invocation.Execution,
+    identity: []const u8,
+    expected: anytype,
+    reply: anytype,
+) !void {
+    const protocol = horos.data.invocation;
+    const allocator = session.arena.allocator();
+    const outcome = try session.run(std.math.maxInt(u64));
+    try std.testing.expect(outcome == .requested);
+    var request = try protocol.decode(protocol.Request, allocator, outcome.requested.request);
+    defer request.deinit();
+    try std.testing.expectEqualStrings(identity, request.value.binding.semantic_identity);
+    const payload = try contracts.encodeOwned(@TypeOf(expected), allocator, expected);
+    try std.testing.expectEqualSlices(u8, payload, request.value.binding.payload);
+    session.control = .{ .reply = try protocol.encodeOwned(protocol.Result, allocator, .{
+        .request_identity = request.value.request_identity,
+        .value = try contracts.encodeOwned(@TypeOf(reply), allocator, reply),
+    }) };
+}
+
+test "native_owner_tests. emitted inspection checks every version byte and closes the subject" {
+    const allocator = std.testing.allocator;
+    var compiled = try protean.compile(allocator, protean.system(.{
+        .InitialArgs = inspection.Subject,
+        .Result = inspection.Result,
+        .Failure = void,
+        .application = InspectionGuest,
+    }));
+    defer compiled.deinit();
+    const bytes = try compiled.encode(allocator);
+    defer allocator.free(bytes);
+    var program = try invocation.Program.init(allocator, bytes);
+    defer program.deinit();
+    const subject: inspection.Subject = .{
+        .name = .{ .bytes = "sample" },
+        .version = "0123456789abcdefghijklmnopqrstuv".*,
+        .length = 4,
+    };
+    const input = try contracts.encodeOwned(inspection.Subject, allocator, subject);
+    defer allocator.free(input);
+    const read: inspection.Read = .{
+        .subject = subject,
+        .offset = 0,
+        .maximum = inspection.chunk_bytes,
+    };
+    for (0..subject.version.len + 1) |case| {
+        var session = try invocation.Execution.start(&program, allocator, input);
+        defer session.deinit();
+        var version = subject.version;
+        if (case != 0) version[case - 1] ^= 0x80;
+        const reply: inspection.Reply = .{ .chunk = .{
+            .version = version,
+            .offset = 0,
+            .bytes = .{ .bytes = "a\nb\n" },
+            .eof = true,
+        } };
+        try answerInspection(&session, inspection.read_identity, read, reply);
+        try answerInspection(&session, inspection.close_identity, subject, {});
+        const outcome = try session.run(std.math.maxInt(u64));
+        try std.testing.expect(outcome == .completed);
+        var result = try contracts.decodeOwned(inspection.Result, allocator, outcome.completed);
+        defer result.deinit();
+        const expected: inspection.Result = if (case == 0)
+            .{ .ok = .{ .bytes = 4, .newlines = 2 } }
+        else
+            .invalid_reply;
+        try std.testing.expectEqual(expected, result.value);
     }
 }

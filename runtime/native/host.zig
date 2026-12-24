@@ -1257,6 +1257,7 @@ fn driveHuman(
                     slot.busy(),
                     service.runnable.len != 0,
                     service.placementActive(),
+                    shutdown_at != null and service.shutdownWaiting(),
                 )) {
                     if (step == .idle) try slot.idleWait(.fromMilliseconds(20));
                     continue;
@@ -1369,8 +1370,14 @@ fn shutdownCanPark(
 ) bool {
     return mode == .park or pump_failed or (pump_idle and !placement_active and !shutdown_waiting);
 }
-fn humanCanPark(worker_live: bool, runnable: bool, placement_active: bool) bool {
-    return !worker_live and !runnable and !placement_active;
+fn humanCanPark(
+    worker_live: bool,
+    runnable: bool,
+    placement_active: bool,
+    shutdown_waiting: bool,
+) bool {
+    const idle = !worker_live and !runnable;
+    return shutdownCanPark(.cancel, false, idle, placement_active, shutdown_waiting);
 }
 test "cancel shutdown retains placement activity until quiescence or failure" {
     for ([_]bool{ false, true }) |idle| {
@@ -1386,12 +1393,12 @@ test "cancel shutdown retains placement activity until quiescence or failure" {
                 try std.testing.expect(
                     shutdownCanPark(.cancel, true, idle, placement_active, waiting),
                 );
-            }
-            for ([_]bool{ false, true }) |worker_live| {
-                try std.testing.expectEqual(
-                    !worker_live and idle and !placement_active,
-                    humanCanPark(worker_live, !idle, placement_active),
-                );
+                for ([_]bool{ false, true }) |worker_live| {
+                    try std.testing.expectEqual(
+                        !worker_live and idle and !placement_active and !waiting,
+                        humanCanPark(worker_live, !idle, placement_active, waiting),
+                    );
+                }
             }
         }
     }

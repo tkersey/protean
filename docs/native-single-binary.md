@@ -341,7 +341,11 @@ delivery status.
 A capture adapter returns CaptureVerdict.accepted with its projection or
 CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
 the owner records the refused attempt. A pending cancellation can then dispose
-that attempt and the raw bytes remain retained. Unavailable context, stale
+that attempt and the raw bytes remain retained. If cancellation has already
+taken effect and a work cleanup request is refused, another cancellation
+leaves that request parked with the same attempt. It does not authorize
+another dispatch. Shutdown reports the outstanding cleanup as incomplete.
+Unavailable context, stale
 consumers, invalid projected reply schemas and adapter errors normally park
 the original capture for retry. If the adapter returns `Busy`, `Capacity`,
 `Closed`, `Constraint`, `AlreadyOpen` or `RecoveryRequired`, the error propagates
@@ -954,8 +958,12 @@ cancellation.
 A cancel ends a root, residual or work turn that carries a refusal, including the cancel
 the owner issues to a residual when its task is cancelled. Its attempt key is
 decided, its commit advances the turn's execution revision, and the
-cancellation runs from the last committed checkpoint. A cancel is refused when
-the refused turn is itself a cancel; an owner-issued cancel refused this way is
+cancellation runs from the last committed checkpoint. If a root or work owes
+a saved reply, the first cancellation ends the refused ordinary turn and
+keeps the reply for delivery with zero guest allowance. Another cancellation
+cannot reset that delivery's refusal count or replace cleanup after the
+cancellation has taken effect. A cancel is refused when the refused turn is
+itself a cancel. An owner-issued cancel refused this way is
 recorded once, as a task transition that advances the task's revision, and not
 retried until the residual or its premises change. Recovery compares the
 decoded residual, control revision and premises of the cleanup event.

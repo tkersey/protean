@@ -45,11 +45,16 @@ pub const Turn = union(enum) {
             .work => |row| .{ .task = task, .work = row.id },
         };
     }
-    fn canCancel(self: Turn, task: state.Task, delivery: ?Delivery, unknown: bool) bool {
+    fn canCancel(
+        self: Turn,
+        task: state.Task,
+        delivery: ?Delivery,
+        unknown: bool,
+        target: CancelTarget,
+    ) bool {
         return switch (self) {
-            .root => !task.cancellation_applied and deliveryCanCancel(delivery),
-            .work => |row| !row.cancellation_applied and
-                (deliveryCanCancel(delivery) or (unknown and delivery == .unknown)),
+            .root => cancelReplaces(task, delivery, false, target),
+            .work => |row| cancelReplaces(row.*, delivery, unknown, target),
             .residual => true,
             .succession => !task.cancellation_applied,
         };
@@ -69,14 +74,15 @@ pub const Turn = union(enum) {
         record: state.CutRecord,
         delivery: ?Delivery,
     ) Facts {
-        const cancelling =
-            (input.cancel_command and self.canCancel(task, delivery, input.cancel_unknown)) or
-            switch (self) {
-                .root => supersedes(task, delivery),
-                .succession => task.cancellation != null and !task.cancellation_applied,
-                .residual => |row| !row.cancellation_applied,
-                .work => |row| supersedes(row.*, delivery),
-            };
+        const target: CancelTarget = if (record.class != null) .refused else .retained;
+        const replaces = input.cancel_command and
+            self.canCancel(task, delivery, input.cancel_unknown, target);
+        const cancelling = replaces or switch (self) {
+            .root => supersedes(task, delivery),
+            .succession => task.cancellation != null and !task.cancellation_applied,
+            .residual => |row| !row.cancellation_applied,
+            .work => |row| supersedes(row.*, delivery),
+        };
         return .{
             .cancelling = cancelling,
             .cancel = input.turn_cancel orelse record.cancel,
@@ -85,6 +91,19 @@ pub const Turn = union(enum) {
         };
     }
 };
+
+const CancelTarget = enum { refused, retained };
+
+pub fn cancelReplaces(
+    row: anytype,
+    delivery: ?Delivery,
+    unknown: bool,
+    target: CancelTarget,
+) bool {
+    if (row.cancellation_applied) return false;
+    if (delivery == .settled_reply) return target == .refused and row.cancellation == null;
+    return deliveryCanCancel(delivery) or (unknown and delivery == .unknown);
+}
 
 pub fn deliveryCanCancel(delivery: ?Delivery) bool {
     const state_tag = delivery orelse return true;
@@ -953,7 +972,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .record = record,
                 .stored = stored,
                 .facts = turn.facts(parent, input, record, delivery),
-                .can_cancel = turn.canCancel(parent, delivery, input.cancel_unknown),
+                .can_cancel = turn.canCancel(parent, delivery, input.cancel_unknown, .refused),
             };
         }
 
@@ -2197,7 +2216,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         value.id,
                         value.current_occurrence,
                     );
-                    if (turn.canCancel(value.*, delivery, false)) {
+                    if (turn.canCancel(value.*, delivery, false, .retained)) {
                         try abandon(value, turn, saved.value.floor);
                         return saved;
                     }

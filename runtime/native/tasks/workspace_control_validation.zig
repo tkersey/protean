@@ -332,9 +332,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             (!unknown and try ctx.pendingNonCancel(before));
                         return replaces and ctx.cancelAbandoned(before, control);
                     }
-                    const can_cancel = !before.control.cancellation_applied and
-                        (turn_verdict.deliveryCanCancel(before.control.delivery) or
-                            (unknown and before.control.delivery == .unknown));
+                    const can_cancel = turn_verdict.cancelReplaces(
+                        before.control,
+                        before.control.delivery,
+                        unknown,
+                        .refused,
+                    );
                     const facts: turn_verdict.Facts =
                         .{ .cancelling = can_cancel, .cancel = record.?.cancel };
                     if (turn_verdict.Verdict.validate(record.?, facts, .reopen) != .abandons)
@@ -347,10 +350,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn replacesTurn(ctx: *@This(), before: state.WorkPublication, unknown: bool) bool {
                     const record = ctx.initial.?.work.cut orelse return false;
                     return record.class == null and before.outer_operation == null and
-                        before.control.cancellation == null and
-                        !before.control.cancellation_applied and
-                        (turn_verdict.deliveryCanCancel(before.control.delivery) or
-                            (unknown and before.control.delivery == .unknown));
+                        before.control.cancellation == null and turn_verdict.cancelReplaces(
+                        before.control,
+                        before.control.delivery,
+                        unknown,
+                        .retained,
+                    );
                 }
                 fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
                     if (before.outer_operation == null or
@@ -1224,6 +1229,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             }
                         },
                         .cancel => |reason| {
+                            if (before.control.delivery == .refused and
+                                before.control.cancellation_applied and
+                                (advanced or ctx.item.outer_operation != null))
+                                return error.InvalidArchive;
                             ctx.expected.cancellation = ctx.expected.cancellation orelse reason;
                             if (before.control.delivery == .captured and
                                 ctx.expected.blocker == .publication_refused)
@@ -1259,6 +1268,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .dispatching => .active,
                         .captured => .queued,
                         .unknown => try ctx.unknownCancelSchedule(),
+                        .refused => if (ctx.expected.cancellation_applied)
+                            .parked
+                        else
+                            error.InvalidArchive,
                         else => error.InvalidArchive,
                     };
                 }
