@@ -14859,6 +14859,49 @@ fn exerciseSemanticPages(
     const packaged: SemanticRuntime = .{ .selector = installed.digest, .bytes = packaged_bytes };
     const edited = try editedSemanticRuntime(fixture, program, packaged_bytes);
     try exerciseSemanticRuntimes(fixture, packaged, edited);
+    try deriveWithSemanticEvidence(fixture, installed.digest, program);
+}
+
+fn deriveWithSemanticEvidence(f: SemanticPages, runtime: [32]u8, program: [32]u8) !void {
+    const a = f.a;
+    const service = f.service;
+    const retained = try service.workspaceCommand(a, "retain-source", f.task, .{
+        .context = .{ .materialize = .{
+            .input = .{ .semantic_source = .{
+                .subject = .{ .runtime = try workspaceRef(a, .runtime, runtime) },
+                .module = .{ .selected = .{} },
+            } },
+            .sources = .{ .items = &.{} },
+        } },
+    });
+    const source_ref = try semanticReference(a, retained, "value");
+    const number = try observerAccumulator(service, a, f.task, program);
+    const ordered = [_]contracts.workspace.Ref{ source_ref, number, source_ref, number };
+    const command: contracts.workspace.Command = .{ .context = .{ .materialize = .{
+        .input = .{ .value = .{ .reference = number } },
+        .sources = .{ .items = ordered[0..3] },
+    } } };
+    const db = &service.namespace.store;
+    db.invalidateArchiveIndex();
+    const before = (try service.task(a, f.task)).value.revision;
+    const reply = try service.workspaceCommand(a, "derive", f.task, command);
+    const result = try semanticReference(a, reply, "value");
+    try std.testing.expectEqualDeep(result, reply.evidence.?);
+    const key = try native.workspace.custodyId(a, f.task, try nativeIdentity(result));
+    const bytes = (try db.recordBytes(a, "workspace_value", key, f.task)).?;
+    defer a.free(bytes);
+    var saved = try contracts.decodeOwned(native.workspace.Value, a, bytes);
+    defer saved.deinit();
+    try std.testing.expectEqual(.judgment, saved.value.derivation.kind);
+    const sources = saved.value.derivation.sources.items;
+    try std.testing.expectEqual(ordered.len, sources.len);
+    for (ordered, sources) |expected, actual|
+        try std.testing.expectEqualDeep(try nativeIdentity(expected), actual.digest);
+    db.invalidateArchiveIndex();
+    const replay = try service.workspaceCommand(a, "derive", f.task, command);
+    try std.testing.expectEqualDeep(result, try semanticReference(a, replay, "value"));
+    try std.testing.expectEqual(before + 1, (try service.task(a, f.task)).value.revision);
+    try service.validateWorkspace(service.allocator, f.task);
 }
 
 fn exerciseSemanticRuntimes(

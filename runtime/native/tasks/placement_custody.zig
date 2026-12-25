@@ -134,17 +134,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const local = self.residents;
             defer self.residents = local;
-            const epoch = self.scheduling.retained_epoch;
+            var changed = false;
             var next = self.namespace.services.first;
             while (next) |pool| : (next = pool.next) {
                 const active = pool.active orelse continue;
                 if (!placed(active, .{ .task = parent.value.id })) continue;
                 self.residents = pool;
-                if (pool == local and boundary == .checkpoint) {
-                    try Lifecycle.retire(self, a);
-                } else _ = try Lifecycle.retainActive(self, a);
+                const refused = if (pool == local and boundary == .checkpoint)
+                    try Lifecycle.displace(self, a, .retire)
+                else
+                    try Lifecycle.retainActive(self, a);
+                changed = changed or refused;
             }
-            if (epoch == self.scheduling.retained_epoch) return;
+            if (!changed) return;
             const refreshed = try self.task(a, parent.value.id);
             parent.deinit();
             parent.* = refreshed;

@@ -39,7 +39,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
         const requireCustody = Lifecycle.requireCustody;
         const release = Lifecycle.release;
-        const retire = Lifecycle.retire;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
@@ -764,10 +763,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn residualResident(
             self: *Self,
             a: std.mem.Allocator,
-            parent: state.Task,
+            parent: *state.Task,
             value: state.ControllerResidual,
         ) !*evaluator.Driver {
-            try Lifecycle.focus(self, a, .{ .task = parent.id, .residual = value.id });
+            const subject: workspace.Subject = .{ .task = parent.id, .residual = value.id };
+            try Lifecycle.focus(self, a, subject, parent);
             if (self.residents.active) |active| {
                 if (std.meta.eql(active.task, parent.id) and active.subject == .residual and
                     std.meta.eql(active.subject.residual, value.id) and
@@ -780,10 +780,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             active.residual_traced,
                         )))
                     return active.driver.work;
-                try retire(self, a);
+                try Lifecycle.displaceFor(self, a, parent, .retire);
             }
             const revision = try std.math.add(u64, value.execution_revision, 1);
-            const binding = try controllerBinding(self, a, parent, value.controller);
+            const binding = try controllerBinding(self, a, parent.*, value.controller);
             const image = try store(self).objectContent(a, binding.image, null);
             defer a.free(image.bytes);
             const runtime = try controllerRuntime(self, a, parent.id, binding.image, value.runtime);
@@ -796,7 +796,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 break :blk try restoreResidualCapsule(
                     self,
                     a,
-                    parent,
+                    parent.*,
                     value,
                     pending,
                     image,
@@ -805,7 +805,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     revision,
                     &ready,
                 );
-            } else try restartResidual(self, a, parent, value, image, runtime);
+            } else try restartResidual(self, a, parent.*, value, image, runtime);
             const restored = driver.advancing();
             if (!restored) if (root_control) |bytes| {
                 self.allocator.free(bytes);
@@ -945,10 +945,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual: state.ControllerResidual,
         ) !Step {
             const task_id = parent.id;
-            const epoch = self.scheduling.retained_epoch;
-            const driver = try residualResident(self, a, parent, residual);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            const driver = try residualResident(self, a, &latest, residual);
             var current: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (current) |*item| item.deinit();
             if (residual.current_occurrence) |occurrence_id| current = try record(
@@ -1115,12 +1113,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.ControllerResidual,
             decision: cuts.Decision,
         ) !Step {
-            const epoch = self.scheduling.retained_epoch;
-            try retire(self, a);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
             if (decision == .retry) {
-                _ = try residualResident(self, a, latest, initial);
+                _ = try residualResident(self, a, &latest, initial);
                 return .progressed;
             }
             var residual = initial;
@@ -1137,7 +1133,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try ControllerState.putResidual(self, residual);
                     try self.namespace.commit("controller.residual-restart");
                 }
-                const driver = try residualResident(self, a, latest, residual);
+                const driver = try residualResident(self, a, &latest, residual);
                 if (dropped) |saved| try driver.carryDropped(saved);
                 return .progressed;
             }

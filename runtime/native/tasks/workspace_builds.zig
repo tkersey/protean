@@ -914,7 +914,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try store(self).begin();
                     errdefer store(self).rollback();
                     if (prepared) |binding| {
-                        const row = try binding.publish(self);
+                        const row = try binding.publish(store(self));
                         const code = input.validate.candidate.bytes;
                         try Programs.warmExecutionRuntime(self, a, code, row.artifact);
                         runtime = try workspace.runtimeSelection(a, row);

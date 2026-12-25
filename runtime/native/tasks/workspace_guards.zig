@@ -811,10 +811,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             var provisional = work;
             provisional.outer_operation = guard.reference_operation;
-            const epoch = self.scheduling.retained_epoch;
-            const driver = try workspaceResident(self, a, provisional);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            const driver = try workspaceResident(self, a, &latest, provisional);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             const started = std.Io.Clock.awake.now(self.io);
@@ -928,10 +926,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
-            const epoch = self.scheduling.retained_epoch;
-            try retire(self, a);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
             work.floor = try Refusals.floorOf(self, a, work.floor, guard.reference_operation);
             guard.reference_operation = null;
             guard.disposition = .diverged;

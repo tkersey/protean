@@ -569,7 +569,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             image: storage.Content,
             blocker: ?state.Blocker,
         ) !evaluator.Driver.Published {
-            try retire(self, a);
             const reference = try workspaceStartDriver(self, a, start, id, image, .reference);
             return reference.publish(a, .none, startQuantum(reference, blocker));
         }
@@ -685,7 +684,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial_basis: stage.Basis,
             blocker: ?state.Blocker,
         ) !cuts.Decision {
-            const epoch = self.scheduling.retained_epoch;
+            try Lifecycle.displaceFor(self, a, parent, .retire);
             const restored = switch (try restartForInitialCut(
                 self,
                 a,
@@ -697,7 +696,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .published => |value| value,
                 .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
-            try Refusals.syncParent(self, a, parent, epoch);
             a.free(publication.outcome);
             publication.* = restored;
             var basis = initial_basis;
@@ -771,9 +769,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).objectContent(a, artifact.value.description.image, null);
             defer a.free(image.bytes);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            const epoch = self.scheduling.retained_epoch;
-            try Lifecycle.shelve(self, a);
-            try Refusals.syncParent(self, a, &parent.value, epoch);
+            try Lifecycle.displaceFor(self, a, &parent.value, .shelve);
             const trial_view = if (start.trial != .none)
                 try controllerView(self, a, parent.value)
             else

@@ -72,9 +72,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const host = self.recordingHost();
             const prepared = try inspectionRuntime(self, a, work);
             defer releasePrepared(host, prepared);
+            return encodeInspection(self, a, prepared);
+        }
+        pub fn encodeInspection(
+            self: *Self,
+            a: std.mem.Allocator,
+            prepared: kosmos.Prepared,
+        ) ![]u8 {
+            const host = self.recordingHost();
             const runtime = try host.retainRuntime(prepared);
             defer task_types.releaseRuntime(host, runtime);
             return host.encodeRuntime(runtime, a);
+        }
+        pub fn prepareInspection(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            observation: workspace.WorkObservation,
+        ) !kosmos.Prepared {
+            if (!contracts.eql(observation.work.task, task_id)) return error.Denied;
+            try validateWorkspacePublication(self, a, task_id, observation);
+            return inspectionRuntime(self, a, observation.work);
         }
         pub fn workspaceInspectionBytes(
             self: *Self,
@@ -82,14 +100,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             origin: workspace.Inspection,
         ) !InspectionValue {
-            const work = origin.observation.work;
-            if (!std.meta.eql(work.task, task_id)) return error.Denied;
-            try validateWorkspacePublication(self, a, task_id, origin.observation);
-            const host = self.recordingHost();
-            const prepared = try inspectionRuntime(self, a, work);
-            defer releasePrepared(host, prepared);
+            const prepared = try prepareInspection(self, a, task_id, origin.observation);
+            defer releasePrepared(self.recordingHost(), prepared);
             const code = try store(self).object(a, origin.runtime_code, null);
             defer a.free(code);
+            return renderInspection(self, a, task_id, origin, prepared);
+        }
+        pub fn renderInspection(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            origin: workspace.Inspection,
+            prepared: kosmos.Prepared,
+        ) !InspectionValue {
+            const work = origin.observation.work;
+            const host = self.recordingHost();
             const identity = try task_types.preparedIdentity(host, prepared);
             if (!contracts.eql(identity, origin.runtime_code.digest))
                 return error.InvalidRuntime;
@@ -411,16 +436,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: state.Reference,
             derivation: workspace.Derivation,
         ) !state.Reference {
+            return writeValue(store(self), a, task_id, schema, value, derivation);
+        }
+        pub fn writeValue(
+            db: *storage.Store,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            schema: state.Reference,
+            value: state.Reference,
+            derivation: workspace.Derivation,
+        ) !state.Reference {
             const provenance_bytes = try contracts.encodeOwned(workspace.Derivation, a, derivation);
             defer a.free(provenance_bytes);
             const artifact: workspace.ValueArtifact = .{
                 .schema = schema,
                 .value = value,
-                .provenance = try store(self).putObject(provenance_bytes),
+                .provenance = try db.putObject(provenance_bytes),
             };
             const bytes = try contracts.encodeOwned(workspace.ValueArtifact, a, artifact);
             defer a.free(bytes);
-            const ref = try store(self).putObject(bytes);
+            const ref = try db.putObject(bytes);
             const key = try workspaceContentCustody(a, task_id, ref.digest);
             const record_value: workspace.Value = .{
                 .id = key,
@@ -429,12 +464,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .description = artifact,
                 .derivation = derivation,
             };
-            if (try store(self).recordBytes(a, "workspace_value", key, task_id)) |prior| {
+            if (try db.recordBytes(a, "workspace_value", key, task_id)) |prior| {
                 defer a.free(prior);
                 const expected = try contracts.encodeOwned(workspace.Value, a, record_value);
                 defer a.free(expected);
                 if (!same(prior, expected)) return error.CorruptState;
-            } else try store(self).createRecord(
+            } else try db.createRecord(
                 workspace.Value,
                 "workspace_value",
                 key,

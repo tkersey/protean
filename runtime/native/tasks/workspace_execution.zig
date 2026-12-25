@@ -49,7 +49,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const requireCustody = Lifecycle.requireCustody;
         const requireRuntimePolicy = Observations.requireRuntimePolicy;
         const retainObservedOuter = Observers.retainObservedOuter;
-        const retire = Lifecycle.retire;
         const runtimeProvenance = Guards.runtimeProvenance;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
@@ -362,10 +361,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn workspaceResident(
             self: *Self,
             a: std.mem.Allocator,
+            parent: *state.Task,
             value: workspace.Work,
         ) !*evaluator.Driver {
-            try Lifecycle.dropTurn(self, .{ .task = value.task, .work = value.id });
-            try Lifecycle.focus(self, a, .{ .task = value.task, .work = value.id });
+            if (!contracts.eql(value.task, parent.id)) return error.InvalidState;
+            const subject: workspace.Subject = .{ .task = value.task, .work = value.id };
+            try Lifecycle.dropTurn(self, subject);
+            try Lifecycle.focus(self, a, subject, parent);
             const capsule: ?state.Reference = if (value.outer_operation) |op| op.capsule else null;
             if (self.residents.active) |active| {
                 const traced = value.runtime_trace != null;
@@ -376,7 +378,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     contracts.eql(active.outer_operation, capsule) and
                     (capsule != null or try readyForTurn(self, active, value.floor, traced)))
                     return active.driver.work;
-                try retire(self, a);
+                try Lifecycle.displaceFor(self, a, parent, .retire);
             }
             const revision = try std.math.add(u64, value.execution_revision, 1);
             var artifact = try self.workspaceProgram(a, value.task, value.program);
@@ -1017,7 +1019,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return .progressed;
             }
             if (try pumpWorkCut(self, a, &parent.value, &saved.value, subject)) |step| return step;
-            if (try continueTurn(self, a, parent.value, saved.value)) return .progressed;
+            if (try continueTurn(self, a, &parent.value, saved.value)) return .progressed;
             if (saved.value.outer_operation != null) {
                 _ = try workspacePumpWork(
                     self,
@@ -1443,7 +1445,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn continueTurn(
             self: *Self,
             a: std.mem.Allocator,
-            parent: state.Task,
+            parent: *state.Task,
             initial: workspace.Work,
         ) !bool {
             const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
@@ -1459,11 +1461,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => return err,
             };
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            const epoch = self.scheduling.retained_epoch;
-            try Lifecycle.focus(self, a, subject);
+            try Lifecycle.focus(self, a, subject, parent);
             if (self.residents.active == null) return false;
-            var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
             const turn = self.residents.active.?.turn.?;
             self.residents.active.?.turn = null;
             var consumed = false;
@@ -1480,7 +1479,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             _ = try workspacePumpDriver(
                 self,
                 a,
-                latest,
+                parent.*,
                 initial,
                 self.residents.active.?.driver.work,
                 control.value,
@@ -1503,7 +1502,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try Lifecycle.dropTurn(self, subject);
                     continue;
                 }
-                try Lifecycle.focus(self, a, subject);
+                try Lifecycle.focus(self, a, subject, null);
                 if (self.residents.active == null) continue;
                 var parent = try self.task(a, subject.task);
                 defer parent.deinit();
@@ -1620,10 +1619,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     base_quantum,
                     issued,
                 );
-            const epoch = self.scheduling.retained_epoch;
-            const driver = try workspaceResident(self, a, initial);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            const driver = try workspaceResident(self, a, &latest, initial);
             if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             return workspaceTurn(
                 self,
@@ -1911,10 +1908,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 issued,
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            const epoch = self.scheduling.retained_epoch;
-            const driver = try workspaceResident(self, a, initial);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            const driver = try workspaceResident(self, a, &latest, initial);
             if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             if (driver.sliced()) return workspaceTurn(
                 self,
@@ -2011,7 +2006,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             initial: workspace.Work,
         ) !workspace.Work {
-            try retire(self, a);
             var restarted = initial;
             const pending = initial.outer_operation orelse
                 if (initial.guard) |guard| guard.reference_operation else null;
@@ -2064,10 +2058,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Stepped {
-            const epoch = self.scheduling.retained_epoch;
-            try retire(self, a);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
             var saved = try self.workspaceWork(a, initial.task, initial.id);
             defer saved.deinit();
             var value = saved.value;
@@ -2197,10 +2189,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (held.omission) |om| if (om.dropped != null) om else null else null
             else
                 null;
-            const epoch = self.scheduling.retained_epoch;
-            const restarted = try workspaceRestarted(self, a, initial);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
+            const restarted = try workspaceRestarted(self, a, initial);
             return workspaceAdvanceIn(
                 self,
                 a,

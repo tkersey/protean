@@ -307,7 +307,6 @@ pub const Scheduling = struct {
     cut_cancel_refused: bool = false,
     refusal_epoch: u64 = 0,
     recorded_epoch: u64 = 0,
-    retained_epoch: u64 = 0,
 };
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;

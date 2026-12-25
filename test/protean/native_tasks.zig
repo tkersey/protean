@@ -17234,11 +17234,82 @@ fn s6bResume(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
     _ = try fixture.service.resumeTask(fixture.frame, operation, id, revision);
 }
 
+test "root cut refusal: cached work advances after its root cannot suspend" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const Service = @TypeOf(service.*);
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, Service);
+    const Execution = native.testing.workspace_execution.Operations(FairTypes, Service);
+    service.residents.limit = 2;
+    const task = (try service.submit(a, "sibling-root", 10)).receipt.task;
+    const id = try workspace_test_support.startYieldingWork(service, a, task);
+    const work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    try Lifecycle.shelve(service, a);
+    const subject: native.workspace.Subject = .{ .task = task, .work = id };
+    try std.testing.expect(service.residents.owner(subject) != null);
+    service.roots.pace(1);
+    try handRoot(&fixture, task);
+    service.runnable.cursor = service.runnable.find(.{ .task = task }, 0) orelse
+        return error.MissingRoot;
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    const active = service.residents.active orelse return error.MissingRoot;
+    try std.testing.expect(active.subject == .root and active.root_control != null);
+    try std.testing.expect(active.advanced and contracts.eql(task, active.task));
+    try std.testing.expect(service.residents.owner(subject) != null);
+    const opens = service.scheduling.resident_opens;
+    const before = (try service.task(a, task)).value;
+    var parent = before;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .retain, .times = 1 };
+    _ = try Execution.workspaceResident(service, a, &parent, work);
+    const saved = (try service.task(a, task)).value;
+    try std.testing.expectEqual(before.revision + 1, saved.revision);
+    try std.testing.expectEqual(before.event_high + 1, saved.event_high);
+    try std.testing.expectEqualDeep(saved, parent);
+    const step = try Execution.workspaceAdvance(
+        service,
+        a,
+        parent,
+        work,
+        .resume_yield,
+        null,
+        @splat(0),
+        null,
+    );
+    const receipt = (step orelse return error.MissingChildPublication).receipt;
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expectEqual(opens, service.scheduling.resident_opens);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const root = try rootRow(&fixture.namespace, a, task);
+    const cut = root.cut orelse return error.MissingRootRefusal;
+    try std.testing.expectEqual(1, cut.refusals);
+    try std.testing.expectEqual(.transient, cut.class.?);
+    try std.testing.expectEqualStrings("Busy", try cut.@"error".text());
+    try std.testing.expectEqual(null, root.pending);
+    const after = (try service.task(a, task)).value;
+    const child = (try service.workspaceWork(a, task, work.id)).value;
+    try std.testing.expectEqual(before.revision + 2, after.revision);
+    try std.testing.expectEqual(before.event_high + 2, after.event_high);
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(before.schedule, after.schedule);
+    try std.testing.expectEqual(before.blocker, after.blocker);
+    try std.testing.expectEqual(after.revision, receipt.revision);
+    try std.testing.expectEqualDeep(work.id, receipt.workspace.?);
+    try std.testing.expectEqual(after.event_high, child.event_watermark);
+    try std.testing.expectEqual(work.execution_revision + 1, child.execution_revision);
+    try std.testing.expectEqual(.yielded, child.outcome_kind);
+    try service.validateWorkspace(a, task);
+}
+
 fn s6bOpenedRoot(fixture: *ControllerMicroprogressFixture, id: [16]u8) !*evaluator.Root {
     const service = &fixture.service;
     const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
-    const task = (try service.task(fixture.frame, id)).value;
-    return Lifecycle.resident(service, fixture.frame, task);
+    var task = (try service.task(fixture.frame, id)).value;
+    return Lifecycle.resident(service, fixture.frame, &task);
 }
 
 fn s6bBeginSlices(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {

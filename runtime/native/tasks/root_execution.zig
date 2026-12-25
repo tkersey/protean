@@ -21,14 +21,19 @@ const turn_verdict = @import("turn_verdict.zig");
 const denial = @import("request_stage.zig").rootHoldReason;
 
 const PreparedRequest = struct {
+    bytes: []const u8,
     decoded: data.invocation.Request,
     image: state.Reference,
 };
 
 fn PreparedRoot(comptime Types: type) type {
-    return struct {
-        result: *const cuts.Result(Types),
-        request: ?PreparedRequest = null,
+    return union(state.Outcome) {
+        progressed,
+        yielded,
+        requested: PreparedRequest,
+        completed: struct { bytes: []const u8, output: *const Types.Output },
+        failed: *const Types.Failure,
+        cancelled,
     };
 }
 
@@ -94,19 +99,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.id,
                 initial.controller_runtime,
             );
-            const epoch = self.scheduling.retained_epoch;
-            const root = switch (try Lifecycle.acquireRoot(self, a, initial)) {
+            var latest = initial;
+            const root = switch (try Lifecycle.acquireRootTurn(self, a, &latest)) {
                 .ready => |ready| ready,
                 .refused => |step| return step,
             };
-            var latest = initial;
-            if (self.scheduling.retained_epoch != epoch) {
-                try Refusals.refreshParent(self, a, &latest);
-                if (latest.schedule == .parked or latest.blocker == .publication_refused) {
-                    try Lifecycle.endActive(self, .discard);
-                    return .waiting;
-                }
-            }
             var decoded = try decodeOwned(
                 data.invocation.Control,
                 a,
@@ -196,7 +193,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return refuseRoot(self, a, initial, refused, control);
                 },
             };
-            const outcome = cut.outcome();
             const prepared = validation catch |err| {
                 if (err != error.InvalidResultReference) return err;
                 const reason = "InvalidResultReference";
@@ -211,7 +207,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 consumed,
                 publication.checkpoint,
                 encoded,
-                outcome,
                 prepared,
                 .{
                     .certified = cut.publication.certified,
@@ -241,19 +236,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             decided: *const cuts.Decided,
             checked: *const cuts.Result(Types),
         ) !PreparedRoot(Types) {
-            if (decided.cause != null) return .{ .result = checked };
-            if (decided.request) |request| return .{
-                .result = checked,
-                .request = .{
-                    .decoded = request.value,
+            if (decided.cause != null) return error.InvalidState;
+            const outcome = decided.outcome orelse return error.InvalidState;
+            switch (outcome.value) {
+                .progressed => return .progressed,
+                .yielded => return .yielded,
+                .cancelled => return .cancelled,
+                .requested => |pending| return .{ .requested = .{
+                    .bytes = pending.request,
+                    .decoded = (decided.request orelse return error.InvalidState).value,
                     .image = try rootImage(self, a, initial),
+                } },
+                .completed => |bytes| {
+                    const held = if (checked.output) |*v| v else return error.InvalidState;
+                    try validateResult(self, Types.Output, a, initial, held.value);
+                    return .{ .completed = .{ .bytes = bytes, .output = &held.value } };
                 },
-            };
-            if (checked.output) |held|
-                try validateResult(self, Types.Output, a, initial, held.value);
-            if (checked.failure) |held|
-                try validateResult(self, Types.Failure, a, initial, held.value);
-            return .{ .result = checked };
+                .failed => {
+                    const held = if (checked.failure) |*v| v else return error.InvalidState;
+                    try validateResult(self, Types.Failure, a, initial, held.value);
+                    return .{ .failed = &held.value };
+                },
+                .needs_capacity => return error.InvalidState,
+            }
         }
         fn consumeRootOccurrence(
             self: *Self,
@@ -305,7 +310,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: *state.Task,
-            pending: anytype,
             prepared: PreparedRequest,
         ) !void {
             const request = prepared.decoded;
@@ -315,7 +319,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .id = id,
                 .task = value.id,
                 .request = request.request_identity,
-                .request_object = try store(self).putObject(pending.request),
+                .request_object = try store(self).putObject(prepared.bytes),
             };
             try store(self).createRecord(occurrence.Occurrence, "occurrence", id, value.id, next);
             const interaction =
@@ -337,40 +341,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
             value.current_occurrence = id;
-            value.outcome_kind = .requested;
         }
         fn publishRootOutcome(
             self: *Self,
             a: std.mem.Allocator,
             value: *state.Task,
-            outcome: data.invocation.Outcome,
             prepared: PreparedRoot(Types),
         ) !void {
-            switch (outcome) {
-                .progressed => value.outcome_kind = .progressed,
-                .yielded => value.outcome_kind = .yielded,
-                .requested => |pending| try publishRootRequest(
-                    self,
-                    a,
-                    value,
-                    pending,
-                    prepared.request.?,
-                ),
-                .completed => |bytes| {
-                    value.outcome_kind = .completed;
-                    value.result = try store(self).putObject(bytes);
+            value.outcome_kind = std.meta.activeTag(prepared);
+            switch (prepared) {
+                .progressed, .yielded => {},
+                .requested => |request| try publishRootRequest(self, a, value, request),
+                .completed => |result| {
+                    value.result = try store(self).putObject(result.bytes);
                     try clientResult(
                         self,
                         Types.Output,
                         a,
                         value,
                         Types.output_schema_id,
-                        prepared.result.output.?.value,
+                        result.output.*,
                     );
                     try event(self, value, .completed, "{}");
                 },
-                .failed => {
-                    value.outcome_kind = .failed;
+                .failed => |failure| {
                     value.result = value.outcome;
                     try clientResult(
                         self,
@@ -378,16 +372,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         a,
                         value,
                         Types.failure_schema_id,
-                        prepared.result.failure.?.value,
+                        failure.*,
                     );
                     try event(self, value, .failed, "{}");
                 },
                 .cancelled => {
-                    value.outcome_kind = .cancelled;
                     value.result = value.outcome;
                     try event(self, value, .cancelled, "{}");
                 },
-                .needs_capacity => unreachable,
             }
         }
         fn retireRootMessages(self: *Self, a: std.mem.Allocator, value: *state.Task) !void {
@@ -425,7 +417,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             consumed: ?occurrence.Occurrence,
             checkpoint: []const u8,
             encoded: []const u8,
-            outcome: data.invocation.Outcome,
             prepared: PreparedRoot(Types),
             settled: Settled,
         ) !Step {
@@ -452,18 +443,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .outcome = .{ .committed = .from(value) },
                 },
             );
-            try settleCertification(self, value, settled, endingOf(outcome) == .close);
+            const terminal = endingOf(prepared) == .close;
+            try settleCertification(self, value, settled, terminal);
             // Terminal state has no remaining guest cleanup. Its checkpoint
             // and outcome are now owned by the transaction, so release the
             // physical evaluator before materializing potentially much larger
             // client JSON. Failure below still fences the uncommitted owner;
             // restart uses the prior durable cut and acquired reply.
-            if (outcome == .completed or outcome == .failed or outcome == .cancelled) {
+            if (terminal) {
                 std.debug.assert(self.residents.active.?.driver.root == root);
                 try release(self, a, .close);
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
-            try publishRootOutcome(self, a, &value, outcome, prepared);
+            try publishRootOutcome(self, a, &value, prepared);
             if (value.terminal()) try retireRootMessages(self, a, &value);
             try putRootOperation(self, a, .{
                 .id = rootIdentity(value.id),
@@ -471,7 +463,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            const transition: @import("records.zig").Transition = switch (outcome) {
+            const transition: @import("records.zig").Transition = switch (prepared) {
                 .requested, .progressed => .root_cut,
                 else => .{ .durable = "world.advance" },
             };
@@ -509,7 +501,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try owner.close(value.id);
             }
         }
-        fn endingOf(outcome: data.invocation.Outcome) task_types.Release {
+        fn endingOf(outcome: anytype) task_types.Release {
             return switch (outcome) {
                 .completed, .failed, .cancelled => .close,
                 else => .retire,
@@ -552,15 +544,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             store(self).rollback();
             std.debug.assert(self.residents.active.?.driver.root == root);
             std.debug.assert(self.residents.active.?.root_control == null);
-            const epoch = self.scheduling.retained_epoch;
             try release(self, a, ending);
-            var latest = initial;
-            try Refusals.syncParent(self, a, &latest, epoch);
-            var value = latest;
+            var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;
             value.schedule = .parked;
-            var saved = try Controller.rootOperation(self, a, latest);
+            var saved = try Controller.rootOperation(self, a, initial);
             defer if (saved) |*held| held.deinit();
             const kept: ?state.RootOperation = if (saved) |held|
                 if (held.value.execution_revision == value.execution_revision) held.value else null
@@ -585,7 +574,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});
             defer a.free(detail);
             try event(self, &value, .blocked, detail);
-            var previous = latest.revision;
+            var previous = initial.revision;
             if (ends) {
                 try store(self).putTask(value, previous);
                 previous = value.revision;

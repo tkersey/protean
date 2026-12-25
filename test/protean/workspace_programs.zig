@@ -7284,9 +7284,9 @@ fn failTurnEncoding(fixture: anytype) !void {
     const Service = @TypeOf(service.*);
     const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
     const initial = (try service.workspaceWork(a, task, id)).value;
-    _ = try Execution.workspaceResident(service, a, initial);
+    var parent = (try service.task(a, task)).value;
+    _ = try Execution.workspaceResident(service, a, &parent, initial);
     try service.runnable.ensureUnusedCapacity(service.allocator, 1);
-    const parent = (try service.task(a, task)).value;
     _ = try Execution.workspacePumpWork(service, a, parent, initial, 1, null, @splat(0), null);
     const prior = service.residents.active.?.turn.?;
     const original = service.allocator;

@@ -491,10 +491,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             blocker: state.Blocker,
         ) !Step {
-            const epoch = self.scheduling.retained_epoch;
-            try retire(self, a);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
             var value = latest;
             value.revision = try std.math.add(u64, latest.revision, 1);
             value.schedule = .parked;
@@ -515,10 +513,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             image: storage.Content,
         ) !Step {
-            const epoch = self.scheduling.retained_epoch;
-            try Lifecycle.shelve(self, a);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .shelve);
             const host = self.recordingHost();
             const reference = try ControllerState.successionRuntime(self, a, operation_value);
             try Observations.requireRuntimePolicy(self, a, latest.id, reference);
@@ -959,10 +955,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(event_data);
             try ensureOwnershipCapacity(self, cut.task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            const epoch = self.scheduling.retained_epoch;
-            try retire(self, a);
             var value = cut.parent;
-            try Refusals.syncParent(self, a, &value, epoch);
+            try Lifecycle.displaceFor(self, a, &value, .retire);
             if (value.revision != cut.expected_revision) return error.StaleRevision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.controller_succession = cut.succession_id;

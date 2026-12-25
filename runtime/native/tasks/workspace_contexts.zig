@@ -20,7 +20,6 @@ const same = task_types.same;
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const freezeWorkspaceWork = Access.freezeWorkspaceWork;
-        const inspectionRuntime = inspection_ops.inspectionRuntime;
         const inspectionSelection = inspection_ops.inspectionSelection;
         const record = Records.record;
         const renderSemanticValue = Compiler.renderSemanticValue;
@@ -32,10 +31,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceCommit = Publication.workspaceCommit;
         const workspaceContentCustody = Programs.workspaceContentCustody;
         const workspaceInspectionBytes = inspection_ops.workspaceInspectionBytes;
-        const workspaceMaterializeSnapshot = inspection_ops.workspaceMaterializeSnapshot;
         const workspaceOwnedDescriptor = Sources.workspaceOwnedDescriptor;
         const workspaceParentStopped = Access.workspaceParentStopped;
-        const workspacePublishValue = inspection_ops.workspacePublishValue;
         const workspaceReadBasis = Replay.workspaceReadBasis;
         const workspaceSnapshotAccess = inspection_ops.workspaceSnapshotAccess;
         const workspaceSnapshotBytes = inspection_ops.workspaceSnapshotBytes;
@@ -80,45 +77,100 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior_compiler_facts = self.compiler_facts;
             if (self.compiler_facts == null) self.compiler_facts = &compiler_facts;
             defer self.compiler_facts = prior_compiler_facts;
-            try prepareWorkspaceContext(self, a, task_id, command);
-            var projection = try prepareSelectedContext(self, a, parent.value, command);
-            defer if (projection) |*prepared| prepared.deinit();
-            if (projection) |prepared| try prepared.requireController(consumer);
-            var semantic = try prepareContextSemanticValue(self, a, parent.value, command);
-            defer if (semantic) |*prepared| prepared.deinit(a);
-            try store(self).begin();
-            defer store(self).rollback();
-            const artifact: state.Reference, const kind: @FieldType(wc.Ref, "kind") =
-                switch (command) {
-                    .materialize => |materialize| .{
-                        try materializeWorkspaceContext(
-                            self,
+            const publication: Context = .{
+                .parent = &parent.value,
+                .operation_id = operation_id,
+                .request = request,
+                .context = .{ .command = command, .snapshot = snapshot, .input = input },
+            };
+            switch (command) {
+                .materialize => return materializeWorkspaceContext(self, a, publication),
+                .select => |selection| {
+                    var projection = try Projections.select(
+                        self,
+                        a,
+                        parent.value,
+                        selection,
+                        .{ .controller = .{} },
+                        true,
+                    );
+                    defer projection.deinit();
+                    try projection.requireController(consumer);
+                    return publish(self, a, publication, .{ .view = projection.view });
+                },
+                else => return error.InvalidState,
+            }
+        }
+        const Context = struct {
+            parent: *const state.Task,
+            operation_id: []const u8,
+            request: state.Digest,
+            context: @FieldType(workspace.PublicationCommand, "context"),
+        };
+        const Operand = union(enum) {
+            retained: state.Reference,
+            bytes: []const u8,
+
+            fn write(item: Operand, db: *storage.Store) !state.Reference {
+                return switch (item) {
+                    .retained => |ref| ref,
+                    .bytes => |bytes| db.putObject(bytes),
+                };
+            }
+        };
+        const Resolved = union(enum) {
+            view: workspace.ViewArtifact,
+            existing: state.Reference,
+            value: struct {
+                schema: Operand,
+                payload: Operand,
+                runtime: ?[]const u8 = null,
+                derivation: workspace.Derivation,
+            },
+
+            fn write(
+                result: *const Resolved,
+                db: *storage.Store,
+                a: std.mem.Allocator,
+                task_id: state.TaskId,
+            ) !state.Reference {
+                switch (result.*) {
+                    .view => |view| return writeView(db, a, task_id, view),
+                    .existing => |ref| return ref,
+                    .value => |value| {
+                        if (value.runtime) |bytes| _ = try db.putObject(bytes);
+                        return inspection_ops.writeValue(
+                            db,
                             a,
                             task_id,
-                            parent.value,
-                            materialize,
-                            snapshot,
-                            input,
-                            semantic,
-                        ),
-                        .value,
+                            try value.schema.write(db),
+                            try value.payload.write(db),
+                            value.derivation,
+                        );
                     },
-                    .select => .{
-                        try publishWorkspaceView(self, a, task_id, projection.?.view),
-                        .view,
-                    },
-                    else => return error.InvalidState,
-                };
+                }
+            }
+        };
+        fn publish(
+            self: *Self,
+            a: std.mem.Allocator,
+            publication: Context,
+            result: Resolved,
+        ) !Admission {
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            const artifact = try result.write(db, a, publication.parent.id);
             return workspaceCommit(
                 self,
                 a,
-                parent.value,
-                operation_id,
-                request,
+                publication.parent.*,
+                publication.operation_id,
+                publication.request,
                 artifact.digest,
-                kind,
+                if (result == .view) .view else .value,
                 artifact,
-                .{ .context = .{ .command = command, .snapshot = snapshot, .input = input } },
+                .{ .context = publication.context },
             );
         }
         fn replayContext(
@@ -145,63 +197,62 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return prior;
         }
 
-        fn prepareSelectedContext(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-            command: wc.Context,
-        ) !?Projections.Admitted {
-            if (command != .select) return null;
-            return try Projections.select(
-                self,
-                a,
-                parent,
-                command.select,
-                .{ .controller = .{} },
-                true,
-            );
-        }
-
-        fn prepareContextSemanticValue(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-            command: wc.Context,
-        ) !?PreparedSemanticValue {
-            return if (command == .materialize and command.materialize.input == .semantic_source)
-                try prepareSemanticValue(self, a, parent, command.materialize.input.semantic_source)
-            else
-                null;
-        }
         fn materializeWorkspaceContext(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            parent: state.Task,
-            materialize: @FieldType(wc.Context, "materialize"),
-            snapshot: ?state.Reference,
-            input: ?state.Reference,
-            semantic: ?PreparedSemanticValue,
-        ) !state.Reference {
-            if (semantic) |prepared| return materializeSemanticContext(
-                self,
-                a,
-                task_id,
-                materialize,
-                prepared,
-            );
-            if (materialize.input == .guest_view)
-                return materializeGuestContext(self, a, task_id, materialize);
-            if (materialize.input == .authorized_input)
-                return materializeAuthorizedContext(self, a, task_id, materialize, parent, input);
-            if (materialize.input == .snapshot) {
-                const selection = materialize.input.snapshot;
-                if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
-                const source = snapshot orelse return error.Denied;
-                const result = try workspaceMaterializeSnapshot(self, a, parent, source, selection);
-                return result;
+            publication: Context,
+        ) !Admission {
+            const materialize = publication.context.command.materialize;
+            const parent = publication.parent.*;
+            switch (materialize.input) {
+                .value => |value| return materializeDerivedContext(self, a, publication, value),
+                .semantic_source => |selection| {
+                    var prepared = try prepareSemanticValue(self, a, parent, selection);
+                    defer prepared.deinit(a);
+                    if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
+                    return publish(self, a, publication, .{ .value = .{
+                        .schema = .{ .bytes = prepared.schema },
+                        .payload = .{ .bytes = prepared.value },
+                        .runtime = prepared.runtime,
+                        .derivation = .{
+                            .kind = .inspection,
+                            .sources = .{ .items = &.{} },
+                            .semantic_source = prepared.origin,
+                        },
+                    } });
+                },
+                .guest_view => |selection| {
+                    if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
+                    return materializeGuestContext(self, a, publication, selection);
+                },
+                .authorized_input => {
+                    if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
+                    return materializeAuthorizedContext(self, a, publication);
+                },
+                .snapshot => |selection| {
+                    if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
+                    const source = publication.context.snapshot orelse return error.Denied;
+                    const origin = try inspection_ops.workspaceSnapshotRange(
+                        self,
+                        a,
+                        parent,
+                        source,
+                        selection,
+                    );
+                    const derived = try workspaceSnapshotBytes(self, a, origin);
+                    defer a.free(derived.schema);
+                    defer a.free(derived.value);
+                    return publish(self, a, publication, .{ .value = .{
+                        .schema = .{ .bytes = derived.schema },
+                        .payload = .{ .bytes = derived.value },
+                        .derivation = .{
+                            .kind = .acquisition,
+                            .sources = .{ .items = &.{} },
+                            .acquisition = origin,
+                        },
+                    } });
+                },
             }
-            return materializeDerivedContext(self, a, task_id, materialize);
         }
         pub fn publishWorkspaceView(
             self: *Self,
@@ -209,11 +260,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             view: workspace.ViewArtifact,
         ) !state.Reference {
+            return writeView(store(self), a, task_id, view);
+        }
+        fn writeView(
+            db: *storage.Store,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            view: workspace.ViewArtifact,
+        ) !state.Reference {
             const bytes = try contracts.encodeOwned(workspace.ViewArtifact, a, view);
             defer a.free(bytes);
-            const ref = try store(self).putObject(bytes);
+            const ref = try db.putObject(bytes);
             const key = try workspaceContentCustody(a, task_id, ref.digest);
-            if (try store(self).recordBytes(a, "workspace_view", key, task_id)) |prior| {
+            if (try db.recordBytes(a, "workspace_view", key, task_id)) |prior| {
                 defer a.free(prior);
                 const expected = try contracts.encodeOwned(workspace.View, a, .{
                     .id = key,
@@ -223,7 +282,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 });
                 defer a.free(expected);
                 if (!same(prior, expected)) return error.CorruptState;
-            } else try store(self).createRecord(
+            } else try db.createRecord(
                 workspace.View,
                 "workspace_view",
                 key,
@@ -261,79 +320,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             @memcpy(sources[1..], projection.values.items);
             return sources;
         }
-        fn materializeSemanticContext(
-            self: *Self,
-            a: std.mem.Allocator,
-            task_id: state.TaskId,
-            materialize: @FieldType(wc.Context, "materialize"),
-            prepared: PreparedSemanticValue,
-        ) !state.Reference {
-            if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
-            _ = try store(self).putObject(prepared.runtime);
-            const result = try workspacePublishValue(
-                self,
-                a,
-                task_id,
-                try store(self).putObject(prepared.schema),
-                try store(self).putObject(prepared.value),
-                .{
-                    .kind = .inspection,
-                    .sources = .{ .items = &.{} },
-                    .semantic_source = prepared.origin,
-                },
-            );
-            return result;
-        }
         fn materializeGuestContext(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            materialize: @FieldType(wc.Context, "materialize"),
-        ) !state.Reference {
-            if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
-            const selection = materialize.input.guest_view;
+            publication: Context,
+            selection: wc.GuestViewSelection,
+        ) !Admission {
+            const task_id = publication.parent.id;
             const observed =
                 try freezeWorkspaceWork(self, a, task_id, selection.expected.work, false);
             try inspectionSelection(observed.work, selection);
-            // The controller can disclose graph metadata of its own
-            // work. Node selection narrows that grant; it never
-            // exposes payload, source text or another task's work.
-            const code = try inspection_ops.inspectionCode(self, a, observed.work);
+            const prepared = try inspection_ops.prepareInspection(self, a, task_id, observed);
+            defer task_types.releasePrepared(self.recordingHost(), prepared);
+            const code = try inspection_ops.encodeInspection(self, a, prepared);
             defer a.free(code);
             const origin: workspace.Inspection = .{
                 .level = selection.level,
                 .observation = observed,
                 .nodes = selection.nodes,
                 .disclosure = selection.disclosure,
-                .runtime_code = try store(self).putObject(code),
+                .runtime_code = storage.Content.of(code).reference,
             };
-            const derived = try workspaceInspectionBytes(self, a, task_id, origin);
+            const derived = try inspection_ops.renderInspection(self, a, task_id, origin, prepared);
             defer a.free(derived.schema);
             defer a.free(derived.value);
-            return try workspacePublishValue(
-                self,
-                a,
-                task_id,
-                try store(self).putObject(derived.schema),
-                try store(self).putObject(derived.value),
-                .{
+            return publish(self, a, publication, .{ .value = .{
+                .schema = .{ .bytes = derived.schema },
+                .payload = .{ .bytes = derived.value },
+                .runtime = code,
+                .derivation = .{
                     .kind = .inspection,
                     .sources = .{ .items = &.{} },
                     .inspection = origin,
                 },
-            );
+            } });
         }
         fn materializeAuthorizedContext(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            materialize: @FieldType(wc.Context, "materialize"),
-            parent: state.Task,
-            input: ?state.Reference,
-        ) !state.Reference {
-            if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
-            const ref = input orelse return error.UnauthorizedInput;
-            try workspaceSnapshotAccess(parent, ref);
+            publication: Context,
+        ) !Admission {
+            const ref = publication.context.input orelse return error.UnauthorizedInput;
+            try workspaceSnapshotAccess(publication.parent.*, ref);
             const bytes = try store(self).object(a, ref, null);
             defer a.free(bytes);
             var decoded = try contracts.decodeOwned(contracts.tool_construction.Input, a, bytes);
@@ -341,111 +369,71 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var descriptor = try data.schema.decode(a, decoded.value.schema.bytes);
             defer descriptor.deinit();
             try data.schema.validateValue(a, descriptor.descriptor, decoded.value.value.bytes);
-            const value = try workspacePublishValue(
-                self,
-                a,
-                task_id,
-                try store(self).putObject(decoded.value.schema.bytes),
-                try store(self).putObject(decoded.value.value.bytes),
-                .{ .kind = .acquisition, .sources = .{ .items = &.{} }, .frozen_input = ref },
-            );
-            return value;
+            return publish(self, a, publication, .{ .value = .{
+                .schema = .{ .bytes = decoded.value.schema.bytes },
+                .payload = .{ .bytes = decoded.value.value.bytes },
+                .derivation = .{
+                    .kind = .acquisition,
+                    .sources = .{ .items = &.{} },
+                    .frozen_input = ref,
+                },
+            } });
         }
         fn materializeDerivedContext(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            materialize: @FieldType(wc.Context, "materialize"),
-        ) !state.Reference {
+            publication: Context,
+            input: wc.ValueInput,
+        ) !Admission {
+            const task_id = publication.parent.id;
             var sources: std.ArrayList(state.Reference) = .empty;
             defer sources.deinit(a);
-            for (materialize.sources.items) |ref| try sources.append(
+            for (publication.context.command.materialize.sources.items) |ref| try sources.append(
                 a,
                 (try workspaceValueReference(self, a, task_id, ref)).artifact,
             );
-            const schema: state.Reference, const payload: state.Reference =
-                switch (materialize.input.value) {
-                    .reference => |ref| inner: {
-                        const origin = try workspaceValueReference(self, a, task_id, ref);
-                        if (sources.items.len == 0) return origin.artifact;
-                        try sources.append(a, origin.artifact);
-                        break :inner .{ origin.schema, origin.value };
-                    },
-                    .inline_json => |inline_value| inner: {
-                        const schema =
-                            try workspaceOwnedDescriptor(self, a, task_id, inline_value.schema);
-                        const descriptor = try store(self).object(a, schema, null);
-                        defer a.free(descriptor);
-                        const text = inline_value.json_text.bytes;
-                        var parsed = try json.parse(a, text, .{
-                            .bytes = text.len,
-                            .depth = text.len,
-                            .tokens = text.len,
-                            .members = text.len,
-                        });
-                        defer parsed.deinit();
-                        const bytes = try @import("../dynamic_values.zig").encode(
-                            a,
-                            descriptor,
-                            parsed.value,
-                        );
-                        defer a.free(bytes);
-                        break :inner .{ schema, try store(self).putObject(bytes) };
-                    },
-                };
-            return try workspacePublishValue(
-                self,
-                a,
-                task_id,
-                schema,
-                payload,
-                .{
-                    .kind = if (sources.items.len == 0) .hypothesis else .judgment,
-                    .sources = .{ .items = sources.items },
+            switch (input) {
+                .reference => |ref| {
+                    const origin = try workspaceValueReference(self, a, task_id, ref);
+                    if (sources.items.len == 0)
+                        return publish(self, a, publication, .{ .existing = origin.artifact });
+                    try sources.append(a, origin.artifact);
+                    return publish(self, a, publication, .{ .value = .{
+                        .schema = .{ .retained = origin.schema },
+                        .payload = .{ .retained = origin.value },
+                        .derivation = .{
+                            .kind = .judgment,
+                            .sources = .{ .items = sources.items },
+                        },
+                    } });
                 },
-            );
-        }
-        fn prepareWorkspaceContext(
-            self: *Self,
-            a: std.mem.Allocator,
-            task_id: state.TaskId,
-            command: wc.Context,
-        ) !void {
-            switch (command) {
-                .materialize => |materialize| switch (materialize.input) {
-                    .value => |input| {
-                        for (materialize.sources.items) |ref| _ =
-                            try workspaceValueReference(self, a, task_id, ref);
-                        switch (input) {
-                            .reference => |ref| _ =
-                                try workspaceValueReference(self, a, task_id, ref),
-                            .inline_json => |value| _ = try workspaceOwnedDescriptor(
-                                self,
-                                a,
-                                task_id,
-                                value.schema,
-                            ),
-                        }
-                    },
-                    .guest_view => |selection| {
-                        if (materialize.sources.items.len != 0) return error.InvalidMaterialization;
-                        const observed = try freezeWorkspaceWork(
-                            self,
-                            a,
-                            task_id,
-                            selection.expected.work,
-                            false,
-                        );
-                        try inspectionSelection(observed.work, selection);
-                        task_types.releasePrepared(
-                            self.recordingHost(),
-                            try inspectionRuntime(self, a, observed.work),
-                        );
-                    },
-                    .snapshot, .authorized_input, .semantic_source => {},
+                .inline_json => |literal| {
+                    const schema = try workspaceOwnedDescriptor(self, a, task_id, literal.schema);
+                    const descriptor = try store(self).object(a, schema, null);
+                    defer a.free(descriptor);
+                    const text = literal.json_text.bytes;
+                    var parsed = try json.parse(a, text, .{
+                        .bytes = text.len,
+                        .depth = text.len,
+                        .tokens = text.len,
+                        .members = text.len,
+                    });
+                    defer parsed.deinit();
+                    const bytes = try @import("../dynamic_values.zig").encode(
+                        a,
+                        descriptor,
+                        parsed.value,
+                    );
+                    defer a.free(bytes);
+                    return publish(self, a, publication, .{ .value = .{
+                        .schema = .{ .retained = schema },
+                        .payload = .{ .bytes = bytes },
+                        .derivation = .{
+                            .kind = if (sources.items.len == 0) .hypothesis else .judgment,
+                            .sources = .{ .items = sources.items },
+                        },
+                    } });
                 },
-                .select => {},
-                else => return error.InvalidState,
             }
         }
         fn prepareSemanticValue(

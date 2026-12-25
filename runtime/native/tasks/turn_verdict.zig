@@ -1170,15 +1170,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent.blocker = saved.value.blocker;
         }
 
-        pub fn syncParent(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: *state.Task,
-            epoch: u64,
-        ) !void {
-            if (self.scheduling.retained_epoch != epoch) try refreshParent(self, a, parent);
-        }
-
         fn liftTask(self: *Self, a: std.mem.Allocator, parent: *state.Task, turn: Turn) !void {
             var task = parent.*;
             task.revision = try std.math.add(u64, parent.revision, 1);

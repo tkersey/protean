@@ -650,7 +650,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putContent(code);
-            const saved = try prepared.publish(self);
+            const saved = try prepared.publish(store(self));
             const record_bytes = try contracts.encodeOwned(workspace.Runtime, a, saved);
             defer a.free(record_bytes);
             const observation = try store(self).putObject(record_bytes);
@@ -696,12 +696,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             row: workspace.Runtime,
             new_guest: ?state.Digest = null,
 
-            pub fn publish(prepared: PreparedRuntime, self: *Self) !workspace.Runtime {
+            pub fn publish(prepared: PreparedRuntime, db: *storage.Store) !workspace.Runtime {
                 const row = prepared.row;
                 if (prepared.new_guest) |guest| {
                     const binding = workspace.runtimeBinding(row.task, row.artifact, guest);
-                    _ = try store(self).putObject(&binding);
-                    try store(self).createRecord(
+                    _ = try db.putObject(&binding);
+                    try db.createRecord(
                         workspace.Runtime,
                         "workspace_runtime",
                         row.id,
@@ -806,7 +806,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putContent(.{ .bytes = bytes, .reference = artifact });
-            const row = try prepared.publish(self);
+            const row = try prepared.publish(store(self));
             const selection = try workspace.runtimeSelection(a, row);
             try self.namespace.commit("workspace-runtime-root");
             return selection;

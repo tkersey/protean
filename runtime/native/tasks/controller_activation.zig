@@ -17,7 +17,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const placementSite = Lifecycle.placementSite;
         const putRootOperation = Controller.putRootOperation;
         const residualPublication = Residuals.residualPublication;
-        const retire = Lifecycle.retire;
         const rootIdentity = Controller.rootIdentity;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
@@ -27,7 +26,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
-        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn activateController(
             self: *Self,
@@ -354,10 +352,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer a.free(event_data);
             try self.runnable.ensureUnusedCapacity(self.allocator, 2);
-            const retained_epoch = self.scheduling.retained_epoch;
-            try retire(self, a);
             var latest = parent;
-            try Refusals.syncParent(self, a, &latest, retained_epoch);
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
             var value = try activatedControllerTask(
                 latest,
                 initial.boot.?,

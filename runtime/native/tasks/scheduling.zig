@@ -726,19 +726,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.controller_runtime,
             );
             try requireCustody(self, a, initial.id, null);
-            const epoch = self.scheduling.retained_epoch;
-            const root = switch (try Lifecycle.acquireRoot(self, a, initial)) {
+            var latest = initial;
+            const root = switch (try Lifecycle.acquireRootTurn(self, a, &latest)) {
                 .ready => |ready| ready,
                 .refused => |step| return step,
             };
-            var latest = initial;
-            if (self.scheduling.retained_epoch != epoch) {
-                try Refusals.refreshParent(self, a, &latest);
-                if (latest.schedule == .parked or latest.blocker == .publication_refused) {
-                    try Lifecycle.endActive(self, .discard);
-                    return .waiting;
-                }
-            }
             const cancelling = latest.cancellation != null and !latest.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
             std.debug.assert(self.residents.active.?.driver.root == root);
