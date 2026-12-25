@@ -291,13 +291,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task: state.TaskId,
             successor: contracts.workspace.Ref,
-        ) !SuccessorBinding {
+        ) !?SuccessorBinding {
             if (successor.kind != .runtime) return .{
                 .program = try wp.identity(successor, .program),
                 .runtime = null,
             };
             const id = try wp.identity(successor, .runtime);
-            var row = try Programs.workspaceRuntimeMetadata(self, a, task, id, null);
+            var row = try Programs.findRuntime(
+                self,
+                a,
+                task,
+                id,
+                null,
+                .inspection,
+                .preserve,
+            ) orelse return null;
             defer row.deinit();
             return .{
                 .program = row.record.value.program,
@@ -318,7 +326,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 succession.task,
                 command.value.successor,
-            );
+            ) orelse return error.CorruptState;
             if (!contracts.eql(succession.successor, @as(?state.Digest, selection.program)))
                 return error.InvalidControllerBinding;
             return selection.runtime;

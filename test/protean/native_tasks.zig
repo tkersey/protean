@@ -3664,6 +3664,271 @@ fn exerciseCleanupQuestion(
     try std.testing.expect(!try service.shutdownIncomplete(frame));
 }
 
+test "durable owner replays cancellation without reissuing refused cleanup" {
+    try RefusedRootCapture.run(.{ .renew = true });
+    try RefusedRootCapture.run(.{ .cancel_first = true, .reopen = true });
+    try RefusedRootCapture.run(.{ .ordinary = true, .reopen = true });
+    try RefusedRootCapture.run(.{ .ordinary = true, .cancel_first = true, .renew = true });
+}
+
+const RefusedRootCapture = struct {
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const capability = "fair.question.v1";
+
+    ordinary: bool = false,
+    cancel_first: bool = false,
+    reopen: bool = false,
+    renew: bool = false,
+
+    fn init(f: *FairSchedulingFixture, comptime rejection: ?[2]bool) !void {
+        try f.initAssetsWith(CleanupQuestionApplication);
+        f.leaf = native.leaf(u32, u32, .{
+            .identity = capability,
+            .resource_role = "user",
+            .background = true,
+            .inference = rejection != null,
+        }, increment);
+        f.leaf.capture = .{
+            .prepare = if (rejection) |local|
+                AttemptIdentity.adapter(local)
+            else
+                FairCapture.prepare,
+            .reject_preparation = if (rejection != null) AttemptIdentity.reject else null,
+            .acquire = FairCapture.acquire,
+            .interpret = interpret,
+            .dependencies = native.registry.opaqueProjection,
+        };
+        f.leaf.invoke = null;
+        f.handlers = try native.Registry.init(f.a, &.{f.leaf});
+        f.handlers_ready = true;
+        f.profile = .{
+            .id = "offline",
+            .runtime_identity = @splat(42),
+            .bytes = "cleanup-capture-profile",
+            .authority = .{
+                .grants = f.grants[0..1],
+                .inference = rejection != null,
+                .principal = "test",
+                .tenant = "test",
+            },
+        };
+        f.grants[0] = .{
+            .identity = capability,
+            .resource_role = "user",
+            .resource_identity = try f.profile.resourceIdentity(f.a, f.application.image_identity),
+        };
+        try f.initOwner();
+        f.held_cleanup = true;
+    }
+
+    fn interpret(
+        ctx: native.registry.ProjectionContext,
+        payload: []const u8,
+        prepared: []const u8,
+        raw: []const u8,
+    ) !native.registry.CaptureVerdict {
+        if (std.mem.eql(u8, raw, "refuse")) return .refused;
+        return FairCapture.interpret(ctx, payload, prepared, raw);
+    }
+
+    fn capture(f: *FairSchedulingFixture, id: [16]u8, payload: u32, refuse: bool) !Occurrence {
+        const a = f.frame;
+        const work = for (0..64) |_| {
+            const step = try f.service.pump(a);
+            if (step == .work) break step.work;
+        } else return error.MissingRootDispatch;
+        try std.testing.expectEqualDeep(id, work.task);
+        try std.testing.expect(work.subject_work == null and work.subject_residual == null);
+        try std.testing.expectEqualStrings(capability, work.entry.declaration.identity);
+        const expected = try contracts.encodeOwned(u32, a, payload);
+        try std.testing.expectEqualSlices(u8, expected, work.prepared.?);
+        const raw: []const u8 = if (refuse) "refuse" else try contracts.encodeOwned(u32, a, 99);
+        try f.service.acquire(a, work, raw);
+        const saved = try fairOccurrence(f, id);
+        try std.testing.expectEqualDeep(work.occurrence, saved.id);
+        try std.testing.expect(saved.state == .captured);
+        try std.testing.expectEqualDeep(work.attempt, saved.state.captured.id);
+        return saved;
+    }
+
+    fn run(options: RefusedRootCapture) !void {
+        var f: FairSchedulingFixture = .{};
+        defer f.deinit();
+        try init(&f, null);
+        const a = f.frame;
+        const service = &f.service;
+        const id = (try service.submit(a, "root", 11)).receipt.task;
+        const body = try capture(&f, id, 1, options.ordinary);
+        const target = if (options.ordinary) body else try capture(&f, id, 2, true);
+        if (!options.ordinary) {
+            const first = try fairOccurrenceRecord(&f, id, body.id);
+            try std.testing.expect(first.state == .admitted and first.state.admitted == .reply);
+            const reply = first.state.admitted.reply;
+            try std.testing.expectEqualDeep(body.state.captured.id, reply.attempt);
+            try std.testing.expect(!contracts.eql(body.id, target.id));
+        }
+        var refused = target;
+        refused.state = .{ .refused = target.state.captured };
+        if (!options.cancel_first) {
+            try std.testing.expectEqual(.waiting, try service.pump(a));
+            try std.testing.expectEqualDeep(refused, try fairOccurrence(&f, id));
+        }
+        if (options.reopen) {
+            try sessionPublicationReopen(&f);
+            const expected = if (options.cancel_first) target else refused;
+            try std.testing.expectEqualDeep(expected, try fairOccurrence(&f, id));
+        }
+        _ = try service.requestCancel(a, "stop", id, "stop");
+        if (options.cancel_first) {
+            try std.testing.expect(try service.pump(a) != .work);
+            try std.testing.expectEqualDeep(refused, try fairOccurrence(&f, id));
+        }
+        if (options.ordinary) {
+            const cleanup = try capture(&f, id, 2, false);
+            if (options.renew) _ = try service.requestCancel(a, "again", id, "again");
+            try finish(&f, refused, cleanup);
+        } else {
+            try parked(&f, refused);
+            if (options.renew) _ = try service.requestCancel(a, "again", id, "again");
+            try parked(&f, refused);
+        }
+        try std.testing.expect((try service.requestCancel(a, "stop", id, "stop")).replayed);
+        try std.testing.expectEqual(2, try f.namespace.store.capabilityAttempts(id, capability));
+        try service.validateWorkspace(a, id);
+    }
+
+    fn drain(f: *FairSchedulingFixture) !void {
+        for (0..32) |_| {
+            const step = try f.service.pump(f.frame);
+            if (step == .work) return error.RefusedCleanupDispatchedTwice;
+            if (step == .idle) return;
+        }
+        return error.CleanupDidNotQuiesce;
+    }
+
+    fn parked(f: *FairSchedulingFixture, refused: Occurrence) !void {
+        try drain(f);
+        const a = f.frame;
+        const task = (try f.service.task(a, refused.task)).value;
+        try std.testing.expect(!task.terminal());
+        try std.testing.expectEqualStrings("stop", task.cancellation.?.bytes);
+        try std.testing.expectEqual(.parked, task.schedule);
+        try std.testing.expectEqual(.blocked, try f.service.status(a, task));
+        try std.testing.expectEqualDeep(refused, try fairOccurrence(f, refused.task));
+        try std.testing.expect(!try f.service.taskCleanupComplete(a, task));
+        try std.testing.expect(try f.service.shutdownIncomplete(a));
+        try std.testing.expectEqual(.idle, try f.service.pump(a));
+        try std.testing.expectEqualDeep(task, (try f.service.task(a, task.id)).value);
+    }
+
+    fn finish(f: *FairSchedulingFixture, refused: Occurrence, cleanup: Occurrence) !void {
+        try drain(f);
+        const a = f.frame;
+        const id = refused.task;
+        const task = (try f.service.task(a, id)).value;
+        try std.testing.expectEqual(.cancelled, task.outcome_kind);
+        try std.testing.expect(try f.service.taskCleanupComplete(a, task));
+        try std.testing.expect(!try f.service.shutdownIncomplete(a));
+        var expected = refused;
+        expected.state = .{ .admitted = .{ .disposed = refused.state.refused } };
+        try std.testing.expectEqualDeep(expected, try fairOccurrenceRecord(f, id, refused.id));
+        const last = try fairOccurrenceRecord(f, id, cleanup.id);
+        try std.testing.expect(last.state == .admitted and last.state.admitted == .reply);
+        const reply = last.state.admitted.reply;
+        try std.testing.expectEqualDeep(cleanup.state.captured.id, reply.attempt);
+    }
+};
+
+test "derived attempt index separates preparation rejections from provider attempts" {
+    try AttemptIdentity.run(.{ true, false }, true);
+    try AttemptIdentity.run(.{ false, true }, false);
+    try AttemptIdentity.run(.{ true, true }, true);
+}
+
+const AttemptIdentity = struct {
+    const Task = native.testing.state.Task;
+
+    const Prepare = *const fn (native.registry.ProjectionContext, []const u8) anyerror![]u8;
+
+    fn adapter(comptime local: [2]bool) Prepare {
+        return struct {
+            fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+                var parsed = try contracts.decodeOwned(u32, ctx.allocator, payload);
+                defer parsed.deinit();
+                if (local[parsed.value - 1]) return error.StaleConsumer;
+                return ctx.allocator.dupe(u8, payload);
+            }
+        }.prepare;
+    }
+
+    fn reject(ctx: native.registry.ProjectionContext, _: []const u8, err: anyerror) !?[]u8 {
+        if (err != error.StaleConsumer) return err;
+        return try contracts.encodeOwned(u32, ctx.allocator, 99);
+    }
+
+    fn ready(f: *FairSchedulingFixture, task: [16]u8) !Task {
+        for (0..64) |_| {
+            const row = (try f.service.task(f.frame, task)).value;
+            if (row.current_occurrence != null and (try fairOccurrence(f, task)).state == .ready)
+                return row;
+            try std.testing.expect(try f.service.pump(f.frame) != .work);
+        }
+        return error.MissingRootDispatch;
+    }
+
+    fn issue(f: *FairSchedulingFixture, row: Task, attempt: [32]u8, local: bool) !void {
+        const saved = f.service.io;
+        var table = saved.vtable.*;
+        table.randomSecure = RecoveryEpoch.draw;
+        f.service.io.vtable = &table;
+        defer f.service.io = saved;
+        RecoveryEpoch.next = attempt;
+        defer RecoveryEpoch.next = null;
+
+        const step = try f.service.pump(f.frame);
+        try std.testing.expect(RecoveryEpoch.next == null);
+        if (local) {
+            try std.testing.expect(step == .progressed);
+            const acquired = (try fairOccurrence(f, row.id)).state.settled_reply;
+            try std.testing.expectEqualDeep(attempt, acquired.attempt);
+        } else {
+            try std.testing.expect(step == .work);
+            try std.testing.expectEqualDeep(attempt, step.work.attempt);
+            const reply = try contracts.encodeOwned(u32, f.frame, 99);
+            try f.service.acquire(f.frame, step.work, reply);
+        }
+    }
+
+    fn run(comptime local: [2]bool, reopen: bool) !void {
+        var f: FairSchedulingFixture = .{};
+        defer f.deinit();
+        try RefusedRootCapture.init(&f, local);
+        const id = (try f.service.submit(f.frame, "disjoint", 1)).receipt.task;
+        const prior: [32]u8 = @splat(7);
+        try issue(&f, try ready(&f, id), prior, local[0]);
+        if (reopen) {
+            try sessionPublicationReopen(&f);
+            const task = (try f.service.task(f.frame, id)).value;
+            _ = try f.service.resumeTask(f.frame, "resume", id, task.revision);
+        }
+        const next = try ready(&f, id);
+        const head = f.namespace.store.head;
+        const before = try fairOccurrence(&f, id);
+        try std.testing.expectError(error.Constraint, issue(&f, next, prior, local[1]));
+        try std.testing.expectEqualDeep(head, f.namespace.store.head);
+        try std.testing.expectEqualDeep(next, (try f.service.task(f.frame, id)).value);
+        try std.testing.expectEqualDeep(before, try fairOccurrence(&f, id));
+        try std.testing.expect(f.service.attempts.first() == null);
+        try issue(&f, next, @splat(8), local[1]);
+        try RefusedRootCapture.drain(&f);
+        const result = (try f.service.task(f.frame, id)).value;
+        try std.testing.expectEqual(.completed, result.outcome_kind);
+        const total: u64 = @as(u64, @intFromBool(!local[0])) + @intFromBool(!local[1]);
+        try std.testing.expectEqual(total, result.inference_attempts);
+        try f.service.validateWorkspace(f.frame, id);
+    }
+};
+
 const CleanupArchiveOwners = struct {
     assets: native.discovery.Assets,
     application: *const native.discovery.Application,

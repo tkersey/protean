@@ -922,7 +922,8 @@ refusal after a resume still incurs a 200 ms wait. A transient refusal takes
 no pair ordinal. After a transient refusal, every turn, the controller boot
 included, retries from its last committed state, under that state's key when it
 holds one; a turn that has begun advancing re-runs at most the slice since its
-last suspend. `OutOfMemory` or `Capacity` while an attempt is open drops its
+last suspend. Once the resident has armed the attempt, `OutOfMemory` or
+`Capacity` while the attempt is open drops its
 evidence and retries the call once in process, before the first of those three
 tries. The dropped capture's key and size survive suspension, including a
 restart without a pair. A paired publication or a refusal that settles the

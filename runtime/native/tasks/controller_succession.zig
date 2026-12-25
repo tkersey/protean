@@ -601,7 +601,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent.id,
                 command.successor,
-            );
+            ) orelse return error.ArtifactUnavailable;
             try Observations.requireRuntimePolicy(self, a, parent.id, binding.runtime);
             const successor_id = binding.program;
             const converter_id = try wp.identity(command.converter, .program);

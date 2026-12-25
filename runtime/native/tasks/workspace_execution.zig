@@ -1197,13 +1197,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return admitted;
         }
         pub fn pendingCleanup(self: *Self, a: std.mem.Allocator, work: workspace.Work) !bool {
-            if (work.cancellation_applied) return true;
-            const checkpoint = try store(self).object(a, work.checkpoint, null);
-            defer a.free(checkpoint);
-            var graph = try data.state_image.decodeGraphBorrowed(a, checkpoint, .{});
-            defer graph.deinit();
-            const roots = graph.state.roots;
-            return roots.pending != null and roots.exit != null;
+            return turn_verdict.pendingCleanup(store(self), a, work);
         }
         pub fn cancelDelivery(
             self: *Self,

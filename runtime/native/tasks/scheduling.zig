@@ -669,11 +669,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control = .{ .reply = reply.? };
                 },
                 .ready, .awaiting, .not_sent, .refused => {
-                    if (value.cancellation != null and !value.cancellation_applied) {
+                    const cancelling = value.cancellation != null and !value.cancellation_applied;
+                    if (pending.state == .refused and
+                        (!cancelling or try turn_verdict.pendingCleanup(store(self), a, value)))
+                        return blocked(self, a, value, .unavailable_environment);
+                    if (cancelling) {
                         consumed = try occurrence.consumed(pending, binding, .cancel, true);
                         control = .{ .cancel = .{ .text = value.cancellation.?.bytes } };
-                    } else if (pending.state == .refused) {
-                        return blocked(self, a, value, .unavailable_environment);
                     } else if (pending.state == .awaiting or pending.state == .not_sent) {
                         runnableRemove(self, id);
                         try retire(self, a);

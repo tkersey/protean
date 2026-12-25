@@ -255,6 +255,10 @@ pub const Store = struct {
         var self = try initReadOnly(a, database, namespace);
         errdefer self.deinit();
         try self.installDispatchCustody();
+        try database.exec(
+            "CREATE TEMP TABLE IF NOT EXISTS rejected_attempts(" ++
+                "task BLOB NOT NULL,id BLOB NOT NULL,PRIMARY KEY(task,id)) WITHOUT ROWID",
+        );
         if (create) {
             self.root_stages.known = true;
         } else try self.root_stages.load(&self);
@@ -1831,6 +1835,7 @@ pub const Store = struct {
         if (T != Record(kind)) @compileError("native record type/kind mismatch");
         try self.writing();
         errdefer self.rollback();
+        if (comptime T == state.Attempt) try self.requireProviderAttempt(task, id);
         const ref = try self.retainRecord(T, value);
         try self.database.run(
             "INSERT INTO records VALUES(?,?,?,?)",
@@ -2237,9 +2242,72 @@ pub const Store = struct {
             try self.putReceipt(row.key.bytes, row.request, receipt_bytes);
         }
     }
+    fn indexRejections(self: *Store, task: state.TaskId) !void {
+        var indexed = try self.database.prepare(
+            "SELECT 1 FROM temp.rejected_attempts WHERE task=? AND id=X''",
+            &.{.{ .blob = &task }},
+        );
+        defer indexed.deinit();
+        if (try indexed.step() == .row) return;
+        var history = try self.database.prepare(
+            "SELECT o.body FROM events e LEFT JOIN objects o ON e.body=o.digest WHERE e.task=?",
+            &.{.{ .blob = &task }},
+        );
+        defer history.deinit();
+        while (try history.step() == .row) {
+            var event = try contracts.decodeBorrowed(
+                state.Event,
+                self.allocator,
+                try history.bytes(0),
+            );
+            defer event.deinit();
+            if (event.value.preparation_rejection) |rejected|
+                try self.indexRejection(task, rejected);
+        }
+        try self.database.run(
+            "INSERT INTO temp.rejected_attempts VALUES(?,X'')",
+            &.{.{ .blob = &task }},
+        );
+    }
+
+    fn indexRejection(
+        self: *Store,
+        task: state.TaskId,
+        rejected: state.PreparationRejection,
+    ) !void {
+        const saved = rejected.occurrence;
+        if (saved.state != .settled_reply or !contracts.eql(saved.task, task))
+            return error.CorruptState;
+        const id = saved.state.settled_reply.attempt;
+        var existing = try self.database.prepare(
+            "SELECT 1 FROM records WHERE kind IN ('attempt','capture') AND id=? AND task=?",
+            &.{ .{ .blob = &id }, .{ .blob = &task } },
+        );
+        defer existing.deinit();
+        if (try existing.step() == .row) return error.Constraint;
+        try self.database.run(
+            "INSERT INTO temp.rejected_attempts VALUES(?,?)",
+            &.{ .{ .blob = &task }, .{ .blob = &id } },
+        );
+    }
+
+    fn requireProviderAttempt(self: *Store, task: state.TaskId, id: Digest) !void {
+        try self.indexRejections(task);
+        var prior = try self.database.prepare(
+            "SELECT 1 FROM temp.rejected_attempts WHERE task=? AND id=?",
+            &.{ .{ .blob = &task }, .{ .blob = &id } },
+        );
+        defer prior.deinit();
+        if (try prior.step() == .row) return error.Constraint;
+    }
+
     pub fn putEvent(self: *Store, event: state.Event) !void {
         try self.writing();
         errdefer self.rollback();
+        if (event.preparation_rejection) |rejected| {
+            try self.indexRejections(event.task);
+            try self.indexRejection(event.task, rejected);
+        }
         if (event.seq == 0 or event.seq > std.math.maxInt(
             i64,
         ) or event.revision > std.math.maxInt(i64)) return error.Capacity;

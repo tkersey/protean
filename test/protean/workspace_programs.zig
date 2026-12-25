@@ -17348,6 +17348,59 @@ test "WORK-14 a first cancellation preserves refused cleanup after a reply" {
     try reconstructionContinuity(null, .refused_exit);
 }
 
+test "WORK-14 selected cancellation keeps an unknown cleanup with a refused guest cut" {
+    try reconstructionContinuity(null, .unknown_exit_cut);
+}
+
+test "WORK-14 plain cancellation retires a refused guest cut without consuming cleanup" {
+    try reconstructionContinuity(null, .refused_exit_cut);
+}
+
+fn refuseExitCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    body: native.tasks.Work,
+) !native.workspace.Work {
+    const id = body.subject_work.?;
+    const ready = for (0..128) |_| {
+        const work = (try service.workspaceWork(a, body.task, id)).value;
+        if (work.current_occurrence) |current| {
+            if (!contracts.eql(current, body.occurrence)) {
+                const pending = try trialOccurrence(service, a, body.task, current);
+                const bytes = try service.namespace.store.object(a, pending.request_object, null);
+                defer a.free(bytes);
+                var request = try data.invocation.decode(data.invocation.Request, a, bytes);
+                defer request.deinit();
+                if (std.mem.eql(
+                    u8,
+                    request.value.binding.semantic_identity,
+                    contracts.controller.effect_prefix ++ "deliberate",
+                )) break work;
+            }
+        }
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.NoReadyCleanup;
+    const pending = try trialOccurrence(service, a, body.task, ready.current_occurrence.?);
+    try std.testing.expect(pending.state == .ready and ready.schedule == .queued);
+    try std.testing.expect(!ready.cancellation_applied and ready.cancellation == null);
+    try refuseGuestCut(service, a, ready, "cleanup-cut", error.Busy);
+    const retry = (try service.workspaceWork(a, body.task, id)).value;
+    const cut = retry.cut orelse return error.MissingRetryCut;
+    try std.testing.expectEqual(.transient, cut.class.?);
+    try std.testing.expect(!cut.cancel and retry.outer_operation == null);
+    try std.testing.expectEqualDeep(ready.checkpoint, retry.checkpoint);
+    try std.testing.expectEqualDeep(ready.current_occurrence, retry.current_occurrence);
+    try awaitWorkRetry(service, retry);
+    return retry;
+}
+
+fn pendingExitCase(scenario: ReconstructionCase) bool {
+    return switch (scenario) {
+        .unknown_exit, .unknown_unwind, .refused_exit, .unknown_exit_cut, .refused_exit_cut => true,
+        else => false,
+    };
+}
+
 fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !void {
     errdefer if (service.attempts.first()) |pending|
         support.expectCleanup(service.notSent(a, pending));
@@ -17365,13 +17418,15 @@ fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !
         const reply = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
         try service.acquire(a, body, reply);
     }
+    const classified = scenario == .unknown_exit_cut or scenario == .refused_exit_cut;
+    const retry = if (classified) try refuseExitCut(service, a, body) else null;
     const cleanup = for (0..128) |_| {
         const step = try service.pump(a);
         if (step == .work) break step.work;
     } else return error.MissingTrialDispatch;
     try std.testing.expectEqualDeep(id, cleanup.subject_work.?);
     try std.testing.expect(!contracts.eql(body.occurrence, cleanup.occurrence));
-    const refused = scenario == .refused_exit;
+    const refused = scenario == .refused_exit or scenario == .refused_exit_cut;
     if (refused) {
         try service.acquire(a, cleanup, "refuse");
         for (0..8) |_| {
@@ -17382,6 +17437,14 @@ fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !
     } else try service.unknown(a, cleanup);
     const before = (try service.workspaceWork(a, task, id)).value;
     const original = try trialOccurrence(service, a, task, cleanup.occurrence);
+    if (retry) |ready| {
+        try std.testing.expectEqualDeep(ready.cut, before.cut);
+        try std.testing.expectEqualDeep(ready.current_occurrence.?, cleanup.occurrence);
+        try std.testing.expectEqualDeep(ready.checkpoint, before.checkpoint);
+        try service.validateWorkspace(a, task);
+    }
+    const attempt = if (refused) original.state.refused.id else original.state.unknown.id;
+    try std.testing.expectEqualDeep(cleanup.attempt, attempt);
     const command: native.workspace.Command = if (refused)
         .{ .cancel = .{ .bytes = "cleanup" } }
     else
@@ -17391,10 +17454,13 @@ fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !
             .reason = .{ .bytes = "cleanup" },
         } };
     try controlWork(service, a, task, id, command, "stop-cleanup");
+    const retired = scenario == .refused_exit_cut;
+    try expectCleanupTurn(service, a, before, retired);
     const after = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqualDeep(before.current_occurrence, after.current_occurrence);
     try std.testing.expectEqualDeep(before.checkpoint, after.checkpoint);
-    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    const revision = before.execution_revision + @as(u64, @intFromBool(retired));
+    try std.testing.expectEqual(revision, after.execution_revision);
     try std.testing.expectEqual(before.control_revision + 1, after.control_revision);
     try std.testing.expectEqual(.parked, after.schedule);
     try std.testing.expectEqualDeep(original, try trialOccurrence(service, a, task, original.id));
@@ -17403,6 +17469,30 @@ fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !
         controlWork(service, a, task, id, .advance, "without-answer"),
     );
     try service.validateWorkspace(a, task);
+}
+
+fn expectCleanupTurn(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    retired: bool,
+) !void {
+    const after = (try service.workspaceWork(a, before.task, before.id)).value;
+    try std.testing.expectEqualDeep(before.checkpoint, after.checkpoint);
+    try std.testing.expectEqual(before.guest_work, after.guest_work);
+    try std.testing.expectEqual(before.cancellation_applied, after.cancellation_applied);
+    if (retired) {
+        try std.testing.expect(after.cut == null and after.schedule == .queued);
+    } else {
+        try std.testing.expectEqualDeep(before.cut, after.cut);
+        try std.testing.expectEqual(.parked, after.schedule);
+    }
+    for (0..16) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) return;
+    }
+    return error.RepeatedCleanup;
 }
 
 fn trialOccurrence(
@@ -18870,6 +18960,7 @@ fn reconstructionDestinationPeer(
 
 pub const ReconstructionCase = enum {
     round_trip,
+    missing_successor,
     conversion_failure,
     conversion_schema,
     conversion_interrupt,
@@ -18895,6 +18986,8 @@ pub const ReconstructionCase = enum {
     denied_controller,
     unknown_trial,
     unknown_exit,
+    unknown_exit_cut,
+    refused_exit_cut,
     unknown_unwind,
     refused_exit,
     refused_trial,
@@ -23855,6 +23948,10 @@ fn reconstructionAcquisition(
         if (try reconstructionRetryAmended(fixture, frame, work)) return false;
         try reconstructionExpectedProposal(fixture, frame, work);
         const response = try reconstructionResponse(fixture, frame, current);
+        if (fixture.scenario == .missing_successor) {
+            try reconstructionMissingSuccessor(fixture, frame, work, response.adopt);
+            return true;
+        }
         if (fixture.progress.calls == 0) fixture.progress.first_work = work;
         if (fixture.scenario == .model_mobility) {
             try reconstructionModelMove(
@@ -24286,6 +24383,72 @@ fn reconstructionResumeFailedOperator(
             fixture.path_buffer.*[0..fixture.length],
         }),
     );
+}
+
+test "WORK-C07 an absent successor rejects operator and model adoption locally" {
+    try reconstructionContinuity(null, .missing_successor);
+}
+
+fn reconstructionMissingSuccessor(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    work: native.tasks.Work,
+    adoption: contracts.workspace.Adoption,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    errdefer if (service.attempts.first()) |pending|
+        support.expectCleanup(service.notSent(a, pending));
+    try service.notSent(a, work);
+    const before = (try service.task(a, task)).value;
+    const occurrence = try trialOccurrence(service, a, task, work.occurrence);
+    try std.testing.expect(before.schedule == .parked and occurrence.state == .not_sent);
+    var command = adoption;
+    for ([_]@FieldType(contracts.workspace.Ref, "kind"){ .program, .runtime }) |kind| {
+        command.successor = try workspaceRef(a, kind, @splat(91));
+        try std.testing.expectError(
+            error.ArtifactUnavailable,
+            reconstructionOperatorCommand(fixture, a, command),
+        );
+        try std.testing.expectEqualDeep(before, (try service.task(a, task)).value);
+        const retained = try trialOccurrence(service, a, task, work.occurrence);
+        try std.testing.expectEqualDeep(occurrence, retained);
+    }
+    _ = try service.resumeTask(a, "resume-predecessor", task, before.revision);
+    var answered = false;
+    for (0..128) |_| {
+        const step = try service.pump(a);
+        if (step != .work) continue;
+        try std.testing.expect(step.work.entry.declaration.inference);
+        if (!answered) {
+            try std.testing.expectEqualDeep(work.occurrence, step.work.occurrence);
+            try std.testing.expect(!contracts.eql(work.attempt, step.work.attempt));
+            try service.acquire(a, step.work, try contracts.encodeOwned(
+                Reconstruction.Response,
+                a,
+                .{ .adopt = command },
+            ));
+            answered = true;
+            continue;
+        }
+        try std.testing.expect(!contracts.eql(work.occurrence, step.work.occurrence));
+        try service.notSent(a, step.work);
+        const row = try reconstructionRecord(
+            native.testing.state.ControllerSuccession,
+            fixture,
+            a,
+            "controller_succession",
+            before.controller_interaction.?,
+        );
+        try std.testing.expectEqual(.rejected, row.phase);
+        try std.testing.expectEqualStrings("ArtifactUnavailable", row.diagnostic.?.code.bytes);
+        const after = (try service.task(a, task)).value;
+        try std.testing.expectEqualDeep(before.controller, after.controller);
+        try std.testing.expectEqual(before.controller_epoch, after.controller_epoch);
+        try std.testing.expect(after.controller_succession == null);
+        return service.validateWorkspace(a, task);
+    }
+    return error.ControllerDidNotContinue;
 }
 
 fn reconstructionRetryAmended(
@@ -25780,8 +25943,7 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     if (scenario == .captured_trial or scenario == .observed_capture)
         return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
     if (scenario == .unknown_trial) return retryUnknownTrial(&service, scratch, .parent);
-    if (scenario == .unknown_exit or scenario == .unknown_unwind or scenario == .refused_exit)
-        return pendingExitTrial(&service, scratch, scenario);
+    if (pendingExitCase(scenario)) return pendingExitTrial(&service, scratch, scenario);
     if (scenario == .plain_unknown_trial or scenario == .advance_unknown_trial)
         return retryUnknownTrial(&service, scratch, .advance);
     if (scenario == .reselect_unknown_trial) return retryUnknownTrial(&service, scratch, .reselect);

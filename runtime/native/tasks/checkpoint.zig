@@ -578,7 +578,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     "(SELECT id FROM records WHERE task=? AND kind='attempt')",
                 &.{.{ .blob = &task }},
             );
-            inline for (.{ "records", "events", "operations" }) |table|
+            inline for (.{ "records", "events", "operations", "temp.rejected_attempts" }) |table|
                 try db.database.run("DELETE FROM " ++ table ++ " WHERE task=?", &.{.{
                     .blob = &task,
                 }});

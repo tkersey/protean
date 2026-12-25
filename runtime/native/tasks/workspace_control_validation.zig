@@ -327,6 +327,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (unknown and (before.control.delivery != .unknown or
                         before.outer_operation != null)) return false;
                     const record = ctx.initial.?.work.cut;
+                    if (record != null and unknown and try ctx.pendingCleanup()) return false;
                     if (record == null or record.?.class == null) {
                         const replaces = ctx.replacesTurn(before, unknown) or
                             (!unknown and try ctx.pendingNonCancel(before));

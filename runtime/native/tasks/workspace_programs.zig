@@ -396,8 +396,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             use: task_types.RuntimeUse,
             comptime decision: task_types.Decision,
         ) !SelectedRuntime {
-            var saved = try findRuntimeRow(self, a, task, selector) orelse
+            return try findRuntime(self, a, task, selector, requested, use, decision) orelse
                 return error.CorruptState;
+        }
+        pub fn findRuntime(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            selector: state.Digest,
+            requested: ?state.Digest,
+            use: task_types.RuntimeUse,
+            comptime decision: task_types.Decision,
+        ) !?SelectedRuntime {
+            var saved = try findRuntimeRow(self, a, task, selector) orelse return null;
             errdefer saved.deinit();
             const row = saved.value;
             const guest = try runtimeGuest(self, a, row, requested);
