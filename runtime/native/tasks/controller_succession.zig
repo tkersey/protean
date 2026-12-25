@@ -151,6 +151,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(next.id, .lower),
                     });
                     defer a.free(operation_id);
+                    const prior_issuer = Records.issue(self, operation_id);
+                    defer self.owner_operation = prior_issuer;
                     _ = try self.workspaceControl(
                         a,
                         operation_id,
@@ -258,6 +260,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(id, .lower),
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             const input = try store(self).object(
                 a,
                 operation_value.conversion_input orelse return error.CorruptState,

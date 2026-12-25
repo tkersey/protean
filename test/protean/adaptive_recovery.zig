@@ -4186,6 +4186,38 @@ test "adaptive workspace reply evidence kinds preserve the wire contract" {
     }
 }
 
+test "adaptive workspace semantic source evidence survives stop" {
+    const support = @import("workspace_test_support.zig");
+    var f: ProviderFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const roots = [_][32]u8{try support.packagedRoot(f.service.roots)};
+    f.service.profile.semantic_construction = .{
+        .roots = &roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    const sibling = try @import("projection_recovery.zig").sibling(&f);
+    const observed = try f.perform(.{ .context = .{ .command = .{ .materialize = .{
+        .input = .{ .semantic_source = .{
+            .subject = .{ .work = .{
+                .expected = .{
+                    .work = try support.workspaceRef(f.permanent, .work, sibling.id),
+                    .execution_revision = sibling.execution_revision,
+                    .control_revision = sibling.control_revision,
+                },
+                .realization_revision = sibling.realization_revision,
+            } },
+            .module = .{ .selected = .{} },
+        } },
+        .sources = .{ .items = &.{} },
+    } } } });
+    const evidence = try f.ref(observed, "value");
+    try f.send(.{ .stop = .{ .reason = .{ .bytes = "Inspection finished." } } });
+    const output = try providerOutput(&f);
+    try std.testing.expectEqual(1, output.evidence.items.len);
+    try std.testing.expectEqualDeep(evidence, output.evidence.items[0].workspace);
+}
+
 test "adaptive workspace runtime evidence survives stop" {
     try finishWithRuntimeEvidence(false);
 }

@@ -636,19 +636,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (store(self).transaction) return error.CompilerPreparationRequired;
             const bytes = try compileWorkspaceRuntime(self, image, guest.identity(), hooks);
             defer self.allocator.free(bytes);
-            try retainCompiledRuntime(self, a, bytes);
-            try store(self).begin();
-            defer store(self).rollback();
-            const artifact = try store(self).putObject(bytes);
-            const saved = try storeBoundRuntime(
+            const code = storage.Content.of(bytes);
+            try retainCompiledRuntime(self, a, code);
+            const prepared = try prepareBoundRuntime(
                 self,
                 a,
                 task_id,
                 program_id,
-                artifact,
+                code.reference,
                 guest.identity(),
                 null,
             );
+            try store(self).begin();
+            defer store(self).rollback();
+            _ = try store(self).putContent(code);
+            const saved = try prepared.publish(self);
             const record_bytes = try contracts.encodeOwned(workspace.Runtime, a, saved);
             defer a.free(record_bytes);
             const observation = try store(self).putObject(record_bytes);
@@ -664,10 +666,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .specialize = .{ .program = program_id, .hooks = hooks } },
             );
         }
-        fn retainCompiledRuntime(self: *Self, a: std.mem.Allocator, bytes: []const u8) !void {
+        fn retainCompiledRuntime(self: *Self, a: std.mem.Allocator, code: storage.Content) !void {
             const host = self.recordingHost();
-            const reference = compilerReference(bytes);
-            const admitted = try admitExecutionRuntime(self, bytes, reference);
+            const reference = code.reference;
+            const admitted = try admitExecutionRuntime(self, code.bytes, reference);
             defer releaseRuntime(host, admitted);
             try validateRuntimeCompiler(
                 self,
@@ -690,7 +692,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             retained.epoch = store(self).validationStamp();
             retained.compiled = true;
         }
-        fn existingBoundRuntime(
+        pub const PreparedRuntime = struct {
+            row: workspace.Runtime,
+            new_guest: ?state.Digest = null,
+
+            pub fn publish(prepared: PreparedRuntime, self: *Self) !workspace.Runtime {
+                const row = prepared.row;
+                if (prepared.new_guest) |guest| {
+                    const binding = workspace.runtimeBinding(row.task, row.artifact, guest);
+                    _ = try store(self).putObject(&binding);
+                    try store(self).createRecord(
+                        workspace.Runtime,
+                        "workspace_runtime",
+                        row.id,
+                        row.task,
+                        row,
+                    );
+                }
+                return row;
+            }
+        };
+        pub fn prepareBoundRuntime(
             self: *Self,
             a: std.mem.Allocator,
             task: state.TaskId,
@@ -698,10 +720,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             code: state.Reference,
             guest: state.Digest,
             validation: ?workspace.ValidationFact,
-        ) !?workspace.Runtime {
+        ) !PreparedRuntime {
             const binding = workspace.runtimeBinding(task, code, guest);
             const id = storage.digest(&binding);
-            var saved = try findRuntimeRow(self, a, task, id) orelse return null;
+            var saved = try findRuntimeRow(self, a, task, id) orelse return .{
+                .row = .{
+                    .id = id,
+                    .task = task,
+                    .program = program,
+                    .artifact = code,
+                    .validation = validation,
+                },
+                .new_guest = guest,
+            };
             defer saved.deinit();
             const row = saved.value;
             if (!contracts.eql(row.artifact, code)) return error.InvalidRuntime;
@@ -721,40 +752,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             var result = row;
             if (result.validation) |*v| v.checker = validation.?.checker;
-            return result;
-        }
-        pub fn storeBoundRuntime(
-            self: *Self,
-            a: std.mem.Allocator,
-            task: state.TaskId,
-            program: state.Digest,
-            code: state.Reference,
-            guest: state.Digest,
-            validation: ?workspace.ValidationFact,
-        ) !workspace.Runtime {
-            if (try existingBoundRuntime(self, a, task, program, code, guest, validation)) |row|
-                return row;
-            return insertBoundRuntime(self, task, program, code, guest, validation);
-        }
-        fn insertBoundRuntime(
-            self: *Self,
-            task: state.TaskId,
-            program: state.Digest,
-            code: state.Reference,
-            guest: state.Digest,
-            validation: ?workspace.ValidationFact,
-        ) !workspace.Runtime {
-            const binding = workspace.runtimeBinding(task, code, guest);
-            const reference = try store(self).putObject(&binding);
-            const row: workspace.Runtime = .{
-                .id = reference.digest,
-                .task = task,
-                .program = program,
-                .artifact = code,
-                .validation = validation,
-            };
-            try store(self).createRecord(workspace.Runtime, "workspace_runtime", row.id, task, row);
-            return row;
+            return .{ .row = result };
         }
         pub fn workspaceInstallRoot(
             self: *Self,
@@ -795,7 +793,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 artifact,
                 null,
             ));
-            const existing = try existingBoundRuntime(
+            const prepared = try prepareBoundRuntime(
                 self,
                 a,
                 task,
@@ -804,11 +802,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest,
                 null,
             );
-            if (existing) |row| return workspace.runtimeSelection(a, row);
+            if (prepared.new_guest == null) return workspace.runtimeSelection(a, prepared.row);
             try store(self).begin();
             defer store(self).rollback();
             _ = try store(self).putContent(.{ .bytes = bytes, .reference = artifact });
-            const row = try insertBoundRuntime(self, task, program_id, artifact, guest, null);
+            const row = try prepared.publish(self);
             const selection = try workspace.runtimeSelection(a, row);
             try self.namespace.commit("workspace-runtime-root");
             return selection;

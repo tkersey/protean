@@ -355,6 +355,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .page = expand.page,
             } } } else .{ .work = value.command };
             const reply = reply: {
+                const prior_issuer = Records.issue(self, operation_name);
+                defer self.owner_operation = prior_issuer;
                 const previous = self.remote_stopped_parent;
                 self.remote_stopped_parent = if (value.parent_stopped) value.subject.task else null;
                 defer self.remote_stopped_parent = previous;

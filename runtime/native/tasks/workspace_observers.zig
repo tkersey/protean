@@ -418,6 +418,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(identity, .lower),
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = workspaceObserve(self, a, operation_id, work.task, selection) catch |err| {
                 const diagnostic: @FieldType(workspace.Observer.Incomplete, "diagnostic") =
                     if (turn_verdict.recordedRefusal(&self.scheduling, err) != null)
@@ -1039,11 +1041,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             selection: wc.Observe,
         ) !workspace.Observer {
-            const key = storage.digest(operation_id);
+            const operation_key = try Records.issuedKey(self, a, operation_id);
+            const key = if (operation_key.owner)
+                storage.digest(operation_key.bytes())
+            else
+                storage.digest(operation_id);
             const view_id = try std.fmt.allocPrint(a, "observe-view-{s}", .{
                 std.fmt.bytesToHex(key, .lower),
             });
             defer a.free(view_id);
+            const prior_issuer = Records.issue(self, view_id);
+            defer self.owner_operation = prior_issuer;
             const view = try workspaceContextMutation(self, a, view_id, task_id, .{
                 .materialize = .{
                     .input = .{ .guest_view = selection.source },

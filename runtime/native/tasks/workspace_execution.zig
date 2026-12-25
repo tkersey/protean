@@ -618,6 +618,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(admitted.value.id, .lower),
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = try self.workspaceInteract(
                 a,
                 operation_id,

@@ -63,8 +63,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: []const u8,
         ) !?contracts.Decoded(state.Receipt) {
             try allowed(self);
-            const key = try Records.operationKey(self, a, id);
-            const bytes = (try store(self).findReceipt(a, &key, null, true)) orelse return null;
+            const key = try Records.issuedKey(self, a, id);
+            const bytes = try store(self).findReceipt(a, key.bytes(), null, true) orelse
+                return null;
             defer a.free(bytes);
             var receipt = try contracts.decodeOwned(state.Receipt, a, bytes);
             errdefer receipt.deinit();
@@ -570,6 +571,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(id, .lower),
                     });
                     defer a.free(operation_id);
+                    const prior_issuer = Records.issue(self, operation_id);
+                    defer self.owner_operation = prior_issuer;
                     const admitted = self.requestCancel(a, operation_id, id, reason) catch |err|
                         if (turn_verdict.isRefusal(err)) null else return err;
                     if (admitted != null) continue;
@@ -618,6 +621,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reason: []const u8,
         ) !bool {
             const operation_id = "shutdown-work-" ++ std.fmt.bytesToHex(identity, .lower);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = self.workspaceControl(
                 a,
                 operation_id[0..],

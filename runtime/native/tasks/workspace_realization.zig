@@ -689,6 +689,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             command: ControllerCommand,
         ) !Admission {
+            const prior_issuer = self.owner_operation;
+            if (command.expected == .action) self.owner_operation = operation_id;
+            defer self.owner_operation = prior_issuer;
             const request = try operation(workspace.ControllerRealizeRequest, a, .{
                 .task = task_id,
                 .command = command,
@@ -698,6 +701,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return realizeOrder(self, a, .{
                 .kind = .controller,
                 .operation = operation_id,
+                .owner_issued = Records.ownerIssued(self, operation_id),
                 .task = task_id,
                 .request = request,
                 .command = encoded,
@@ -723,6 +727,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return realizeOrder(self, a, .{
                 .kind = .work,
                 .operation = operation_id,
+                .owner_issued = Records.ownerIssued(self, operation_id),
                 .task = task_id,
                 .request = request,
                 .command = encoded,
@@ -784,6 +789,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn ticketOf(order: realization.Order) state.Digest {
             var hash = Sha256.init(.{});
             hash.update("protean.realization.ticket/1\x00");
+            hash.update(&.{@intFromBool(order.owner_issued)});
             hash.update(order.operation);
             hash.update(&[1]u8{0});
             hash.update(&order.request);
@@ -889,6 +895,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             job: *realization.Job,
             publication: realization.Publication,
         ) !Admission {
+            const prior_issuer = self.owner_operation;
+            self.owner_operation = if (job.order.owner_issued) job.order.operation else null;
+            defer self.owner_operation = prior_issuer;
             var view = inspect(self, a, job.order) catch return error.StaleRealization;
             defer view.deinit();
             const fresh = try eligibility(self, a);

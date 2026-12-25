@@ -47,6 +47,7 @@ const RuntimeCaches = task_types.RuntimeCaches;
 const TestCount = if (@import("builtin").is_test) u64 else void;
 const ImportProbe =
     if (@import("builtin").is_test) ?*const fn (*evaluator.Driver) anyerror!void else void;
+const RootDriveProbe = if (@import("builtin").is_test) ?*const fn () anyerror!void else void;
 const test_count_zero: TestCount = if (@import("builtin").is_test) 0 else {};
 
 pub var isolated_checks: if (@import("builtin").is_test) ?*kosmos.Checks else void =
@@ -80,6 +81,7 @@ pub fn Service(comptime Types: type) type {
             workspace.Subject,
             task_types.ShutdownCancellation,
         ) = .empty,
+        owner_operation: ?[]const u8 = null,
         remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
         attempts: *Attempts,
@@ -101,8 +103,7 @@ pub fn Service(comptime Types: type) type {
         runtime_compiler_validations: TestCount = test_count_zero,
         guest_segment_replays: TestCount = test_count_zero,
         compiler_facts: ?*CompilerFacts = null,
-        root_drive_probe: if (@import("builtin").is_test) ?*const fn () anyerror!void else void =
-            if (@import("builtin").is_test) null else {},
+        root_drive_probe: RootDriveProbe = if (@import("builtin").is_test) null else {},
         import_validation_probe: ImportProbe = if (@import("builtin").is_test) null else {},
         work_identity_probe: if (@import("builtin").is_test) ?state.Digest else void =
             if (@import("builtin").is_test) null else {},

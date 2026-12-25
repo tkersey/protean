@@ -42,7 +42,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const copyWorkspaceGuard = Access.copyWorkspaceGuard;
         const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         const observerHeadOrder = Observers.observerHeadOrder;
-        const operationKey = Records.operationKey;
         const placementReplyCopy = Transport.placementReplyCopy;
         const record = Records.record;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
@@ -1636,6 +1635,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
             if (workspaceIsRead(command) or workspaceCompiles(command))
                 return error.InvalidArchive;
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             if (self.workspace_replay != null) return error.InvalidArchive;
             self.workspace_replay = .{
                 .replayed = admitted.replayed,
@@ -1678,8 +1679,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (failure.stage == .preparation) {
                 if (!workspaceCompiles(command)) return error.InvalidArchive;
             }
-            const key = try operationKey(self, a, operation_id);
-            if (try store(self).savedReceipt(a, &key)) |committed| {
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
+            const key = try Records.issuedKey(self, a, operation_id);
+            if (try store(self).savedReceipt(a, key.bytes())) |committed| {
                 a.free(committed);
                 return error.InvalidArchive;
             }

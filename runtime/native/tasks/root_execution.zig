@@ -20,6 +20,18 @@ const cuts = @import("certified_publication.zig");
 const turn_verdict = @import("turn_verdict.zig");
 const denial = @import("request_stage.zig").rootHoldReason;
 
+const PreparedRequest = struct {
+    decoded: data.invocation.Request,
+    image: state.Reference,
+};
+
+fn PreparedRoot(comptime Types: type) type {
+    return struct {
+        result: *const cuts.Result(Types),
+        request: ?PreparedRequest = null,
+    };
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
@@ -38,7 +50,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Refusals = turn_verdict.Operations(Types, Self);
         const publication_ops = @import("workspace_publication.zig").Operations(Types, Self);
-        const Decoded = contracts.Decoded;
         const blocked = Messages.blocked;
         const canonicalBounded = json.canonicalBounded;
         const controllerRequest = ControllerProtocol.controllerRequest;
@@ -169,6 +180,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }, &checked);
             defer decided.deinit();
             const ending = if (decided.outcome) |held| endingOf(held.value) else .retire;
+            const validation = prepareRootPublication(self, a, initial, &decided, &checked);
             var gated = try gateRoot(self, a, initial, root, publication, &decided, control);
             defer gated.deinit();
             defer store(self).rollback();
@@ -185,7 +197,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
             const outcome = cut.outcome();
-            validateRootResult(self, a, initial, checked.output, checked.failure) catch |err| {
+            const prepared = validation catch |err| {
                 if (err != error.InvalidResultReference) return err;
                 const reason = "InvalidResultReference";
                 return rejectRoot(self, a, initial, root, control, .close, reason);
@@ -200,8 +212,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 publication.checkpoint,
                 encoded,
                 outcome,
-                checked.output,
-                checked.failure,
+                prepared,
                 .{
                     .certified = cut.publication.certified,
                     .source = try root.source(),
@@ -223,15 +234,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancel = control == .cancel;
             return (try Refusals.refuseCut(self, a, subject, refused, cancel, .{})).step;
         }
-        fn validateRootResult(
+        fn prepareRootPublication(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            output: ?Decoded(Types.Output),
-            failure: ?Decoded(Types.Failure),
-        ) !void {
-            if (output) |held| try validateResult(self, Types.Output, a, initial, held.value);
-            if (failure) |held| try validateResult(self, Types.Failure, a, initial, held.value);
+            decided: *const cuts.Decided,
+            checked: *const cuts.Result(Types),
+        ) !PreparedRoot(Types) {
+            if (decided.cause != null) return .{ .result = checked };
+            if (decided.request) |request| return .{
+                .result = checked,
+                .request = .{
+                    .decoded = request.value,
+                    .image = try rootImage(self, a, initial),
+                },
+            };
+            if (checked.output) |held|
+                try validateResult(self, Types.Output, a, initial, held.value);
+            if (checked.failure) |held|
+                try validateResult(self, Types.Failure, a, initial, held.value);
+            return .{ .result = checked };
         }
         fn consumeRootOccurrence(
             self: *Self,
@@ -284,20 +306,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: *state.Task,
             pending: anytype,
+            prepared: PreparedRequest,
         ) !void {
-            var request = try data.invocation.decode(data.invocation.Request, a, pending.request);
-            defer request.deinit();
+            const request = prepared.decoded;
             var id: state.Digest = undefined;
             try self.io.randomSecure(&id);
             const next: occurrence.Occurrence = .{
                 .id = id,
                 .task = value.id,
-                .request = request.value.request_identity,
+                .request = request.request_identity,
                 .request_object = try store(self).putObject(pending.request),
             };
             try store(self).createRecord(occurrence.Occurrence, "occurrence", id, value.id, next);
             const interaction =
-                try controllerRequest(self, a, value.*, id, request.value);
+                try controllerRequest(self, a, value.*, id, request);
             try store(self).createRecord(
                 workspace.ExecutionRoute,
                 "execution_route",
@@ -307,8 +329,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .id = id,
                     .task = value.id,
                     .work = null,
-                    .image = try rootImage(self, a, value.*),
-                    .program_identity = request.value.binding.program_identity,
+                    .image = prepared.image,
+                    .program_identity = request.binding.program_identity,
                     .controller = value.controller,
                     .controller_epoch = value.controller_epoch,
                     .interaction = interaction,
@@ -322,13 +344,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: *state.Task,
             outcome: data.invocation.Outcome,
-            checked_output: ?Decoded(Types.Output),
-            checked_failure: ?Decoded(Types.Failure),
+            prepared: PreparedRoot(Types),
         ) !void {
             switch (outcome) {
                 .progressed => value.outcome_kind = .progressed,
                 .yielded => value.outcome_kind = .yielded,
-                .requested => |pending| try publishRootRequest(self, a, value, pending),
+                .requested => |pending| try publishRootRequest(
+                    self,
+                    a,
+                    value,
+                    pending,
+                    prepared.request.?,
+                ),
                 .completed => |bytes| {
                     value.outcome_kind = .completed;
                     value.result = try store(self).putObject(bytes);
@@ -338,7 +365,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         a,
                         value,
                         Types.output_schema_id,
-                        checked_output.?.value,
+                        prepared.result.output.?.value,
                     );
                     try event(self, value, .completed, "{}");
                 },
@@ -351,7 +378,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         a,
                         value,
                         Types.failure_schema_id,
-                        checked_failure.?.value,
+                        prepared.result.failure.?.value,
                     );
                     try event(self, value, .failed, "{}");
                 },
@@ -399,8 +426,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checkpoint: []const u8,
             encoded: []const u8,
             outcome: data.invocation.Outcome,
-            checked_output: ?Decoded(Types.Output),
-            checked_failure: ?Decoded(Types.Failure),
+            prepared: PreparedRoot(Types),
             settled: Settled,
         ) !Step {
             var value = initial;
@@ -437,7 +463,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try release(self, a, .close);
             }
             if (consumed) |prior| try consumeRootOccurrence(self, a, &value, prior);
-            try publishRootOutcome(self, a, &value, outcome, checked_output, checked_failure);
+            try publishRootOutcome(self, a, &value, outcome, prepared);
             if (value.terminal()) try retireRootMessages(self, a, &value);
             try putRootOperation(self, a, .{
                 .id = rootIdentity(value.id),

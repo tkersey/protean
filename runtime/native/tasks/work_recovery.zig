@@ -545,6 +545,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 child.value.control_revision,
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = try self.workspaceControl(
                 a,
                 operation_id,
@@ -583,6 +585,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(child.id, .lower), child.control_revision,
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = try self.workspaceStopObserving(a, operation_id, child.task, .{
                 .work = try wp.reference(a, .work, child.id),
                 .execution_revision = child.execution_revision,

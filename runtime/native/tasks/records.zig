@@ -62,14 +62,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
         ) !?Admission {
             try allowed(self);
-            _ = try name(id);
-            const key = try operationKey(self, a, id);
-            const bytes = (try store(self).findReceipt(
-                a,
-                &key,
-                request,
-                self.workspace_replay == null,
-            )) orelse {
+            const key = try issuedKey(self, a, id);
+            const bytes = try replayBytes(self, a, &key, request) orelse {
                 if (self.workspace_replay != null) return error.InvalidArchive;
                 return null;
             };
@@ -88,6 +82,56 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .receipt = saved,
                 .replayed = if (self.workspace_replay) |replay_only| replay_only.replayed else true,
             };
+        }
+        pub fn issue(self: *Self, id: []const u8) ?[]const u8 {
+            const prior = self.owner_operation;
+            self.owner_operation = id;
+            return prior;
+        }
+        pub fn ownerIssued(self: *Self, id: []const u8) bool {
+            const issued = self.owner_operation orelse return false;
+            return std.mem.eql(u8, id, issued);
+        }
+        pub const IssuedKey = struct {
+            tagged: [65]u8,
+            owner: bool,
+
+            pub fn bytes(key: *const IssuedKey) []const u8 {
+                return if (key.owner) &key.tagged else key.tagged[1..];
+            }
+            pub fn identity(key: *const IssuedKey, request: state.Digest) state.Digest {
+                return storage.digest("protean.owner-receipt/1" ++ key.tagged ++ request);
+            }
+        };
+        pub fn issuedKey(self: *Self, a: std.mem.Allocator, id: []const u8) !IssuedKey {
+            return .{
+                .tagged = [1]u8{'!'} ++ try operationKey(self, a, id),
+                .owner = ownerIssued(self, id),
+            };
+        }
+        pub fn receiptKey(
+            self: *Self,
+            a: std.mem.Allocator,
+            stored: []const u8,
+            value: state.Receipt,
+        ) !IssuedKey {
+            var key = try issuedKey(self, a, value.client_operation_id.bytes);
+            key.owner = stored.len == key.tagged.len;
+            if (key.owner and ((value.method != .workspace and value.method != .cancel) or
+                !contracts.eql(key.identity(value.request_digest), value.id)))
+                return error.InvalidArchive;
+            return key;
+        }
+        fn replayBytes(
+            self: *Self,
+            a: std.mem.Allocator,
+            key: *const IssuedKey,
+            request: state.Digest,
+        ) !?[]u8 {
+            const live = self.workspace_replay == null;
+            if (try store(self).findReceipt(a, key.bytes(), request, live)) |bytes| return bytes;
+            if (!key.owner or live) return null;
+            return store(self).findReceipt(a, key.tagged[1..], request, false);
         }
         pub fn operationKey(self: *Self, a: std.mem.Allocator, id: []const u8) ![64]u8 {
             const Key = struct {
@@ -140,8 +184,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             question: ?state.Digest,
             reconciliation_id: ?state.Digest,
         ) !Admission {
+            const key = try issuedKey(self, a, id);
             var identity: state.Digest = undefined;
-            try self.io.randomSecure(&identity);
+            if (key.owner) {
+                identity = key.identity(request);
+            } else try self.io.randomSecure(&identity);
             const saved: state.Receipt = .{
                 .id = identity,
                 .client_operation_id = try name(id),
@@ -156,8 +203,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const bytes = try contracts.encodeOwned(state.Receipt, a, saved);
             defer a.free(bytes);
-            const key = try operationKey(self, a, id);
-            try store(self).putReceipt(&key, request, bytes);
+            try store(self).putReceipt(key.bytes(), request, bytes);
             return .{ .receipt = saved, .replayed = false };
         }
         pub fn event(

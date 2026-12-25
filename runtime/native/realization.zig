@@ -213,6 +213,7 @@ fn openParked(
 pub const Kind = enum { work, controller };
 
 pub const Order = struct {
+    owner_issued: bool = false,
     kind: Kind,
     operation: []const u8,
     task: state.TaskId,

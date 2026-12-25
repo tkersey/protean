@@ -17605,6 +17605,74 @@ fn refuseGuestCut(
     try std.testing.expectEqual(.rejected, reply.disposition);
 }
 
+test "WORK-14 a client cancellation can name its automatic child cleanup" {
+    try reconstructionContinuity(null, .cleanup_identity);
+}
+
+fn cleanupIdentity(
+    service: anytype,
+    service_open: *bool,
+    namespace_owner: anytype,
+    a: std.mem.Allocator,
+) !void {
+    const task = (try service.submit(a, "admit", .{ .items = &.{} })).receipt.task;
+    try service.park(a);
+    const id = try startCapturedCleanupTrial(service, a, task);
+    const work = (try service.workspaceWork(a, task, id)).value;
+    const name = try std.fmt.allocPrint(a, "task-cancel-{s}-{d}", .{
+        std.fmt.bytesToHex(id, .lower), work.control_revision,
+    });
+    const cancel = try service.requestCancel(a, name, task, "stop");
+    try std.testing.expect(!cancel.replayed);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    const child = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(child.cancellation != null or child.terminal());
+    const repeated = try service.requestCancel(a, name, task, "stop");
+    try std.testing.expect(repeated.replayed);
+    try std.testing.expectEqualDeep(cancel.receipt, repeated.receipt);
+    try std.testing.expectError(
+        error.OperationConflict,
+        service.requestCancel(a, name, task, "go"),
+    );
+    try service.validateWorkspace(a, task);
+    try support.expectKeyLinearity(service, a);
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var directory: [4096]u8 = undefined;
+    const len = try temp.dir.realPath(service.io, &directory);
+    const archive = try std.fmt.allocPrint(a, "{s}/cleanup.par", .{directory[0..len]});
+    _ = try service.exportCheckpoint(a, task, archive);
+    const allocator = service.allocator;
+    const io = service.io;
+    const source_owner = namespace_owner.source_owner.*;
+    try service.close(allocator);
+    service_open.* = false;
+    try namespace_owner.namespace.close();
+    namespace_owner.namespace_open.* = false;
+    var destination = try native.Namespace.open(
+        allocator,
+        io,
+        try std.fmt.allocPrint(a, "{s}/imported", .{directory[0..len]}),
+    );
+    defer support.expectCleanup(destination.close());
+    var imported = try native.tasks.Service(Reconstruction.Types).init(
+        allocator,
+        io,
+        &destination,
+        source_owner.assets.*,
+        source_owner.application,
+        source_owner.registry.*.handlers.*,
+        source_owner.profile.*,
+    );
+    defer support.expectCleanup(imported.close(allocator));
+    _ = try imported.importCheckpoint(a, "import", archive);
+    const replayed = try imported.requestCancel(a, name, task, "stop");
+    try std.testing.expect(replayed.replayed);
+    try std.testing.expectEqualDeep(cancel.receipt, replayed.receipt);
+    try std.testing.expectEqualDeep(child, (try imported.workspaceWork(a, task, id)).value);
+    try imported.validateWorkspace(a, task);
+}
+
 test "WORK-14 a joined worker preserves its reply but not an earlier turn's refusals" {
     try reconstructionContinuity(null, .dispatch_cancel);
 }
@@ -19040,6 +19108,7 @@ pub const ReconstructionCase = enum {
     observed_capture,
     cancel_after_fold,
     dispatch_cancel,
+    cleanup_identity,
 
     fn bootAlias(self: ReconstructionCase) bool {
         return self == .boot_resume_alias or self == .boot_archive_alias or
@@ -25939,6 +26008,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     defer if (service_open) support.expectCleanup(service.close(a));
     if (scenario == .refused_trial) return refusedTrial(&service, scratch);
     if (scenario == .cancel_after_fold) return cancelAfterFold(&service, scratch);
+    if (scenario == .cleanup_identity)
+        return cleanupIdentity(&service, &service_open, namespace_owner, scratch);
     if (scenario == .dispatch_cancel) return cancelDispatchTrial(&service, scratch);
     if (scenario == .captured_trial or scenario == .observed_capture)
         return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
@@ -25951,10 +26022,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
         service.roots.pace(residual_outer_pace);
     if (scenario == .operator and process == null)
         source_owner.approved.*[0] = try support.packagedRoot(service.roots);
-    if (process == null and scenario == .round_trip) try reconstructionContractFailures(
-        a,
-        &service,
-    );
+    if (process == null and scenario == .round_trip)
+        try reconstructionContractFailures(a, &service);
     if (process) |process_value| if (process_value.verifying) {
         try reconstructionVerifyProcess(namespace_owner, &service, a, scratch, process);
         return;
@@ -26943,6 +27012,27 @@ fn issueCleanupDisposition(
     var client: native.client.Client(Reconstruction.Types) = .{ .service = fixture.service };
     var params = try operatorSelection(&client, a, fixture.task, id, .residual);
     try native.json.put(a, &params, "client_operation_id", native.json.string("authorize-cleanup"));
+    var connection: native.testing.Connection(Reconstruction.Types) = .{
+        .application = fixture.application,
+        .instance = "cleanup-disposition",
+        .artifact_identity = @splat(0),
+        .initialized = true,
+        .client = &client,
+    };
+    const trailing = try std.mem.concat(a, u8, &.{ reply.bytes, "\x00" });
+    const invalid = try native.values.toJson(contracts.Bytes(null), a, .{ .bytes = trailing });
+    try native.json.put(a, &params, "reply", invalid);
+    const rejected = try connection.call(a, .{
+        .id = native.json.string("invalid-cleanup"),
+        .method = .@"task.dispose",
+        .params = params,
+    });
+    const fault = rejected.object.get("error") orelse return error.UnexpectedAdmission;
+    const details = fault.object.get("data").?;
+    try std.testing.expectEqualStrings("InvalidParams", details.object.get("kind").?.string);
+    try std.testing.expectEqualStrings("-32602", fault.object.get("code").?.number_string);
+    const recovery = details.object.get("recovery").?.string;
+    try std.testing.expectEqualStrings("correct_request", recovery);
     try native.json.put(
         a,
         &params,

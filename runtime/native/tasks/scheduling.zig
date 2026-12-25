@@ -442,6 +442,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         residual.control_revision,
                     });
                     defer a.free(operation_id);
+                    const prior_issuer = Records.issue(self, operation_id);
+                    defer self.owner_operation = prior_issuer;
                     const issued = controllerResidualControl(
                         self,
                         a,

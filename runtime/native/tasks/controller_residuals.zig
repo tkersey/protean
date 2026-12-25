@@ -485,7 +485,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry.declaration.capture == null) return error.InvalidControl;
             var schema = try data.schema.decode(a, entry.resume_schema);
             defer schema.deinit();
-            try data.schema.validateValue(a, schema.descriptor, disposition.value.bytes);
+            data.schema.validateValue(a, schema.descriptor, disposition.value.bytes) catch |err|
+                switch (err) {
+                    error.Truncated,
+                    error.InvalidLength,
+                    error.InvalidValue,
+                    error.InvalidUtf8,
+                    error.InvalidTag,
+                    error.NonCanonical,
+                    => return error.InvalidParams,
+                    else => return err,
+                };
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
                 .value = disposition.value.bytes,

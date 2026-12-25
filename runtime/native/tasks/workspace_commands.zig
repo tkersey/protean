@@ -176,6 +176,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     task_id,
                     accepted,
+                    .command,
                 ),
             };
             return workspaceObservedReply(a, command, observation);
@@ -1408,9 +1409,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?json.Value {
             if (!admitted.replayed or self.workspace_replay != null or
                 admitted.receipt.workspace_kind != .work) return null;
-            const id = admitted.receipt.client_operation_id.bytes;
-            const key = try Records.operationKey(self, a, id);
-            const saved = try store(self).returnedObservation(a, &key) orelse return null;
+            const key = try Records.issuedKey(self, a, admitted.receipt.client_operation_id.bytes);
+            const saved = try store(self).returnedObservation(a, key.bytes()) orelse return null;
             defer a.free(saved);
             return try json.parseInto(a, saved, .{
                 .bytes = saved.len,
@@ -1425,10 +1425,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             admitted: Admission,
+            origin: enum { command, departure },
         ) !json.Value {
             const receipt_value = admitted.receipt;
-            if (!std.meta.eql(receipt_value.task, task_id)) return error.Denied;
-            if (try returnedWorkObservation(self, a, admitted)) |reply| return reply;
+            if (!contracts.eql(receipt_value.task, task_id)) return error.Denied;
+            if (origin == .command) {
+                if (try returnedWorkObservation(self, a, admitted)) |reply| return reply;
+            }
             const bytes = try store(self).object(
                 a,
                 receipt_value.workspace_observation orelse return error.CorruptState,

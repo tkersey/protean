@@ -552,7 +552,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const observation = try Commands.workspaceAdmissionObservation(self, a, prior.task, .{
                 .receipt = saved,
                 .replayed = true,
-            });
+            }, .departure);
             const reply = try db.putObject(try json.canonical(a, observation));
             try db.database.run(
                 "INSERT INTO returned_receipts SELECT id,request,receipt,task,? " ++

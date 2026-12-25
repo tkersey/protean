@@ -14890,25 +14890,65 @@ fn editedSemanticRuntime(
         try service.workspaceStart(a, "pages-start", fixture.task, program, input, .{});
     var work = try service.workspaceWork(a, fixture.task, started.receipt.workspace.?);
     defer work.deinit();
-    const candidate = try identityCandidate(a, service, work.value, packaged);
+    const candidate = try identityCandidate(fixture, work.value, packaged, program, .primary);
     var derived = try service.workspaceCandidate(a, fixture.task, try nativeIdentity(candidate));
     defer derived.deinit();
     const validated = try service.workspaceCommand(a, "pages-validate", fixture.task, .{
         .program = .{ .validate = .{ .candidate = candidate } },
     });
     const runtime = try semanticReference(a, validated, "runtime");
+    try checkAliasValidation(fixture, work.value, packaged, candidate, runtime);
     return .{
         .selector = try nativeIdentity(runtime),
         .bytes = try service.namespace.store.object(a, derived.value.description.code, null),
     };
 }
 
-fn identityCandidate(
-    a: std.mem.Allocator,
-    service: anytype,
+fn checkAliasValidation(
+    fixture: SemanticPages,
     work: native.workspace.Work,
     packaged: []const u8,
+    candidate: contracts.workspace.Ref,
+    runtime: contracts.workspace.Ref,
+) !void {
+    const a = fixture.a;
+    const service = fixture.service;
+    var original = try service.workspaceProgram(a, fixture.task, work.program);
+    defer original.deinit();
+    const source_text = try service.namespace.store.object(
+        a,
+        original.value.description.source,
+        null,
+    );
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const alias = try service.workspaceBuild(
+        a,
+        "pages-alias",
+        fixture.task,
+        try std.fmt.allocPrint(a, " {s} ", .{source_text}),
+        &diagnostic,
+    );
+    const program = alias.receipt.workspace.?;
+    try std.testing.expect(!contracts.eql(work.program, program));
+    const other = try identityCandidate(fixture, work, packaged, program, .alias);
+    const prior = try nativeIdentity(candidate);
+    try std.testing.expect(!contracts.eql(prior, try nativeIdentity(other)));
+    service.namespace.store.invalidateArchiveIndex();
+    const validated = try service.workspaceCommand(a, "validate-alias", fixture.task, .{
+        .program = .{ .validate = .{ .candidate = other } },
+    });
+    try std.testing.expectEqualDeep(runtime, try semanticReference(a, validated, "runtime"));
+}
+
+fn identityCandidate(
+    fixture: SemanticPages,
+    work: native.workspace.Work,
+    packaged: []const u8,
+    program: [32]u8,
+    variant: enum { primary, alias },
 ) !contracts.workspace.Ref {
+    const a = fixture.a;
+    const service = fixture.service;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const exported = (try kosmos.Compiler.exportSource(
@@ -14922,7 +14962,11 @@ fn identityCandidate(
         a,
         .{ .version = 1, .proposal = .{ .selected = exported.selected.module, .steps = &.{} } },
     );
-    const response = try service.workspaceCommand(a, "pages-derive", work.task, .{
+    const id = if (variant == .primary) "pages-derive" else "derive-alias";
+    const text = if (variant == .primary) proposal else try std.fmt.allocPrint(a, " {s} ", .{
+        proposal,
+    });
+    const response = try service.workspaceCommand(a, id, work.task, .{
         .program = .{ .derive = .{
             .ancestor = .{ .work = .{
                 .expected = .{
@@ -14932,8 +14976,8 @@ fn identityCandidate(
                 },
                 .realization_revision = work.realization_revision,
             } },
-            .program = try workspaceRef(a, .program, work.program),
-            .proposal = .{ .json_text = .{ .bytes = proposal } },
+            .program = try workspaceRef(a, .program, program),
+            .proposal = .{ .json_text = .{ .bytes = text } },
         } },
     });
     return semanticReference(a, response, "candidate");

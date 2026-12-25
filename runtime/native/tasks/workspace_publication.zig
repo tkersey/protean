@@ -19,7 +19,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const prepareCommit = prepareWorkspaceCommitPublication;
         const hasFrozenCustody = Lifecycle.hasFrozenCustody;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
-        const operationKey = Records.operationKey;
         const persistScheduled = Records.persistScheduled;
         const publicationReadsController = Replay.publicationReadsController;
         const record = Records.record;
@@ -113,8 +112,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var commit: WorkspaceCommitPublication = .{ .frozen = observation };
             defer if (commit.decoded_work) |*work| work.deinit();
             defer if (commit.related_work) |*work| work.deinit();
+            const key = if (operation_id) |op| try Records.issuedKey(self, a, op) else null;
             var receipt_id: state.Digest = undefined;
-            try self.io.randomSecure(&receipt_id);
+            if (key != null and key.?.owner) {
+                receipt_id = key.?.identity(request);
+            } else try self.io.randomSecure(&receipt_id);
             try prepareCommit(self, a, parent.id, identity, kind, observation, related, &commit);
             try publishWorkspaceCommitEvent(
                 self,
@@ -138,11 +140,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .workspace_kind = kind,
                 .workspace_observation = commit.frozen,
             };
-            if (operation_id) |op| {
+            if (key) |issued| {
                 const bytes = try contracts.encodeOwned(state.Receipt, a, saved);
                 defer a.free(bytes);
-                const key = try operationKey(self, a, op);
-                try store(self).putReceipt(&key, request, bytes);
+                try store(self).putReceipt(issued.bytes(), request, bytes);
             }
             try scheduleWorkspaceCommit(
                 self,
@@ -162,6 +163,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             authorized: workspace.Authorized,
         ) !Admission {
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             const selection = authorized.command.work.delegate;
             const Request = workspace.DelegationRequest;
             const request = try operation(Request, a, .{ .task = task_id, .command = selection });

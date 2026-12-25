@@ -730,8 +730,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) state.Digest {
             if (start.delegated) |bound| return bound.record.instrument;
             if (comptime @import("builtin").is_test) if (self.work_identity_probe) |id| return id;
+            const namespace = if (Records.ownerIssued(self, start.operation_id))
+                storage.digest("protean.owner-work/1" ++ self.namespace.identity)
+            else
+                self.namespace.identity;
             return evaluator.recordDigest(WorkIdentity, .{
-                .namespace = self.namespace.identity,
+                .namespace = namespace,
                 .task = start.task_id,
                 .operation = start.operation_id,
                 .request = request,
