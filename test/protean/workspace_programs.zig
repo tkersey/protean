@@ -17336,6 +17336,75 @@ test "WORK-14 a second cancellation preserves refused live cleanup" {
     try reconstructionContinuity(null, .refused_trial);
 }
 
+test "WORK-14 a selected cancellation preserves unknown cleanup after a reply" {
+    try reconstructionContinuity(null, .unknown_exit);
+}
+
+test "WORK-14 a selected cancellation preserves unknown cleanup after cancellation" {
+    try reconstructionContinuity(null, .unknown_unwind);
+}
+
+test "WORK-14 a first cancellation preserves refused cleanup after a reply" {
+    try reconstructionContinuity(null, .refused_exit);
+}
+
+fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !void {
+    errdefer if (service.attempts.first()) |pending|
+        support.expectCleanup(service.notSent(a, pending));
+    const task = (try service.submit(a, "exit-trial", .{ .items = &.{} })).receipt.task;
+    const body = try dispatchTrialBody(service, a, task);
+    const id = body.subject_work.?;
+    if (scenario == .unknown_unwind) {
+        try service.unknown(a, body);
+        try controlWork(service, a, task, id, .{ .cancel_unknown = .{
+            .occurrence = body.occurrence,
+            .attempt = body.attempt,
+            .reason = .{ .bytes = "body" },
+        } }, "stop-body");
+    } else {
+        const reply = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+        try service.acquire(a, body, reply);
+    }
+    const cleanup = for (0..128) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.MissingTrialDispatch;
+    try std.testing.expectEqualDeep(id, cleanup.subject_work.?);
+    try std.testing.expect(!contracts.eql(body.occurrence, cleanup.occurrence));
+    const refused = scenario == .refused_exit;
+    if (refused) {
+        try service.acquire(a, cleanup, "refuse");
+        for (0..8) |_| {
+            if ((try trialOccurrence(service, a, task, cleanup.occurrence)).state == .refused)
+                break;
+            try std.testing.expect(try service.pump(a) != .work);
+        } else return error.MissingTrialRefusal;
+    } else try service.unknown(a, cleanup);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const original = try trialOccurrence(service, a, task, cleanup.occurrence);
+    const command: native.workspace.Command = if (refused)
+        .{ .cancel = .{ .bytes = "cleanup" } }
+    else
+        .{ .cancel_unknown = .{
+            .occurrence = cleanup.occurrence,
+            .attempt = cleanup.attempt,
+            .reason = .{ .bytes = "cleanup" },
+        } };
+    try controlWork(service, a, task, id, command, "stop-cleanup");
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqualDeep(before.current_occurrence, after.current_occurrence);
+    try std.testing.expectEqualDeep(before.checkpoint, after.checkpoint);
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(before.control_revision + 1, after.control_revision);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqualDeep(original, try trialOccurrence(service, a, task, original.id));
+    try std.testing.expectError(
+        error.WaitingInput,
+        controlWork(service, a, task, id, .advance, "without-answer"),
+    );
+    try service.validateWorkspace(a, task);
+}
+
 fn trialOccurrence(
     service: anytype,
     a: std.mem.Allocator,
@@ -18825,6 +18894,9 @@ pub const ReconstructionCase = enum {
     traced_residual_retry,
     denied_controller,
     unknown_trial,
+    unknown_exit,
+    unknown_unwind,
+    refused_exit,
     refused_trial,
     advance_unknown_trial,
     reselect_unknown_trial,
@@ -25708,6 +25780,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     if (scenario == .captured_trial or scenario == .observed_capture)
         return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
     if (scenario == .unknown_trial) return retryUnknownTrial(&service, scratch, .parent);
+    if (scenario == .unknown_exit or scenario == .unknown_unwind or scenario == .refused_exit)
+        return pendingExitTrial(&service, scratch, scenario);
     if (scenario == .plain_unknown_trial or scenario == .advance_unknown_trial)
         return retryUnknownTrial(&service, scratch, .advance);
     if (scenario == .reselect_unknown_trial) return retryUnknownTrial(&service, scratch, .reselect);

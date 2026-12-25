@@ -1232,24 +1232,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.delivery = delegated.delivery;
                             ctx.expected.schedule = delegated.schedule;
                         },
-                        .cancel_unknown => |selected| {
-                            if (before.control.delivery != .unknown) return error.InvalidArchive;
-                            if (ctx.expected.cancellation == null)
-                                ctx.expected.cancellation = selected.reason;
-                            if (try ctx.held(before)) return;
-                            if (advanced) {
-                                ctx.expected.schedule = publicationSchedule(ctx.expected);
-                            } else {
-                                if (ctx.item.outer_operation == null or
-                                    (before.outer_operation == null and !try ctx.sliced()) or
-                                    ctx.actual.delivery != before.control.delivery)
-                                    return error.InvalidArchive;
-                                ctx.expected.schedule = .queued;
-                            }
-                        },
+                        .cancel_unknown => |selected| try ctx.selectedCancellation(
+                            before,
+                            advanced,
+                            selected.reason,
+                        ),
                         .cancel => |reason| {
                             if (before.control.delivery == .refused and
-                                before.control.cancellation_applied and
+                                try ctx.pendingCleanup() and
                                 (advanced or ctx.item.outer_operation != null))
                                 return error.InvalidArchive;
                             ctx.expected.cancellation = ctx.expected.cancellation orelse reason;
@@ -1270,6 +1260,34 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .advance => unreachable,
                     }
                 }
+                fn selectedCancellation(
+                    ctx: *@This(),
+                    before: state.WorkPublication,
+                    advanced: bool,
+                    reason: state.Reason,
+                ) !void {
+                    if (before.control.delivery != .unknown) return error.InvalidArchive;
+                    if (ctx.expected.cancellation == null)
+                        ctx.expected.cancellation = reason;
+                    if (try ctx.pendingCleanup()) {
+                        const prior = ctx.initial.?.occurrence;
+                        if (advanced or ctx.item.outer_operation != null or
+                            !contracts.eql(prior, ctx.observed.occurrence))
+                            return error.InvalidArchive;
+                        ctx.expected.schedule = .parked;
+                        return;
+                    }
+                    if (try ctx.held(before)) return;
+                    if (advanced) {
+                        ctx.expected.schedule = publicationSchedule(ctx.expected);
+                    } else {
+                        if (ctx.item.outer_operation == null or
+                            (before.outer_operation == null and !try ctx.sliced()) or
+                            ctx.actual.delivery != before.control.delivery)
+                            return error.InvalidArchive;
+                        ctx.expected.schedule = .queued;
+                    }
+                }
                 fn deferCancellation(ctx: *@This(), before: state.WorkPublication) !void {
                     if (ctx.actual.delivery != before.control.delivery or
                         !std.meta.eql(ctx.item.outer_operation, before.outer_operation))
@@ -1279,13 +1297,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx.expected.schedule = .queued;
                     ctx.expected.blocker = .observation_blocked;
                 }
+                fn pendingCleanup(ctx: *@This()) !bool {
+                    return Execution.pendingCleanup(ctx.self, ctx.a, ctx.initial.?.work);
+                }
                 fn pendingCancelSchedule(ctx: *@This()) !state.Schedule {
                     if (ctx.item.outer_operation != null) return .queued;
                     return switch (ctx.actual.delivery orelse return error.InvalidArchive) {
                         .dispatching => .active,
                         .captured => .queued,
                         .unknown => try ctx.unknownCancelSchedule(),
-                        .refused => if (ctx.expected.cancellation_applied)
+                        .refused => if (try ctx.pendingCleanup())
                             .parked
                         else
                             error.InvalidArchive,

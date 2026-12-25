@@ -344,13 +344,18 @@ This cancels the child at that occurrence and retains the attempt's unknown
 delivery status. If the cancellation suspends, a new operation with a fresh
 selection for the same attempt continues the saved cancellation with its
 original reason. Repeating the original operation returns its receipt.
+If the child is already waiting for an answer inside cleanup, cancellation
+cannot supply that answer. The owner records the cancellation and parks the
+child with the same unknown attempt. This also applies when cleanup began
+after a normal return. The selection grants no permission to repeat the call.
 A capture adapter returns CaptureVerdict.accepted with its projection or
 CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
 the owner records the refused attempt. A pending cancellation can then dispose
-that attempt and the raw bytes remain retained. If cancellation has already
-taken effect and a work cleanup request is refused, another cancellation
-leaves that request parked with the same attempt. It does not authorize
-another dispatch. Shutdown reports the outstanding cleanup as incomplete.
+that attempt and the raw bytes remain retained. For a refused request inside
+cleanup, cancellation leaves the request parked with the same attempt.
+This holds whether cleanup began after a normal return or cancellation.
+It does not authorize another dispatch. Shutdown reports the outstanding
+cleanup as incomplete.
 Unavailable context, stale
 consumers, invalid projected reply schemas and adapter errors normally park
 the original capture for retry. If the adapter returns `Busy`, `Capacity`,

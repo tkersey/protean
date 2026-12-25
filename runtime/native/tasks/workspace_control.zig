@@ -86,7 +86,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = initial;
             if (pending.state == .dispatching or pending.state == .unknown or
                 pending.state == .captured or
-                (pending.state == .refused and value.cancellation_applied))
+                (pending.state == .refused and try Execution.pendingCleanup(self, a, value)))
             {
                 if (pending.state == .captured and value.blocker == .publication_refused)
                     value.blocker = null;
@@ -95,7 +95,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .dispatching => .active,
                     else => .parked,
                 };
-                if (pending.state == .unknown and
+                if (pending.state == .unknown and publication_command.control.command == .cancel and
                     try Execution.cancelDelivery(self, a, value, pending, null))
                 {
                     value.schedule = .queued;
@@ -412,7 +412,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const reason = disposition.reason;
             if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
                 return error.InvalidParams;
-            if (initial.outer_operation != null or verdict == .abandons) {
+            {
                 var pending = try record(
                     self,
                     occurrence.Occurrence,
@@ -429,6 +429,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!try Execution.authorizesUnknown(self, a, prior, command, null))
                     return error.StaleOccurrence;
             }
+            if (try Execution.pendingCleanup(self, a, initial))
+                return workspaceCancelControl(
+                    self,
+                    a,
+                    parent,
+                    initial,
+                    reason,
+                    operation_id,
+                    request,
+                    command,
+                );
             if (verdict == .abandons) {
                 try observerAdvanceAllowed(self, a, initial);
                 return Refusals.abandonWork(self, a, parent, initial, reason, .{

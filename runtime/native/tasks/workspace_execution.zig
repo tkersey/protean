@@ -1196,6 +1196,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return admitted;
         }
+        pub fn pendingCleanup(self: *Self, a: std.mem.Allocator, work: workspace.Work) !bool {
+            if (work.cancellation_applied) return true;
+            const checkpoint = try store(self).object(a, work.checkpoint, null);
+            defer a.free(checkpoint);
+            var graph = try data.state_image.decodeGraphBorrowed(a, checkpoint, .{});
+            defer graph.deinit();
+            const roots = graph.state.roots;
+            return roots.pending != null and roots.exit != null;
+        }
         pub fn cancelDelivery(
             self: *Self,
             a: std.mem.Allocator,
@@ -1206,6 +1215,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.cancellation == null or !contracts.eql(work.current_occurrence, pending.id) or
                 !contracts.eql(work.task, pending.task) or !contracts.eql(pending.work, work.id))
                 return false;
+            if ((pending.state == .unknown or pending.state == .refused) and
+                try pendingCleanup(self, a, work)) return false;
             if (pending.state != .unknown) return !work.cancellation_applied and
                 turn_verdict.deliveryCanCancel(std.meta.activeTag(pending.state));
             _ = unknownCancellationEvent(
@@ -1793,7 +1804,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             before: ?u64,
         ) !bool {
             const pending = prior.occurrence orelse return false;
-            if (pending.state != .unknown or
+            if (pending.state != .unknown or !contracts.eql(pending.task, prior.work.task) or
+                !contracts.eql(pending.work, prior.work.id) or pending.residual != null or
                 !contracts.eql(prior.work.current_occurrence, pending.id)) return false;
             if (command) |issued| {
                 if (unknownIssued(issued)) {
