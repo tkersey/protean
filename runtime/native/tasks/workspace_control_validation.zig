@@ -273,7 +273,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const command = ctx.command orelse return;
                     if (command != .control or command.control.command != .cancel_unknown) return;
                     const prior = ctx.initial orelse return error.InvalidArchive;
-                    if (prior.work.outer_operation != null or !try Execution.authorizesUnknown(
+                    if (!try Execution.authorizesUnknown(
                         ctx.self,
                         ctx.a,
                         prior.*,
@@ -1240,7 +1240,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
                             } else {
-                                if (ctx.item.outer_operation == null or !try ctx.sliced() or
+                                if (ctx.item.outer_operation == null or
+                                    (before.outer_operation == null and !try ctx.sliced()) or
                                     ctx.actual.delivery != before.control.delivery)
                                     return error.InvalidArchive;
                                 ctx.expected.schedule = .queued;

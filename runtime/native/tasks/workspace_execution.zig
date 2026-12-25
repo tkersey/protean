@@ -1790,7 +1790,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             prior: workspace.WorkObservation,
             command: ?workspace.PublicationCommand,
-            before: u64,
+            before: ?u64,
         ) !bool {
             const pending = prior.occurrence orelse return false;
             if (pending.state != .unknown or
@@ -1798,8 +1798,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (command) |issued| {
                 if (unknownIssued(issued)) {
                     const selected = issued.control.command.cancel_unknown;
-                    return contracts.eql(selected.occurrence, pending.id) and
-                        contracts.eql(selected.attempt, pending.state.unknown.id);
+                    if (!contracts.eql(selected.occurrence, pending.id) or
+                        !contracts.eql(selected.attempt, pending.state.unknown.id)) return false;
+                    const turn = prior.work.outer_operation orelse return true;
+                    if (!try turn_verdict.pendingCancel(store(self), a, turn)) return false;
+                    return cancelDelivery(self, a, prior.work, pending, before);
                 }
                 if (issued != .pump and
                     (issued != .control or issued.control.command != .advance)) return false;

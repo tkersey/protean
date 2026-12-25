@@ -17401,6 +17401,10 @@ test "WORK-14 an advance retries only the selected unknown trial disposition" {
     try reconstructionContinuity(null, .advance_unknown_trial);
 }
 
+test "WORK-14 a fresh operator continues a suspended unknown child cancellation" {
+    try reconstructionContinuity(null, .reselect_unknown_trial);
+}
+
 fn dispatchTrialBody(service: anytype, a: std.mem.Allocator, task: [16]u8) !native.tasks.Work {
     try service.park(a);
     const id = try startCapturedCleanupTrial(service, a, task);
@@ -17575,7 +17579,12 @@ fn deferTrialCancel(service: anytype, a: std.mem.Allocator, work: native.workspa
     });
 }
 
-fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !void {
+fn retryUnknownTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    via: enum { parent, advance, reselect },
+) !void {
+    const advance = via != .parent;
     errdefer if (service.attempts.first()) |pending|
         support.expectCleanup(service.notSent(a, pending));
     const task = (try service.submit(a, "unknown-trial", .{ .items = &.{} })).receipt.task;
@@ -17618,6 +17627,7 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !voi
     const held = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(held.blocker == .certification_deferred);
     try std.testing.expect(!held.cancellation_applied and held.outer_operation == null);
+    if (via == .reselect) return reselectUnknownTrial(service, a, held, attempt);
     if (advance) {
         try controlWork(service, a, task, id, .advance, "retry-disposition");
         try service.validateWorkspace(a, task);
@@ -17631,6 +17641,51 @@ fn retryUnknownTrial(service: anytype, a: std.mem.Allocator, advance: bool) !voi
     try std.testing.expectEqualDeep(occurrence, queued.current_occurrence.?);
     try service.validateWorkspace(a, task);
     try finishTrialCleanup(service, a, held, attempt, .cancelled_unknown);
+}
+
+fn reselectUnknownTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    held: native.workspace.Work,
+    attempt: [32]u8,
+) !void {
+    const task = held.task;
+    const id = held.id;
+    try pumpQuantum(service, a, task, id, "suspend-selection", 1);
+    try controlWork(service, a, task, id, .park, "park-selection");
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(parked.outer_operation != null and parked.schedule == .parked);
+    try std.testing.expectEqualDeep(held.current_occurrence, parked.current_occurrence);
+    try service.validateWorkspace(a, task);
+    var client: native.client.Client(Reconstruction.Types) = .{ .service = service };
+    var params = try operatorSelection(&client, a, task, id, .work);
+    const json = native.json;
+    try json.put(a, &params, "client_operation_id", json.string("continue-selection"));
+    try json.put(a, &params, "reason", json.string("Continue cleanup"));
+    var wrong = attempt;
+    wrong[0] ^= 1;
+    const stale: native.workspace.Command = .{ .cancel_unknown = .{
+        .occurrence = parked.current_occurrence.?,
+        .attempt = wrong,
+        .reason = .{ .bytes = "Stale selection" },
+    } };
+    try std.testing.expectError(
+        error.StaleOccurrence,
+        controlWork(service, a, task, id, stale, "wrong-attempt"),
+    );
+    try std.testing.expectEqualDeep(parked, (try service.workspaceWork(a, task, id)).value);
+    const fresh = try client.call(a, .@"task.cancel", params);
+    try std.testing.expect(!fresh.object.get("replayed").?.bool);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    const replay = try client.call(a, .@"task.cancel", params);
+    try std.testing.expect(replay.object.get("replayed").?.bool);
+    try std.testing.expectEqualDeep(after, (try service.workspaceWork(a, task, id)).value);
+    try std.testing.expectEqualDeep(parked.cancellation, after.cancellation);
+    try std.testing.expectEqual(parked.control_revision + 1, after.control_revision);
+    try service.validateWorkspace(a, task);
+    var selected = held;
+    selected.event_watermark = after.event_watermark;
+    try finishTrialCleanup(service, a, selected, attempt, .cancelled_unknown);
 }
 
 fn finishTrialCleanup(
@@ -18772,6 +18827,7 @@ pub const ReconstructionCase = enum {
     unknown_trial,
     refused_trial,
     advance_unknown_trial,
+    reselect_unknown_trial,
     plain_unknown_trial,
     residual_request_retry_alias,
     residual_selected_alias,
@@ -22944,6 +23000,7 @@ fn checkDeterministicResidual(fixture: anytype, frame: std.mem.Allocator, id: [3
     try std.testing.expectEqual(1, residual.cut.?.refusals);
     try std.testing.expectEqual(1, refusals.fired);
     try std.testing.expectEqual(refusedCancelTurn(fixture.scenario), residual.cut.?.cancel);
+    if (!residual.cancellation_applied) try expectHandoffStatus(fixture, frame, id);
     const expected: contracts.workspace.Expected = .{
         .work = try workspaceRef(frame, .residual, id),
         .execution_revision = residual.execution_revision,
@@ -24502,6 +24559,21 @@ fn reconstructionOperatorReopen(fixture: anytype, frame: std.mem.Allocator) !voi
     }
 }
 
+fn expectHandoffStatus(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !void {
+    const task = fixture.task;
+    const before = (try fixture.service.task(a, task)).value;
+    var client: native.client.Client(Reconstruction.Types) = .{ .service = fixture.service };
+    const status = try operatorStatus(&client, a, task, id, .residual);
+    try std.testing.expectEqual(before.revision, try native.json.decimal(
+        u64,
+        status.object.get("revision").?,
+    ));
+    try std.testing.expect(status.object.get("disposition") == null);
+    try std.testing.expect(status.object.get("unknown_child") == null);
+    try std.testing.expect(try fixture.service.subjectRecoveryAvailability(a, task, id) == null);
+    try std.testing.expectEqualDeep(before, (try fixture.service.task(a, task)).value);
+}
+
 fn checkInitialResidual(fixture: anytype, a: std.mem.Allocator, task: anytype, seq: u64) !void {
     const State = native.testing.state;
     const store = &fixture.namespace.store;
@@ -24520,6 +24592,8 @@ fn checkInitialResidual(fixture: anytype, a: std.mem.Allocator, task: anytype, s
         const Residual = State.ControllerResidual;
         var row = try reconstructionRecord(Residual, fixture, a, kind, id);
         try std.testing.expectEqual(null, row.cut);
+        try std.testing.expect(!row.cancellation_applied);
+        try expectHandoffStatus(fixture, a, id);
         const turns = native.testing.turn_verdict;
         const executable = task.runtime_identity;
         const base: State.CutRecord = .{
@@ -25633,9 +25707,10 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     if (scenario == .dispatch_cancel) return cancelDispatchTrial(&service, scratch);
     if (scenario == .captured_trial or scenario == .observed_capture)
         return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
-    if (scenario == .plain_unknown_trial) return retryUnknownTrial(&service, scratch, true);
-    if (scenario == .unknown_trial or scenario == .advance_unknown_trial)
-        return retryUnknownTrial(&service, scratch, scenario == .advance_unknown_trial);
+    if (scenario == .unknown_trial) return retryUnknownTrial(&service, scratch, .parent);
+    if (scenario == .plain_unknown_trial or scenario == .advance_unknown_trial)
+        return retryUnknownTrial(&service, scratch, .advance);
+    if (scenario == .reselect_unknown_trial) return retryUnknownTrial(&service, scratch, .reselect);
     if (scenario == .residual_outer or refusedResidualCase(scenario))
         service.roots.pace(residual_outer_pace);
     if (scenario == .operator and process == null)
@@ -26579,21 +26654,37 @@ fn authorizeRefusedCleanup(fixture: anytype, before: anytype, pending: anytype) 
     );
 }
 
-fn operatorSelection(
+const OperatorSubject = enum { work, residual };
+
+fn operatorStatus(
     client: *native.client.Client(Reconstruction.Types),
     a: std.mem.Allocator,
     task: [16]u8,
     id: [32]u8,
-    comptime role: enum { work, residual },
+    comptime role: OperatorSubject,
 ) !native.json.Value {
     const json = native.json;
     var query = json.object();
     const owner = json.string(try a.dupe(u8, &std.fmt.bytesToHex(task, .lower)));
     const subject = json.string(try a.dupe(u8, &std.fmt.bytesToHex(id, .lower)));
     try json.put(a, &query, "task_id", owner);
-    try json.put(a, &query, if (role == .work) "work_id" else "residual_id", subject);
+    const field = if (role == .work) "work_id" else "residual_id";
+    try json.put(a, &query, field, subject);
     const status = try client.call(a, .@"task.status", query);
+    try std.testing.expectEqualStrings(subject.string, status.object.get(field).?.string);
     try std.testing.expect(status.object.get("recovery").? == .null);
+    return status;
+}
+
+fn operatorSelection(
+    client: *native.client.Client(Reconstruction.Types),
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    comptime role: OperatorSubject,
+) !native.json.Value {
+    const json = native.json;
+    const status = try operatorStatus(client, a, task, id, role);
     var params = if (role == .work)
         json.object()
     else
@@ -26603,7 +26694,7 @@ fn operatorSelection(
             return error.MissingChildSelection;
         try json.put(a, &params, "unknown_child", selected);
     }
-    try json.put(a, &params, "task_id", owner);
+    try json.put(a, &params, "task_id", status.object.get("task_id").?);
     return params;
 }
 

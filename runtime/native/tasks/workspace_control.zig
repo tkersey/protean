@@ -407,12 +407,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: workspace.PublicationCommand,
         ) !Admission {
             const disposition = command.control.command.cancel_unknown;
-            if (!contracts.eql(initial.current_occurrence, disposition.occurrence) or
-                initial.outer_operation != null) return error.StaleOccurrence;
+            if (!contracts.eql(initial.current_occurrence, disposition.occurrence))
+                return error.StaleOccurrence;
             const reason = disposition.reason;
             if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
                 return error.InvalidParams;
-            if (verdict == .abandons) {
+            if (initial.outer_operation != null or verdict == .abandons) {
                 var pending = try record(
                     self,
                     occurrence.Occurrence,
@@ -422,9 +422,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     initial.task,
                 );
                 defer pending.deinit();
-                if (pending.value.state != .unknown or
-                    !contracts.eql(pending.value.state.unknown.id, disposition.attempt))
+                const prior: workspace.WorkObservation = .{
+                    .work = initial,
+                    .occurrence = pending.value,
+                };
+                if (!try Execution.authorizesUnknown(self, a, prior, command, null))
                     return error.StaleOccurrence;
+            }
+            if (verdict == .abandons) {
                 try observerAdvanceAllowed(self, a, initial);
                 return Refusals.abandonWork(self, a, parent, initial, reason, .{
                     .operation_id = operation_id,

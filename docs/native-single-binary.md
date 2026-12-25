@@ -341,7 +341,9 @@ while the selected delivery is unknown, even for a call without a preparation
 event. Pass that object unchanged to `task.cancel` with the task ID and a
 client operation ID.
 This cancels the child at that occurrence and retains the attempt's unknown
-delivery status.
+delivery status. If the cancellation suspends, a new operation with a fresh
+selection for the same attempt continues the saved cancellation with its
+original reason. Repeating the original operation returns its receipt.
 A capture adapter returns CaptureVerdict.accepted with its projection or
 CaptureVerdict.refused for a semantic refusal of the frozen bytes. On refusal
 the owner records the refused attempt. A pending cancellation can then dispose
@@ -1034,8 +1036,11 @@ a typed reply. Replay the unchanged operation to read its current status.
 For retired-controller cleanup, pass its `residual_id` to `task.status` to select
 that residual's recovery observation, including after the task has completed.
 The residual identities are available through current-controller description and
-`work.inspect`. The returned task revision and original occurrence/attempt IDs
-feed the same `task.reconcile` command. An empty mechanisms list reports that this
+`work.inspect`. Until the retired controller's cancellation takes effect, its
+handoff belongs to the previous controller. Status returns null recovery and
+offers no disposition for that handoff. For an unknown cleanup request, the
+task revision and original occurrence and attempt IDs feed the same
+`task.reconcile` command. An empty mechanisms list reports that this
 host has no available recovery mechanism for that occurrence.
 
 Pure recovery is compiled for frozen snapshot operations and admitted generated

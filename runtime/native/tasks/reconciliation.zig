@@ -82,6 +82,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (subject.residual) |id| {
                 var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
                 defer residual.deinit();
+                if (!residual.value.cancellation_applied) return .none;
                 return selectedAction(self, a, value, residual.value);
             }
             const current = value.current_occurrence orelse return .none;
@@ -107,7 +108,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.CorruptState;
             if (child) {
                 if (pending.state != .unknown) return .none;
-            } else if (!row.cancellation_applied or pending.state != .refused)
+            } else if (pending.state != .refused)
                 return recoveryAction(self, a, parent, pending);
             const selection: task_types.SubjectAction.Selection = .{
                 .occurrence = id,
