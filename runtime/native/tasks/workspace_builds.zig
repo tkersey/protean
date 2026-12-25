@@ -26,7 +26,6 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const compilerFact = Compiler.compilerFact;
         const compilerReference = Compiler.compilerReference;
         const dispatchAcquisition = Worker.dispatchAcquisition;
@@ -84,28 +83,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            pending: occurrence.Occurrence,
+            dispatched: occurrence.Occurrence,
             entry: registry.Entry,
             payload: []const u8,
         ) !Step {
-            var command = authorizeWorkspaceOccurrence(
+            var pending = dispatched;
+            var missing = false;
+            const decision = Access.authorizeAt(
                 self,
                 a,
                 initial,
                 pending,
                 entry,
                 payload,
-            ) catch |err| {
-                return rejectWorkspace(
-                    self,
-                    a,
-                    initial,
-                    pending,
-                    .authorization,
-                    RefusalScope.report(err),
-                );
-            };
+                &missing,
+            );
+            const capture = missing and pending.workspace_cut == null;
+            if (capture) pending.workspace_cut = initial.event_high;
+            var command = decision catch |err| return rejectWorkspace(
+                self,
+                a,
+                initial,
+                pending,
+                .authorization,
+                RefusalScope.report(err),
+            );
             defer command.deinit();
+            if (capture) try retainAuthorization(self, pending);
             if (workspaceCompiles(command.value.command))
                 return dispatchWorkspaceBuild(self, a, initial, pending, entry, command.value);
             if (command.value.command == .work and command.value.command.work == .wait) {
@@ -118,6 +122,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 )) |step| return step;
             }
             return dispatchWorkspaceObservation(self, a, initial, pending, command.value);
+        }
+        fn retainAuthorization(self: *Self, pending: occurrence.Occurrence) !void {
+            var ready = pending;
+            ready.state = .ready;
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            try db.putRecord(occurrence.Occurrence, "occurrence", ready.id, ready.task, ready);
+            try self.namespace.stage("workspace.authorization");
         }
         fn dispatchWorkspaceBuild(
             self: *Self,

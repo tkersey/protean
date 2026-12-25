@@ -63,7 +63,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Admission {
             try allowed(self);
             const key = try issuedKey(self, a, id);
-            const bytes = try replayBytes(self, a, &key, request) orelse {
+            const live = self.workspace_replay == null;
+            const bytes = try store(self).findReceipt(a, key.bytes(), request, live) orelse {
                 if (self.workspace_replay != null) return error.InvalidArchive;
                 return null;
             };
@@ -121,17 +122,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !contracts.eql(key.identity(value.request_digest), value.id)))
                 return error.InvalidArchive;
             return key;
-        }
-        fn replayBytes(
-            self: *Self,
-            a: std.mem.Allocator,
-            key: *const IssuedKey,
-            request: state.Digest,
-        ) !?[]u8 {
-            const live = self.workspace_replay == null;
-            if (try store(self).findReceipt(a, key.bytes(), request, live)) |bytes| return bytes;
-            if (!key.owner or live) return null;
-            return store(self).findReceipt(a, key.tagged[1..], request, false);
         }
         pub fn operationKey(self: *Self, a: std.mem.Allocator, id: []const u8) ![64]u8 {
             const Key = struct {

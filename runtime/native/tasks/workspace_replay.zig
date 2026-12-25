@@ -33,7 +33,6 @@ fn eventSubjectId(
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const controllerAt = Controller.controllerAt;
         const controllerBinding = Controller.controllerBinding;
         const controllerEpochAt = Controller.controllerEpochAt;
@@ -614,17 +613,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 validation.parent.id,
                             );
                             defer evidence.deinit();
+                            if (evidence.value.evidence.authorizationRejected())
+                                return validation.rejectionEvent(event_value, id);
                             if (evidence.value.evidence != .read) return error.InvalidArchive;
-                            const at = switch (evidence.value.evidence.read) {
-                                .immutable => return error.InvalidArchive,
-                                .semantic_policy => |value| value.event_watermark,
-                                .scope => |value| value,
-                                .controller => |value| value.event_watermark,
-                                .residual => |value| value.event_watermark,
-                                .works => |value| value.event_watermark,
-                                .wait => |value| value.event_watermark,
-                                .consumer => |value| value.controller.event_watermark,
-                            };
+                            const at = evidence.value.evidence.read.watermark() orelse
+                                return error.InvalidArchive;
                             if (event_value.seq == 0 or at != event_value.seq - 1)
                                 return error.InvalidArchive;
                             try validateControllerReadCut(
@@ -633,6 +626,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             );
                         }
                     }
+                }
+                fn rejectionEvent(
+                    validation: *@This(),
+                    event_value: state.Event,
+                    id: state.Digest,
+                ) !void {
+                    var pending = try record(
+                        validation.service,
+                        occurrence.Occurrence,
+                        validation.a,
+                        "occurrence",
+                        id,
+                        validation.parent.id,
+                    );
+                    defer pending.deinit();
+                    const at = pending.value.workspace_cut orelse return error.InvalidArchive;
+                    if (event_value.controller_read != null or event_value.seq == 0 or
+                        at != event_value.seq - 1) return error.InvalidArchive;
                 }
                 fn workEvents(
                     validation: *@This(),
@@ -1420,18 +1431,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checked: *Snapshots.SnapshotValidation,
         ) anyerror!void {
             try validateWorkspaceReplyIdentity(parent, pending, saved);
-            var authorized = authorizeWorkspaceOccurrence(
-                self,
-                a,
-                parent,
-                pending,
-                entry,
-                request.binding.payload,
-            ) catch |err| {
+            var missing = false;
+            const payload = request.binding.payload;
+            const decision = Access.authorizeAt(self, a, parent, pending, entry, payload, &missing);
+            var authorized = decision catch |err| {
+                if (missing != (pending.workspace_cut != null)) return error.InvalidArchive;
+                if (pending.workspace_cut) |cut|
+                    _ = try workspaceReplyReadCut(self, a, parent, pending, cut);
                 try validateWorkspaceAuthorizationFailure(a, saved, reply, err);
                 return;
             };
             defer authorized.deinit();
+            if (missing != (pending.workspace_cut != null)) return error.InvalidArchive;
             const command = authorized.value.command;
             const operation_id = std.fmt.bytesToHex(pending.id, .lower);
             const expected: wc.Reply = switch (saved.evidence) {
@@ -1482,7 +1493,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reply: []const u8,
             err: anyerror,
         ) !void {
-            if (saved.evidence != .rejected or saved.evidence.rejected.stage != .authorization or
+            if (!saved.evidence.authorizationRejected() or
                 !same(saved.evidence.rejected.code.bytes, @errorName(err)))
                 return error.InvalidArchive;
             const rejected = try workspaceRejection(a, @errorName(err), null);
@@ -1556,7 +1567,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (basis == .consumer)
                 try Consumers.validateRequestBinding(a, basis.consumer, authorized);
 
-            const controller_read = try workspaceReplyReadCut(self, a, parent, pending, basis);
+            const controller_read =
+                try workspaceReplyReadCut(self, a, parent, pending, basis.watermark());
             try validateWorkspaceReadIn(
                 self,
                 a,
@@ -1582,19 +1594,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             pending: occurrence.Occurrence,
-            basis: workspace.ReadObservation,
+            watermark: ?u64,
         ) !?state.ControllerReadCut {
             var controller_read: ?state.ControllerReadCut = null;
-            const watermark: ?u64 = switch (basis) {
-                .immutable => null,
-                .semantic_policy => |observed| observed.event_watermark,
-                .scope => |at| at,
-                .controller => |observed| observed.event_watermark,
-                .residual => |observed| observed.event_watermark,
-                .works => |works| works.event_watermark,
-                .wait => |wait| wait.event_watermark,
-                .consumer => |observed| observed.controller.event_watermark,
-            };
             if (watermark) |at| {
                 // The read's own journal position anchors its prefix;
                 // a forged cutoff cannot hide already-published work.
@@ -1614,6 +1616,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 controller_read = event_value.value.controller_read;
                 var event_data = try json.parse(a, event_value.value.data.bytes, .{});
                 defer event_data.deinit();
+                if (event_data.value.object.get("attempt_id") != null) return error.InvalidArchive;
                 const id = try json.text(event_data.value.object.get("occurrence_id") orelse
                     return error.InvalidArchive);
                 if (!same(id, &std.fmt.bytesToHex(pending.id, .lower))) return error.InvalidArchive;

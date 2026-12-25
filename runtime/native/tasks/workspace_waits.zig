@@ -244,7 +244,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             evidence: workspace.ReplyEvidence,
         ) !void {
-            if (evidence == .read and evidence.read != .immutable) {
+            const rejection = evidence.authorizationRejected() and pending.workspace_cut != null;
+            if (rejection or (evidence == .read and evidence.read.watermark() != null)) {
                 var event_data = json.object();
                 try json.put(
                     a,
@@ -252,12 +253,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     "occurrence_id",
                     json.string(try a.dupe(u8, &std.fmt.bytesToHex(pending.id, .lower))),
                 );
-                const cut: ?state.ControllerReadCut =
+                var cut: ?state.ControllerReadCut = null;
+                if (rejection) {
+                    if (pending.workspace_cut.? != fresh.event_high) return error.StaleOccurrence;
+                } else {
                     if (evidence.read == .controller or evidence.read == .consumer)
-                        .from(fresh)
-                    else
-                        null;
-                try validateControllerReadCut(evidence.read, cut);
+                        cut = .from(fresh);
+                    try validateControllerReadCut(evidence.read, cut);
+                }
                 try subjectPublicationEvent(
                     self,
                     parent,

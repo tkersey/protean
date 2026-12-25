@@ -1225,7 +1225,7 @@ pub const ArchiveCertification = struct {
 };
 
 pub const Archive = struct {
-    pub const wire_version: u32 = 10;
+    pub const wire_version: u32 = 11;
 
     version: u32,
     classification: enum { private },

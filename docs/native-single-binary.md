@@ -516,7 +516,7 @@ the probation evidence.
 A held request belongs to the turn that produced it. A root or controller boot
 uses the task revision. A workspace work or controller residual uses its own
 control revision. A boot, work and residual with the same identifier keep
-separate stages. Archive version 10 records the exact child and role for each
+separate stages. Archive version 11 records the exact child and role for each
 non-root stage and the attempt key, when present. An imported marker carries
 no private request body. A sibling stage cannot retain a selection solely
 because it has the same work digest.
@@ -566,10 +566,12 @@ turn or start deferred before it saved a stage stays parked only until its next
 advance, which runs it through the gate again, including on the destination of
 a placement move.
 
-Each rewritten pair stays in probation until 32 publications have completed a
-mandatory comparison with agreement or mismatch, or received a matching hold
-comparison. Pending mandatory publications reserve slots until their comparisons
-finish. A service skips a mandatory comparison that another service of the
+Each rewritten pair stays in probation until it fills 32 comparison slots.
+A pending mandatory publication reserves a slot. Agreement or mismatch fills
+it, and an incomplete comparison reopens it. A matching hold comparison fills
+an open slot only. It cannot displace a reservation or count retroactively if
+the pending comparison later proves incomplete.
+A service skips a mandatory comparison that another service of the
 namespace is replaying; a comparison found started with no replay running in
 the namespace is charged and run again. Publications continue
 when all prepared program slots are pinned. The next available capture resumes
@@ -1117,10 +1119,12 @@ during archive admission and cold retention audit.
 
 ## Saved state and portability
 
-Application 9.0.0 starts in a new namespace with state format 39, adaptive
+Application 9.0.0 starts in a new namespace with state format 40, adaptive
 invocation v13, context v8, and output v5. This executable refuses older
-namespaces, including format 22 and development formats through 38, before
-opening the database. Archive manifests and placement grants require version 10.
+namespaces, including format 22 and development formats through 39, before
+opening the database. Archive manifests and placement grants require version 11.
+Recovery uses a distinct receipt key for owner-issued workspace and cancellation
+operations. A client receipt with the same operation ID cannot satisfy that lookup.
 Placement reports use signing domain `protean-placement/3/report`.
 Keep each existing task's original namespace, image and exact executable.
 Continue the task with that executable. Do not migrate its continuation

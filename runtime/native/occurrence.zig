@@ -43,6 +43,7 @@ pub const Occurrence = struct {
     request_object: @import("state.zig").Reference,
     work: ?Digest = null,
     residual: ?Digest = null,
+    workspace_cut: ?u64 = null,
 };
 pub const Binding = struct {
     id: Digest,

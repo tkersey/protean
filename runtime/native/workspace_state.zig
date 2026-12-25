@@ -648,6 +648,15 @@ pub const ReadObservation = union(enum) {
     },
     semantic_policy: struct { policy: ?SemanticPolicyObservation, event_watermark: u64 },
     consumer: ConsumerObservation,
+
+    pub fn watermark(basis: ReadObservation) ?u64 {
+        return switch (basis) {
+            .immutable => null,
+            .scope => |at| at,
+            .consumer => |value| value.controller.event_watermark,
+            inline else => |value| value.event_watermark,
+        };
+    }
 };
 
 /// The local operation owns these inputs; reply JSON is always a projection.
@@ -659,6 +668,10 @@ pub const ReplyEvidence = union(enum) {
     rejected: Rejection,
     kosmos_rejected: struct { rejection: Rejection, reason: contracts.Utf8 },
     refusal_rejected: struct { rejection: Rejection, refusal: CutRefusal },
+
+    pub fn authorizationRejected(evidence: ReplyEvidence) bool {
+        return evidence == .rejected and evidence.rejected.stage == .authorization;
+    }
 
     pub const Rejection = struct {
         stage: enum { authorization, preparation, operation },

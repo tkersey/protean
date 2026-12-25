@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-NAMES = ("..", ".", "owner.lock", "creating.39", "identity.39", "state.sqlite",
+NAMES = ("..", ".", "owner.lock", "creating.40", "identity.40", "state.sqlite",
          "state.sqlite-journal", "state.sqlite-wal", "seal", "seal.next", "identity")
 HEADER = struct.Struct("<BBqI")
 FILE, WAL, SEAL = 5, 7, 8
@@ -166,6 +166,8 @@ def dbstate(path):
             raise ValueError("unresolved foreign key")
         metadata, = db.execute("SELECT singleton,format,namespace,generation,parent,head FROM meta")
         singleton, version, namespace, gen, parent, head = metadata
+        if version != 40:
+            raise ValueError(f"unsupported namespace format {version}")
         if gen == 0 and (singleton != 1 or parent != bytes(32) or head != namespace or
                          not isinstance(head, bytes) or len(head) != 32):
             raise ValueError("invalid initial namespace head")

@@ -109,6 +109,8 @@ pub const ProjectionBinding = struct {
     trial: ?TrialProjection = null,
     execution: ?state.Digest = null,
     consumer_cut: ?ConsumerCut = null,
+    workspace_cut: ?u64 = null,
+    missing_membership: ?*bool = null,
 
     pub fn context(
         binding: ProjectionBinding,

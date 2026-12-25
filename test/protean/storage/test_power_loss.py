@@ -67,7 +67,7 @@ class PowerCuts(unittest.TestCase):
                     CREATE TABLE meta(singleton, format, namespace, generation, parent, head);
                     CREATE TABLE records(kind, id, task);
                     CREATE TABLE objects(digest, body);
-                    INSERT INTO meta VALUES(1,39,zeroblob(32),0,zeroblob(32),zeroblob(32));
+                    INSERT INTO meta VALUES(1,40,zeroblob(32),0,zeroblob(32),zeroblob(32));
                 """)
                 _, parent, head, _, digest = dbstate(root)
                 reference = {0: (parent, head, digest)}
@@ -85,6 +85,10 @@ class PowerCuts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     compare(dbstate(root), reference, 0, 0, set())
                 compare(dbstate(root), reference, 0, 0, set(), recreated=True)
+                db.execute("UPDATE meta SET format=39")
+                with self.assertRaisesRegex(ValueError, "unsupported namespace format 39"):
+                    dbstate(root)
+                db.execute("UPDATE meta SET format=40")
                 db.execute("UPDATE meta SET parent=head")
                 with self.assertRaises(ValueError):
                     compare(dbstate(root), reference, 0, 0, set(), recreated=True)

@@ -610,7 +610,52 @@ pub const Store = struct {
             a: std.mem.Allocator,
             reference: contracts.workspace.Ref,
         ) !?contracts.Decoded(@import("workspace_state.zig").View) {
-            return readBoundView(scope, a, reference);
+            var view = try readBoundView(scope, a, reference) orelse return null;
+            errdefer view.deinit();
+            if (scope.binding.workspace_cut) |cut|
+                try scope.requirePublished(a, view.value.artifact, cut);
+            return view;
+        }
+
+        fn requirePublished(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            view: state.Reference,
+            cut: u64,
+        ) !void {
+            const events = scope.manifest.events.items;
+            if (cut > events.len) return error.InvalidArchive;
+            var count: usize = @intCast(cut);
+            while (count > 0) {
+                const event = events[count - 1];
+                if (event.seq != count) return error.InvalidArchive;
+                const bytes = try scope.objects.object(a, event.body, std.math.maxInt(usize));
+                defer a.free(bytes);
+                if (try viewPublication(scope, a, bytes, scope.binding.task, count, view)) return;
+                count -= 1;
+            }
+            return error.ProjectionUnavailable;
+        }
+
+        fn object(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            ref: state.Reference,
+            limit: ?usize,
+        ) ![]u8 {
+            return scope.objects.object(a, ref, limit orelse std.math.maxInt(usize));
+        }
+
+        fn acquiredObject(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            id: Digest,
+            limit: ?usize,
+        ) ![]u8 {
+            for (scope.manifest.objects.items) |ref| {
+                if (contracts.eql(ref.digest, id)) return scope.object(a, ref, limit);
+            }
+            return error.InvalidArchive;
         }
 
         pub fn requireConsumer(
@@ -631,12 +676,16 @@ pub const Store = struct {
         var view = (readBoundView(scope, a, reference) catch |err|
             return scope.failed(err)) orelse return null;
         errdefer view.deinit();
-        if (scope.binding.consumer_cut) |cut|
+        const at = if (scope.binding.consumer_cut) |cut|
+            cut.event_watermark
+        else
+            scope.binding.workspace_cut;
+        if (at) |watermark|
             scope.store.requireViewAt(
                 a,
                 scope.binding.task,
                 view.value.artifact,
-                cut.event_watermark,
+                watermark,
             ) catch |err| return scope.failed(err);
         return view;
     }
@@ -671,7 +720,6 @@ pub const Store = struct {
         view: state.Reference,
         at: u64,
     ) !void {
-        const w = @import("workspace_state.zig");
         var query = try self.database.prepare(
             "SELECT e.seq,o.body FROM events e JOIN objects o ON o.digest=e.body " ++
                 "WHERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
@@ -681,25 +729,37 @@ pub const Store = struct {
         );
         defer query.deinit();
         while (try query.step() == .row) {
-            var event = try contracts.decodeOwned(state.Event, a, try query.bytes(1));
-            defer event.deinit();
             const sequence = std.math.cast(u64, try query.integer(0)) orelse
                 return error.CorruptState;
-            if (!std.meta.eql(event.value.task, task) or
-                event.value.seq != sequence) return error.CorruptState;
-            if (event.value.kind != .workspace) continue;
-            const command_ref = event.value.workspace_command orelse return error.CorruptState;
-            const bytes = try self.object(a, command_ref, null);
-            defer a.free(bytes);
-            var command = try contracts.decodeOwned(w.PublicationCommand, a, bytes);
-            defer command.deinit();
-            if (try self.publishesView(a, event.value, command.value, view)) return;
+            if (try viewPublication(self, a, try query.bytes(1), task, sequence, view)) return;
         }
         return error.ProjectionUnavailable;
     }
 
+    fn viewPublication(
+        source: anytype,
+        a: std.mem.Allocator,
+        encoded: []const u8,
+        task: state.TaskId,
+        sequence: u64,
+        view: state.Reference,
+    ) !bool {
+        const w = @import("workspace_state.zig");
+        var event = try contracts.decodeOwned(state.Event, a, encoded);
+        defer event.deinit();
+        if (!std.meta.eql(event.value.task, task) or
+            event.value.seq != sequence) return error.CorruptState;
+        if (event.value.kind != .workspace) return false;
+        const command_ref = event.value.workspace_command orelse return error.CorruptState;
+        const bytes = try source.object(a, command_ref, null);
+        defer a.free(bytes);
+        var command = try contracts.decodeOwned(w.PublicationCommand, a, bytes);
+        defer command.deinit();
+        return publishesView(source, a, event.value, command.value, view);
+    }
+
     fn publishesView(
-        self: *Store,
+        self: anytype,
         a: std.mem.Allocator,
         event: state.Event,
         command: @import("workspace_state.zig").PublicationCommand,
@@ -721,7 +781,7 @@ pub const Store = struct {
         }
         if (command != .delegate) return false;
         for (event.workspace_publications.items) |publication| {
-            var observed = try self.publicationObservation(a, event.task, publication, event.seq);
+            var observed = try publicationObservation(self, a, event.task, publication, event.seq);
             defer observed.deinit();
             const ref = observed.value.work.delegation orelse continue;
             const bytes = try self.object(a, ref, null);
@@ -782,6 +842,13 @@ pub const Store = struct {
         const recorded = (try scope.recordBytes(a, .workspace_reply, saved.id)) orelse
             return error.ProjectionUnavailable;
         defer a.free(recorded);
+        if (scope.binding.workspace_cut) |cut| {
+            var actual = try contracts.decodeOwned(w.ReplyObservation, a, recorded);
+            defer actual.deinit();
+            if (actual.value.evidence == .read and actual.value.evidence.read == .consumer and
+                actual.value.evidence.read.consumer.controller.event_watermark >= cut)
+                return error.ProjectionUnavailable;
+        }
         const expected = try contracts.encodeOwned(w.ReplyObservation, a, saved);
         defer a.free(expected);
         if (!std.mem.eql(u8, recorded, expected)) return error.InvalidConsumer;
@@ -882,14 +949,14 @@ pub const Store = struct {
                 event.value.seq != sequence) return error.CorruptState;
             for (event.value.workspace_publications.items) |publication| {
                 if (!std.meta.eql(publication.work, work)) continue;
-                return self.publicationObservation(a, task, publication, event.value.seq);
+                return publicationObservation(self, a, task, publication, event.value.seq);
             }
         }
         return error.ProjectionUnavailable;
     }
 
     fn publicationObservation(
-        self: *Store,
+        self: anytype,
         a: std.mem.Allocator,
         task: state.TaskId,
         publication: state.WorkPublication,
@@ -970,6 +1037,9 @@ pub const Store = struct {
         binding: @import("registry.zig").ProjectionBinding,
 
         fn failed(scope: *ProjectionScope, err: anyerror) anyerror {
+            if (err == error.ProjectionUnavailable) {
+                if (scope.binding.missing_membership) |missing| missing.* = true;
+            }
             scope.store.projection_failures |= projectionBit(err);
             return err;
         }

@@ -2784,6 +2784,14 @@ fn expectWithinWindow(owner: *certification.Owner, pair: certification.Pair) !vo
 }
 
 fn heldBesidePending(service: anytype, guest: *evaluator.Program) !void {
+    try compareBesideHold(service, guest, false);
+}
+
+fn heldBesideIncomplete(service: anytype, guest: *evaluator.Program) !void {
+    try compareBesideHold(service, guest, true);
+}
+
+fn compareBesideHold(service: anytype, guest: *evaluator.Program, incomplete: bool) !void {
     const a = std.testing.allocator;
     const owner = service.certifier.?;
     for (1..certification.probation) |revision|
@@ -2815,14 +2823,29 @@ fn heldBesidePending(service: anytype, guest: *evaluator.Program) !void {
     });
     try service.namespace.commit("test.held-beside-pending");
     try expectWithinWindow(owner, used.pair);
+    const reserved = try owner.pairState(used.pair);
+    try std.testing.expectEqual(1, reserved.pending_publications);
+    try std.testing.expectEqual(certification.probation - 1, reserved.compared_publications);
+    if (incomplete) owner.probe.verdict = incompleteComparison;
     try std.testing.expectEqual(1, try drain(service));
+    owner.probe.verdict = null;
     try expectWithinWindow(owner, used.pair);
+    const settled = try owner.pairState(used.pair);
+    try std.testing.expectEqual(0, settled.pending_publications);
+    if (incomplete) {
+        try std.testing.expectEqual(certification.probation - 1, settled.compared_publications);
+        try replaceIncompletePublication(service, guest);
+    } else try std.testing.expectEqual(certification.probation, settled.compared_publications);
     const stats = try owner.statistics(a);
     try std.testing.expect(stats.probation_publications_compared <= stats.probation_publications);
 }
 
 test "native_certification. the count never exceeds the window" {
     try withGuestProgram(heldBesidePending);
+}
+
+test "native_certification. a matching hold cannot replace a later incomplete comparison" {
+    try withGuestProgram(heldBesideIncomplete);
 }
 
 fn stopBurningSlice(

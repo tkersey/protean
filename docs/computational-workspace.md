@@ -106,7 +106,12 @@ claims against Kosmos; a changed reply and recomputed digest are insufficient.
 Initial inputs retain either the explicitly selected value's ancestry or the
 constructor's empty-source hypothesis. Equal payloads cannot substitute a
 different derivation across the current record and its publication history.
-Scope and wait observations also use the retained event prefix. Captured native
+Scope and wait observations also use the retained event prefix. A workspace
+authorization callback can encounter a view or consumer observation that the
+task has yet to acquire. The occurrence retains the journal position of that
+lookup, even if the callback handles the absence and returns a command.
+Replay uses that prefix for membership. Command execution still checks current
+custody and readiness. Captured native
 rejections carry diagnostics only, with no result or authority references.
 Applied-cancellation markers on both root and child checkpoints must agree with
 the kernel's actual reason, including the outermost exit of unfinished cleanup.
@@ -823,7 +828,7 @@ quality adjudication explicit. No live model efficacy or token-saving percentage
 is claimed.
 
 Application 9.0.0 uses `protean-workspace/6`, context v8, output v5 and native
-state format 39. Older namespaces require their compatible executable. The
+state format 40. Older namespaces require their compatible executable. The
 [dependency lock](../conformance/protean/dependencies.lock.json) binds the selected Horos and Kosmos packages
 to their exact source archives. The
 [implementation report](semantic-construction-report.md) records the original

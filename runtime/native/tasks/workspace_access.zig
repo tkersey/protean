@@ -75,14 +75,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             entry: registry.Entry,
             payload: []const u8,
         ) !contracts.Decoded(workspace.Authorized) {
+            return authorizeAt(self, a, initial, pending, entry, payload, null);
+        }
+        pub fn authorizeAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            entry: registry.Entry,
+            payload: []const u8,
+            missing: ?*bool,
+        ) !contracts.Decoded(workspace.Authorized) {
             const operation = try Authorization.init(initial, pending, entry, payload);
+            var binding = try authorizationBinding(self, initial, pending);
+            binding.missing_membership = missing;
             return operation.decode(a, try store(self).project(
                 []u8,
                 a,
                 self.handlers,
-                projectionBinding(self, initial),
+                binding,
                 operation,
             ));
+        }
+        fn authorizationBinding(
+            self: *Self,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+        ) !registry.ProjectionBinding {
+            var binding = projectionBinding(self, initial);
+            if (pending.workspace_cut) |cut| {
+                if (cut == 0 or cut > initial.event_high) return error.InvalidArchive;
+                binding.workspace_cut = cut;
+            }
+            return binding;
         }
         pub fn authorizeArchivedRead(
             self: *Self,
@@ -109,7 +134,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try self.handlers.resolve(request.value, request.value.binding.program_identity);
             const scope: storage.Store.ArchiveProjection = .{
                 .manifest = manifest,
-                .binding = projectionBinding(self, initial),
+                .binding = try authorizationBinding(self, initial, pending.value),
                 .objects = objects,
             };
             const operation = try Authorization.init(

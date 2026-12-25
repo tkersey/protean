@@ -992,6 +992,8 @@ fn auditSnapshot(a: std.mem.Allocator, path: []const u8) ![32]u8 {
         "creating.37",
         "identity.38",
         "creating.38",
+        "identity.39",
+        "creating.39",
         "seal.next",
     }) |name| {
         hash.update(name);
@@ -1125,7 +1127,7 @@ test "namespace refuses retired identities and creation markers before modifying
     defer temporary.cleanup();
     var buffer: [4096]u8 = undefined;
     const length = try temporary.dir.realPath(io, &buffer);
-    for ([_]u32{ 22, 35, 36, 37, 38 }) |version| {
+    for ([_]u32{ 22, 35, 36, 37, 38, 39 }) |version| {
         const path = try std.fmt.allocPrint(a, "{s}/retired-{d}", .{ buffer[0..length], version });
         defer a.free(path);
         var owner = try Namespace.open(a, io, path);
@@ -1143,9 +1145,10 @@ test "namespace refuses retired identities and creation markers before modifying
             try expectRefusal(path, error.CorruptState);
         }
         const names: [2][:0]const u8 = switch (version) {
+            36 => .{ "identity.36", "creating.36" },
             37 => .{ "identity.37", "creating.37" },
             38 => .{ "identity.38", "creating.38" },
-            36 => .{ "identity.36", "creating.36" },
+            39 => .{ "identity.39", "creating.39" },
             else => .{ "identity", "creating" },
         };
         const retired, const marker = names;

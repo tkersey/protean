@@ -11937,15 +11937,28 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
 }
 
 test "workspace commands preserve the root request and selected view during read replay" {
-    try delegatedAnswerFixture(struct {
+    try delegatedAnswerFixture(ViewReplay(.before));
+}
+
+test "workspace commands preserve an earlier rejection after acquiring the missing view" {
+    try delegatedAnswerFixture(ViewReplay(.after));
+}
+
+fn ViewReplay(comptime selection: enum { before, after }) type {
+    return struct {
         pub fn run(fixture: anytype) !void {
             const a = fixture.scratch;
             const service = fixture.service;
             const parent = try service.submit(a, "parent", {});
             const task = parent.receipt.task;
-            const selected = try service.workspaceCommand(a, "select", task, .{
+            const owner = if (selection == .before)
+                task
+            else
+                (try service.submit(a, "other", {})).receipt.task;
+            const select: contracts.workspace.Command = .{
                 .context = .{ .select = .{ .values = .{ .items = &.{} } } },
-            });
+            };
+            const selected = try service.workspaceCommand(a, "select", owner, select);
             try std.testing.expectEqual(.observed, selected.disposition);
             _ = try service.message(a, "expand", task, .{ .context = .{ .expand = .{
                 .reference = selected.selected_view.?,
@@ -11966,9 +11979,29 @@ test "workspace commands preserve the root request and selected view during read
                     try query.bytes(0),
                 );
                 defer saved.deinit();
-                try std.testing.expect(saved.value.evidence == .read);
+                if (selection == .before) {
+                    try std.testing.expect(saved.value.evidence == .read);
+                } else {
+                    try std.testing.expect(saved.value.evidence == .rejected);
+                    const rejected = saved.value.evidence.rejected;
+                    try std.testing.expectEqual(.authorization, rejected.stage);
+                    try std.testing.expectEqualStrings(
+                        "ProjectionUnavailable",
+                        rejected.code.bytes,
+                    );
+                }
                 break;
             } else return error.MissingWorkspaceReply;
+            if (selection == .after) {
+                const acquired = try service.workspaceCommand(a, "acquire", task, select);
+                try std.testing.expectEqualDeep(selected.selected_view.?, acquired.selected_view.?);
+            }
+            try restore(fixture, task, selected.selected_view.?);
+        }
+
+        fn restore(fixture: anytype, task: [16]u8, view: contracts.workspace.Ref) !void {
+            const a = fixture.scratch;
+            const service = fixture.service;
             const dir = fixture.path_buffer[0..fixture.length];
             const archive = try std.fmt.allocPrint(a, "{s}/owner.par", .{dir});
             _ = try service.exportCheckpoint(a, task, archive);
@@ -11993,8 +12026,12 @@ test "workspace commands preserve the root request and selected view during read
             try std.testing.expectEqualDeep(task, imported.receipt.task);
             try copy.validateWorkspace(a, task);
             _ = try copy.pump(a);
+            const expanded = try copy.workspaceCommand(a, "now", task, .{
+                .context = .{ .expand = .{ .reference = view, .page = .{ .maximum = 17 } } },
+            });
+            try std.testing.expectEqual(.observed, expanded.disposition);
         }
-    });
+    };
 }
 
 pub fn delegatedAnswerFixture(comptime Harness: type) !void {
@@ -25278,6 +25315,33 @@ const ResidualRetry = struct {
     var compared: ?native.certification.Id = null;
     var comparisons: usize = 0;
 
+    fn tracedRevision(fixture: anytype, id: [32]u8) ?u64 {
+        const active = fixture.service.residents.active orelse return null;
+        if (!active.residual_traced or !contracts.eql(active.task, fixture.task) or
+            active.subject != .residual or !contracts.eql(active.subject.residual, id)) return null;
+        return active.execution_revision;
+    }
+
+    fn expectTraced(
+        fixture: anytype,
+        a: std.mem.Allocator,
+        id: [32]u8,
+        traced: ?u64,
+        stage: native.certification.RequestStage,
+    ) !void {
+        if (fixture.scenario != .traced_residual_retry) return;
+        const revision = traced orelse return error.MissingTracedPublication;
+        const Residual = native.testing.state.ControllerResidual;
+        const row = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+        try std.testing.expect(row.cancellation_applied);
+        try std.testing.expect(row.outcome_kind == .progressed or row.outcome_kind == .yielded);
+        try std.testing.expectEqual(revision, row.execution_revision);
+        try std.testing.expectEqual(revision, stage.revision);
+        try std.testing.expectEqual(fixture.task, stage.task);
+        try std.testing.expectEqual(id, stage.work);
+        try std.testing.expect(stage.trace != null and stage.key != null);
+    }
+
     fn compare(
         _: *native.certification.Owner,
         subject: native.certification.Subject,
@@ -25390,6 +25454,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
     const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
     const publisher = StagePublisher.of(subject, .residual);
     var staged: ?native.certification.Id = null;
+    var traced: ?u64 = null;
     for (0..256) |_| {
         if (ResidualRetry.comparisons >= 2) owner.probe.replay_allocator = null;
         for (fixture.service.runnable.items(.subject), 0..) |queued, index| {
@@ -25398,6 +25463,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
                 break;
             }
         } else return error.ResidualVanished;
+        if (ResidualRetry.tracedRevision(fixture, id)) |revision| traced = revision;
         const step = try fixture.service.pump(a);
         const dispatched =
             step == .work and contracts.eql(step.work.subject_residual, @as(?[32]u8, id));
@@ -25407,6 +25473,7 @@ fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
             var saved = try contracts.decodeOwned(native.certification.RequestStage, a, bytes);
             defer saved.deinit();
             if (staged == null) {
+                try ResidualRetry.expectTraced(fixture, a, id, traced, saved.value);
                 staged = saved.value.key;
                 if (fixture.scenario.residualAlias())
                     try startResidualAlias(fixture, a, subject, bytes);
@@ -25691,7 +25758,9 @@ fn reconstructionRecord(
 }
 
 fn reconstructionFinished(fixture: anytype) !void {
+    if (refusedResidualCase(fixture.scenario)) return error.UnrefusedResidual;
     switch (fixture.scenario) {
+        .traced_residual_retry => return error.ResidualRequestWasNotRetried,
         .boot_hold,
         .boot_resume,
         .boot_resume_alias,
