@@ -58,33 +58,94 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             residual_id: ?state.Digest,
         ) !?RecoveryAvailability {
+            const action = try subjectAction(self, a, .{
+                .task = task_id,
+                .residual = residual_id,
+            });
+            return if (action == .recovery) action.recovery else null;
+        }
+        pub fn subjectAction(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+        ) !task_types.SubjectAction {
+            const task_id = subject.task;
+            if (subject.work != null and subject.residual != null) return error.InvalidParams;
             var decoded = try self.task(a, task_id);
             defer decoded.deinit();
             const value = decoded.value;
-            const id = if (residual_id) |residual| blk: {
-                var saved =
-                    try recoveryRecord(self, state.ControllerResidual, a, task_id, residual);
-                defer saved.deinit();
-                break :blk saved.value.current_occurrence orelse return null;
-            } else value.current_occurrence orelse return null;
+            if (subject.work) |id| {
+                var child = try recoveryRecord(self, workspace.Work, a, task_id, id);
+                defer child.deinit();
+                return selectedAction(self, a, value, child.value);
+            }
+            if (subject.residual) |id| {
+                var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
+                defer residual.deinit();
+                return selectedAction(self, a, value, residual.value);
+            }
+            const current = value.current_occurrence orelse return .none;
             var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+                try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
             defer pending.deinit();
-            if (pending.value.state != .unknown) return null;
-            var result: RecoveryAvailability = .{
+            return recoveryAction(self, a, value, pending.value);
+        }
+        fn selectedAction(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            row: anytype,
+        ) !task_types.SubjectAction {
+            const id = row.current_occurrence orelse return .none;
+            var saved = try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            defer saved.deinit();
+            const pending = saved.value;
+            const child = @TypeOf(row) == workspace.Work;
+            if (!contracts.eql(pending.id, id) or !contracts.eql(pending.task, parent.id) or
+                !contracts.eql(pending.work, if (child) row.id else null) or
+                !contracts.eql(pending.residual, if (child) null else row.id))
+                return error.CorruptState;
+            if (child) {
+                if (pending.state != .unknown) return .none;
+            } else if (!row.cancellation_applied or pending.state != .refused)
+                return recoveryAction(self, a, parent, pending);
+            const selection: task_types.SubjectAction.Selection = .{
                 .occurrence = id,
-                .attempt = pending.value.state.unknown.id,
+                .attempt = if (child) pending.state.unknown.id else pending.state.refused.id,
+                .execution_revision = row.execution_revision,
+                .control_revision = row.control_revision,
+            };
+            return if (child) .{ .unknown_child = selection } else .{ .disposition = selection };
+        }
+        fn recoveryAction(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            pending: occurrence.Occurrence,
+        ) !task_types.SubjectAction {
+            if (pending.state != .unknown) return .none;
+            return .{ .recovery = try recoveryMechanisms(self, a, value, pending) };
+        }
+        fn recoveryMechanisms(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            pending: occurrence.Occurrence,
+        ) !RecoveryAvailability {
+            var result: RecoveryAvailability = .{
+                .occurrence = pending.id,
+                .attempt = pending.state.unknown.id,
                 .mechanisms = &.{},
             };
             compatible(self, value) catch |err|
                 return if (err == error.IncompatibleProfile) result else err;
-            const bytes = try store(self).object(a, pending.value.request_object, null);
+            const bytes = try store(self).object(a, pending.request_object, null);
             defer a.free(bytes);
             var request = try data.invocation.decode(data.invocation.Request, a, bytes);
             defer request.deinit();
             const entry = self.handlers.resolve(
                 request.value,
-                try occurrenceImage(self, a, value, pending.value),
+                try occurrenceImage(self, a, value, pending),
             ) catch |err| switch (err) {
                 error.MissingCapability,
                 error.CapabilitySchemaMismatch,
@@ -97,7 +158,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     _ = self.handlers.admit(
                         request.value,
                         self.profile.authority,
-                        try occurrenceImage(self, a, value, pending.value),
+                        try occurrenceImage(self, a, value, pending),
                         registry.resourceIdentity(
                             self.application.image_identity,
                             value.profile.digest,

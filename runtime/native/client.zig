@@ -101,7 +101,7 @@ pub fn Client(comptime Types: type) type {
         batch: bool = false,
 
         fn snapshot(self: *Self, a: std.mem.Allocator, id: state.TaskId) !json.Value {
-            return self.subjectSnapshot(a, id, null);
+            return self.subjectSnapshot(a, id, null, null);
         }
 
         fn subjectSnapshot(
@@ -109,13 +109,14 @@ pub fn Client(comptime Types: type) type {
             a: std.mem.Allocator,
             id: state.TaskId,
             residual: ?state.Digest,
+            work: ?state.Digest,
         ) !json.Value {
             var decoded = try self.service.task(a, id);
             defer decoded.deinit();
             const task = decoded.value;
             var result = try self.snapshotMetadata(a, id, task);
             try self.snapshotMessages(a, id, task, &result);
-            try self.snapshotRecovery(a, id, residual, &result);
+            try self.snapshotRecovery(a, id, residual, work, &result);
             return result;
         }
         fn snapshotMetadata(
@@ -270,6 +271,7 @@ pub fn Client(comptime Types: type) type {
             a: std.mem.Allocator,
             id: state.TaskId,
             residual: ?state.Digest,
+            work: ?state.Digest,
             result: *json.Value,
         ) !void {
             var recovery: json.Value = .null;
@@ -279,22 +281,51 @@ pub fn Client(comptime Types: type) type {
                 "residual_id",
                 try hexadecimal(a, selected),
             );
-            if (try self.service.subjectRecoveryAvailability(a, id, residual)) |available| {
-                recovery = json.object();
-                try json.put(
-                    a,
-                    &recovery,
-                    "occurrence_id",
-                    try hexadecimal(a, available.occurrence),
-                );
-                try json.put(a, &recovery, "attempt_id", try hexadecimal(a, available.attempt));
-                var mechanisms: std.array_list.Managed(json.Value) = .init(a);
-                for (available.mechanisms) |mechanism| try mechanisms.append(
-                    json.string(@tagName(mechanism)),
-                );
-                try json.put(a, &recovery, "mechanisms", .{ .array = mechanisms });
+            if (work) |selected| try json.put(a, result, "work_id", try hexadecimal(a, selected));
+            const action = try self.service.subjectAction(a, .{
+                .task = id,
+                .residual = residual,
+                .work = work,
+            });
+            switch (action) {
+                .none => {},
+                .recovery => |available| {
+                    recovery = json.object();
+                    try json.put(
+                        a,
+                        &recovery,
+                        "occurrence_id",
+                        try hexadecimal(a, available.occurrence),
+                    );
+                    try json.put(a, &recovery, "attempt_id", try hexadecimal(a, available.attempt));
+                    var mechanisms: std.array_list.Managed(json.Value) = .init(a);
+                    for (available.mechanisms) |mechanism| try mechanisms.append(
+                        json.string(@tagName(mechanism)),
+                    );
+                    try json.put(a, &recovery, "mechanisms", .{ .array = mechanisms });
+                },
+                inline .unknown_child, .disposition => |selection, tag| {
+                    const child = tag == .unknown_child;
+                    const field_name = if (child) "work_id" else "residual_id";
+                    var fields = try selectionFields(a, selection);
+                    try json.put(a, &fields, field_name, result.object.get(field_name).?);
+                    try json.put(a, result, @tagName(tag), fields);
+                },
             }
             try json.put(a, result, "recovery", recovery);
+        }
+        fn selectionFields(
+            a: std.mem.Allocator,
+            selection: tasks.SubjectAction.Selection,
+        ) !json.Value {
+            var fields = json.object();
+            try json.put(a, &fields, "occurrence_id", try hexadecimal(a, selection.occurrence));
+            try json.put(a, &fields, "attempt_id", try hexadecimal(a, selection.attempt));
+            const control = try counter(a, selection.control_revision);
+            try json.put(a, &fields, "control_revision", control);
+            const execution = try counter(a, selection.execution_revision);
+            try json.put(a, &fields, "execution_revision", execution);
+            return fields;
         }
 
         fn projectQuestion(
@@ -951,10 +982,13 @@ pub fn Client(comptime Types: type) type {
         }
 
         fn dispatchTaskStatus(self: *Self, a: std.mem.Allocator, params: json.Value) !json.Value {
+            if (json.get(params, "work_id") != null and json.get(params, "residual_id") != null)
+                return error.InvalidParams;
             return self.subjectSnapshot(
                 a,
                 try identifier(16, try field(params, "task_id")),
                 if (json.get(params, "residual_id")) |id| try identifier(32, id) else null,
+                if (json.get(params, "work_id")) |id| try identifier(32, id) else null,
             );
         }
 

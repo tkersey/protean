@@ -2163,23 +2163,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
 
-        pub fn cancelBlocked(
+        pub fn cancelReadiness(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             value: *workspace.Work,
-        ) !bool {
-            if (value.cut == null) return false;
+        ) !enum { ready, delayed, blocked } {
+            if (value.cut == null) return .ready;
             const input: Input = .{ .cancel_command = true };
             const scoped = try current(self, a, parent, .{ .work = value }, input);
             const verdict = Verdict.plan(scoped, .reopen);
-            if (verdict == .blocks) return true;
+            if (verdict == .blocks) return .blocked;
+            if (value.blocker == .publication_refused and
+                Verdict.plan(scoped, .refusal) == .blocks) return .blocked;
             if (scoped.record.class != null and verdict != .abandons and Scheduling.waiting(
                 self,
                 .{ .task = value.task, .work = value.id },
-            )) return true;
-            return value.blocker == .publication_refused and
-                Verdict.plan(scoped, .refusal) == .blocks;
+            )) return .delayed;
+            return .ready;
         }
 
         pub fn abandonWork(

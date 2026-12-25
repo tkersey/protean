@@ -117,11 +117,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             const p = @import("../placement.zig");
             switch (request) {
-                .identify => return values.toJson(struct {
-                    site: p.Site,
-                    native_build: state.Digest,
-                    resource_binding: state.Digest,
-                }, a, .{
+                .identify => return values.toJson(p.Identification, a, .{
                     .site = try placementSite(self),
                     .native_build = self.profile.runtime_identity,
                     .resource_binding = try self.resourceIdentity(a),

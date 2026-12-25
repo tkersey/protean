@@ -508,15 +508,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.shutdown_cancel_requested and
                 try stopLocalWorkspaceObserver(self, a, child.value)) return true;
             if (child.value.terminal()) return false;
+            if (child.value.cancellation != null and child.value.schedule != .parked) {
+                try subjectAdd(self, .{ .task = parent.id, .work = id });
+                return false;
+            }
             if (!controller or parent.cancellation == null) {
-                if (child.value.cancellation != null and
-                    child.value.schedule != .parked) try subjectAdd(
-                    self,
-                    .{
-                        .task = parent.id,
-                        .work = id,
-                    },
-                );
                 if (controller and parent.terminal() and child.value.cancellation == null and
                     child.value.schedule != .parked)
                 {
@@ -526,24 +522,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return false;
             }
-            if (child.value.cancellation != null and child.value.schedule != .parked) {
-                try subjectAdd(self, .{ .task = parent.id, .work = id });
-                return false;
-            }
-            if (try Refusals.cancelBlocked(self, a, parent, &child.value)) return false;
-            if (child.value.cancellation != null) switch (try cancellationIntent(
+            const readiness = try Refusals.cancelReadiness(self, a, parent, &child.value);
+            if (readiness == .blocked) return false;
+            if (readiness == .delayed and !self.shutdown_cancel_requested) return false;
+            const intent = if (child.value.cancellation != null) try cancellationIntent(
                 self,
                 a,
                 child.value,
                 parent.event_high,
-            )) {
-                .stopped => return false,
-                .retry => {
-                    try subjectAdd(self, .{ .task = parent.id, .work = id });
-                    return false;
-                },
-                .pending => {},
-            };
+            ) else .pending;
+            if (intent == .stopped) return false;
+            if (readiness == .delayed) {
+                self.scheduling.shutdown_rescan = true;
+                return false;
+            }
+            if (intent == .retry) {
+                try subjectAdd(self, .{ .task = parent.id, .work = id });
+                return false;
+            }
             const operation_id = try std.fmt.allocPrint(a, "task-cancel-{s}-{d}", .{
                 std.fmt.bytesToHex(id, .lower),
                 child.value.control_revision,

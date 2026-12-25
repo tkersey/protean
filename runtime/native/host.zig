@@ -353,28 +353,24 @@ pub fn Connection(comptime Types: type) type {
             return protocol.response(a, request.id, result);
         }
         fn describeCapabilities(self: *@This(), a: std.mem.Allocator) !json.Value {
-            var capabilities = json.object();
             var messages = false;
             if (self.client) |client| for (client.service.handlers.entries) |entry| {
                 messages = messages or entry.declaration.kind == .inbox;
             };
-            try json.put(a, &capabilities, "task_events", .{ .bool = self.client != null });
-            try json.put(a, &capabilities, "message_input", .{ .bool = messages });
-            try json.put(a, &capabilities, "task_execution", .{ .bool = self.client != null });
-            try json.put(a, &capabilities, "task_reconciliation", .{ .bool = self.client != null });
-            try json.put(a, &capabilities, "placement", .{
-                .bool = if (self.client) |client|
+            return @import("values.zig").toJson(protocol.Capabilities, a, .{
+                .task_events = self.client != null,
+                .message_input = messages,
+                .task_execution = self.client != null,
+                .task_reconciliation = self.client != null,
+                .placement = if (self.client) |client|
                     client.service.profile.placement != null
                 else
                     false,
-            });
-            try json.put(a, &capabilities, "semantic_construction", .{
-                .bool = if (self.client) |client|
+                .semantic_construction = if (self.client) |client|
                     client.service.profile.semantic_construction != null
                 else
                     false,
             });
-            return capabilities;
         }
         fn member(
             self: *@This(),

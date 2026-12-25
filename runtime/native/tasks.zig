@@ -23,6 +23,7 @@ pub const SemanticPolicy = task_types.SemanticPolicy;
 pub const FrozenInputs = task_types.FrozenInputs;
 pub const Admission = task_types.Admission;
 pub const RecoveryAvailability = task_types.RecoveryAvailability;
+pub const SubjectAction = task_types.SubjectAction;
 pub const Status = task_types.Status;
 pub const Work = task_types.Work;
 pub const Attempts = task_types.Attempts;
@@ -360,6 +361,14 @@ pub fn Service(comptime Types: type) type {
         ) !?RecoveryAvailability {
             const domain = @import("tasks/reconciliation.zig").Operations(Types, Self);
             return domain.subjectRecoveryAvailability(self, a, task_id, residual_id);
+        }
+        pub fn subjectAction(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: workspace.Subject,
+        ) !SubjectAction {
+            const domain = @import("tasks/reconciliation.zig").Operations(Types, Self);
+            return domain.subjectAction(self, a, subject);
         }
         pub fn reconciliation(
             self: *Self,

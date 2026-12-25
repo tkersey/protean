@@ -158,6 +158,7 @@ pub const ControlRecord = struct {
     last_error: ?state.Name = null,
     last_error_reason: ?contracts.Utf8 = null,
 };
+pub const Identification = struct { site: Site, native_build: Digest, resource_binding: Digest };
 pub const Hello = struct { site: Site, native_build: Digest, challenge: Digest };
 pub const notice_chunk_bytes: usize = 32768;
 pub const inline_notice_fences_max: usize = 256;

@@ -2470,7 +2470,7 @@ pub const Owner = struct {
             subject.task,
         ) orelse {
             if (!try self.stagedSelection(publisher, chosen.key))
-                try self.forfeit(subject.task, chosen);
+                try self.forfeit(subject.task, chosen.key);
             return;
         };
         defer held.deinit();
@@ -2479,7 +2479,7 @@ pub const Owner = struct {
             (guard != null and try self.opens(guard.?.reference_operation, chosen.key)) or
             try self.stagedSelection(publisher, chosen.key);
         if (!local or !remoteHoldsSelection(observed, held.value.execution_revision, chosen.key))
-            try self.forfeit(subject.task, chosen);
+            try self.forfeit(subject.task, chosen.key);
     }
 
     fn parkRecord(
@@ -2619,7 +2619,7 @@ pub const Owner = struct {
         const current = (try self.selection(task)) orelse return true;
         if (!contracts.eql(current, chosen)) return false;
         if ((try self.loadLedger(task)).closed == 0) return true;
-        try self.forfeit(task, chosen);
+        try self.forfeit(task, chosen.key);
         try self.namespace.commit("certification.reclaim");
         return true;
     }
@@ -2630,9 +2630,9 @@ pub const Owner = struct {
         try store.deleteCertification(@backingInt(Kind.adaptive_arrival), &task);
     }
 
-    fn forfeit(self: *Owner, task: state.TaskId, chosen: Selection) !void {
+    fn forfeit(self: *Owner, task: state.TaskId, key: Key) !void {
         var value = try self.loadLedger(task);
-        if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;
+        if (!contracts.eql(value.outstanding, key)) return error.CorruptState;
         try self.dropSelection(task);
         value.outstanding = .{};
         value.reserved = 0;
@@ -3449,11 +3449,7 @@ pub const Owner = struct {
             value.unchecked += 1;
             return false;
         }
-        switch (attempt.record) {
-            .retained => |bytes| try self.queue(value, job, bytes),
-            .omitted => return error.CorruptState,
-        }
-        return true;
+        return self.queue(value, job, attempt);
     }
 
     fn refusalFull(value: PairState) bool {
@@ -3493,22 +3489,55 @@ pub const Owner = struct {
         };
     }
 
-    fn creditArrival(self: *Owner, job: Job) !void {
-        const raw = try self.body(.adaptive_arrival, &job.task, self.allocator) orelse return;
+    fn hasArrival(self: *Owner, job: Job) !bool {
+        if (job.obligation != .adaptive) return false;
+        const raw = try self.body(.adaptive_arrival, &job.task, self.allocator) orelse return false;
         defer self.allocator.free(raw);
         if (!contracts.eql(try decode(Id, raw), job.key)) return error.CorruptState;
+        return true;
+    }
+
+    fn creditArrival(self: *Owner, job: Job) !void {
         try self.transferService(job, .arrive);
         if (self.namespace.accounts.tasks.getPtr(job.task)) |account_value|
             account_value.reload_service = job.pair;
         try self.namespace.store.deleteCertification(@backingInt(Kind.adaptive_arrival), &job.task);
     }
 
-    fn queue(self: *Owner, value: *PairState, job: Job, captured: []const u8) !void {
-        if (job.obligation == .adaptive) try self.creditArrival(job);
-        try self.recordOrigin(job.pair.artifact, job.image);
+    fn queue(self: *Owner, value: *PairState, job: Job, attempt: Capture) !bool {
+        const captured = switch (attempt.record) {
+            .retained => |bytes| bytes,
+            .omitted => return error.CorruptState,
+        };
+        const arrival = try self.hasArrival(job);
+        const store = &self.namespace.store;
         const id = std.mem.asBytes(&job.key);
+        store.putSizedCertification(@backingInt(Kind.evidence), id, captured) catch |err| {
+            if (err != error.RowTooLarge) return err;
+            if (!store.database.inTransaction()) return error.StorageUnavailable;
+            var prior = try store.database.prepare(
+                "SELECT 1 FROM certification WHERE kind=? AND id=?",
+                &.{ .{ .integer = @backingInt(Kind.job) }, .{ .blob = id } },
+            );
+            defer prior.deinit();
+            if (try prior.step() == .row) return error.Constraint;
+            if (job.obligation == .adaptive) try self.forfeit(job.task, job.key);
+            try self.omit(
+                value,
+                job.subject(),
+                job.revision,
+                job.outcome,
+                job.obligation,
+                attempt,
+                job.estimate,
+                .evidence_unavailable,
+            );
+            return false;
+        };
+        if (arrival) try self.creditArrival(job);
+        try self.recordOrigin(job.pair.artifact, job.image);
         try self.enqueue(value, job);
-        try self.namespace.store.putCertification(@backingInt(Kind.evidence), id, captured);
+        return true;
     }
 
     fn report(self: *Owner) !Report {

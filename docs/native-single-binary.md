@@ -335,7 +335,11 @@ answer from valid prepared bytes and records a malformed preparation as definite
 not sent.
 For an unknown child delivery, an operator can send `task.cancel` with an
 `unknown_child` object containing `work_id`, `occurrence_id`, `attempt_id`,
-`execution_revision`, and `control_revision`.
+`execution_revision`, and `control_revision`. To obtain this object, call
+`task.status` with `task_id` and `work_id`. The result includes `unknown_child`
+while the selected delivery is unknown, even for a call without a preparation
+event. Pass that object unchanged to `task.cancel` with the task ID and a
+client operation ID.
 This cancels the child at that occurrence and retains the attempt's unknown
 delivery status.
 A capture adapter returns CaptureVerdict.accepted with its projection or
@@ -358,7 +362,13 @@ or the adapter. Propagated failures leave the capture for the next pump.
 A refused cleanup remains with its controller residual.
 The operator can issue task.dispose with the task, residual, current execution
 and control revisions, occurrence, attempt, client operation ID and an encoded
-reply in the leaf's resume schema. The owner records this operator-supplied
+reply in the leaf's resume schema. For a refused cleanup, `task.status` with
+`task_id` and `residual_id` returns a `disposition` object with the residual ID,
+both revisions and both occurrence and attempt IDs. Copy those fields into
+`task.dispose` and supply `task_id`, `client_operation_id` and `reply`.
+Select at most one of `work_id` and `residual_id`. The owner rechecks the
+selected attempt and revisions when it receives the command. Refresh status
+after a stale revision. The owner records this operator-supplied
 answer and resumes the original guest cleanup at its pending request. Repeating
 the operation ID returns its receipt. An ordinary advance preserves the refusal.
 Task status and owner-backed ping expose `degraded_durability` if a macOS
@@ -578,9 +588,12 @@ The namespace records a missed probationary capture or a dropped refusal with
 the pair and its settlement ordinal in the same transaction. The row identifies the task, optional work, revision, outcome,
 obligation, reason and replay estimate. A refused turn's row, like its job, carries
 the revision its publication would have carried. When capture bytes existed, the
-row also retains the attempt key and original byte count. The operator report keeps the
-chronological first-32 counters and reports publications and refusals across the
-entire probation window, including separate compared and omitted counts.
+row also retains the attempt key and original byte count. If the evidence row
+alone exceeds SQLite's length limit, the owner records an omission and releases
+any matching adaptive reservation. The publication or refusal can still commit.
+The operator report keeps the chronological first-32 counters and reports
+publications and refusals across the entire probation window, including
+separate compared and omitted counts.
 Later comparisons can complete the 32 captures while the chronological first-32
 coverage still shows its original shortfall. Omitted evidence earns no verdict.
 

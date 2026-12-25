@@ -18859,6 +18859,15 @@ fn retryClock(io: std.Io, comptime elapsed_ns: i96) std.Io.VTable {
 }
 
 test "cancel shutdown settles a parked child after its cancellation retry delay" {
+    try pacedShutdownChild(true, true);
+}
+
+test "cancel shutdown settles a delayed child after accepting its parent cancellation" {
+    try pacedShutdownChild(false, true);
+    try pacedShutdownChild(false, false);
+}
+
+fn pacedShutdownChild(blocked: bool, park: bool) !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     defer clearInjections();
@@ -18869,7 +18878,7 @@ test "cancel shutdown settles a parked child after its cancellation retry delay"
     const pending = try fairOccurrence(&fixture, task);
     const id = try shutdownWork(&fixture, task, true);
     const subject: native.workspace.Subject = .{ .task = task, .work = id };
-    try refuseShutdownReply(&fixture, task, true);
+    if (blocked) try refuseShutdownReply(&fixture, task, true);
     const work = (try service.workspaceWork(a, task, id)).value;
     var clock = retryClock(service.io, 0);
     service.io.vtable = &clock;
@@ -18887,7 +18896,7 @@ test "cancel shutdown settles a parked child after its cancellation retry delay"
     clearInjections();
     const paced = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expect(paced.cut.?.cancel);
-    _ = try service.workspaceControl(
+    if (park) _ = try service.workspaceControl(
         a,
         "park",
         task,
@@ -18897,27 +18906,37 @@ test "cancel shutdown settles a parked child after its cancellation retry delay"
         .park,
     );
     try service.cancelOwned(a, "local", "stop");
-    try std.testing.expect(service.shutdown_pending.contains(subject));
-    try std.testing.expect(service.shutdownWaiting());
-    try std.testing.expectEqual(0, service.runnable.len);
+    try std.testing.expectEqual(blocked, service.shutdown_pending.contains(subject));
+    if (blocked) {
+        try std.testing.expect(service.shutdownWaiting());
+        try std.testing.expectEqual(0, service.runnable.len);
+    } else {
+        try pumpPacedCleanup(service, a);
+        try std.testing.expect(service.shutdownWaiting());
+    }
     try std.testing.expect(service.runnableWaits(subject));
     clock = retryClock(fixture.io, 5 * std.time.ns_per_s);
     try std.testing.expect(!service.runnableWaits(subject));
     service.io = fixture.io;
     try std.testing.expect(service.shutdownWaiting());
-    for (0..8) |_| {
-        const step = try service.pump(a);
-        try std.testing.expect(step != .work);
-        if (step == .idle) break;
-    }
+    try pumpPacedCleanup(service, a);
     try std.testing.expect(!service.shutdownWaiting());
-    try std.testing.expect(try service.shutdownIncomplete(a));
+    try std.testing.expectEqual(blocked, try service.shutdownIncomplete(a));
     try sessionPublicationReopen(&fixture);
     const stopped = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.cancelled, stopped.outcome_kind);
     try std.testing.expectEqualStrings("old", stopped.cancellation.?.bytes);
-    try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
+    if (blocked) try std.testing.expectEqualDeep(pending, try fairOccurrence(&fixture, task));
     try service.validateWorkspace(a, task);
+}
+
+fn pumpPacedCleanup(service: anytype, a: std.mem.Allocator) !void {
+    for (0..24) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) return;
+    }
+    return error.ShutdownDidNotSettle;
 }
 
 fn settlePacedRoot() !void {

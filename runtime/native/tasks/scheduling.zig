@@ -158,6 +158,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.runnable.len = 0;
             self.runnable.rows.clearRetainingCapacity();
             self.shutdown_pending.clearRetainingCapacity();
+            self.scheduling.shutdown_rescan = false;
             self.runnable.cursor = 0;
             self.resident_turns = 0;
         }
@@ -249,7 +250,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return (deadline != 0 and now(self) < deadline) or waitingAt(self, index);
         }
         pub fn shutdownWaiting(self: *Self) bool {
-            if (self.shutdown_pending.count() != 0) return true;
+            if (self.scheduling.shutdown_rescan or self.shutdown_pending.count() != 0) return true;
             for (self.runnable.items(.subject), 0..) |id, index| {
                 if (self.preparations.blocks(id) or self.realizations.blocks(id) or
                     self.verifying(id) or automaticWait(self, index)) return true;
@@ -274,10 +275,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return if (try pumpRecheck(self, a)) .progressed else .idle;
         }
         fn pumpScheduled(self: *Self, a: std.mem.Allocator) !Step {
+            self.scheduling.shutdown_rescan = false;
             if (try Tasks.pumpShutdownCancellation(self, a)) return .progressed;
             const cleanup_count = self.owned.items.len;
             if (try pumpOwnedCleanup(self, a, @min(cleanup_count, 1))) return .progressed;
             const step = try pumpRunnable(self, a);
+            if (step == .waiting and cleanup_count > 1 and self.shutdown_cancel_requested)
+                self.scheduling.shutdown_rescan = true;
             if (step != .idle or cleanup_count <= 1) return step;
             if (try pumpOwnedCleanup(self, a, cleanup_count - 1)) return .progressed;
             return pumpRunnable(self, a);
@@ -289,7 +293,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return true;
             if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
                 return true;
-            return automaticWait(self, index);
+            if (!automaticWait(self, index)) return false;
+            if (self.shutdown_cancel_requested) self.scheduling.shutdown_rescan = true;
+            return true;
         }
         fn rootAllowed(self: *Self, a: std.mem.Allocator, id: state.TaskId) !bool {
             var parent = try self.task(a, id);

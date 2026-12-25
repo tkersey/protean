@@ -130,6 +130,19 @@ pub const RecoveryAvailability = struct {
     attempt: state.Digest,
     mechanisms: []const state.RecoveryRequest,
 };
+pub const SubjectAction = union(enum) {
+    none,
+    recovery: RecoveryAvailability,
+    disposition: Selection,
+    unknown_child: Selection,
+
+    pub const Selection = struct {
+        occurrence: state.Digest,
+        attempt: state.Digest,
+        execution_revision: u64,
+        control_revision: u64,
+    };
+};
 pub const Status = state.Status;
 pub const Work = struct {
     owner_epoch: state.Digest,
@@ -286,6 +299,7 @@ pub const ShutdownCancellation = struct {
 };
 
 pub const Scheduling = struct {
+    shutdown_rescan: bool = false,
     resident_releases: u64 = 0,
     resident_opens: u64 = 0,
     owner_step_ns_max: u64 = 0,

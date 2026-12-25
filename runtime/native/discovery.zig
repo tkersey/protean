@@ -1090,6 +1090,79 @@ fn expectSnapshotSchema(schema: json.Value) !void {
     try std.testing.expect(observation_required);
 }
 
+fn protocolDefinitions(a: std.mem.Allocator) !json.Value {
+    var handlers = try registry.Registry.init(a, &.{});
+    defer handlers.deinit();
+    const metadata = try capabilityMetadata(a, handlers);
+    const schema = try @import("schemas.zig").document(a, metadata, .{});
+    const artifact = try Artifact.freeze(a, schema, "protocol");
+    const frozen = try json.parseAsset(a, artifact.bytes, artifact.bytes.len);
+    return frozen.value.object.get("$defs").?;
+}
+
+test "discovery defines the result referenced by every method response" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const definitions = try protocolDefinitions(arena.allocator());
+    inline for (@typeInfo(protocol.Method).@"enum".field_names) |name| {
+        const response = definitions.object.get(name ++ ".response").?;
+        const result = response.object.get("properties").?.object.get("result").?;
+        const ref = result.object.get("$ref").?.string;
+        try std.testing.expectEqualStrings("#/$defs/" ++ name ++ ".result", ref);
+        try std.testing.expect(definitions.object.contains(name ++ ".result"));
+    }
+}
+
+test "discovery describes every initialization capability" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const definitions = try protocolDefinitions(arena.allocator());
+    const result = definitions.object.get("initialize.result").?;
+    const capabilities = result.object.get("properties").?.object.get("capabilities").?;
+    const fields = capabilities.object.get("properties").?;
+    try std.testing.expect(!capabilities.object.get("additionalProperties").?.bool);
+    for ([_][]const u8{
+        "task_events",
+        "message_input",
+        "task_execution",
+        "task_reconciliation",
+        "placement",
+        "semantic_construction",
+    }) |name| try std.testing.expect(fields.object.contains(name));
+    const required = capabilities.object.get("required").?.array.items;
+    try std.testing.expectEqual(fields.object.count(), required.len);
+}
+
+test "placement discovery admits overlapping counters and chunks and both notice replies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const definitions = try protocolDefinitions(a);
+    const result = definitions.object.get("placement.result").?;
+    const alternatives = result.object.get("anyOf").?.array.items;
+    const p = @import("placement.zig");
+    const Chunk = contracts.Bytes(p.notice_chunk_bytes);
+    const shared = json.string("1000");
+    try std.testing.expectEqual(1000, try values.fromJson(u64, a, shared));
+    try std.testing.expectEqual(3, (try values.fromJson(Chunk, a, shared)).bytes.len);
+    const branches = try a.alloc([]const u8, alternatives.len);
+    for (branches, alternatives) |*branch, item| branch.* = try json.canonical(a, item);
+    inline for (.{
+        u64,
+        Chunk,
+        p.Signed(p.Notice),
+        p.Signed(p.NoticeTransfer),
+        p.NoticeStageReply,
+    }) |T| {
+        const bytes = try values.schemas.ClientSchema(T).alloc(a);
+        const schema = (try json.parseAsset(a, bytes, bytes.len)).value;
+        const expected = try json.canonical(a, schema);
+        var matches: usize = 0;
+        for (branches) |branch| matches += @intFromBool(std.mem.eql(u8, expected, branch));
+        try std.testing.expectEqual(1, matches);
+    }
+}
+
 test "discovery preserves admitted capability counts in inline and referenced metadata" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

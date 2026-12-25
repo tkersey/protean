@@ -37,6 +37,15 @@ test "initialization accepts only 2.1 and validates the entire offer list" {
         );
 }
 
+pub const Capabilities = struct {
+    task_events: bool,
+    message_input: bool,
+    task_execution: bool,
+    task_reconciliation: bool,
+    placement: bool,
+    semantic_construction: bool,
+};
+
 pub const Limits = struct {
     frame_bytes: usize = 1024 * 1024,
     json_depth: usize = 32,
@@ -177,7 +186,10 @@ pub fn fields(method: Method) Fields {
             "request_digest",
             "answer",
         } },
-        .@"task.status" => .{ .required = &.{"task_id"}, .optional = &.{"residual_id"} },
+        .@"task.status" => .{
+            .required = &.{"task_id"},
+            .optional = &.{ "residual_id", "work_id" },
+        },
         .@"task.result" => .{ .required = &.{"task_id"} },
         .@"task.events" => .{ .required = &.{ "task_id", "after_seq" }, .optional = &.{"limit"} },
         .@"task.subscribe" => .{ .required = &.{ "task_id", "after_seq" } },
@@ -186,18 +198,16 @@ pub fn fields(method: Method) Fields {
             "client_operation_id",
             "task_id",
         }, .optional = &.{ "reason", "unknown_child" } },
-        .@"task.dispose" => .{
-            .required = &.{
-                "client_operation_id",
-                "task_id",
-                "residual_id",
-                "execution_revision",
-                "control_revision",
-                "occurrence_id",
-                "attempt_id",
-                "reply",
-            },
-        },
+        .@"task.dispose" => .{ .required = &.{
+            "client_operation_id",
+            "task_id",
+            "residual_id",
+            "execution_revision",
+            "control_revision",
+            "occurrence_id",
+            "attempt_id",
+            "reply",
+        } },
         .@"task.resume" => .{ .required = &.{
             "client_operation_id",
             "task_id",

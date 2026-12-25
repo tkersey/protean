@@ -161,26 +161,10 @@ fn parameter(
     application: json.Value,
     limits: protocol.Limits,
 ) !json.Value {
-    if (method == .@"task.adopt" and std.mem.eql(u8, key, "adoption")) {
-        const bytes = try @import("values.zig").schemas.ClientSchema(
-            @import("protean_contracts").workspace.Adoption,
-        ).alloc(
-            a,
-        );
-        defer a.free(bytes);
-        return (try json.parseAsset(a, bytes, bytes.len)).value;
-    }
-    if (method == .placement and std.mem.eql(u8, key, "request")) {
-        // Emit this large immutable schema once during discovery construction.
-        // Parsing owns its strings, so the temporary bytes can be released.
-        const bytes = try @import("values.zig").schemas.ClientSchema(
-            @import("placement.zig").Request,
-        ).alloc(
-            a,
-        );
-        defer a.free(bytes);
-        return (try json.parseAsset(a, bytes, bytes.len)).value;
-    }
+    if (method == .@"task.adopt" and std.mem.eql(u8, key, "adoption"))
+        return clientSchema(a, @import("protean_contracts").workspace.Adoption);
+    if (method == .placement and std.mem.eql(u8, key, "request"))
+        return clientSchema(a, @import("placement.zig").Request);
     if (std.mem.eql(u8, key, "task_id") or
         std.mem.eql(u8, key, "subscription_id"))
         return reference(a, "id128");
@@ -189,6 +173,7 @@ fn parameter(
         std.mem.eql(u8, key, "artifact_id") or
         std.mem.eql(u8, key, "occurrence_id") or
         std.mem.eql(u8, key, "attempt_id") or
+        std.mem.eql(u8, key, "work_id") or
         std.mem.eql(u8, key, "residual_id"))
         return reference(a, "digest");
     if (std.mem.eql(u8, key, "recovery"))
@@ -410,6 +395,7 @@ pub fn document(
     try addEventNotifications(ctx, &definitions, event);
     try addServerNotifications(ctx, &definitions);
     try addInitialization(ctx, &definitions);
+    try json.put(a, &definitions, "placement.result", try placementResult(a));
     try json.put(a, &definitions, "describe.result", try descriptionSchema(ctx));
     try addErrorSchema(ctx, &definitions);
     try addResponseSchemas(ctx, &definitions);
@@ -754,6 +740,12 @@ fn addRequestDefinitions(ctx: SchemaContext, definitions: *json.Value) !void {
             "dependentRequired",
             try literal(a, "{\"question_id\":[\"task_id\"]}"),
         );
+        if (method == .@"task.status") try json.put(
+            a,
+            &params,
+            "not",
+            try literal(a, "{\"required\":[\"work_id\",\"residual_id\"]}"),
+        );
         try json.put(a, definitions, name ++ ".params", params);
         try json.put(
             a,
@@ -803,7 +795,12 @@ fn addControlResults(
         a,
         definitions,
         "task.status.result",
-        try extend(a, snapshot, &.{.{ "residual_id", digest }}, &.{"residual_id"}),
+        try extend(a, snapshot, &.{
+            .{ "residual_id", digest },
+            .{ "work_id", digest },
+            .{ "disposition", try selectionSchema(a, "residual_id") },
+            .{ "unknown_child", try selectionSchema(a, "work_id") },
+        }, &.{ "residual_id", "work_id", "disposition", "unknown_child" }),
     );
     try json.put(a, definitions, "task.unsubscribe.result", empty);
     try json.put(
@@ -956,12 +953,65 @@ fn addServerNotifications(ctx: SchemaContext, definitions: *json.Value) !void {
     }
 }
 
+fn clientSchema(a: std.mem.Allocator, comptime T: type) !json.Value {
+    const bytes = try @import("values.zig").schemas.ClientSchema(T).alloc(a);
+    defer a.free(bytes);
+    return (try json.parseAsset(a, bytes, bytes.len)).value;
+}
+
+fn placementResultTypes() []const type {
+    const p = @import("placement.zig");
+    var types: []const type = &.{};
+    for (std.enums.values(std.meta.Tag(p.Request))) |tag| {
+        const results: []const type = switch (tag) {
+            .identify => &.{p.Identification},
+            .challenge => &.{p.Signed(p.Hello)},
+            .status => &.{?p.Custody},
+            .cut => &.{p.Cut},
+            .compatibility => &.{p.Compatibility},
+            .freeze => &.{p.Intent},
+            .move, .accept, .accept_staged, .refuse => &.{p.Signed(p.Decision)},
+            .offer => &.{p.Signed(p.Offer)},
+            .stage => &.{u64},
+            .decision,
+            .abort_unsent,
+            .withdraw,
+            .report,
+            .follow_controller,
+            .follow_controller_proof,
+            .follow_controller_behavior,
+            => &.{void},
+            .control => &.{p.Signed(p.Control)},
+            .execute_control => &.{p.Signed(p.Report)},
+            .resolve_control => &.{p.ControlResolution},
+            .notice => &.{ p.Signed(p.Notice), p.Signed(p.NoticeTransfer) },
+            .notice_stage => &.{p.NoticeStageReply},
+            .notice_chunk => &.{@import("protean_contracts").Bytes(p.notice_chunk_bytes)},
+        };
+        for (results) |T| {
+            for (types) |seen| {
+                if (seen == T) break;
+            } else types = types ++ .{T};
+        }
+    }
+    return types;
+}
+
+fn placementResult(a: std.mem.Allocator) !json.Value {
+    var alternatives: std.array_list.Managed(json.Value) = .init(a);
+    inline for (comptime placementResultTypes()) |T| {
+        try alternatives.append(try clientSchema(a, T));
+    }
+    var result = json.object();
+    try json.put(a, &result, "anyOf", .{ .array = alternatives });
+    return result;
+}
+
 fn addInitialization(ctx: SchemaContext, definitions: *json.Value) !void {
     const a = ctx.a;
     const limits = ctx.limits;
     const id = ctx.id;
     const digest = ctx.digest;
-    const boolean = ctx.boolean;
     var limit_properties: std.array_list.Managed(Property) = .init(a);
     inline for (@typeInfo(protocol.Limits).@"struct".field_names) |name| {
         var property = json.object();
@@ -969,16 +1019,7 @@ fn addInitialization(ctx: SchemaContext, definitions: *json.Value) !void {
         try limit_properties.append(.{ name, property });
     }
     const limits_schema = try shape(a, limit_properties.items, &.{});
-    const capabilities = try shape(
-        a,
-        &.{
-            .{ "task_events", boolean },
-            .{ "message_input", boolean },
-            .{ "task_execution", boolean },
-            .{ "task_reconciliation", boolean },
-        },
-        &.{},
-    );
+    const capabilities = try clientSchema(a, protocol.Capabilities);
     const info = try shape(
         a,
         &.{ .{ "name", try text(a, 1, 128) }, .{ "version", try text(a, 1, 128) } },
@@ -1170,6 +1211,18 @@ fn finishDocument(a: std.mem.Allocator, definitions: json.Value) !json.Value {
     return result;
 }
 
+fn selectionSchema(a: std.mem.Allocator, subject: []const u8) !json.Value {
+    const digest = try reference(a, "digest");
+    const count = try reference(a, "counter");
+    return shape(a, &.{
+        .{ subject, digest },
+        .{ "occurrence_id", digest },
+        .{ "attempt_id", digest },
+        .{ "execution_revision", count },
+        .{ "control_revision", count },
+    }, &.{});
+}
+
 fn parameterControl(
     a: std.mem.Allocator,
     method: protocol.Method,
@@ -1180,17 +1233,7 @@ fn parameterControl(
     // configured value. Task submission still checks exact profile membership.
     if (std.mem.eql(u8, key, "profile_id")) return text(a, 1, 128);
     if (std.mem.eql(u8, key, "client_operation_id")) return text(a, 1, 128);
-    if (std.mem.eql(u8, key, "unknown_child")) {
-        const digest = try reference(a, "digest");
-        const count = try reference(a, "counter");
-        return shape(a, &.{
-            .{ "work_id", digest },
-            .{ "occurrence_id", digest },
-            .{ "attempt_id", digest },
-            .{ "execution_revision", count },
-            .{ "control_revision", count },
-        }, &.{});
-    }
+    if (std.mem.eql(u8, key, "unknown_child")) return selectionSchema(a, "work_id");
     if (std.mem.eql(u8, key, "reason")) {
         var result = try text(a, 0, 256);
         try json.put(a, &result, "default", json.string("client requested cancellation"));

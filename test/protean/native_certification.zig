@@ -7940,6 +7940,58 @@ test "native_certification. a held request must fit including the storage row" {
     try fixture.service.validateWorkspace(a, fixture.task);
 }
 
+test "native_certification. an oversized refusal record omits only its evidence" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("evidence"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const source = service.roots.source();
+    const prepared = try owner.host.derive(source.prepared, .core);
+    defer expectCleanup(owner.host.releasePrepared(prepared));
+    const pair = (try Certification.planned(owner.host, prepared)).?;
+    const message = try fixture.arena.allocator().alloc(u8, 32768);
+    @memset(message, 'q');
+    const args = try contracts.encodeOwned(Types.Input, a, text(message));
+    defer a.free(args);
+    try capturedRefusal(owner, source, prepared, args, try owner.lease(), pair);
+    try namespace.barrier();
+    const first = try onlyJob(owner);
+    const key = try owner.lease();
+    const db = namespace.store.database;
+    const limit = try db.blobLimit();
+    {
+        try db.limitLength(@intCast(first.bytes + 1));
+        defer expectCleanup(db.limitLength(@intCast(limit)));
+        try capturedRefusal(owner, source, prepared, args, key, pair);
+        try namespace.barrier();
+    }
+    try std.testing.expect(!namespace.store.fenced);
+    try std.testing.expectEqual(first.key, (try onlyJob(owner)).key);
+    try std.testing.expect(!try hasEvidence(owner, key));
+    const raw = try namespace.store.certification(
+        a,
+        @backingInt(certification.Kind.overflow),
+        &certification.Overflow.id(.of(pair), 2),
+    ) orelse return error.MissingRefusalOverflow;
+    defer a.free(raw);
+    const row = std.mem.bytesToValue(certification.Overflow, raw);
+    try std.testing.expectEqual(key, row.key);
+    try std.testing.expectEqual(first.bytes, row.bytes);
+    try std.testing.expectEqual(.evidence_unavailable, row.boundary);
+    try std.testing.expectEqual(.refusal, row.outcome);
+    try std.testing.expectEqual(1, try drain(&service));
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(2, state.refusals);
+    try std.testing.expectEqual(1, state.compared_refusals);
+    try std.testing.expectEqual(1, state.omitted_refusals);
+    try std.testing.expectEqual(1, state.agreements);
+}
+
 test "native_certification. a deferred workspace start agrees once capacity returns" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);

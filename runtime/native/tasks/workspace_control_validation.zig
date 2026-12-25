@@ -422,6 +422,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!cancelling or ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| bump or
                         !ctx.abandonKeeps(before)) return false;
+                    if (ctx.event_value.kind == .resumed) {
+                        const prior = ctx.initial.?.work.cut orelse return false;
+                        if (turn_verdict.reopened(prior, null).class == null) return false;
+                        if (try observationBlockedAt(before, ctx.prefix)) return false;
+                    }
                     if (try ctx.priorCancel()) |cancel| {
                         if (cancel) return false;
                     } else {
@@ -1253,7 +1258,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (try ctx.held(before)) return;
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
-                            } else if (ctx.actual.blocker == .observation_blocked) {
+                            } else if (try observationBlockedAt(before, ctx.prefix)) {
                                 try ctx.deferCancellation(before);
                             } else {
                                 if (ctx.actual.delivery != before.control.delivery)
@@ -1267,8 +1272,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn deferCancellation(ctx: *@This(), before: state.WorkPublication) !void {
                     if (ctx.actual.delivery != before.control.delivery or
                         !std.meta.eql(ctx.item.outer_operation, before.outer_operation))
-                        return error.InvalidArchive;
-                    if (!try observationBlockedAt(before, ctx.prefix))
                         return error.InvalidArchive;
                     if (ctx.observed.work.cut == null and ctx.replacesTurn(before, false))
                         ctx.abandoned_pending = true;
