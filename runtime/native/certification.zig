@@ -1609,6 +1609,17 @@ pub const Owner = struct {
         settlement: evaluator.Refusal,
         image: state.Digest,
     ) !void {
+        try self.settleTurn(publisher, revision, settlement, image, .release);
+    }
+
+    pub fn settleTurn(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        settlement: evaluator.Refusal,
+        image: state.Digest,
+        local: request_stage.LocalStage,
+    ) !void {
         std.debug.assert(self.namespace.store.transaction);
         const pair = switch (settlement) {
             inline else => |value| value.pair,
@@ -1622,7 +1633,7 @@ pub const Owner = struct {
         };
         try self.record(publisher, revision, pair, .unobserved, arrival, image, .refusal, null);
         if (arrival.key()) |key|
-            try request_stage.consumeSettled(&self.namespace.store, publisher, key);
+            try request_stage.settleKey(&self.namespace.store, publisher, key, local);
     }
 
     pub fn registerSettlement(

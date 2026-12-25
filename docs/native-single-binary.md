@@ -77,22 +77,23 @@ to `native.run(types, environment, @import("protean_launch"), init, assets)`.
 The default entry and its protocol remain available when `.entry` is omitted.
 
 A custom host creates `native.Session(Types)` over a stable `tasks.Service(Types)`
-address. The session owns the ordinary worker and publishes its captured result
+address. The session owns the worker pool and publishes captured results
 through that same service. Call `collect` and `advance`, or `tick`, from the
 serialized owner that admits client operations. After a completed `collect`,
 call `advance` or `idleWait(duration)` before blocking. A non-progress result
 from `advance` or `tick` seals staged transitions. `idleWait` seals them, then
-returns when the worker or a preparation, realization or certification job
+returns when a worker or a preparation, realization or certification job
 signals completion, or when the supplied awake-clock timeout passes. The timeout
 is clamped to between zero and `maxInt(c_int)` milliseconds, so a negative
 duration does not block. A completion signalled since the last `collect` ends
 the wait at once. Custom hosts call `session.barrier()` before reading state
 for a reply, notification, publication or export. In-process scheduling views
 can read the staged state. Discard derived views when the owning Store fences
-or its `validation_epoch` changes on rollback. One session may attach at a time. It must finish
-collecting its worker before `park` or `deinit`, and
-must be released before closing the service. Before reporting idle, the session
-starts any newly queued preparations that fit its worker limit. Detaching
+or its `validation_epoch` changes on rollback. One session may attach at a time.
+Each `collect` publishes at most one ready result. Collect all outstanding
+worker results before `park` or `deinit` and release the session before
+closing the service. Before reporting idle, the session starts any newly
+queued preparations that fit the preparation worker limit. Detaching
 releases preparation waiters. A subsequent direct `Service.pump` can finish the
 request on the owner and answer pending realization switches. A committed
 switch still delivers its original receipt once.
@@ -795,15 +796,22 @@ survives into provider I/O; the subsequent publication transaction independently
 checks integrity under its writer lock. Generic readers use the same read-view
 interface and continue to validate the complete context on every call.
 
-The task owner rotates among eligible tasks with one physical worker and at most
-32 live residents, one per subject. Moving to another subject keeps a work's
-resident live; its outer operation is already durable from its suspension and
-must still match when the work runs again. A live root, residual or preparation
-resident is retired as before, which saves its outer operation and observes its
-realization. When the table is full, the least recently run work without an open
-attempt is retired and reopens from durable state on its next turn. The owner also keeps up to
-16 admitted runtimes keyed by artifact identity, so subjects on the same runtime
-share one admission.
+The task owner rotates among eligible tasks. By default a service allows up
+to 32 in-flight attempts, with at most one per subject. Its session reserves
+that many slots and creates workers as needed. The service also stops issuing
+attempts while existing attempts retain at least 512 MiB of request, prepared
+input, profile and recovery bytes. The attempt that crosses this threshold
+can still run.
+
+The owner separately keeps up to 32 live residents, one per subject.
+Moving to another subject keeps a work's resident live. Its outer operation
+is already durable from its suspension and must still match when the work
+runs again. A live root, residual or preparation resident is retired as
+before, which saves its outer operation and observes its realization.
+When the table is full, the owner prefers to retire the least recently run
+work without an open attempt. It reopens from durable state on its next turn.
+The owner also keeps up to 16 admitted runtimes keyed by artifact identity,
+so subjects on the same runtime share one admission.
 
 `work.realize` and `work.realize_controller` switch runtimes off the owner. The
 owner checks the command, parks the subject's live resident to an outer capsule,
@@ -824,11 +832,16 @@ frees itself; nothing it did is committed, so its command runs again when it is
 next issued, after the namespace reopens. Without a session the job runs on the
 owner thread.
 
-A held leaf does not prevent another task's pure steps, questions, inbox,
-saved replies, or legal cancellation. A ready leaf waits for the worker without
-preparing or charging another attempt. Callbacks bind the task, occurrence,
-attempt, and owner epoch. Owned tasks use the supplied allocator; there is no
-fixed task-count quota. Both native front ends use this scheduling owner.
+While a leaf is held, another task can take pure steps, present questions,
+read its inbox, use saved replies or cancel when permitted. With capacity
+available, the owner can prepare a ready leaf for a different subject and
+record its attempt while the first is still running. An inference dispatch
+also charges the task for an attempt and its request bytes. When the subject
+already has an attempt or the pool has reached either threshold, the leaf
+waits without preparation or another charge. Callbacks bind the task,
+occurrence, attempt and owner epoch. Owned tasks use the supplied allocator
+with no fixed task-count quota. Both native front ends use this scheduling
+owner.
 
 Queue waits are measured in scheduling opportunities, not milliseconds. A pump
 advances each examined task to the logical back and returns after one actual transition;
@@ -844,28 +857,36 @@ the following pump. Every turn of a work on an approved source root is a pumped
 turn: its first turn and the turns that `advance`, a cancel or a reply begin.
 The deterministic native fixture checks both initial yielders reach execution
 revision 1 in two pumps and a newcomer cannot overtake queued continuations.
-With one acquisition held and six peers admitted, its 35-pump observation window
-shows pure/inbox completion, cancellation, question presentation and repeated
-yield progress; answering that question completes within the next eight pumps.
+With one acquisition held and six peers admitted, its 35-pump observation
+window shows a second leaf dispatched exactly once, pure and inbox completion,
+cancellation, question presentation and repeated yield progress. Answering
+that question completes within the next eight pumps.
 Those windows are verified upper bounds for that fixture, not measured latency
 percentiles or a bound on arbitrary application completion.
 
 The runnable list keeps a cursor instead of shifting every ID on each probe.
-An idle scan visits the current list once without copying the list for every
-waiting leaf. New admissions still enter at the logical tail; removal and parking
+Each idle pass visits the current list once without copying the list for every
+waiting leaf. A pump can make a second pass after checking for cleanup work.
+New admissions still enter at the logical tail. Removal and parking
 preserve that order. Membership updates remain linear, and each idle probe still
 reads and validates its task and occurrence through the Store.
 
 `zig build bench-native-scheduler -Doptimize=safe` measures this Service path with
-the same authenticated native inputs as `check-native`. It holds an acquisition
-slot and measures seven warmed idle scans at 256, 1,024, 4,096 and 16,384 ready
-leaves. Setup, durable admissions and post-scan checks are outside the timer. The
-fixture verifies unchanged durable state, no additional acquisition attempts and
-retained worker identity. It is an opt-in measurement, without a timing threshold
-in the correctness suite; it does not measure provider latency or the host loop.
+the same authenticated native inputs as `check-native`. It fills every attempt
+slot with a distinct task, then queues 256, 1,024, 4,096 or 16,384 additional
+ready leaves. `scheduler_admission` reports the number of held attempts and
+the maximum pump time while bringing those leaves to their requests.
+After one warm-up pump, `scheduler_idle` reports seven individual idle pump
+times in nanoseconds per size. Setup, admissions, checks and release of the
+held attempts are outside the idle timer. The fixture checks the durable head,
+queue length and all held attempt identities after each idle pump, then verifies
+that no waiting leaf acquired an attempt. It measures neither provider latency
+nor the host loop. No timing threshold gates correctness.
 
-On arm64 macOS 27.2 with Zig 0.17.0 Safe, alternating two process runs per
-implementation gave these medians over 14 warmed scans per size:
+The historical cursor comparison below used the former single-slot owner
+on arm64 macOS 27.2 with Zig 0.17.0 Safe. Two alternating runs per
+implementation gave these medians over 14 warmed scans per size.
+These timings predate the worker pool.
 
 | Ready leaves | Prior rotation (ms) | Cursor (ms) |
 | ---: | ---: | ---: |
@@ -876,9 +897,10 @@ implementation gave these medians over 14 warmed scans per size:
 
 The 16,384-task samples ranged from 721.7–810.4 ms before and 641.4–706.7 ms
 after. Smaller-case ranges overlapped, so this does not establish a speedup for
-every size. The cursor removes about 4 GiB of ID shifting per 16,384-task idle
-scan; Store reads and decoding remain. Admissions and removals still perform
-linear membership work, and admission may shift IDs to preserve the logical tail.
+every size. In that comparison the cursor removed about 4 GiB of ID shifting
+per 16,384-task idle scan. Store reads and decoding remain. Admissions and
+removals still perform linear membership work, and admission may shift IDs to
+preserve the logical tail.
 
 Each drive publishes an outcome and owning checkpoint receipt together. The
 Driver retains the receipt before storage publication, including if that commit
@@ -1051,7 +1073,7 @@ host has no available recovery mechanism for that occurrence.
 
 Pure recovery is compiled for frozen snapshot operations and admitted generated
 tools. Admission validates the original bindings and seals a pending reconciliation
-before scheduling computation on the existing worker. The callback receives owned
+before scheduling computation on a worker. The callback receives owned
 request, prepared-input, and profile bytes plus a cancellation signal; it has no
 Store reader or environmental authority. The control loop and unrelated eligible
 tasks continue while recovery runs. It does not invoke the original environmental
@@ -1077,7 +1099,7 @@ returns its original receipt without dispatching recovery.
 
 A capability with a compiled receipt adapter also advertises `lookup` when its
 current grant permits retrieval. Selecting it seals a pending reconciliation and
-receipt before dispatch through the existing worker. Replays cannot launch another
+receipt before dispatch through the worker pool. Replays cannot launch another
 lookup, and a competing operation for that attempt conflicts while one is pending.
 The pure verifier authenticates returned evidence against the original request,
 prepared bytes, task, attempt, frozen profile, and ordered resources. Only verified
@@ -1217,9 +1239,12 @@ transport is byte-identical to the full peer. Its capsule inspector is shared
 with the full peer and neither restores nor advances execution. The full peer
 remains in correspondence qualification, including native invocation, independent
 source comparison and capsule export/import.
-The same check exports a synthetic capsule during an actual clone operation,
-restores its exact outer state, and rejects a second custody claim. For native
-platform comparison, build `build-workspace-peer -Doptimize=safe` on each host.
+The same check exports a synthetic capsule during an actual clone operation.
+The importing peer restores it, rejects a second custody claim and republishes
+the outer checkpoint. Its bytes must match the exported checkpoint before
+execution advances. Both peers must reach the same next guest checkpoint.
+For native platform comparison, build `build-workspace-peer -Doptimize=safe`
+on each host.
 `zig-out/verification/workspace-semantics capsule-export` emits a qualification
 packet; `capsule-import` reads that packet on stdin and emits the next canonical
 guest checkpoint. Compare both directions byte for byte. This fixture has no

@@ -16,7 +16,7 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspace = Access.authorizeWorkspace;
+        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const capsuleDependencies = Realization.capsuleDependencies;
         const compatibleApplication = Admission.compatibleApplication;
         const compilerReference = Compiler.compilerReference;
@@ -140,10 +140,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try occurrenceImage(self, a, parent, original.value),
             );
             if (entry.declaration.kind != .workspace) return error.InvalidArchive;
-            var authorized = try contracts.decodeOwned(
-                workspace.Authorized,
+            var authorized = try authorizeWorkspaceOccurrence(
+                self,
                 a,
-                try authorizeWorkspace(self, a, parent, entry, request.value.binding.payload),
+                parent,
+                original.value,
+                entry,
+                request.value.binding.payload,
             );
             defer authorized.deinit();
             if (authorized.value.command != .work or authorized.value.command.work != .delegate)

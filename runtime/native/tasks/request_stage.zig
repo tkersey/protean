@@ -510,9 +510,34 @@ pub fn supersedeStale(
 }
 
 pub fn consumeSettled(store: *storage.Store, publisher: Publisher, key: cert.Id) !void {
+    try settleKey(store, publisher, key, .release);
+}
+
+pub const LocalStage = enum { release, hold };
+
+pub fn settleKey(
+    store: *storage.Store,
+    publisher: Publisher,
+    key: cert.Id,
+    local: LocalStage,
+) !void {
     if (publisher.child == null and !try store.root_stages.contains(store, publisher.task)) return;
-    const saved = try stagedKey(store.allocator, store, publisher) orelse return;
-    if (contracts.eql(saved, key)) try consumeFor(store, publisher);
+    const a = store.allocator;
+    const raw = try bytesFor(a, store, publisher) orelse return;
+    defer a.free(raw);
+    if (isMarker(raw)) {
+        const saved = try rowKey(a, publisher, raw) orelse return;
+        if (!contracts.eql(saved, key)) return;
+        const id = Address.of(publisher);
+        return store.putCertification(stage_kind, id.slice(), &.{});
+    }
+    var saved = try contracts.decodeBorrowed(Stage, a, raw);
+    defer saved.deinit();
+    try checkSubject(&saved.value, publisher);
+    if (!contracts.eql(saved.value.key, @as(?cert.Id, key))) return;
+    if (local == .release) return consumeFor(store, publisher);
+    saved.value.key = null;
+    try saved.value.put(a, store, publisher);
 }
 
 pub fn stagedKey(a: std.mem.Allocator, store: *storage.Store, publisher: Publisher) !?cert.Id {

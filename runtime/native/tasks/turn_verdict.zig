@@ -951,13 +951,17 @@ const Staged = struct {
         if (staged.settlement) |held| if (staged.settling) |owner| owner.free(held);
     }
 
-    fn stage(staged: Staged, owner: ?*certification.Owner) !void {
+    fn stage(
+        staged: Staged,
+        owner: ?*certification.Owner,
+        local: certification.request_stage.LocalStage,
+    ) !void {
         const settlement = staged.settlement orelse return;
         const held = staged.settling orelse return;
         const certifier = owner orelse return;
         if (staged.origin) |origin| try origin.bind(certifier);
         const publisher = certification.request_stage.Publisher.of(held.subject, staged.role);
-        try certifier.settleFor(publisher, held.revision, settlement, held.image);
+        try certifier.settleTurn(publisher, held.revision, settlement, held.image, local);
     }
 };
 
@@ -1783,7 +1787,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (contracts.eql(held.image, self.application.image.reference.digest)) {
                         _ = try store(self).putContent(self.application.image);
                     };
-                try staged.stage(self.certifier);
+                try staged.stage(self.certifier, .release);
             }
             try certification.request_stage.supersedeStaged(
                 self.namespace,
@@ -2020,7 +2024,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             staged: Staged,
             command: Command,
         ) !?task_types.Admission {
-            try staged.stage(self.certifier);
+            try staged.stage(self.certifier, if (heldTurn(turn)) .hold else .release);
             const stages = certification.request_stage;
             if (v == .abandons) switch (turn) {
                 .root => {},

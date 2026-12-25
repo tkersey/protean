@@ -88,7 +88,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             entry: registry.Entry,
             payload: []const u8,
         ) !Step {
-            const authorized = authorizeWorkspaceOccurrence(
+            var command = authorizeWorkspaceOccurrence(
                 self,
                 a,
                 initial,
@@ -105,8 +105,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     RefusalScope.report(err),
                 );
             };
-            defer a.free(authorized);
-            var command = try contracts.decodeOwned(workspace.Authorized, a, authorized);
             defer command.deinit();
             if (workspaceCompiles(command.value.command))
                 return dispatchWorkspaceBuild(self, a, initial, pending, entry, command.value);

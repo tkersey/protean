@@ -78,7 +78,7 @@ fn exportCapsule(a: std.mem.Allocator, output: *std.Io.Writer) !void {
         .image = image,
         .runtime = runtime_bytes,
         .capsule = capsule,
-        .outer = try continuedCut(a, host, original),
+        .guest_cut = try continuedCut(a, host, original),
     };
     try output.writeAll(
         try std.json.Stringify.valueAlloc(a, packet, .{ .emit_strings_as_arrays = true }),
@@ -144,13 +144,20 @@ fn importCapsule(a: std.mem.Allocator, io: std.Io, output: *std.Io.Writer) !void
     );
     try host.validateRuntime(selected, a, .{});
     const prepared = try host.prepareWithRuntime(a, packet.image, selected, .{});
+    const original = try kosmos.Capsule.read(a, packet.capsule);
+    if (original.record.kind != .outer_execution) return error.InvalidPhase;
     var custody: CapsuleCustody = .{ .expected = native.evaluator.referenceOf(packet.capsule) };
     const restored = try restoreClaim(host, a, prepared, packet.capsule, custody.verifier());
+    if (!custody.consumed) return error.MissingCustodyClaim;
     if (restoreClaim(host, a, prepared, packet.capsule, custody.verifier())) |_| {
         return error.ReusedCustody;
     } else |err| if (err != error.UnauthorizedCapsule) return err;
+    const receipt = try host.publishCapsule(restored, a, .outer_execution, custody_provenance);
+    const republished = try kosmos.Capsule.read(a, receipt.capsule);
+    if (!std.mem.eql(u8, original.checkpoint, republished.checkpoint))
+        return error.ChangedOuterState;
     const cut = try continuedCut(a, host, restored);
-    if (!std.mem.eql(u8, packet.outer, cut)) return error.ChangedOuterState;
+    if (!std.mem.eql(u8, packet.guest_cut, cut)) return error.ChangedGuestCut;
     try output.writeAll(cut);
 }
 
@@ -347,7 +354,7 @@ const CapsulePacket = struct {
     image: []const u8,
     runtime: []const u8,
     capsule: []const u8,
-    outer: []const u8,
+    guest_cut: []const u8,
 };
 const CapsuleCustody = struct {
     expected: kosmos.Capsule.Reference,

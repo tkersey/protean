@@ -652,7 +652,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try occurrenceImage(self, a, parent, current),
             );
             if (entry.declaration.kind != .workspace) return error.ControllerActionRequired;
-            const admitted = try authorizeWorkspaceOccurrence(
+            var authorized = try authorizeWorkspaceOccurrence(
                 self,
                 a,
                 parent,
@@ -660,8 +660,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry,
                 request_value.value.binding.payload,
             );
-            defer a.free(admitted);
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, admitted);
             defer authorized.deinit();
             if (authorized.value.command != .work or
                 authorized.value.command.work != .realize_controller)

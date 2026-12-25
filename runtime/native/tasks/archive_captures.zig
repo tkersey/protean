@@ -16,7 +16,7 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspace = Access.authorizeWorkspace;
+        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const interpretProjection = Worker.interpretProjection;
         const occurrenceImage = Root.occurrenceImage;
         const projectionBindingAt = Worker.projectionBindingAt;
@@ -154,17 +154,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn workspaceBuild(validation: *@This()) !void {
                     try validation.requireWorkspaceBuild();
-                    const authorized_bytes = try authorizeWorkspace(
+                    var authorized = try authorizeWorkspaceOccurrence(
                         validation.service,
                         validation.a,
                         validation.value,
+                        validation.saved,
                         validation.entry,
                         validation.request.binding.payload,
-                    );
-                    var authorized = try contracts.decodeOwned(
-                        workspace.Authorized,
-                        validation.a,
-                        authorized_bytes,
                     );
                     defer authorized.deinit();
                     if (!workspaceCompiles(authorized.value.command))

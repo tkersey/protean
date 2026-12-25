@@ -561,23 +561,11 @@ pub const Store = struct {
                 !std.meta.eql(self.retention_image.?, binding.application)))
             _ = try self.auditRetention(handlers, binding.application);
         var scope = try ProjectionScope.open(self, binding);
-        const ctx: @import("registry.zig").ProjectionContext = .{
-            .allocator = a,
-            .task = binding.task,
-            .tenant = binding.tenant,
-            .profile = binding.profile,
-            .application = binding.application,
-            .resources = binding.resources,
-            .controller = binding.controller,
-            .trial = binding.trial,
-            .execution = binding.execution,
-            .consumer_cut = binding.consumer_cut,
-            .objects = .{
-                .source = &scope,
-                .read_object = ProjectionScope.read,
-                .native_scope = &scope,
-            },
-        };
+        const ctx = binding.context(a, .{
+            .source = &scope,
+            .read_object = ProjectionScope.read,
+            .native_scope = &scope,
+        });
         const result = @import("kosmos").Scope.unrecorded(@TypeOf(operation).run, .{
             operation, ctx,
         });
@@ -587,29 +575,82 @@ pub const Store = struct {
         return result;
     }
 
+    pub const ArchiveProjection = struct {
+        manifest: *const state.Archive,
+        binding: @import("registry.zig").ProjectionBinding,
+        objects: @import("registry.zig").ReadView,
+
+        pub fn project(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            operation: anytype,
+        ) ![]u8 {
+            if (scope.binding.consumer_cut != null or scope.objects.native_scope != null)
+                return error.InvalidState;
+            var objects = scope.objects;
+            objects.archive_scope = scope;
+            return @import("kosmos").Scope.unrecorded(@TypeOf(operation).run, .{
+                operation, scope.binding.context(a, objects),
+            });
+        }
+
+        fn recordBytes(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            comptime kind: state.RecordKind,
+            id: Digest,
+        ) !?[]u8 {
+            const ref = @import("archive.zig").record(scope.manifest.*, kind, id) orelse
+                return null;
+            return try scope.objects.object(a, ref, std.math.maxInt(usize));
+        }
+
+        pub fn workspaceView(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            reference: contracts.workspace.Ref,
+        ) !?contracts.Decoded(@import("workspace_state.zig").View) {
+            return readBoundView(scope, a, reference);
+        }
+
+        pub fn requireConsumer(
+            scope: *const ArchiveProjection,
+            a: std.mem.Allocator,
+            saved: @import("workspace_state.zig").ReplyObservation,
+        ) !void {
+            try requireBoundConsumer(scope, a, saved);
+        }
+    };
+
     pub fn readWorkspaceView(
         source: ?*anyopaque,
         a: std.mem.Allocator,
         reference: contracts.workspace.Ref,
     ) !?contracts.Decoded(@import("workspace_state.zig").View) {
         const scope = try projectionScope(source) orelse return null;
-        return readBoundView(scope, a, reference) catch |err| return scope.failed(err);
+        var view = (readBoundView(scope, a, reference) catch |err|
+            return scope.failed(err)) orelse return null;
+        errdefer view.deinit();
+        if (scope.binding.consumer_cut) |cut|
+            scope.store.requireViewAt(
+                a,
+                scope.binding.task,
+                view.value.artifact,
+                cut.event_watermark,
+            ) catch |err| return scope.failed(err);
+        return view;
     }
 
     fn readBoundView(
-        scope: *ProjectionScope,
+        scope: anytype,
         a: std.mem.Allocator,
         reference: contracts.workspace.Ref,
     ) !?contracts.Decoded(@import("workspace_state.zig").View) {
         const w = @import("workspace_state.zig");
         const id = try @import("workspace_projection.zig").identity(reference, .view);
         const key = try w.custodyId(a, scope.binding.task, id);
-        const bytes = (try scope.store.recordBytes(
-            a,
-            "workspace_view",
-            key,
-            scope.binding.task,
-        )) orelse return error.ProjectionUnavailable;
+        const bytes = (try scope.recordBytes(a, .workspace_view, key)) orelse
+            return error.ProjectionUnavailable;
         defer a.free(bytes);
         var view = try contracts.decodeOwned(w.View, a, bytes);
         errdefer view.deinit();
@@ -620,13 +661,6 @@ pub const Store = struct {
             !std.meta.eql(view.value.artifact.digest, id) or
             !std.meta.eql(digest(actual), id) or actual.len != view.value.artifact.bytes)
             return error.InvalidProjection;
-        if (scope.binding.consumer_cut) |cut|
-            try scope.store.requireViewAt(
-                a,
-                scope.binding.task,
-                view.value.artifact,
-                cut.event_watermark,
-            );
         return view;
     }
 
@@ -716,32 +750,16 @@ pub const Store = struct {
         saved: @import("workspace_state.zig").ReplyObservation,
     ) !void {
         const scope = try projectionScope(source) orelse return error.ProjectionUnavailable;
-        return requireBoundConsumer(scope, a, saved) catch |err| return scope.failed(err);
+        requireBoundConsumer(scope, a, saved) catch |err| return scope.failed(err);
+        requireConsumerCut(scope, a, saved) catch |err| return scope.failed(err);
     }
 
-    fn requireBoundConsumer(
+    fn requireConsumerCut(
         scope: *ProjectionScope,
         a: std.mem.Allocator,
         saved: @import("workspace_state.zig").ReplyObservation,
     ) !void {
-        const w = @import("workspace_state.zig");
-        if (!std.meta.eql(saved.task, scope.binding.task) or saved.evidence != .read or
-            saved.evidence.read != .consumer) return error.InvalidConsumer;
-        const recorded = (try scope.store.recordBytes(
-            a,
-            "workspace_reply",
-            saved.id,
-            saved.task,
-        )) orelse return error.ProjectionUnavailable;
-        defer a.free(recorded);
-        const expected = try contracts.encodeOwned(w.ReplyObservation, a, saved);
-        defer a.free(expected);
-        if (!std.mem.eql(u8, recorded, expected)) return error.InvalidConsumer;
         const observed = saved.evidence.read.consumer;
-        if (!std.meta.eql(observed.task, scope.binding.task) or
-            !std.mem.eql(u8, observed.tenant.bytes, scope.binding.tenant) or
-            !std.meta.eql(observed.policy.digest, digest(scope.binding.profile)))
-            return error.InvalidConsumer;
         const cut = scope.binding.consumer_cut orelse return;
         var parent = try scope.store.decodedTask(a, saved.task);
         defer parent.deinit();
@@ -751,6 +769,27 @@ pub const Store = struct {
         parent.value.next_message = cut.next_message;
         parent.value.event_high = cut.event_watermark;
         try scope.store.requireConsumerAt(a, parent.value, observed, .preparation);
+    }
+
+    fn requireBoundConsumer(
+        scope: anytype,
+        a: std.mem.Allocator,
+        saved: @import("workspace_state.zig").ReplyObservation,
+    ) !void {
+        const w = @import("workspace_state.zig");
+        if (!std.meta.eql(saved.task, scope.binding.task) or saved.evidence != .read or
+            saved.evidence.read != .consumer) return error.InvalidConsumer;
+        const recorded = (try scope.recordBytes(a, .workspace_reply, saved.id)) orelse
+            return error.ProjectionUnavailable;
+        defer a.free(recorded);
+        const expected = try contracts.encodeOwned(w.ReplyObservation, a, saved);
+        defer a.free(expected);
+        if (!std.mem.eql(u8, recorded, expected)) return error.InvalidConsumer;
+        const observed = saved.evidence.read.consumer;
+        if (!std.meta.eql(observed.task, scope.binding.task) or
+            !std.mem.eql(u8, observed.tenant.bytes, scope.binding.tenant) or
+            !std.meta.eql(observed.policy.digest, digest(scope.binding.profile)))
+            return error.InvalidConsumer;
     }
 
     pub fn requireConsumerAt(
@@ -956,6 +995,15 @@ pub const Store = struct {
                 .borrowed = self.transaction,
                 .binding = binding,
             };
+        }
+
+        fn recordBytes(
+            scope: *ProjectionScope,
+            a: std.mem.Allocator,
+            comptime kind: state.RecordKind,
+            id: Digest,
+        ) !?[]u8 {
+            return scope.store.recordBytes(a, @tagName(kind), id, scope.binding.task);
         }
 
         fn read(

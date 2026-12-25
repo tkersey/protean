@@ -3659,6 +3659,12 @@ const ContextApplication = struct {
     fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
         var command = try contracts.decodeOwned(ContextTypes.Input, ctx.allocator, bytes);
         defer command.deinit();
+        if (command.value == .program and command.value.program == .build) {
+            const root = ctx.root_workspace_request orelse return error.Unauthorized;
+            const submitted = try ctx.object(root.input, std.math.maxInt(usize));
+            defer ctx.allocator.free(submitted);
+            try std.testing.expectEqualSlices(u8, bytes, submitted);
+        }
         // This fixture's compiled application accepts the command as its root
         // input. The production adapter authenticates a captured model action.
         return contracts.encodeOwned(native.workspace.Authorized, ctx.allocator, .{
@@ -11830,6 +11836,19 @@ const DelegateApplication = struct {
     fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
         var command = try contracts.decodeOwned(contracts.workspace.Command, ctx.allocator, bytes);
         defer command.deinit();
+        const root = ctx.root_workspace_request orelse return error.Unauthorized;
+        const invoked = try ctx.object(root.request, std.math.maxInt(usize));
+        defer ctx.allocator.free(invoked);
+        var request = try data.invocation.decode(data.invocation.Request, ctx.allocator, invoked);
+        defer request.deinit();
+        try std.testing.expectEqualSlices(u8, bytes, request.value.binding.payload);
+        if (command.value == .context and command.value.context == .expand) {
+            const ref = command.value.context.expand.reference;
+            var view = try ctx.objects.workspaceView(ctx.allocator, ref) orelse
+                return error.Unauthorized;
+            defer view.deinit();
+            try std.testing.expectEqualDeep(ctx.task, view.value.task);
+        }
         var model: ?native.workspace.ModelBinding = null;
         if (command.value == .work and command.value.work == .delegate and
             command.value.work.delegate.interpretation == .model)
@@ -11915,6 +11934,67 @@ fn expectDelegationMoveAvailable(
 }
 test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message independence" {
     return delegatedAnswerFixture(struct {});
+}
+
+test "workspace commands preserve the root request and selected view during read replay" {
+    try delegatedAnswerFixture(struct {
+        pub fn run(fixture: anytype) !void {
+            const a = fixture.scratch;
+            const service = fixture.service;
+            const parent = try service.submit(a, "parent", {});
+            const task = parent.receipt.task;
+            const selected = try service.workspaceCommand(a, "select", task, .{
+                .context = .{ .select = .{ .values = .{ .items = &.{} } } },
+            });
+            try std.testing.expectEqual(.observed, selected.disposition);
+            _ = try service.message(a, "expand", task, .{ .context = .{ .expand = .{
+                .reference = selected.selected_view.?,
+                .page = .{ .maximum = 17 },
+            } } });
+            for (0..64) |_| {
+                _ = try service.pump(a);
+                var query = try fixture.namespace.store.database.prepare(
+                    "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
+                        "WHERE r.kind='workspace_reply' AND r.task=?",
+                    &.{.{ .blob = &task }},
+                );
+                defer query.deinit();
+                if (try query.step() != .row) continue;
+                var saved = try contracts.decodeOwned(
+                    native.workspace.ReplyObservation,
+                    fixture.a,
+                    try query.bytes(0),
+                );
+                defer saved.deinit();
+                try std.testing.expect(saved.value.evidence == .read);
+                break;
+            } else return error.MissingWorkspaceReply;
+            const dir = fixture.path_buffer[0..fixture.length];
+            const archive = try std.fmt.allocPrint(a, "{s}/owner.par", .{dir});
+            _ = try service.exportCheckpoint(a, task, archive);
+            try service.close(fixture.a);
+            fixture.service_open.* = false;
+            try fixture.namespace.close();
+            fixture.namespace_open.* = false;
+            const path = try std.fmt.allocPrint(a, "{s}/copy", .{dir});
+            var ns = try native.Namespace.open(fixture.a, fixture.io, path);
+            defer support.expectCleanup(ns.close());
+            var copy = try native.tasks.Service(DelegateTypes).init(
+                fixture.a,
+                fixture.io,
+                &ns,
+                fixture.assets,
+                fixture.application,
+                fixture.handlers.*,
+                fixture.profile.*,
+            );
+            defer support.expectCleanup(copy.close(fixture.a));
+            const imported = try copy.importCheckpoint(a, "import", archive);
+            try std.testing.expectEqualDeep(task, imported.receipt.task);
+            try copy.validateWorkspace(a, task);
+            _ = try copy.pump(a);
+        }
+    });
 }
 
 pub fn delegatedAnswerFixture(comptime Harness: type) !void {

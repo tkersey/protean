@@ -437,15 +437,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try contracts.decodeOwned(workspace.ReplyObservation, a, bytes);
             defer saved.deinit();
             if (saved.value.evidence != .read) return;
-            var request = try data.invocation.decode(
-                data.invocation.Request,
-                a,
-                try source.object(a, saved.value.request, null),
-            );
-            defer request.deinit();
-            const entry =
-                try self.handlers.resolve(request.value, request.value.binding.program_identity);
-            const authorize = entry.declaration.workspace orelse return error.InvalidArchive;
             var parent =
                 try contracts.decodeOwned(state.Task, a, try source.object(a, manifest.task, null));
             defer parent.deinit();
@@ -460,16 +451,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return selected.object(allocator, ref, limit);
                 }
             }.object;
-            const authorized_bytes = try authorize(.{
-                .allocator = a,
-                .task = parent.value.id,
-                .tenant = parent.value.tenant.bytes,
-                .profile = self.profile.bytes,
-                .application = self.application.image_identity,
-                .resources = parent.value.resources.items,
-                .objects = .validating(source, read),
-            }, request.value.binding.payload);
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, authorized_bytes);
+            const Access = @import("workspace_access.zig").Operations(Types, Self);
+            var authorized = try Access.authorizeArchivedRead(
+                self,
+                a,
+                parent.value,
+                &manifest,
+                .validating(source, read),
+                saved.value,
+            );
             defer authorized.deinit();
             const command = authorized.value.command;
             if (command != .program or command.program != .inspect) return;

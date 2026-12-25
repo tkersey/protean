@@ -539,17 +539,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try occurrenceImage(self, frame, parent, pending.value),
             );
             if (entry.declaration.kind != .workspace) return error.InvalidArchive;
-            var authorized = try contracts.decodeOwned(
-                workspace.Authorized,
+            var authorized = try authorizeWorkspaceOccurrence(
+                self,
                 frame,
-                try authorizeWorkspaceOccurrence(
-                    self,
-                    frame,
-                    parent,
-                    pending.value,
-                    entry,
-                    request.value.binding.payload,
-                ),
+                parent,
+                pending.value,
+                entry,
+                request.value.binding.payload,
             );
             defer authorized.deinit();
             try validateWaitSelection(self, frame, task_id, wait.value, authorized.value);

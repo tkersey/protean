@@ -22,41 +22,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Records = @import("records.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        pub fn authorizeWorkspace(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            entry: registry.Entry,
-            payload: []const u8,
-        ) ![]u8 {
-            return authorizeWorkspaceRequest(self, a, initial, entry, payload, null);
-        }
-        fn authorizeWorkspaceRequest(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            entry: registry.Entry,
+        const Authorization = struct {
+            authorize: *const fn (registry.ProjectionContext, []const u8) anyerror![]u8,
             payload: []const u8,
             root_request: ?registry.RootWorkspaceRequest,
-        ) ![]u8 {
-            return store(self).project([]u8, a, self.handlers, projectionBinding(
-                self,
-                initial,
-            ), struct {
-                authorize: *const fn (registry.ProjectionContext, []const u8) anyerror![]u8,
+            residual: bool,
+
+            fn init(
+                initial: state.Task,
+                pending: occurrence.Occurrence,
+                entry: registry.Entry,
                 payload: []const u8,
-                root_request: ?registry.RootWorkspaceRequest,
-                pub fn run(this: @This(), ctx: registry.ProjectionContext) ![]u8 {
-                    var scoped = ctx;
-                    scoped.root_workspace_request = this.root_request;
-                    return this.authorize(scoped, this.payload);
-                }
-            }{
-                .authorize = entry.declaration.workspace.?,
-                .payload = payload,
-                .root_request = root_request,
-            });
-        }
+            ) !Authorization {
+                const root = pending.work == null and pending.residual == null;
+                return .{
+                    .authorize = entry.declaration.workspace orelse return error.InvalidArchive,
+                    .payload = payload,
+                    .root_request = if (root)
+                        .{ .request = pending.request_object, .input = initial.input }
+                    else
+                        null,
+                    .residual = pending.residual != null,
+                };
+            }
+
+            pub fn run(this: Authorization, ctx: registry.ProjectionContext) ![]u8 {
+                var scoped = ctx;
+                scoped.root_workspace_request = this.root_request;
+                return this.authorize(scoped, this.payload);
+            }
+
+            fn decode(
+                this: Authorization,
+                a: std.mem.Allocator,
+                bytes: []u8,
+            ) !contracts.Decoded(workspace.Authorized) {
+                defer a.free(bytes);
+                var authorized = try contracts.decodeOwned(workspace.Authorized, a, bytes);
+                errdefer authorized.deinit();
+                const command = authorized.value.command;
+                if (command == .program and command.program == .adopt)
+                    return error.ControllerHandoffRequired;
+                if (this.residual and !workspaceIsRead(command)) return error.Denied;
+                return authorized;
+            }
+        };
         pub fn authorizeWorkspaceOccurrence(
             self: *Self,
             a: std.mem.Allocator,
@@ -64,21 +74,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             entry: registry.Entry,
             payload: []const u8,
-        ) ![]u8 {
-            const root_request = pending.work == null and pending.residual == null;
-            const source: ?registry.RootWorkspaceRequest = if (root_request)
-                .{ .request = pending.request_object, .input = initial.input }
-            else
-                null;
-            const bytes = try authorizeWorkspaceRequest(self, a, initial, entry, payload, source);
-            errdefer a.free(bytes);
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, bytes);
-            defer authorized.deinit();
-            const command = authorized.value.command;
-            if (command == .program and command.program == .adopt)
-                return error.ControllerHandoffRequired;
-            if (pending.residual != null and !workspaceIsRead(command)) return error.Denied;
-            return bytes;
+        ) !contracts.Decoded(workspace.Authorized) {
+            const operation = try Authorization.init(initial, pending, entry, payload);
+            return operation.decode(a, try store(self).project(
+                []u8,
+                a,
+                self.handlers,
+                projectionBinding(self, initial),
+                operation,
+            ));
+        }
+        pub fn authorizeArchivedRead(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            manifest: *const state.Archive,
+            objects: registry.ReadView,
+            saved: workspace.ReplyObservation,
+        ) !contracts.Decoded(workspace.Authorized) {
+            const protocol = @import("horos_data").invocation;
+            const Replay = @import("workspace_replay.zig").Operations(Types, Self);
+            const ref = @import("../archive.zig").record(manifest.*, .occurrence, saved.id) orelse
+                return error.InvalidArchive;
+            const bytes = try objects.object(a, ref, std.math.maxInt(usize));
+            defer a.free(bytes);
+            var pending = try contracts.decodeOwned(occurrence.Occurrence, a, bytes);
+            defer pending.deinit();
+            try Replay.validateWorkspaceReplyIdentity(initial, pending.value, saved);
+            const invoked = try objects.object(a, saved.request, std.math.maxInt(usize));
+            defer a.free(invoked);
+            var request = try protocol.decode(protocol.Request, a, invoked);
+            defer request.deinit();
+            const entry =
+                try self.handlers.resolve(request.value, request.value.binding.program_identity);
+            const scope: storage.Store.ArchiveProjection = .{
+                .manifest = manifest,
+                .binding = projectionBinding(self, initial),
+                .objects = objects,
+            };
+            const operation = try Authorization.init(
+                initial,
+                pending.value,
+                entry,
+                request.value.binding.payload,
+            );
+            return operation.decode(a, try scope.project(a, operation));
         }
         pub fn workspaceIsRead(command: wc.Command) bool {
             return switch (command) {

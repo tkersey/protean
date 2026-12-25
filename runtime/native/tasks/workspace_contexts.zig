@@ -68,6 +68,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .snapshot = snapshot,
                 .input = input,
             });
+            if (command == .select and command.select == .projected and
+                !Records.ownerIssued(self, operation_id))
+            {
+                const prior = Records.issue(self, operation_id);
+                defer self.owner_operation = prior;
+                if (try replay(self, a, operation_id, request)) |saved|
+                    return replayContext(self, a, parent.value, command, consumer, saved);
+            }
             if (try replay(self, a, operation_id, request)) |prior|
                 return replayContext(self, a, parent.value, command, consumer, prior);
             try requireCustody(self, a, task_id, null);

@@ -2938,9 +2938,65 @@ const StageRetry = struct {
     count: u8,
 };
 
-const DeferredCase = union(enum) { start, request, staged: StageRetry };
+const DeferredCase = union(enum) { start, request, staged: StageRetry, suspended, refused_cut };
+
+fn suspendStaged(fixture: *base.DeferredQuestion) ![32]u8 {
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    owner.hold = true;
+    _ = try base.drain(service);
+    const id = try fixture.start("yield");
+    try base.pumpOneSlice(service, a, try fixture.work(id), "suspend");
+    const suspended = try fixture.work(id);
+    const key = suspended.outer_operation.?.attempt.?.key;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    defer owner.probe.replay_allocator = null;
+    try base.pumpWork(service, a, suspended);
+    const held = try fixture.work(id);
+    try base.expectDeferredAt(held, suspended.execution_revision);
+    try std.testing.expectEqual(key, held.outer_operation.?.attempt.?.key);
+    try std.testing.expectEqual(key, (try stagedAttempt(fixture, id)).?);
+    return id;
+}
+
+fn refuseSuspendedCut(fixture: *base.DeferredQuestion) ![32]u8 {
+    const support = @import("workspace_test_support.zig");
+    const stage = certification.request_stage;
+    const a = fixture.arena.allocator();
+    const id = try suspendStaged(fixture);
+    const held = try fixture.work(id);
+    const subject: certification.Subject = .{ .task = held.task, .work = id };
+    const store = &fixture.namespace.store;
+    var saved = (try stage.load(a, store, subject)).?;
+    defer saved.deinit();
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.InvalidInput, .site = .capsule, .times = 1 };
+    const result = fixture.service.workspaceRequestCut(a, "held-cut", held.task, .{
+        .expected = .{
+            .work = try support.workspaceRef(a, .work, id),
+            .execution_revision = held.execution_revision,
+            .control_revision = held.control_revision,
+        },
+        .level = .outer_execution,
+    });
+    try std.testing.expectError(error.InvalidInput, result);
+    try std.testing.expectEqual(1, probe.fired);
+    const after = try fixture.work(id);
+    try base.expectDeferredAt(after, held.execution_revision);
+    try std.testing.expectEqual(held.control_revision, after.control_revision);
+    try std.testing.expectEqual(null, after.outer_operation.?.attempt);
+    var kept = try stage.load(a, store, subject) orelse return error.MissingStagedEvidence;
+    defer kept.deinit();
+    saved.value.key = null;
+    try std.testing.expectEqualDeep(saved.value, kept.value);
+    return id;
+}
 
 fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {
+    if (case == .suspended) return suspendStaged(fixture);
+    if (case == .refused_cut) return refuseSuspendedCut(fixture);
     if (case == .start) {
         base.release_failures = 1;
         const started = try fixture.start("start-deferred");
@@ -2974,6 +3030,30 @@ fn stagedAttempt(fixture: *base.DeferredQuestion, id: [32]u8) !?certification.Id
     return stage.value.key;
 }
 
+fn refuseMovedStage(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    key: certification.Id,
+) !void {
+    try std.testing.expectEqual(key, before.outer_operation.?.attempt.?.key);
+    const stage = certification.request_stage;
+    const child: certification.Subject = .{ .task = before.task, .work = before.id };
+    const store = &service.namespace.store;
+    try std.testing.expectEqual(key, (try stage.stagedKey(a, store, .of(child, .work))).?);
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    try base.pumpWork(service, a, before);
+    try std.testing.expectEqual(1, probe.fired);
+    const after = (try service.workspaceWork(a, before.task, before.id)).value;
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try std.testing.expectEqual(null, after.outer_operation.?.attempt);
+    try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, child));
+    const parked = stage.requireParked(a, store, before.task);
+    try std.testing.expectError(error.UnsettledOccurrence, parked);
+}
+
 fn moveDeferred(case: DeferredCase) !void {
     var fixture: base.DeferredQuestion = undefined;
     try fixture.prepare();
@@ -2987,8 +3067,9 @@ fn moveDeferred(case: DeferredCase) !void {
     };
     try fixture.launch();
     const id = try deferredWork(&fixture, case);
-    const source = if (case == .staged) try stagedAttempt(&fixture, id) else null;
-    if (case != .staged) try fixture.expectSettled();
+    const unstaged = case == .start or case == .request;
+    const source = if (unstaged) null else try stagedAttempt(&fixture, id);
+    if (unstaged) try fixture.expectSettled();
     var placed: Placed = undefined;
     try placed.configure(&fixture, target, fixture.task);
     const subject: p.Subject = .{ .task = fixture.task, .work = id };
@@ -3005,6 +3086,15 @@ fn moveDeferred(case: DeferredCase) !void {
     const decision = try destination.placementAccept(a, "accept", "source", offered, bundle);
     try std.testing.expectEqual(.accepted, decision.value.verdict);
     const before = (try destination.workspaceWork(a, fixture.task, id)).value;
+    if (case == .suspended or case == .refused_cut) {
+        const stage = certification.request_stage;
+        const child: certification.Subject = .{ .task = fixture.task, .work = id };
+        const store = &namespace.store;
+        try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, child));
+        if (case == .suspended) try refuseMovedStage(&destination, a, before, source.?);
+        try destination.validateWorkspace(a, fixture.task);
+        return expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, null);
+    }
     if (case == .staged) {
         try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, source);
         return retryUnavailable(&destination, a, before, case.staged);
@@ -3023,6 +3113,14 @@ fn moveDeferred(case: DeferredCase) !void {
     const kind = @backingInt(certification.Kind.request_stage);
     const rows = try namespace.store.certifications(a, kind);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
+}
+
+test "native_certification. refused suspended cut keeps a stage without an open key" {
+    try moveDeferred(.refused_cut);
+}
+
+test "native_certification. refused moved pump closes its key and keeps the marker" {
+    try moveDeferred(.suspended);
 }
 
 test "native_certification. moved unavailable stage stays held after repeated refusals" {

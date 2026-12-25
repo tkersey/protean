@@ -1420,7 +1420,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checked: *Snapshots.SnapshotValidation,
         ) anyerror!void {
             try validateWorkspaceReplyIdentity(parent, pending, saved);
-            const authorized_bytes = authorizeWorkspaceOccurrence(
+            var authorized = authorizeWorkspaceOccurrence(
                 self,
                 a,
                 parent,
@@ -1431,7 +1431,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try validateWorkspaceAuthorizationFailure(a, saved, reply, err);
                 return;
             };
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, authorized_bytes);
             defer authorized.deinit();
             const command = authorized.value.command;
             const operation_id = std.fmt.bytesToHex(pending.id, .lower);
@@ -1490,7 +1489,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const expected = try rejected.encodeOwned(a);
             if (!same(reply, expected)) return error.InvalidArchive;
         }
-        fn validateWorkspaceReplyIdentity(
+        pub fn validateWorkspaceReplyIdentity(
             parent: state.Task,
             pending: occurrence.Occurrence,
             saved: workspace.ReplyObservation,

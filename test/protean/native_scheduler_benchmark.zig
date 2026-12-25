@@ -5,6 +5,7 @@ const protean = @import("protean");
 const horos = @import("horos");
 const native = @import("protean_native");
 const fixtures = @import("native_tasks.zig");
+const cleanup = @import("native_test_support.zig").cleanup;
 
 fn increment(_: native.Context, value: u32) !u32 {
     return value + 1;
@@ -119,9 +120,9 @@ fn schedulerCase(
     const path = try std.fmt.allocPrint(a, "{s}/state", .{path_buffer[0..length]});
     defer a.free(path);
     var namespace = try native.Namespace.open(a, io, path);
-    defer @import("native_test_support.zig").cleanup("namespace close", namespace.close());
+    defer cleanup("namespace close", namespace.close());
     const launched = try @import("protean_launch").launch(a, application.image, null);
-    defer @import("native_test_support.zig").cleanup("roots close", launched.close());
+    defer cleanup("roots close", launched.close());
     var launched_profile = profile;
     launched_profile.roots = launched.roots;
     var service = try native.tasks.Service(fixtures.FairTypes).init(
@@ -133,17 +134,28 @@ fn schedulerCase(
         handlers,
         launched_profile,
     );
-    defer @import("native_test_support.zig").cleanup("service close", service.close(a));
+    defer cleanup("service close", service.close(a));
     var setup = std.heap.ArenaAllocator.init(a);
     defer setup.deinit();
     const frame = setup.allocator();
-    _ = try service.submit(frame, "held", 1);
-    try std.testing.expect(try service.pump(frame) == .progressed);
-    const held = (try service.pump(frame)).work;
-    defer @import("native_test_support.zig").cleanup(
-        "held work release",
-        service.notSent(frame, held),
-    );
+    const held = try frame.alloc(native.tasks.Work, service.attempts.count_max);
+    defer {
+        for (0..held.len) |_| {
+            const work = service.attempts.first() orelse break;
+            cleanup("held work release", service.notSent(frame, work));
+        }
+        std.debug.assert(service.attempts.idle());
+    }
+    for (held, 0..) |*work, i| {
+        const operation = try std.fmt.allocPrint(frame, "held-{d}", .{i});
+        const id = (try service.submit(frame, operation, 1)).receipt.task;
+        try std.testing.expect(try service.pump(frame) == .progressed);
+        const step = try service.pump(frame);
+        try std.testing.expect(step == .work);
+        work.* = step.work;
+        try std.testing.expectEqual(id, work.task);
+    }
+    try expectBacklog(&service, held, 0);
     const realization = launched.witness.realization();
     try measureScheduler(a, io, &service, &namespace, held, count, realization);
 }
@@ -153,7 +165,7 @@ fn measureScheduler(
     io: std.Io,
     service: *native.tasks.Service(fixtures.FairTypes),
     namespace: *native.Namespace,
-    held: anytype,
+    held: []const native.tasks.Work,
     count: usize,
     realization: @import("protean_launch").Realization,
 ) !void {
@@ -175,12 +187,11 @@ fn measureScheduler(
         pump_ns_max = @max(pump_ns_max, std.Io.Clock.awake.now(io).nanoseconds - start);
         pumps += 1;
     }
-    std.debug.print("scheduler_admission tasks={d} realization={s} pumps={d} pump_ns_max={d}\n", .{
-        count,
-        @tagName(realization),
-        pumps,
-        pump_ns_max,
-    });
+    try expectBacklog(service, held, count);
+    std.debug.print(
+        "scheduler_admission tasks={d} realization={s} pumps={d} pump_ns_max={d} held={d}\n",
+        .{ count, @tagName(realization), pumps, pump_ns_max, held.len },
+    );
     const head = namespace.store.head;
     for (0..8) |sample| {
         var request = std.heap.ArenaAllocator.init(a);
@@ -190,6 +201,7 @@ fn measureScheduler(
         const elapsed = std.Io.Clock.awake.now(io).nanoseconds - start;
         try std.testing.expect(step == .idle);
         try std.testing.expectEqualDeep(head, namespace.store.head);
+        try expectBacklog(service, held, count);
         // Sample zero warms the same read path on both implementations.
         if (sample != 0) std.debug.print("scheduler_idle tasks={d} sample={d} ns={d}\n", .{
             count,
@@ -197,7 +209,18 @@ fn measureScheduler(
             elapsed,
         });
     }
-    try expectWaitingTasks(a, service, namespace, ids, held);
+    try expectWaitingTasks(a, service, namespace, ids);
+}
+
+fn expectBacklog(
+    service: *native.tasks.Service(fixtures.FairTypes),
+    held: []const native.tasks.Work,
+    count: usize,
+) !void {
+    try std.testing.expectEqual(count, service.runnable.len);
+    try std.testing.expectEqual(service.attempts.count_max, held.len);
+    try std.testing.expectEqual(held.len, service.attempts.items.items.len);
+    for (held) |work| try std.testing.expect(service.holdsAttempt(work));
 }
 
 fn expectWaitingTasks(
@@ -205,7 +228,6 @@ fn expectWaitingTasks(
     service: *native.tasks.Service(fixtures.FairTypes),
     namespace: *native.Namespace,
     ids: []const [16]u8,
-    held: anytype,
 ) !void {
     for (ids) |id| {
         var request = std.heap.ArenaAllocator.init(a);
@@ -219,5 +241,4 @@ fn expectWaitingTasks(
             try namespace.store.capabilityAttempts(id, "fair.leaf.v1"),
         );
     }
-    try std.testing.expectEqualSlices(u8, &held.attempt, &service.attempts.first().?.attempt);
 }

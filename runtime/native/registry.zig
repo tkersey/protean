@@ -19,6 +19,7 @@ pub const ReadView = struct {
     read_object: *const fn (*anyopaque, std.mem.Allocator, state.Reference, usize) anyerror![]u8,
     /// Store-owned scoped capability; never supplied by a generic reader.
     native_scope: ?*anyopaque = null,
+    archive_scope: ?*const @import("store.zig").Store.ArchiveProjection = null,
 
     pub fn validating(
         source: *anyopaque,
@@ -69,6 +70,7 @@ pub const ReadView = struct {
         a: std.mem.Allocator,
         reference: contracts.workspace.Ref,
     ) !?contracts.Decoded(@import("workspace_state.zig").View) {
+        if (self.archive_scope) |scope| return scope.workspaceView(a, reference);
         return @import("store.zig").Store.readWorkspaceView(self.native_scope, a, reference);
     }
 
@@ -77,6 +79,7 @@ pub const ReadView = struct {
         a: std.mem.Allocator,
         observed: @import("workspace_state.zig").ReplyObservation,
     ) !void {
+        if (self.archive_scope) |scope| return scope.requireConsumer(a, observed);
         return @import("store.zig").Store.requireWorkspaceConsumer(self.native_scope, a, observed);
     }
 };
@@ -106,6 +109,26 @@ pub const ProjectionBinding = struct {
     trial: ?TrialProjection = null,
     execution: ?state.Digest = null,
     consumer_cut: ?ConsumerCut = null,
+
+    pub fn context(
+        binding: ProjectionBinding,
+        a: std.mem.Allocator,
+        objects: ReadView,
+    ) ProjectionContext {
+        return .{
+            .allocator = a,
+            .task = binding.task,
+            .tenant = binding.tenant,
+            .profile = binding.profile,
+            .application = binding.application,
+            .resources = binding.resources,
+            .controller = binding.controller,
+            .trial = binding.trial,
+            .execution = binding.execution,
+            .consumer_cut = binding.consumer_cut,
+            .objects = objects,
+        };
+    }
 };
 
 /// Pure projection inputs: immutable objects and frozen task bindings, with no
