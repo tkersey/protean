@@ -245,8 +245,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !work.value.cancellation_applied and
                 !try turn_verdict.pendingCancel(store(self), a, pending))
                 return error.GuestCutUnavailable;
-            if (try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{}) ==
-                .abandons) return error.GuestCutUnavailable;
+            const verdict = try Refusals.admit(
+                self,
+                a,
+                &parent.value,
+                .{ .work = &work.value },
+                .{ .request_cut = true },
+            );
+            if (verdict == .abandons) return error.GuestCutUnavailable;
             try Refusals.requireWorkReady(self, &work.value);
             const epoch = self.scheduling.retained_epoch;
             const driver = try workspaceResident(self, a, work.value);

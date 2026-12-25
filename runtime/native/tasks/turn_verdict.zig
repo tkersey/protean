@@ -104,42 +104,61 @@ pub fn cancelReplaces(
     return deliveryCanCancel(delivery) or (unknown and delivery == .unknown);
 }
 
-pub fn deferredResponse(
+pub const ResponseRefusal = enum { retained, ordinary, client };
+
+fn clientCut(db: *storage.Store, a: std.mem.Allocator, event: state.Event) !bool {
+    if (event.kind != .workspace_progress) return false;
+    const ref = event.workspace_command orelse return false;
+    const bytes = try db.object(a, ref, null);
+    defer a.free(bytes);
+    var command = try contracts.decodeBorrowed(workspace.PublicationCommand, a, bytes);
+    defer command.deinit();
+    return command.value == .request_cut;
+}
+
+pub fn responseRefusal(
     db: *storage.Store,
     a: std.mem.Allocator,
     work: workspace.Work,
     delivery: ?Delivery,
-) !bool {
-    if (!hasResponse(delivery) or work.blocker != .observation_blocked or
-        work.cancellation == null or
-        work.cancellation_applied or work.cut == null) return false;
+) !ResponseRefusal {
+    const cut = work.cut orelse return .retained;
+    if (!hasResponse(delivery) or work.cancellation == null or work.cancellation_applied or
+        cut.class == null or cut.cancel or work.outer_operation != null) return .retained;
     var query = try db.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
-            "WHERE e.task=? AND e.seq<? ORDER BY e.seq DESC",
+            "WHERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
         &.{ .{ .blob = &work.task }, .{
             .integer = std.math.cast(i64, work.event_watermark) orelse return error.InvalidArchive,
         } },
     );
     defer query.deinit();
+    var reply_count: u32 = 0;
     while (try query.step() == .row) {
         var event = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
         defer event.deinit();
         for (event.value.workspace_publications.items) |item| {
             if (!contracts.eql(item.work, work.id)) continue;
-            if (item.execution_revision != work.execution_revision or
-                item.control.delivery != delivery) return false;
+            if (item.execution_revision != work.execution_revision) return .ordinary;
             const ref = try db.objectReference(item.observation, null);
             const bytes = try db.object(a, ref, null);
             defer a.free(bytes);
             var saved = try contracts.decodeBorrowed(workspace.WorkObservation, a, bytes);
             defer saved.deinit();
-            if (!contracts.eql(saved.value.work.cut, work.cut) or
-                !contracts.eql(saved.value.work.current_occurrence, work.current_occurrence))
-                return false;
-            if (item.control.cancellation == null) return true;
+            const prior = saved.value.work;
+            if (!contracts.eql(prior.current_occurrence, work.current_occurrence))
+                return .ordinary;
+            const count_then = if (prior.cut) |held| held.refusals else 0;
+            if (reply_count > count_then) return .retained;
+            if (prior.cancellation == null or !hasResponse(item.control.delivery)) return .ordinary;
+            if (prior.outer_operation) |pending|
+                return if (pending.guest_quantum == 0) .retained else .ordinary;
+            if (count_then == 0) return .client;
+            reply_count = if (item.control.delivery == .settled_reply and
+                !try clientCut(db, a, event.value)) count_then else 0;
         }
     }
-    return false;
+    return .ordinary;
 }
 
 pub fn deliveryCanCancel(delivery: ?Delivery) bool {
@@ -153,6 +172,7 @@ pub fn deliveryCanCancel(delivery: ?Delivery) bool {
 pub const Input = struct {
     cancel_command: bool = false,
     cancel_unknown: bool = false,
+    request_cut: bool = false,
     in_flight: bool = false,
     turn_cancel: ?bool = null,
 };
@@ -1015,14 +1035,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const delivery = try occurrenceDelivery(store(self), a, parent.id, current_occ);
             var facts = turn.facts(parent, input, record, delivery);
-            if (turn == .work and record.class != null and
-                try deferredResponse(store(self), a, turn.work.*, delivery))
+            const refusal = if (turn == .work and record.class != null)
+                try responseRefusal(store(self), a, turn.work.*, delivery)
+            else
+                ResponseRefusal.retained;
+            if (refusal == .ordinary or (refusal == .client and !input.request_cut))
                 facts.cancelling = true;
             return .{
                 .record = record,
                 .stored = stored,
                 .facts = facts,
-                .can_cancel = turn.canCancel(parent, delivery, input.cancel_unknown),
+                .can_cancel = refusal != .retained or
+                    turn.canCancel(parent, delivery, input.cancel_unknown),
             };
         }
 

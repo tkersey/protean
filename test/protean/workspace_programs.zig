@@ -5504,6 +5504,55 @@ const RefusedWorkReply = struct {
         try deliver(fixture, pending, earned);
     }
 
+    fn clientCut(fixture: anytype, attempted: bool) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const work = try settled(fixture);
+        const task = work.task;
+        const id = work.id;
+        const earned = try occurrence(fixture, work);
+        if (attempted) {
+            const probe = native.evaluator.kosmosRefusals();
+            defer probe.* = .{};
+            probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+            try controlWork(service, a, task, id, cancel, "try-delivery");
+            try std.testing.expectEqual(1, probe.fired);
+            try awaitWorkRetry(service, (try service.workspaceWork(a, task, id)).value);
+        }
+        const source_work = (try service.workspaceWork(a, task, id)).value;
+        const observer_id = try blockReplySource(fixture, source_work, work.input_value.?.digest);
+        try controlWork(service, a, task, id, cancel, "stop-source");
+        const held = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.observation_blocked, held.blocker.?);
+        try std.testing.expectEqual(attempted, held.cut != null);
+        try refuseGuestCut(service, a, held, "client-cut", error.InvalidInput);
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(held.execution_revision, refused.execution_revision);
+        try std.testing.expectEqual(@as(u32, if (attempted) 2 else 1), refused.cut.?.refusals);
+        const observer = (try service.workspaceWork(a, task, observer_id)).value;
+        _ = try service.workspaceStopObserving(a, "stop-fold", task, .{
+            .work = try workspaceRef(a, .work, observer_id),
+            .execution_revision = observer.execution_revision,
+            .control_revision = observer.control_revision,
+        });
+        try reopenSharing(fixture);
+        if (attempted) {
+            try std.testing.expectError(
+                error.PublicationRefused,
+                controlWork(service, a, task, id, cancel, "again"),
+            );
+            const retained = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expectEqualDeep(refused.cut, retained.cut);
+            return service.validateWorkspace(a, task);
+        }
+        try controlWork(service, a, task, id, .advance, "end-turn");
+        const ended = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(work.execution_revision + 1, ended.execution_revision);
+        try std.testing.expect(ended.cut == null and ended.blocker == null);
+        try std.testing.expectEqualDeep(earned, try occurrence(fixture, ended));
+        try deliver(fixture, ended, earned);
+    }
+
     fn deliver(fixture: anytype, pending: Work, earned: Occurrence) !void {
         const service = fixture.service;
         const a = fixture.scratch;
@@ -5542,6 +5591,16 @@ test "workspace commands preserve the order of cancellation and refusal behind a
         try withContextOwner(struct {
             fn exercise(fixture: anytype) !void {
                 try RefusedWorkReply.blocked(fixture, prior);
+            }
+        }.exercise);
+    }
+}
+
+test "workspace commands distinguish a refused client cut from a refused delivery" {
+    inline for (.{ true, false }) |attempted| {
+        try withContextOwner(struct {
+            fn exercise(fixture: anytype) !void {
+                try RefusedWorkReply.clientCut(fixture, attempted);
             }
         }.exercise);
     }
@@ -17282,6 +17341,79 @@ test "WORK-14 cancellation preserves captured input through a refused cut and ob
     try reconstructionContinuity(null, .observed_capture);
 }
 
+fn refuseGuestCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    operation_id: []const u8,
+    failure: native.kosmos.Error,
+) !void {
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = failure, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, operation_id, before.task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, before.id),
+                .execution_revision = before.execution_revision,
+                .control_revision = before.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(1, probe.fired);
+    try std.testing.expectEqual(.rejected, reply.disposition);
+}
+
+test "WORK-14 a joined worker preserves its reply but not an earlier turn's refusals" {
+    try reconstructionContinuity(null, .dispatch_cancel);
+}
+
+fn cancelDispatchTrial(service: anytype, a: std.mem.Allocator) !void {
+    errdefer if (service.attempts.first()) |pending|
+        support.expectCleanup(service.notSent(a, pending));
+    const task = (try service.submit(a, "dispatch-cancel", .{ .items = &.{} })).receipt.task;
+    try service.park(a);
+    const id = try startCapturedCleanupTrial(service, a, task);
+    try parkCapturedCleanupTrial(service, a, task, id);
+    try controlWork(service, a, task, id, .advance, "queue");
+    const ready = (try service.workspaceWork(a, task, id)).value;
+    for ([_][]const u8{ "cut-one", "cut-two" }, 1..) |name, count| {
+        try refuseGuestCut(service, a, ready, name, error.Busy);
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(count, refused.cut.?.refusals);
+        try awaitWorkRetry(service, refused);
+    }
+    const body = for (0..128) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.TrialBodyDidNotDispatch;
+    try std.testing.expectEqualDeep(id, body.subject_work.?);
+    try std.testing.expectEqualDeep(ready.current_occurrence.?, body.occurrence);
+    try controlWork(service, a, task, id, RefusedWorkReply.cancel, "signal");
+    try std.testing.expect(try service.shouldCancelWork(body));
+    const response = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+    try service.completeWork(a, body, .{ .acquired = response });
+    for (0..128) |_| {
+        const saved = try trialOccurrence(service, a, task, body.occurrence);
+        if (saved.state == .settled_reply) break;
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.TrialReplyNotSettled;
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try controlWork(service, a, task, id, .advance, "delivery");
+    try std.testing.expectEqual(1, probe.fired);
+    probe.* = .{};
+    const first = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, first.cut.?.refusals);
+    try std.testing.expectEqual(ready.execution_revision + 1, first.execution_revision);
+    try std.testing.expect(first.blocker == null and !first.cancellation_applied);
+    try service.validateWorkspace(a, task);
+    try awaitWorkRetry(service, first);
+    try finishTrialCleanup(service, a, first, body.attempt, .reply);
+}
+
 fn cancelCapturedTrial(service: anytype, a: std.mem.Allocator, observed: bool) !void {
     errdefer if (service.attempts.first()) |pending|
         support.expectCleanup(service.notSent(a, pending));
@@ -17297,22 +17429,7 @@ fn cancelCapturedTrial(service: anytype, a: std.mem.Allocator, observed: bool) !
     try std.testing.expectEqualDeep(attempt, captured.state.captured.id);
     try controlWork(service, a, task, id, .park, "park-trial");
     const before = (try service.workspaceWork(a, task, id)).value;
-    const probe = native.evaluator.kosmosRefusals();
-    defer probe.* = .{};
-    probe.* = .{ .err = error.InvalidInput, .site = .capsule, .times = 1 };
-    const reply = try service.workspaceCommand(a, "trial-cut", task, .{
-        .work = .{ .request_cut = .{
-            .expected = .{
-                .work = try workspaceRef(a, .work, id),
-                .execution_revision = before.execution_revision,
-                .control_revision = before.control_revision,
-            },
-            .level = .guest_cut,
-        } },
-    });
-    try std.testing.expectEqual(1, probe.fired);
-    probe.* = .{};
-    try std.testing.expectEqual(.rejected, reply.disposition);
+    try refuseGuestCut(service, a, before, "trial-cut", error.InvalidInput);
     const refused = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.publication_refused, refused.blocker.?);
     if (observed) {
@@ -18588,6 +18705,7 @@ pub const ReconstructionCase = enum {
     operator_cancel,
     captured_trial,
     observed_capture,
+    dispatch_cancel,
 
     fn bootAlias(self: ReconstructionCase) bool {
         return self == .boot_resume_alias or self == .boot_archive_alias or
@@ -25398,6 +25516,7 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     var service_open = true;
     defer if (service_open) support.expectCleanup(service.close(a));
     if (scenario == .refused_trial) return refusedTrial(&service, scratch);
+    if (scenario == .dispatch_cancel) return cancelDispatchTrial(&service, scratch);
     if (scenario == .captured_trial or scenario == .observed_capture)
         return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
     if (scenario == .unknown_trial or scenario == .advance_unknown_trial)

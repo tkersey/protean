@@ -361,7 +361,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const delivery = before.control.delivery;
                     if (work.outer_operation) |turn|
                         return turn_verdict.ordinaryReply(delivery, turn);
-                    return turn_verdict.deferredResponse(store(ctx.self), ctx.a, work, delivery);
+                    return try turn_verdict.responseRefusal(
+                        store(ctx.self),
+                        ctx.a,
+                        work,
+                        delivery,
+                    ) != .retained;
                 }
                 fn pendingNonCancel(ctx: *@This(), before: state.WorkPublication) !bool {
                     if (before.outer_operation == null) return false;
