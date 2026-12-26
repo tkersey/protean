@@ -982,7 +982,8 @@ depth, with zero pumps at depth zero.
 The workspace suite covers `workspace` (sibling cleanup), `guest`
 (controller succession), `preview` (cleanup during replacement), `cuts`
 (guest progress under operator-approved runtimes), `ordinary` (adoption
-before cleanup) and `membership` (workspace reads during cleanup).
+before cleanup), `resumption` (resume during adoption) and `membership`
+(workspace reads during cleanup).
 Leave the variable unset for qualification.
 
 The `cuts` walk installs a controller that can make another request in
@@ -998,6 +999,13 @@ ignored cancellation with an unsent request. The `membership` walk at depth
 one covers a rejected lookup (seed 112) and a wait that handles the missing
 view (seed 111). Both acquire the view after the request and replay the
 earlier observation. Use `all` to include the corresponding ordinary reads.
+
+The `resumption` walk resumes a ready or unsent request during preparation
+or after the successor finishes booting. At depth two it varies restart and
+repeated resume. Seed 113 resumes an unsent request immediately. Seed 28
+restarts after boot and resumes twice. The original admission must survive
+both activation and refusal. Run `PROTEAN_HISTORY=resumption,2,all` for
+all combinations.
 
 The preview walk fills the prepared registry at a ready handoff, retires an
 authored controller, or replaces one during a protected cleanup. Steps

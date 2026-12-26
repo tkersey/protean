@@ -5059,6 +5059,13 @@ const CleanupRuntime = enum {
     fn refuses(self: CleanupRuntime) bool {
         return self == .ignore_cancel or self == .decline_cancel;
     }
+
+    fn choose(tape: *History.Tape) !CleanupRuntime {
+        const modes = [_]CleanupRuntime{
+            .single_step, .stop_after_reply, .ignore_cancel, .decline_cancel,
+        };
+        return modes[try tape.choose(modes.len)];
+    }
 };
 
 fn cleanupRuntime(service: anytype, a: std.mem.Allocator, mode: CleanupRuntime) ![]u8 {
@@ -22688,7 +22695,12 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     if (guest != null and guest.?.direct_cancel)
         return refusedRootCancellation(fixture, open, owner, before, pending);
     const params = try reconstructionOperatorCommand(fixture, a, command);
+    const current = if (guest) |walk|
+        try walk.resumeAdoption(fixture, open, owner, pending)
+    else
+        pending;
     const op = try finishControllerPreparation(fixture, a);
+    try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
     const after = (try service.task(a, task)).value;
     const refused = guest != null and guest.?.root.refuses();
     if (!refused) try std.testing.expectEqualDeep(setup.selection, after.controller_runtime);
@@ -22707,7 +22719,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
         const code = if (fail) "ControllerConversionFailed" else "ControllerCleanupPending";
         try std.testing.expectEqualStrings(code, op.diagnostic.?.code.bytes);
         try std.testing.expect(op.activation_event == null);
-        try resumeAfterPreparation(fixture, open, owner, before, after, pending, first.attempt);
+        try resumeAfterPreparation(fixture, open, owner, before, after, current, first.attempt);
         try exportGuestWorkspace(service, a, task);
     }
     var client: native.client.Client(Reconstruction.Types) = .{ .service = service };
@@ -23386,15 +23398,28 @@ fn ordinaryHistory(tape: *History.Tape, steps: u8) !void {
     try runReconstruction(null, .adopt_body, null, null, &walk);
 }
 
+test "WORK-C09 resume during adoption preserves the admitted request through cleanup" {
+    try History.check(resumptionHistory, .resumption, 2, &.{ 113, 28, 158, 68 });
+}
+
+fn resumptionHistory(tape: *History.Tape, steps: u8) !void {
+    var walk: GuestHistory = .{
+        .tape = tape,
+        .steps = steps,
+        .route = .single,
+        .root = try CleanupRuntime.choose(tape),
+        .rearm = try tape.choose(2) == 1,
+        .resume_at = if (try tape.choose(2) == 0) .preparing else .ready,
+    };
+    try runReconstruction(null, .adopt_body, null, null, &walk);
+}
+
 test "WORK-C09 guest obligations survive runtime cuts and cancellation refusal" {
     try History.check(cutHistory, .cuts, 2, &.{ 6, 1, 2, 0 });
 }
 
 fn cutHistory(tape: *History.Tape, steps: u8) !void {
-    const modes = [_]CleanupRuntime{
-        .single_step, .stop_after_reply, .ignore_cancel, .decline_cancel,
-    };
-    const mode = modes[try tape.choose(modes.len)];
+    const mode = try CleanupRuntime.choose(tape);
     var walk: GuestHistory = .{ .tape = tape, .steps = steps, .route = .single, .root = mode };
     const scenario: ReconstructionCase = if (mode.refuses()) .adopt_handoff else .adopt_body;
     try runReconstruction(null, scenario, null, null, &walk);
@@ -23491,6 +23516,7 @@ const GuestHistory = struct {
     route: enum { single, repeat, retire_authored, replace_authored },
     root: CleanupRuntime = .usual,
     rearm: bool = false,
+    resume_at: ?enum { preparing, ready } = null,
     direct_cancel: bool = false,
     prior: ?Succession = null,
     permission: ?Grant = null,
@@ -23504,6 +23530,37 @@ const GuestHistory = struct {
         if (self.steps == 0) return false;
         self.steps -= 1;
         return try self.tape.choose(2) == 1;
+    }
+
+    fn resumeAdoption(self: *Self, f: anytype, open: *bool, owner: anytype, pending: Occ) !Occ {
+        const phase = self.resume_at orelse return pending;
+        const service = f.service;
+        const a = f.scratch;
+        const id = (try service.task(a, f.task)).value.controller_succession.?;
+        if (phase == .ready) try readyHandoff(f, open, owner, id, false);
+        const op = try reconstructionRecord(Succession, f, a, "controller_succession", id);
+        try std.testing.expect(if (phase == .ready) op.phase == .ready else op.phase == .preparing);
+        try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
+        if (try self.interrupt()) {
+            try exportGuestWorkspace(service, a, f.task);
+            try reopenAdoption(f, open, owner);
+        }
+        const repeat = try self.interrupt();
+        var expected = pending;
+        expected.state = .ready;
+        for ([_][]const u8{ "resume-preparation", "resume-again" }) |key| {
+            const row = (try service.task(a, f.task)).value;
+            try std.testing.expectEqualDeep(id, row.controller_succession.?);
+            _ = try service.resumeTask(a, key, f.task, row.revision);
+            const live = try trialOccurrence(service, a, f.task, pending.id);
+            try std.testing.expectEqualDeep(expected, live);
+            try std.testing.expectEqualDeep(
+                op,
+                try reconstructionRecord(Succession, f, a, "controller_succession", id),
+            );
+            if (!repeat) break;
+        }
+        return expected;
     }
 
     fn run(

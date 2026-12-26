@@ -73,6 +73,7 @@ pub const Family = enum {
     preview,
     cuts,
     ordinary,
+    resumption,
     membership,
 };
 

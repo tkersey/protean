@@ -3,10 +3,22 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const kosmos = @import("kosmos");
 const state = @import("../state.zig");
+const occurrence = @import("../occurrence.zig");
 const Cleanup = @import("../store.zig").Cleanup;
 const types = @import("types.zig");
 
 const Result = enum { permitted, pending, refused };
+
+fn matchesAdmission(
+    admitted: occurrence.Occurrence,
+    pending: occurrence.Occurrence,
+) bool {
+    const expected = if (admitted.state == .not_sent and pending.state == .ready)
+        occurrence.rearm(admitted, pending.binding(pending.task)) catch return false
+    else
+        admitted;
+    return contracts.eql(expected, pending);
+}
 
 pub const Pending = struct {
     allocator: std.mem.Allocator,
@@ -57,7 +69,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!contracts.eql(parent.controller_interaction, interaction.id) or
                 !contracts.eql(initial.outcome, parent.outcome)) return error.CorruptState;
             if (initial.operator_admission) |admission|
-                if (!contracts.eql(admission.occurrence, pending.value)) return .refused;
+                if (!matchesAdmission(admission.occurrence, pending.value)) return .refused;
             if (initial.phase == .preparing) return .permitted;
             const encoded = try db.object(a, pending.value.request_object, null);
             var request = try data.invocation.decode(data.invocation.Request, a, encoded);
