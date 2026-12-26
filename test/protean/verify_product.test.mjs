@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
+import {hash} from 'node:crypto';
 import {chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -42,7 +43,7 @@ function fixture(t) {
   }
   function verify(options = {}) {
     const result = spawnSync(process.execPath, [join(source, 'tools/native/verify_product.mjs'), archive, product, destination],
-      {cwd: root, timeout: 15000, encoding: 'utf8', env: {...process.env, ...options}});
+      {cwd: root, timeout: 15000, encoding: 'utf8', env: {...process.env, PROTEAN_PRODUCT_SHA256: undefined, ...options}});
     assert.ifError(result.error);
     return result;
   }
@@ -103,6 +104,43 @@ test('checks the whole build manifest even when executable hash and length match
   pack();
   const retry = verify();
   assert.equal(retry.status, 0, retry.stderr);
+});
+
+test('inventory and installation use the same archive when its path is replaced', t => {
+  const {archive, stage, destination, pack, verify} = fixture(t);
+  const root = resolve(archive, '..'), manifest = join(stage, 'protean.build.json');
+  const extra = join(stage, 'old.bak'), original = readFileSync(manifest);
+  writeFileSync(extra, 'unexpected');
+  pack();
+  copyFileSync(archive, archive + '.next');
+  rmSync(extra);
+  writeFileSync(manifest, '{}');
+  pack();
+  writeFileSync(join(root, 'tar'), `#!/bin/sh
+PATH="$TAR_PATH" tar "$@" || exit 1
+if [ "$1" = "-tvzf" ]; then mv "$RELEASE.next" "$RELEASE"; fi
+`, {mode: 0o755});
+  const result = verify({PATH: root + ':' + process.env.PATH, TAR_PATH: process.env.PATH, RELEASE: archive});
+  assert(!existsSync(archive + '.next'));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /installed runtime differs from packaged manifest/);
+  assert(!existsSync(destination));
+  writeFileSync(manifest, original);
+  pack();
+  const retry = verify();
+  assert.equal(retry.status, 0, retry.stderr);
+});
+
+test('the digest handed to the terminal job must match the verified archive', t => {
+  const {archive, destination, pack, verify} = fixture(t);
+  pack();
+  const expected = hash('sha256', readFileSync(archive));
+  const wrong = verify({PROTEAN_PRODUCT_SHA256: '0'.repeat(64)});
+  assert.notEqual(wrong.status, 0);
+  assert.match(wrong.stderr, /release archive digest mismatch/);
+  assert(!existsSync(destination));
+  const result = verify({PROTEAN_PRODUCT_SHA256: expected});
+  assert.equal(result.status, 0, result.stderr);
 });
 
 test('read-only archive directories leave a reusable qualification workspace', t => {

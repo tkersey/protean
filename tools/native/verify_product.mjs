@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync,
-  rmdirSync, rmSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {copyFileSync, createReadStream, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, renameSync, rmdirSync, rmSync} from 'node:fs';
 import {dirname, join, resolve} from 'node:path';
 
 const [archive, product, destination] = process.argv.slice(2);
@@ -26,27 +27,38 @@ for (const name of readdirSync(skills, {recursive: true})) {
   if (lstatSync(path).isDirectory()) directories.push(entry);
   else files.set(entry, path);
 }
-function listing(flags) {
-  const lines = execFileSync('tar', [flags, archive, '--numeric-owner'], {env, encoding: 'utf8'}).split('\n');
-  assert.equal(lines.pop(), '', 'unexpected release archive inventory');
-  return lines;
-}
-const members = listing('-tzf');
-assert.deepEqual(members.toSorted(), [...files.keys(), ...directories.map(name => name + '/')].sort(),
-  'unexpected release archive inventory');
-const entries = listing('-tvzf');
-assert.equal(entries.length, members.length, 'unexpected release archive inventory');
-for (const [i, name] of members.entries()) {
-  if (files.has(name)) assert.equal(entries[i][0], '-', 'expected an independent regular file at ' + name);
-  else assert.match(entries[i], /^d..[xs]/, 'expected a searchable directory at ' + name);
-}
 
-function verify(prefix) {
+async function verify(prefix) {
+  const snapshot = join(prefix, 'release.tar.gz');
+  copyFileSync(archive, snapshot);
+  const expected = process.env.PROTEAN_PRODUCT_SHA256;
+  if (expected !== undefined) {
+    const digest = createHash('sha256');
+    for await (const chunk of createReadStream(snapshot)) digest.update(chunk);
+    assert.equal(digest.digest('hex'), expected, 'release archive digest mismatch');
+  }
+
+  function listing(flags) {
+    const lines = execFileSync('tar', [flags, snapshot, '--numeric-owner'], {env, encoding: 'utf8'}).split('\n');
+    assert.equal(lines.pop(), '', 'unexpected release archive inventory');
+    return lines;
+  }
+  const members = listing('-tzf');
+  assert.deepEqual(members.toSorted(), [...files.keys(), ...directories.map(name => name + '/')].sort(),
+    'unexpected release archive inventory');
+  const entries = listing('-tvzf');
+  assert.equal(entries.length, members.length, 'unexpected release archive inventory');
+  for (const [i, name] of members.entries()) {
+    if (files.has(name)) assert.equal(entries[i][0], '-', 'expected an independent regular file at ' + name);
+    else assert.match(entries[i], /^d..[xs]/, 'expected a searchable directory at ' + name);
+  }
+
   const stage = join(prefix, 'archive');
   mkdirSync(stage);
   for (const directory of directories) mkdirSync(join(stage, directory), {recursive: true});
-  execFileSync('tar', ['-xzf', archive, '-C', stage, '--no-same-owner', '--no-same-permissions',
+  execFileSync('tar', ['-xzf', snapshot, '-C', stage, '--no-same-owner', '--no-same-permissions',
     ...files.keys()], {env});
+  rmSync(snapshot);
   for (const directory of directories) assert(lstatSync(join(stage, directory)).isDirectory(), directory);
   for (const [name, original] of files) {
     const path = join(stage, name), stat = lstatSync(path);
@@ -71,7 +83,7 @@ function verify(prefix) {
 
 const prefix = mkdtempSync(join(dirname(resolve(destination)), '.protean-'));
 try {
-  verify(prefix);
+  await verify(prefix);
   mkdirSync(destination);
   try {
     renameSync(prefix, destination);

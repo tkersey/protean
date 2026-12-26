@@ -335,12 +335,13 @@ jobs:
           if [ -n "${LANE_VERIFY_PRODUCT:-}" ]; then
             export PROTEAN_PRODUCT_ARCHIVE="$RUNNER_TEMP/artifacts/protean-x86_64-linux-musl-$CANDIDATE.tar.gz"
             checksum=$(sha256sum "$PROTEAN_PRODUCT_ARCHIVE")
+            export PROTEAN_PRODUCT_SHA256="${checksum%% *}"
           fi
           node tools/native/qualify.mjs "$RUNNER_TEMP/local" "$RUNNER_TEMP/global" '' \
             --budget-seconds 600 --prebuilt "$RUNNER_TEMP/artifacts" --group "$LANE_GROUPS"
           if [ -n "${LANE_VERIFY_PRODUCT:-}" ]; then
             sha256sum --check --strict <<<"$checksum"
-            echo "archive=${checksum%% *}" >> "$GITHUB_OUTPUT"
+            echo "archive=$PROTEAN_PRODUCT_SHA256" >> "$GITHUB_OUTPUT"
           fi
   run-concurrency:
     name: Run / concurrency / linux-x86_64

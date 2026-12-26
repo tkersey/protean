@@ -216,7 +216,8 @@ identities to match the product. Full local qualification makes the same
 comparison within one run.
 
 The one-day build handoff contains the product and release archive.
-`Run / native` checks the archive inventory and bytes, runs its installer,
+`Run / native` checks a private copy against the downloaded archive's SHA-256.
+It checks the inventory and file contents on that copy, runs its installer,
 compares the installed runtime's complete manifest and retained executable,
 then runs smoke and both placement checks using the installed runtime and
 extracted adaptive program. It records the unchanged archive's SHA-256.
