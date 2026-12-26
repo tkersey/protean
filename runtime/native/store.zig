@@ -3291,7 +3291,7 @@ pub const Store = struct {
                 &digest(bytes),
                 reference,
             )) return error.CorruptState;
-            if (total + bytes.len > 384 * 1024) break;
+            if (records.items.len != 0 and total +| bytes.len > 384 * 1024) break;
             const copied = try a.dupe(u8, bytes);
             errdefer a.free(copied);
             try records.append(a, copied);

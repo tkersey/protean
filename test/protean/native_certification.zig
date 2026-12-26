@@ -16584,6 +16584,83 @@ test "native_certification. event pages expose guarded progress" {
     try embeddedEvent(true, false, 129, 1);
 }
 
+fn wideResume(held: *VerifierFixture) ![16]u8 {
+    const State = native.testing.state;
+    const Publication = native.testing.workspace_publication.Operations(
+        Types,
+        IdentityFixture.Service,
+    );
+    const a = held.fixture.arena.allocator();
+    const store = &held.namespace.store;
+    var row = try embeddedWork(held, .work, true, 1);
+    defer row.deinit();
+    defer store.rollback();
+    var work = row.value;
+    var root = try store.decodedTask(a, work.task);
+    defer root.deinit();
+    var next = root.value;
+    next.revision += 1;
+    next.event_high += 1;
+    work.event_watermark = next.event_high;
+    work.policy.continuation = .owner_scheduled;
+    work.outcome_kind = .progressed;
+    var first: State.WorkPublication = undefined;
+    _ = try Publication.publishObservation(&held.service, a, work.task, work, &first);
+    const size = (try contracts.encodeOwned(State.WorkPublication, a, first)).len;
+    const budget = 384 * 1024;
+    const rows = try a.alloc(State.WorkPublication, budget / size + 1);
+    rows[0] = first;
+    for (rows[1..], 1..) |*item, i| {
+        std.mem.writeInt(u64, work.id[0..8], i, .big);
+        _ = try Publication.publishObservation(&held.service, a, work.task, work, item);
+    }
+    const event: State.Event = .{
+        .task = work.task,
+        .seq = next.event_high,
+        .revision = next.revision,
+        .kind = .resumed,
+        .data = .{ .bytes = "{}" },
+        .workspace_publications = .{ .items = rows },
+    };
+    try std.testing.expect((try contracts.encodeOwned(State.Event, a, event)).len > budget);
+    try store.putEvent(event);
+    try store.putTask(next, root.value.revision);
+    try held.namespace.commit("test.wide-resume");
+    try held.service.park(a);
+    return work.task;
+}
+
+test "native_certification. event pages advance past a wide resume" {
+    var held: VerifierFixture = undefined;
+    try held.init("wide-resume");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const task = try wideResume(&held);
+    var client: native.client.Client(Types) = .{ .service = &held.service };
+    client.subscriptions[0] = .{ .id = @splat(9), .task = task, .after = 0 };
+    var cursor: u64 = 0;
+    for ([_][]const u8{ "accepted", "resumed", "parked" }, 1..) |kind, seq| {
+        const page = try client.events(a, task, cursor, 128);
+        const items = page.object.get("events").?.array.items;
+        try std.testing.expectEqual(1, items.len);
+        const event = items[0];
+        try std.testing.expectEqualStrings(kind, event.object.get("type").?.string);
+        try std.testing.expect(event.object.get("workspace_publications") == null);
+        if (seq == 2) try std.testing.expectEqual(0, event.object.get("data").?.object.count());
+        try std.testing.expectEqual(seq, try native.json.decimal(u64, event.object.get("seq").?));
+        cursor = try native.json.decimal(u64, page.object.get("next_after_seq").?);
+        try std.testing.expectEqual(seq, cursor);
+        try std.testing.expectEqual(seq < 3, page.object.get("has_more").?.bool);
+        const notice = (try client.notification(a)).?;
+        const pushed = notice.object.get("params").?.object.get("event").?;
+        try std.testing.expectEqualStrings(
+            try native.json.canonical(a, event),
+            try native.json.canonical(a, pushed),
+        );
+    }
+    try std.testing.expect(try client.notification(a) == null);
+}
+
 fn saveBootStage(held: *VerifierFixture, task: [16]u8) ![]const u8 {
     const a = held.fixture.arena.allocator();
     const store = &held.namespace.store;
