@@ -73,12 +73,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .interaction = interaction,
                 .original = request.value,
             };
-            const result = proof.advance(&held) catch |err| switch (kosmos.Scope.code(err)) {
-                error.RegistryFull, error.Limit, error.Capacity, error.Busy => {
-                    if (err != error.CapturedWorkspaceRefusal) return err;
-                    return .refused;
-                },
-                else => return err,
+            const result = proof.advance(&held) catch |err| {
+                if (err != error.CapturedWorkspaceRefusal) return err;
+                switch (kosmos.Scope.code(err)) {
+                    error.OutOfMemory,
+                    error.InvalidHandle,
+                    error.PublicationUncertain,
+                    => return err,
+                    else => return .refused,
+                }
             };
             if (result == .pending) {
                 const queue = self.runnable;
@@ -243,10 +246,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 published.outcome.encoded,
             )).value;
             if (outcome == .needs_capacity or outcome == .completed) return null;
-            try Checkpoint.validateCancellation(a, .{
+            Checkpoint.validateCancellation(a, .{
                 .cancellation_applied = true,
                 .cancellation = @as(?state.Reason, .{ .bytes = Cleanup.superseded.cancel.text }),
-            }, outcome, receipt.state);
+            }, outcome, receipt.state) catch |err| switch (err) {
+                error.InvalidArchive => return null,
+                else => return err,
+            };
             return outcome;
         }
     };

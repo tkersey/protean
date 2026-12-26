@@ -71,6 +71,7 @@ pub const Family = enum {
     shutdown_cancel,
     guest,
     preview,
+    cuts,
 };
 
 pub const Guest = enum {

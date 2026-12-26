@@ -31,6 +31,7 @@ const Stage = enum { offer, model, handoff };
 const Edge = struct {
     before: state.ResidualPublication,
     issued: Pending,
+    adjacent: bool,
 };
 const Chain = struct {
     previous: ?Edge = null,
@@ -164,6 +165,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: Request,
             kind: Stage,
         ) !?Identified {
+            if (!edge.adjacent) return null;
             const prior = edge.before.occurrence orelse return null;
             const db = store(self);
             if (!try Cleanup.protectedAt(db, edge.before.value, prior) or
@@ -207,6 +209,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer query.deinit();
             var later: ?Pending = null;
+            var adjacent = true;
             var result: ?Chain = null;
             var target = pending;
             target.state = .ready;
@@ -222,8 +225,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!contracts.eql(item.value.id, pending.residual.?)) continue;
                     if (!contracts.eql(item.value.succession, op.id)) return null;
                     if (later) |issued| {
+                        if (item.occurrence == null and item.value.current_occurrence == null and
+                            item.value.cancellation_applied and
+                            (item.value.outcome_kind == .progressed or
+                                item.value.outcome_kind == .yielded))
+                        {
+                            adjacent = false;
+                            continue;
+                        }
                         if (!contracts.eql(item.value.current_occurrence, issued.id)) {
-                            const edge: Edge = .{ .before = item, .issued = issued };
+                            const edge: Edge = .{
+                                .before = item,
+                                .issued = issued,
+                                .adjacent = adjacent,
+                            };
                             if (result) |*chain| {
                                 chain.previous = edge;
                                 return result;
@@ -233,6 +248,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         }
                     }
                     later = null;
+                    adjacent = true;
                     if (event.value.kind != .workspace_progress or
                         !item.value.cancellation_applied) continue;
                     const current = item.occurrence orelse continue;
