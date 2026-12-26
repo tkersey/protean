@@ -170,7 +170,8 @@ function inventory(work, prefix, host = measuredHost) {
   const shared = batchNative ? new Map([['concurrency-tests', 'native-checks'], ['ahead-tests', 'product']]) : new Map();
   const home = name => join(artifacts ?? prefix, shared.get(name) ?? name);
   const archive = mode === 'run' && process.env.PROTEAN_PRODUCT_ARCHIVE;
-  const product = archive ? join(prefix, 'installed') : home('product');
+  const [product, productReady] = archive ?
+    [join(prefix, 'installed'), ['verify-product']] : [home('product'), ['product']];
   const groups = JSON.parse(readFileSync(join(work, 'tools/native/qualification_groups.json')));
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
   const offline = systemPackages ? ['--system', systemPackages] : [];
@@ -253,11 +254,10 @@ function inventory(work, prefix, host = measuredHost) {
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
     add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
   }
-  const installed = [archive ? 'verify-product' : 'product'];
-  add('native-smoke', smoke(product, 'stage2_llvm'), installed);
-  add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean')], installed);
+  add('native-smoke', smoke(product, 'stage2_llvm'), productReady);
+  add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean')], productReady);
   add('realization-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean'),
-    'direct'], installed);
+    'direct'], productReady);
   const owner = groups.realization_owner.map(index => groups.owner[index]);
   for (const realization of ['direct', 'lockstep']) {
     const name = 'realization-' + realization, tests = name + '-tests';
@@ -274,7 +274,7 @@ function inventory(work, prefix, host = measuredHost) {
   built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-' + ownerCheck + '-check'));
   add('concurrency', grouped('concurrency-tests', ownerCheck, concurrency, [], 'concurrency'), ['concurrency-tests']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
-    ['product']);
+    productReady);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   function combinedBuild(...groups) {
     const targets = [];

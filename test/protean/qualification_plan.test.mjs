@@ -187,7 +187,14 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
     writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
     mkdirSync(join(repo, 'test/protean'), {recursive: true});
-    writeFileSync(join(repo, 'tools/native/verify_product.mjs'), "console.log('verify archive', process.argv[2]);\n");
+    writeFileSync(join(repo, 'tools/native/verify_product.mjs'), `import {mkdirSync, writeFileSync} from 'node:fs';
+mkdirSync(process.argv[4] + '/bin', {recursive: true});
+writeFileSync(process.argv[4] + '/bin/protean', 'installed');
+console.log('verify archive', process.argv[2]);
+`);
+    writeFileSync(join(repo, 'test/protean/installations.mjs'), `import {readFileSync} from 'node:fs';
+console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
+`);
     for (const file of ['native_placement', 'native_adaptive'])
       writeFileSync(join(repo, 'test/protean', file + '.mjs'), "console.log('product probe', process.argv.slice(1));\n");
     writeFileSync(join(repo, 'test/protean/native_recovery_crash.mjs'), "console.log('recovery probe', process.argv[2]);\n");
@@ -245,16 +252,27 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
         assert(output.includes('owner assignment ' + (prebuilt ? lane : 'undefined')));
       }
     }
-    mkdirSync(join(artifacts, 'product'));
-    const runPrebuilt = group => execFileSync(process.execPath, ['--import',
+    mkdirSync(join(artifacts, 'product/bin'), {recursive: true});
+    writeFileSync(join(artifacts, 'product/bin/protean'), 'raw');
+    const runPrebuilt = (group, overrides, flag = '--group') => execFileSync(process.execPath, ['--import',
       'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
-      join(scratch, 'local'), join(scratch, 'global'), '', '--prebuilt', artifacts, '--group', group],
+      join(scratch, 'local'), join(scratch, 'global'), '', '--prebuilt', artifacts, flag, group],
     {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: undefined,
-      PROTEAN_PRODUCT_ARCHIVE: join(artifacts, 'release.tar.gz')}});
+      PROTEAN_PRODUCT_ARCHIVE: join(artifacts, 'release.tar.gz'), ...overrides}});
     const release = runPrebuilt('native-smoke,native-placement,realization-placement');
     assert.match(release, /verify archive .*release.tar.gz/);
     assert.equal([...release.matchAll(/installed\/bin\/protean/g)].length, 3);
     assert.throws(() => runPrebuilt('storage'), /not a prebuilt executable check/);
+    assert.throws(() => runPrebuilt('downstream-identity'), /not a prebuilt executable check/);
+    const compiler = {PROTEAN_ZIG_EXE: '/usr/bin/true'};
+    for (const output of [runPrebuilt('downstream', compiler, '--lane'),
+      runPrebuilt('downstream-identity,native-smoke', compiler)]) {
+      assert.equal([...output.matchAll(/^verify archive /gm)].length, 1);
+      assert.match(output, /downstream reference installed/);
+    }
+    const raw = runPrebuilt('downstream-identity', {...compiler, PROTEAN_PRODUCT_ARCHIVE: undefined});
+    assert.doesNotMatch(raw, /verify archive/);
+    assert.match(raw, /downstream reference raw/);
     const fakeZig = join(scratch, 'zig.mjs');
     writeFileSync(fakeZig, `#!${process.execPath}
 import {existsSync, mkdirSync, writeFileSync} from 'node:fs';

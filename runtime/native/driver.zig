@@ -2553,7 +2553,7 @@ const default_pace: Pace = if (watching) root_base_quantum else {};
 
 fn defaultSelection() Realization {
     if (!builtin.is_test) return product_selection;
-    if (std.testing.environ.getPosix("PROTEAN_REQUIRE_EXPLICIT_ROOTS") != null)
+    if (std.c.getenv("PROTEAN_REQUIRE_EXPLICIT_ROOTS") != null)
         @panic("fixed-core qualification requested the build-selected realization");
     return test_selection;
 }
