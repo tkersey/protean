@@ -108,7 +108,9 @@ test('the declared inventory equals the compiled inventory', () => {
   execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', root, '--test-no-exec', `-femit-bin=${binary}`],
     {timeout: 300_000});
   const run = selection => spawnSync(process.execPath,
-    ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)], {encoding: 'utf8', timeout: 60_000});
+    ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)], {
+      encoding: 'utf8', timeout: 60_000, env: {...process.env, PROTEAN_QUALIFICATION_PROGRESS: undefined},
+    });
   const exact = run(names.map(name => [name]));
   assert.equal(exact.status, 0, exact.stderr);
   assert.match(exact.stdout, /^5\/5 tests passed/);

@@ -94,7 +94,8 @@ test "namespace excludes a second owner and recovers the SQLite commit to seal g
     const host = `Object.defineProperty(process, 'platform', {value: '${platform}'})`;
     const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(host),
       runner, units, '--native-units'], {encoding: 'utf8', timeout: 10_000,
-      env: {...process.env, LOG_ERROR: undefined, SKIP_RECOVERY: undefined, ...env}});
+      env: {...process.env, PROTEAN_QUALIFICATION_PROGRESS: undefined,
+        LOG_ERROR: undefined, SKIP_RECOVERY: undefined, ...env}});
     assert.ifError(result.error);
     assert.equal(result.signal, null);
     return result;
