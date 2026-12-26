@@ -885,6 +885,68 @@ test "projection receipts preserve exact requests and reject substituted archive
     try archiveProjection(&f, valid.result, projected, original_prepared, realized);
 }
 
+fn checkClientReplay(f: *Fixture, id: []const u8, result: wc.Ref) !void {
+    var saved = (try f.service.operationLookup(f.permanent, id)) orelse
+        return error.MissingClientSelection;
+    defer saved.deinit();
+    const head = f.namespace.store.head;
+    const reply = try select(f, id, result);
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const selected = try recovery.refId(reply.selected_view.?);
+    try std.testing.expect(contracts.eql(saved.value.workspace.?, selected));
+    const parsed = try native.json.parse(f.permanent, reply.observation_json.bytes, .{});
+    try std.testing.expect(parsed.value.object.get("replayed").?.bool);
+    const revision = parsed.value.object.get("receipt_revision").?.number_string;
+    try std.testing.expectEqual(saved.value.revision, try native.json.numberInteger(u64, revision));
+    try std.testing.expectEqualDeep(head, f.namespace.store.head);
+}
+
+test "projection receipts preserve client retries when automatic cancellation reuses the id" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const pending = (try pendingQuestion(&f)).expected;
+    const program = try build(&f, .projected);
+    const consumer = try f.consumer();
+    const run = try project(&f, program, consumer);
+    const id = try std.fmt.allocPrint(f.permanent, "task-cancel-{s}-{d}", .{
+        pending.work.id.bytes, pending.control_revision,
+    });
+    const client = try clientSelection(&f, id, consumer, run.result);
+    try std.testing.expectEqual(.observed, client.disposition);
+    try f.service.completeWork(f.permanent, f.pending, .not_sent);
+    _ = try f.service.requestCancel(f.permanent, "stop", f.task, "stop");
+    try std.testing.expectEqual(.progressed, try f.service.pump(f.permanent));
+    const work = try recovery.refId(pending.work);
+    const child = try f.service.workspaceWork(f.permanent, f.task, work);
+    try std.testing.expect(child.value.cancellation != null or child.value.terminal());
+    try checkClientReplay(&f, id, run.result);
+    try validateArchive(&f);
+}
+
+test "projection receipts preserve client selection alongside a prior guest selection" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const program = try build(&f, .projected);
+    const consumer = try f.consumer();
+    const run = try project(&f, program, consumer);
+    try assertPrepared(&f, run.result);
+    const view = try support.workspaceRef(f.permanent, .view, f.prepared.selected_view.?.digest);
+    const id = try selectionOperation(&f, view);
+    try receiptReplay(&f, run.result, view, id);
+    const client = try clientSelection(&f, id, consumer, run.result);
+    try std.testing.expectEqual(.observed, client.disposition);
+    try checkClientReplay(&f, id, run.result);
+    const changed = try select(&f, id, consumer);
+    try rejected(changed);
+    const parsed = try native.json.parse(f.permanent, changed.observation_json.bytes, .{});
+    const failure = parsed.value.object.get("error").?.string;
+    try std.testing.expectEqualStrings("OperationConflict", failure);
+    try f.service.completeWork(f.permanent, f.pending, .not_sent);
+    try validateArchive(&f);
+}
+
 const Pending = struct { expected: wc.Expected, port: wc.Ref, generation: u64 };
 
 fn pendingQuestion(f: *Fixture) !Pending {
@@ -1611,7 +1673,7 @@ fn assertPresentation(
     try std.testing.expectEqualDeep(try recovery.refId(sources[0]), retained[4].digest);
 }
 
-fn rejectSourceSlice(f: *Fixture, consumer: wc.Ref, result: wc.Ref, index: usize) !void {
+fn clientSelection(f: *Fixture, id: []const u8, consumer: wc.Ref, result: wc.Ref) !wc.Reply {
     const bytes = (try f.namespace.store.recordBytes(
         f.permanent,
         "workspace_reply",
@@ -1620,12 +1682,10 @@ fn rejectSourceSlice(f: *Fixture, consumer: wc.Ref, result: wc.Ref, index: usize
     )) orelse return error.MissingConsumerObservation;
     var observed = try contracts.decodeOwned(native.workspace.ReplyObservation, f.permanent, bytes);
     defer observed.deinit();
-    var before = try f.service.task(f.permanent, f.task);
-    defer before.deinit();
-    const reply = try Commands.workspaceCommandFrom(
+    return Commands.workspaceCommandFrom(
         &f.service,
         f.permanent,
-        try std.fmt.allocPrint(f.permanent, "projection-invalid-source-{d}", .{index}),
+        id,
         f.task,
         .{
             .command = .{ .context = .{ .select = .{ .projected = result } } },
@@ -1633,6 +1693,13 @@ fn rejectSourceSlice(f: *Fixture, consumer: wc.Ref, result: wc.Ref, index: usize
         },
         null,
     );
+}
+
+fn rejectSourceSlice(f: *Fixture, consumer: wc.Ref, result: wc.Ref, index: usize) !void {
+    var before = try f.service.task(f.permanent, f.task);
+    defer before.deinit();
+    const id = try std.fmt.allocPrint(f.permanent, "projection-invalid-source-{d}", .{index});
+    const reply = try clientSelection(f, id, consumer, result);
     try rejected(reply);
     const parsed = try native.json.parse(f.permanent, reply.observation_json.bytes, .{});
     try std.testing.expectEqualStrings(

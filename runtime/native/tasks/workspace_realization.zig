@@ -297,10 +297,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(code);
-            work.runtime_capsule = try store(self).putObject(capsule);
-            work.runtime_dependencies = .{ .items = try capsuleDependencies(a, capsule) };
-            defer a.free(work.runtime_dependencies.items);
+            if (work.outer_operation) |pending| {
+                work.runtime_capsule = pending.capsule;
+                work.runtime_dependencies = pending.dependencies;
+            } else {
+                _ = try store(self).putObject(code);
+                work.runtime_capsule = try store(self).putObject(capsule);
+                work.runtime_dependencies = .{ .items = try capsuleDependencies(a, capsule) };
+            }
+            defer if (work.outer_operation == null) a.free(work.runtime_dependencies.items);
             work.control_revision = try std.math.add(u64, work.control_revision, 1);
             work.event_watermark = parent.event_high + 1;
             try writeWorkspaceWork(self, work, .replace);

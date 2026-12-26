@@ -605,14 +605,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
                 defer command.deinit();
                 if (command.value != .control) continue;
-                switch (command.value.control.command) {
-                    .park => return .stopped,
-                    .cancel, .cancel_unknown => {
-                        if (!deferred) return .stopped;
-                        acknowledged = true;
-                    },
-                    else => {},
-                }
+                const issued = command.value.control.command;
+                if (issued == .park) return .stopped;
+                if (!issued.isCancellation()) continue;
+                if (!deferred) return .stopped;
+                acknowledged = true;
             }
             return .stopped;
         }

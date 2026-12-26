@@ -18120,6 +18120,113 @@ test "WORK-14 a fresh parent cancel retries the exact unknown trial disposition"
     try reconstructionContinuity(null, .unknown_trial);
 }
 
+test "WORK-14 controller placement preserves a parked unknown trial cancellation" {
+    try reconstructionContinuity(null, .placed_unknown_trial);
+}
+
+fn parkUnknownTrial(service: anytype, a: std.mem.Allocator) !native.workspace.Work {
+    const task = (try service.submit(a, "unknown-trial", .{ .items = &.{} })).receipt.task;
+    const body = try dispatchTrialBody(service, a, task);
+    const id = body.subject_work.?;
+    try service.unknown(a, body);
+    _ = try service.requestCancel(a, "stop-parent", task, "stop");
+    try controlWork(service, a, task, id, .{ .cancel_unknown = .{
+        .occurrence = body.occurrence,
+        .attempt = body.attempt,
+        .reason = .{ .bytes = "stop" },
+    } }, "stop-body");
+    _ = try explicitPumps(service, a, task, id, struct {
+        fn ready(work: native.workspace.Work) bool {
+            return work.cancellation_applied and work.current_occurrence != null;
+        }
+    }.ready);
+    const cleanup = try readyTrialCleanup(service, a, body);
+    try controlWork(service, a, task, id, .park, "park-cleanup");
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expect(contracts.eql(cleanup.current_occurrence, parked.current_occurrence));
+    return parked;
+}
+
+fn moveParkedTrialController(service: anytype, open: *bool, owner: anytype) !void {
+    const p = native.placement;
+    const root = owner.path_buffer.*[0..owner.length.*];
+    const a = owner.source_owner.*.registry.*.environment.*.scratch.*;
+    const work = try parkUnknownTrial(service, a);
+    const task = work.task;
+    const path = try std.fmt.allocPrint(a, "{s}/model-destination", .{root});
+    const bundle = try std.fmt.allocPrint(a, "{s}/controller.par", .{root});
+    const from = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(81));
+    const to = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(82));
+    var disclosure: u8 = 0;
+    const identity = owner.destination_identity.*.?;
+    const peer = try reconstructionDestinationPeer(service, a, task, identity, to, &disclosure);
+    var executor = peer;
+    executor.name = "source";
+    executor.site = .{ .key = from.public_key.toBytes(), .namespace = service.namespace.identity };
+    executor.channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = peer.name };
+    const sending = p.Configuration{ .signing_key = from, .peers = &.{peer} };
+    const receiving = p.Configuration{ .signing_key = to, .peers = &.{executor} };
+    const prior = service.profile;
+    defer if (open.*) {
+        service.profile = prior;
+    };
+    service.profile.placement = &sending;
+    const subject = p.Subject{ .task = task };
+    const cut = try service.placementCut(a, subject);
+    _ = try service.placementFreeze(a, subject, peer.name, cut, @splat(84));
+    const offer = try service.placementOffer(a, subject, peer.name, bundle);
+    const source_profile = service.profile;
+    var destination_profile = prior;
+    destination_profile.placement = &receiving;
+    try reopenControllerAt(service, open, owner, path, destination_profile);
+    const decision = try service.placementAccept(a, "move", executor.name, offer, bundle);
+    try std.testing.expectEqual(.accepted, decision.value.verdict);
+    const inspect = try service.placementControl(a, "inspect", task, .{ .inspect = .{
+        .work = try workspaceRef(a, .work, work.id),
+    } });
+    const control = (try contracts.decodeOwned(p.Signed(p.Control), a, inspect)).value;
+    try reopenControllerAt(service, open, owner, owner.path.*, source_profile);
+    try service.placementApplyDecision(a, subject, decision);
+    const bytes = try service.placementExecuteControl(a, peer.name, control);
+    const report = (try contracts.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+    try std.testing.expectEqual(.observed, report.value.reply.disposition);
+    const observed = report.value.work_state.?;
+    try std.testing.expect(observed.explicitly_parked and observed.cancellation != null);
+    try reopenControllerAt(service, open, owner, path, destination_profile);
+    try service.placementApplyReport(a, task, p.controlId(control.value), report);
+    try checkParkedTrialController(a, service, work);
+}
+
+fn checkParkedTrialController(
+    a: std.mem.Allocator,
+    successor: anytype,
+    work: native.workspace.Work,
+) !void {
+    const p = native.placement;
+    const task = work.task;
+    try std.testing.expect((try successor.task(a, task)).value.cancellation != null);
+    _ = try successor.pump(a);
+    try std.testing.expectEqual(0, successor.placement_pending.items.len);
+    try std.testing.expect(try successor.shutdownIncomplete(a));
+    const fresh = try successor.requestCancel(a, "fresh-cancel", task, "stop");
+    _ = try successor.pump(a);
+    try std.testing.expectEqual(1, successor.placement_pending.items.len);
+    const pending = successor.placement_pending.items[0];
+    try std.testing.expectEqual(.control, pending.kind);
+    const record = try reconstructionRecord(
+        p.ControlRecord,
+        .{ .namespace = successor.namespace, .task = task },
+        a,
+        "placement_control",
+        pending.id,
+    );
+    const issued = record.control.value;
+    try std.testing.expect(issued.command == .cancel);
+    try std.testing.expect(contracts.eql(issued.subject.work, work.id));
+    try std.testing.expectEqual(fresh.receipt.revision, issued.cleanup_request.?);
+}
+
 test "WORK-14 status identifies an unknown trial without a preparation event" {
     try reconstructionContinuity(null, .plain_unknown_trial);
 }
@@ -19617,6 +19724,7 @@ pub const ReconstructionCase = enum {
     traced_residual_retry,
     denied_controller,
     unknown_trial,
+    placed_unknown_trial,
     unknown_exit,
     unknown_exit_cut,
     refused_exit_cut,
@@ -22835,20 +22943,29 @@ fn readyHandoff(fixture: anytype, open: *bool, owner: anytype, id: [32]u8, resta
 }
 
 fn reopenAdoption(fixture: anytype, open: *bool, owner: anytype) !void {
-    const service = fixture.service;
+    try reopenControllerAt(fixture.service, open, owner, owner.path.*, fixture.service.profile);
+}
+
+fn reopenControllerAt(
+    service: anytype,
+    open: *bool,
+    owner: anytype,
+    path: []const u8,
+    profile: native.tasks.Profile,
+) !void {
     const source_owner = owner.source_owner.*;
-    try s6eReopen(.{
+    try reopenReconstruction(.{
         .service = service,
         .service_open = open,
-        .namespace = fixture.namespace,
+        .namespace = service.namespace,
         .namespace_open = owner.namespace_open,
-        .path = owner.path.*,
+        .path = path,
         .a = service.allocator,
         .io = service.io,
         .assets = source_owner.assets.*,
         .application = source_owner.application,
         .handlers = source_owner.registry.*.handlers,
-    });
+    }, profile);
 }
 
 fn completeCleanupHandoff(
@@ -28375,7 +28492,8 @@ fn reconstructionNamespaceOwner(source_owner: anytype) !void {
     const path = if (process) |p| p.path else try std.fmt.allocPrint(scratch, "{s}/state", .{
         path_buffer[0..length],
     });
-    const prepare_destination = scenario == .model_mobility or residual_move != null;
+    const prepare_destination = scenario == .model_mobility or
+        scenario == .placed_unknown_trial or residual_move != null;
     const destination_identity: ?[32]u8 = if (prepare_destination) identity: {
         var destination = try native.Namespace.open(
             a,
@@ -28410,9 +28528,6 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     const scratch = environment.scratch.*;
     const process = environment.process.*;
     const scenario = environment.scenario.*;
-    const operator_failure = environment.operator_failure.*;
-    const operator_unrearmed = environment.operator_unrearmed.*;
-    const operator = environment.operator.*;
     const held_cleanup = environment.held_cleanup.*;
     const residual_wait = environment.residual_wait.*;
     const cleanup_command = environment.cleanup_command.*;
@@ -28437,6 +28552,8 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
     if (scenario == .captured_trial or scenario == .observed_capture)
         return cancelCapturedTrial(&service, scratch, scenario == .observed_capture);
     if (scenario == .unknown_trial) return retryUnknownTrial(&service, scratch, .parent);
+    if (scenario == .placed_unknown_trial)
+        return moveParkedTrialController(&service, &service_open, namespace_owner);
     if (pendingExitCase(scenario)) return pendingExitTrial(&service, scratch, scenario);
     if (scenario == .plain_unknown_trial or scenario == .advance_unknown_trial)
         return retryUnknownTrial(&service, scratch, .advance);
@@ -28459,9 +28576,9 @@ fn reconstructionServiceOwner(namespace_owner: anytype) !void {
         .scratch = &scratch,
         .process = &process,
         .scenario = &scenario,
-        .operator_failure = &operator_failure,
-        .operator_unrearmed = &operator_unrearmed,
-        .operator = &operator,
+        .operator_failure = environment.operator_failure,
+        .operator_unrearmed = environment.operator_unrearmed,
+        .operator = environment.operator,
         .held_cleanup = &held_cleanup,
         .residual_wait = &residual_wait,
         .cleanup_command = &cleanup_command,
@@ -31539,7 +31656,10 @@ fn s6eRefuseResidual(
 }
 
 fn s6eReopen(fixture: anytype) !void {
-    const profile = fixture.service.profile;
+    try reopenReconstruction(fixture, fixture.service.profile);
+}
+
+fn reopenReconstruction(fixture: anytype, profile: native.tasks.Profile) !void {
     try fixture.service.close(fixture.a);
     fixture.service_open.* = false;
     try fixture.namespace.close();

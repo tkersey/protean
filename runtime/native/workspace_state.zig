@@ -67,6 +67,13 @@ pub const Command = union(enum) {
         attempt: state.Digest,
         reason: state.Reason,
     },
+
+    pub fn isCancellation(self: Command) bool {
+        return switch (self) {
+            .cancel, .cancel_unknown => true,
+            .advance, .park, .delegate => false,
+        };
+    }
 };
 
 pub const ResidualDisposition = struct {

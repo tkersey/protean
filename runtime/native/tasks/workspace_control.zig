@@ -450,7 +450,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: workspace.Command,
         ) !@import("turn_verdict.zig").Verdict {
             if (command == .park) return .runs;
-            const cancel = command == .cancel or command == .cancel_unknown;
+            const cancel = command.isCancellation();
             const verdict = try Refusals.admit(self, a, parent, .{ .work = value }, .{
                 .cancel_command = cancel,
                 .cancel_unknown = command == .cancel_unknown,

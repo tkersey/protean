@@ -222,10 +222,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.guest_work = publication.guest_work;
             if (value.blocker == .observation_blocked or state.Blocker.held(value.blocker))
                 value.blocker = null;
-            value.runtime_capsule = null;
             value.runtime_trace = null;
             turn_verdict.endOuter(value, null);
-            value.runtime_dependencies = .{ .items = &.{} };
+            turn_verdict.clearRuntimeCapsule(value);
             const outcome = released.outcome();
             if (publication.trace) |trace| {
                 const published =
@@ -1295,8 +1294,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
                 .omission = retained.omission(),
             };
-            value.runtime_capsule = null;
-            value.runtime_dependencies = .{ .items = &.{} };
+            turn_verdict.clearRuntimeCapsule(&value);
             value.native_publication_nanoseconds +|= elapsed;
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
@@ -2005,7 +2003,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const pending = initial.outer_operation orelse
                 if (initial.guard) |guard| guard.reference_operation else null;
             restarted.floor = try Refusals.floorOf(self, a, initial.floor, pending);
-            restarted.outer_operation = null;
+            turn_verdict.retireOuter(&restarted);
             if (restarted.guard) |*guard| guard.reference_operation = null;
             return restarted;
         }
@@ -2072,7 +2070,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try Refusals.cancellationTakesOver(self, a, value, control, pending))
                 {
                     turn_verdict.endOuter(&value, value.floor);
-                } else value.outer_operation = null;
+                } else turn_verdict.retireOuter(&value);
                 if (value.guard) |*guard| if (guard.reference_operation != null) {
                     guard.reference_operation = null;
                     guard.revision += 1;

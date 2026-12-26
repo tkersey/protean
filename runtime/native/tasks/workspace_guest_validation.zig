@@ -219,8 +219,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) return error.InvalidArchive;
                     const cancellation = ctx.item.control.cancellation;
                     const cancel_requested = if (ctx.command) |selected|
-                        selected == .control and (selected.control.command == .cancel or
-                            selected.control.command == .cancel_unknown)
+                        selected == .control and selected.control.command.isCancellation()
                     else
                         false;
                     if (before.control.delivery == .settled_reply) {

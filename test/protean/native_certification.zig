@@ -12392,11 +12392,11 @@ fn liftRevisions(
 fn requestParkedCut(
     service: *OwnerService,
     scratch: std.mem.Allocator,
-    parked: Parked,
+    parked: anytype,
     work: native.workspace.Work,
     operation: []const u8,
-) !void {
-    _ = try service.workspaceRequestCut(scratch, operation, parked.task, .{
+) !native.tasks.Admission {
+    return service.workspaceRequestCut(scratch, operation, parked.task, .{
         .expected = .{
             .work = try workspace_support.workspaceRef(scratch, .work, parked.work),
             .execution_revision = work.execution_revision,
@@ -12404,6 +12404,134 @@ fn requestParkedCut(
         },
         .level = .outer_execution,
     });
+}
+
+test "native_certification. suspended cut clears on a decisive hold and replays its receipt" {
+    try suspendedQuestionCut(false);
+}
+
+test "native_certification. suspended cut survives deferral until the same turn publishes" {
+    try suspendedQuestionCut(true);
+}
+
+fn suspendedQuestionCut(deferred: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const first = try suspendQuestion(service, a, 1);
+    const id: Started = .{ .task = first.task, .work = first.id };
+    const cut = try requestParkedCut(service, a, id, first, "held-cut");
+    const answered = try fixture.work(id);
+    try expectSuspendedCut(first, answered);
+    const probe = &service.certifier.?.probe;
+    if (deferred) {
+        probe.replay_allocator = std.testing.failing_allocator;
+    } else probe.verdict = incompleteComparison;
+    try requestPump(service, a, "hold", answered, 65536);
+    probe.replay_allocator = null;
+    probe.verdict = null;
+    const held = try fixture.work(id);
+    try std.testing.expect(contracts.eql(first.checkpoint, held.checkpoint));
+    try std.testing.expectEqual(first.execution_revision, held.execution_revision);
+    if (deferred) {
+        try expectDeferredAt(held, first.execution_revision);
+        try std.testing.expect(contracts.eql(answered.outer_operation, held.outer_operation));
+        try std.testing.expect(contracts.eql(answered.runtime_capsule, held.runtime_capsule));
+        const deps = answered.runtime_dependencies;
+        try std.testing.expect(contracts.eql(deps, held.runtime_dependencies));
+        try service.validateWorkspace(a, first.task);
+        try requestPump(service, a, "continue", held, 65536);
+        const published = try fixture.work(id);
+        try expectPublishedAt(published, first.execution_revision + 1);
+        try std.testing.expect(published.current_occurrence != null);
+        try expectRetiredCut(published);
+    } else {
+        try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+        try expectRetiredCut(held);
+    }
+    const replay = try requestParkedCut(service, a, id, first, "held-cut");
+    try std.testing.expect(!cut.replayed and replay.replayed);
+    try std.testing.expect(contracts.eql(cut.receipt, replay.receipt));
+    const ref = replay.receipt.workspace_observation.?;
+    const raw = try fixture.namespace.store.object(a, ref, null);
+    const saved = (try contracts.decodeOwned(native.workspace.WorkObservation, a, raw)).value;
+    try std.testing.expect(contracts.eql(answered, saved.work));
+    try service.validateWorkspace(a, first.task);
+    const path = try std.fmt.allocPrint(a, "{s}.cut.bundle", .{fixture.owned.path});
+    _ = try service.exportCheckpoint(a, first.task, path);
+}
+
+fn expectSuspendedCut(before: native.workspace.Work, after: native.workspace.Work) !void {
+    const pending = before.outer_operation orelse return error.TurnNotParked;
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(before.control_revision + 1, after.control_revision);
+    try std.testing.expect(contracts.eql(before.outer_operation, after.outer_operation));
+    try std.testing.expect(contracts.eql(pending.capsule, after.runtime_capsule.?));
+    try std.testing.expect(after.runtime_dependencies.items.len != 0);
+    try std.testing.expect(contracts.eql(pending.dependencies, after.runtime_dependencies));
+}
+
+fn expectRetiredCut(work: native.workspace.Work) !void {
+    try std.testing.expectEqual(null, work.outer_operation);
+    try std.testing.expectEqual(null, work.runtime_capsule);
+    try std.testing.expectEqual(0, work.runtime_dependencies.items.len);
+}
+
+test "native_certification. suspended cut after a cold fence reads the original capsule" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const parked = try parkWorkspaceTurn(service, &fixture.owned);
+    const held = try parkedWork(service, a, parked);
+    try fenceSuspendedCut(service, parked);
+    const Lifecycle = native.testing.lifecycle.Operations(OwnerTypes, OwnerService);
+    try Lifecycle.endActive(service, .discard);
+    try std.testing.expect(service.residents.active == null);
+    _ = try requestParkedCut(service, a, parked, held, "cold-cut");
+    const answered = try parkedWork(service, a, parked);
+    try expectSuspendedCut(held, answered);
+    try service.validateWorkspace(a, parked.task);
+    try pumpOneSlice(service, a, answered, "after-cold-cut");
+    const restarted = try parkedWork(service, a, parked);
+    try std.testing.expect(!contracts.eql(held.outer_operation, restarted.outer_operation));
+    try std.testing.expectEqual(null, restarted.runtime_capsule);
+    try std.testing.expectEqual(0, restarted.runtime_dependencies.items.len);
+    try service.validateWorkspace(a, parked.task);
+}
+
+fn fenceSuspendedCut(service: *OwnerService, parked: Parked) !void {
+    try service.namespace.store.begin();
+    try service.certifier.?.importFence(parkedPair(parked), .{});
+    try service.namespace.commit("certification.test-fence");
+}
+
+test "native_certification. suspended cut clears when a fenced publication is refused" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const parked = try parkWorkspaceTurn(service, &fixture.owned);
+    const held = try parkedWork(service, a, parked);
+    _ = try requestParkedCut(service, a, parked, held, "warm-cut");
+    const answered = try parkedWork(service, a, parked);
+    try expectSuspendedCut(held, answered);
+    try fenceSuspendedCut(service, parked);
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .capsule, .times = 1 };
+    const refused = requestParkedCut(service, a, parked, answered, "refused-cut");
+    try std.testing.expectError(error.InvalidInput, refused);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const blocked = try parkedWork(service, a, parked);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.deterministic, blocked.cut.?.class.?);
+    try std.testing.expectEqual(answered.execution_revision, blocked.execution_revision);
+    try expectRetiredCut(blocked);
+    try service.validateWorkspace(a, parked.task);
 }
 
 test "native_certification. L12 a refusal under a guard reference key is recorded" {

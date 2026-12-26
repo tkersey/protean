@@ -670,8 +670,19 @@ pub fn apply(
     }
 }
 
-pub fn endOuter(row: anytype, next_floor: ?u64) void {
+pub fn clearRuntimeCapsule(row: *workspace.Work) void {
+    row.runtime_capsule = null;
+    row.runtime_dependencies = .{ .items = &.{} };
+}
+
+pub fn retireOuter(row: anytype) void {
+    if (row.outer_operation == null) return;
+    if (@TypeOf(row) == *workspace.Work) clearRuntimeCapsule(row);
     row.outer_operation = null;
+}
+
+pub fn endOuter(row: anytype, next_floor: ?u64) void {
+    retireOuter(row);
     row.cut = null;
     row.floor = next_floor;
 }
@@ -698,8 +709,7 @@ pub fn abandon(task: *state.Task, turn: Turn, next_floor: ?u64) !void {
             row.guard = null;
             row.blocker = null;
             row.schedule = .queued;
-            row.runtime_capsule = null;
-            row.runtime_dependencies = .{ .items = &.{} };
+            clearRuntimeCapsule(row);
         },
     }
 }
@@ -721,12 +731,12 @@ fn clearPending(turn: Turn, next_floor: ?u64) !void {
         },
         .residual => |row| {
             row.floor = next_floor;
-            row.outer_operation = null;
+            retireOuter(row);
         },
         .work => |row| {
             row.floor = next_floor;
             if (row.outer_operation != null) {
-                row.outer_operation = null;
+                retireOuter(row);
             } else if (row.guard) |*guard| {
                 guard.revision = try std.math.add(u64, guard.revision, 1);
                 guard.reference_operation = null;
@@ -993,7 +1003,7 @@ fn abandonBumpsControl(command: ?workspace.PublicationCommand) bool {
     const issued = command orelse return false;
     return switch (issued) {
         .pump => true,
-        .control => |control| control.command == .cancel or control.command == .cancel_unknown,
+        .control => |control| control.command.isCancellation(),
         else => false,
     };
 }
@@ -1810,7 +1820,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const superseded_cancel =
                     cancel and !try pendingCancel(store(self), a, work.outer_operation.?);
                 if (superseded_cancel or !keepDropped(work.outer_operation, value))
-                    work.outer_operation = null;
+                    retireOuter(work);
             }
             if (work.guard) |*guard| if (initial.guard) |restarted| {
                 if (restarted.reference_operation == null and guard.reference_operation != null and

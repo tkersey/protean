@@ -273,7 +273,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
                 defer command.deinit();
-                if (command.value == .control and command.value.control.command == .cancel)
+                if (command.value == .control and command.value.control.command.isCancellation())
                     return true;
             }
             var query = try store(self).database.prepare(

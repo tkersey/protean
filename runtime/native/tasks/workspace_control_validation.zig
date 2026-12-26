@@ -321,8 +321,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             issued.control.execution == before.execution_revision and
                             issued.control.control == before.control_revision and
                             try ctx.refusalAbandoned(before, 0);
-                    if (issued != .control or (issued.control.command != .cancel and
-                        issued.control.command != .cancel_unknown)) return false;
+                    if (issued != .control or !issued.control.command.isCancellation())
+                        return false;
                     const control = issued.control;
                     const unknown = control.command == .cancel_unknown;
                     if (unknown and (before.control.delivery != .unknown or
@@ -608,6 +608,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                 }
 
+                fn retainedCapsule(ctx: *@This(), before: state.WorkPublication) !void {
+                    if (!contracts.eql(ctx.item.outer_operation, before.outer_operation)) {
+                        if (ctx.item.runtime_capsule != null) return error.InvalidArchive;
+                        return;
+                    }
+                    if (ctx.event_value.kind == .workspace) if (ctx.command) |issued| {
+                        if (issued == .realize or issued == .request_cut) return;
+                    };
+                    if (!contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule))
+                        return error.InvalidArchive;
+                }
+
                 fn expectedInitial(ctx: *@This()) !void {
                     if (ctx.prior) |before| {
                         if (ctx.command == null or ctx.command.? != .realize) {
@@ -618,12 +630,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.execution_revision == before.execution_revision) {
                             if (!std.meta.eql(ctx.item.checkpoint, before.checkpoint))
                                 return error.InvalidArchive;
-                            const pumping = ctx.item.outer_operation != null and
-                                !std.meta.eql(ctx.item.outer_operation, before.outer_operation);
-                            if (!pumping and (ctx.command == null or (ctx.command.? != .realize and
-                                ctx.command.? != .request_cut)))
-                                if (!std.meta.eql(ctx.item.runtime_capsule, before.runtime_capsule))
-                                    return error.InvalidArchive;
+                            try ctx.retainedCapsule(before);
                         } else if (ctx.item.runtime_capsule != null and !ctx.outer_observed)
                             return error.InvalidArchive;
                         ctx.expected.policy = before.control.policy;
@@ -756,7 +763,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.event_value.kind == .workspace_progress) {
                         if (ctx.item.control_revision != before.control_revision or
                             (selection.level == .guest_cut and before.outer_operation != null) or
-                            !contracts.eql(ctx.item.runtime_capsule, before.runtime_capsule) or
                             !contracts.eql(ctx.item.guard, before.guard))
                             return error.InvalidArchive;
                         if (state.Blocker.certification(before.control.blocker)) {
@@ -1027,8 +1033,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                     }
                     const explicit = if (ctx.command) |issued|
-                        issued == .control and (issued.control.command == .cancel or
-                            issued.control.command == .cancel_unknown)
+                        issued == .control and issued.control.command.isCancellation()
                     else
                         false;
                     if (ctx.actual.cancellation_applied) {

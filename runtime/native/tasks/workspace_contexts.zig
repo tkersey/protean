@@ -68,15 +68,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .snapshot = snapshot,
                 .input = input,
             });
-            if (command == .select and command.select == .projected and
-                !Records.ownerIssued(self, operation_id))
-            {
-                const prior = Records.issue(self, operation_id);
-                defer self.owner_operation = prior;
-                if (try replay(self, a, operation_id, request)) |saved|
-                    return replayContext(self, a, parent.value, command, consumer, saved);
-            }
-            if (try replay(self, a, operation_id, request)) |prior|
+            const plain_selection = command == .select and command.select == .projected and
+                consumer == null and !Records.ownerIssued(self, operation_id);
+            const saved = if (plain_selection)
+                try replaySelection(self, a, operation_id, request)
+            else
+                try replay(self, a, operation_id, request);
+            if (saved) |prior|
                 return replayContext(self, a, parent.value, command, consumer, prior);
             try requireCustody(self, a, task_id, null);
             if (workspaceParentStopped(self, parent.value)) return error.InvalidState;
@@ -180,6 +178,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 artifact,
                 .{ .context = publication.context },
             );
+        }
+        fn replaySelection(
+            self: *Self,
+            a: std.mem.Allocator,
+            operation_id: []const u8,
+            request: state.Digest,
+        ) !?Admission {
+            const client = replay(self, a, operation_id, request);
+            if (client) |saved| {
+                if (saved != null) return saved;
+            } else |err| {
+                if (err != error.OperationConflict) return err;
+            }
+            const prior = Records.issue(self, operation_id);
+            defer self.owner_operation = prior;
+            if (try replay(self, a, operation_id, request)) |owner| return owner;
+            return client;
         }
         fn replayContext(
             self: *Self,
