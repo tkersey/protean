@@ -1881,7 +1881,21 @@ const BuildGraph = struct {
             "Run the native runtime unit tests, including storage and recovery",
         );
         const native_unit_tests = s.nativeTestRoot(s.checked_environment);
-        _ = s.native_graph.testModule(units, native_unit_tests);
+        const qualifying = s.b.option(
+            bool,
+            "qualify-storage",
+            "Report native units and build the standalone storage probe",
+        ) orelse false;
+        if (qualifying) {
+            const tests = s.native_graph.compileTests(native_unit_tests, &.{});
+            const run = nativeCheckCommand(s.b);
+            run.addArgs(&.{ "node", "tools/native/qualification_tests.mjs" });
+            run.addFileArg2(tests.getEmittedBin(), .{ .make_absolute = true });
+            run.addArg("--native-units");
+            units.dependOn(&run.step);
+        } else {
+            _ = s.native_graph.testModule(units, native_unit_tests);
+        }
         s.native_owner_support.dependOn(units);
         const evaluator_unit_tests = s.nativeTestRoot(s.checked_launch);
         _ = s.native_graph.testModule(s.native_owner_support, evaluator_unit_tests);
@@ -1892,7 +1906,8 @@ const BuildGraph = struct {
         crash_module.addImport("protean_launch", s.checked_launch);
         // Private history/Worker access stays in the test graph. The Node
         // controller owns process death and independent reopen.
-        const crash_probe = s.recovery_probe orelse s.b.addTest(.{
+        const shared = if (qualifying) null else s.recovery_probe;
+        const crash_probe = shared orelse s.b.addTest(.{
             .name = "protean-recovery-crash",
             .root_module = crash_module,
             .filters = &.{"process-crash-controller-only"},

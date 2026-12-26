@@ -2,13 +2,14 @@
 // process opening the surviving namespace, never a graceful Service.close.
 import assert from 'node:assert/strict';
 import {spawn, spawnSync} from 'node:child_process';
-import {mkdtempSync, realpathSync, rmSync} from 'node:fs';
+import {appendFileSync, mkdtempSync, realpathSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
 
 const executable = process.argv[2];
+const progress = process.env.PROTEAN_QUALIFICATION_PROGRESS;
 const phases = [
   'control-submitted', 'lease-issued', 'original-unpublished',
   'child-snapshot-dispatched', 'child-model-dispatched', 'child-malformed-dispatched',
@@ -19,6 +20,8 @@ const phases = [
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'protean-recovery-crash-')));
 try {
   for (const phase of phases) {
+    const started = performance.now();
+    if (progress) appendFileSync(progress, `Running recovery test ${phase}\n`);
     const path = join(root, phase);
     const env = {...process.env, PROTEAN_CRASH_PATH: path, PROTEAN_CRASH_PHASE: phase};
     const child = spawn(executable, [], {env: {...env, PROTEAN_CRASH_MODE: 'crash'}, stdio: ['ignore', 'pipe', 'pipe']});
@@ -62,6 +65,8 @@ try {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await exited.catch(() => {});
     }
+    if (progress) appendFileSync(progress,
+      `Finished recovery test ${phase}: ${Math.round(performance.now() - started)} ms\n`);
   }
   console.log(JSON.stringify({recovery_process_crashes: phases.length, reopen_checks: phases.length * 2, original_reinvocations: 0, automatic_lookups: 0}));
 } finally { rmSync(root, {recursive: true, force: true}); }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test, {after} from 'node:test';
@@ -34,12 +34,12 @@ test "third" {
 `);
 let binaryReady = false;
 const groups = [['first'], ['second'], ['third']];
-function run(selection = groups, mode = '', selectedGroups, independent, ownerLane, shard) {
+function run(selection = groups, mode = '', selectedGroups, independent, ownerLane, shard, progress) {
   if (!binaryReady) {
     execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', source, '-Osafe', '--test-no-exec', `-femit-bin=${binary}`], {timeout: 300_000});
     binaryReady = true;
   }
-  const args = [runner, binary, JSON.stringify(selection)];
+  const args = [runner, binary, selection === '--native-units' ? selection : JSON.stringify(selection)];
   if (selectedGroups !== undefined) args.push(JSON.stringify(selectedGroups));
   if (independent || ownerLane) {
     if (selectedGroups === undefined) args.push('all');
@@ -49,7 +49,7 @@ function run(selection = groups, mode = '', selectedGroups, independent, ownerLa
   if (shard !== undefined) args.push(shard);
   const result = spawnSync(process.execPath, args, {
     cwd: directory, encoding: 'utf8', timeout: 10_000,
-    env: {...process.env, PROTEAN_QUALIFICATION_TEST_MODE: mode},
+    env: {...process.env, PROTEAN_QUALIFICATION_TEST_MODE: mode, PROTEAN_QUALIFICATION_PROGRESS: progress},
   });
   assert.ifError(result.error);
   assert.equal(result.signal, null);
@@ -61,6 +61,19 @@ test('qualification executes every real Zig test exactly once across independent
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /^3\/3 tests passed across 3 independent groups\./);
   for (const name of ['first', 'second', 'third']) assert.equal(result.stderr.split(`visited ${name}\n`).length - 1, 1);
+});
+
+test('native unit progress identifies the interrupted test without marking it finished', () => {
+  const progress = join(directory, 'progress');
+  const result = run('--native-units', 'exit', undefined, undefined, undefined, undefined, progress);
+  assert.notEqual(result.status, 0);
+  const events = readFileSync(progress, 'utf8').trim().split('\n');
+  assert.equal(events.length, 5);
+  assert.match(events[0], /^Running Zig test native_owner_tests.test.first$/);
+  assert.match(events[1], /^Finished Zig test native_owner_tests.test.first: \d+ ms, flags=0$/);
+  assert.match(events[3], /^Finished Zig test native_owner_tests.test.second:/);
+  assert.equal(events[4], 'Running Zig test native_owner_tests.test.third');
+  for (const mode of ['fail', 'skip', 'log', 'leak']) assert.notEqual(run('--native-units', mode).status, 0);
 });
 
 test('isolated cases execute once beside their siblings and respect group selection', () => {

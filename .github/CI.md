@@ -97,7 +97,10 @@ Ubuntu archive after it, and gives each mirror 20 seconds, so a stalled or
 unreachable mirror falls through to the next. Each test's start
 and finish is appended to the file `PROTEAN_QUALIFICATION_PROGRESS` names,
 which the job prints as it grows, so a job stopped by its time limit still shows
-which tests ran and for how long.
+which tests ran and for how long. Storage qualification runs the complete
+native unit executable in order and reports each recovery phase from before
+process launch through both reopens. Its standalone crash probe runs the same
+fixture without compiling the optional recurrence evaluator.
 
 Build jobs restore the dependency archives `setup` authenticates (the Kosmos
 and Horos packages and the source archives). Their cache key carries the host

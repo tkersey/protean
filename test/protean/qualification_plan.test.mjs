@@ -316,6 +316,7 @@ if (args[0] === 'build') {
     assert(storage.includes('check-native-units') && storage.includes('check-native-recovery-crash'));
     assert(!storage.includes('check-storage-power') && !storage.includes(generator));
     const macStorage = calls(mac(['--lane', 'storage']))[0];
+    assert([storage, macStorage].every(args => args.includes('-Dqualify-storage=true')));
     assert(macStorage.includes('check-storage-power') && macStorage.includes('check-native-units') &&
       macStorage.includes('check-native-recovery-crash'));
     const output = mac(['--lane', 'native'], {PAIR: scratch});

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+import {chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -103,6 +103,33 @@ test('checks the whole build manifest even when executable hash and length match
   pack();
   const retry = verify();
   assert.equal(retry.status, 0, retry.stderr);
+});
+
+test('read-only archive directories leave a reusable qualification workspace', t => {
+  const {stage, destination, pack, verify} = fixture(t);
+  const directories = ['adaptive-program', 'adaptive-example/skills/tool-construction'];
+  const manifest = join(stage, 'protean.build.json'), original = readFileSync(manifest);
+  const workspace = resolve(destination, '..');
+  pack();
+  const before = readdirSync(workspace).sort();
+  for (const valid of [false, true]) {
+    writeFileSync(manifest, valid ? original : '{}');
+    try {
+      for (const name of directories) chmodSync(join(stage, name), 0o555);
+      pack();
+    } finally {
+      for (const name of directories) chmodSync(join(stage, name), 0o755);
+    }
+    const result = verify();
+    if (valid) {
+      assert.equal(result.status, 0, result.stderr);
+      rmSync(destination, {recursive: true});
+    } else {
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /installed runtime differs from packaged manifest/);
+    }
+    assert.deepEqual(readdirSync(workspace).sort(), before);
+  }
 });
 
 test('archive verification ignores ambient tar exclusions', t => {

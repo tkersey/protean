@@ -1138,10 +1138,12 @@ default executable:
 node tools/native/install.mjs zig-out/bin/protean "$HOME/.local"
 ```
 
-CI does not publish product archives; install an executable you built from a
-checkout of the qualified commit. Use the `-Dahead` recipe above for the CI
-product's core selection. A build from the same commit can use a different
-tier and have a different executable identity.
+The successful terminal `native` job retains the Linux x86-64 archive for
+14 days. Match its commit, attempt and SHA-256 with the job summary. From
+the unpacked archive, run `node install.mjs ./protean "$HOME/.local"`.
+For a local build, use the `-Dahead` recipe above for the CI product's
+core selection. A build from the same commit can use a different tier
+and have a different executable identity.
 
 Its JSON output names `previous` and `current` executable paths. Keep the previous
 path with the corresponding state-directory location, and use it for the old

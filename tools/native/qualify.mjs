@@ -204,7 +204,8 @@ function inventory(work, prefix, host = measuredHost) {
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
     inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
   add('storage', build('check-native-units', 'check-native-recovery-crash',
-    ...(host === supportedHosts[0] ? ['check-storage-power'] : [])), ['setup']);
+    ...(host === supportedHosts[0] ? ['check-storage-power'] : []),
+    '-Dqualify-storage=true'), ['setup']);
   add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
   add('ahead-roots', [process.execPath, 'tools/native/ahead_roots.mjs', join(inputs, 'kosmos'), aheadRoots],
     ['setup']);
