@@ -979,8 +979,15 @@ operation is pending counts as one reopen. For `shutdown_cancel`, depth
 bounds the number of pumps between shutdown requests to less than the
 depth, with zero pumps at depth zero.
 
-The workspace suite covers `workspace` (sibling cleanup) and `guest`
-(controller succession). Leave the variable unset for qualification.
+The workspace suite covers `workspace` (sibling cleanup), `guest`
+(controller succession) and `preview` (cleanup during replacement).
+Leave the variable unset for qualification.
+
+The preview walk fills the prepared registry at a ready handoff, retires an
+authored controller, or replaces one during a protected cleanup. Steps
+select restarts and the handling of an older guest request. Seed 3 at
+depth two reopens before and after a refused replacement. Seed 1 reopens
+between the two preview turns during a third succession.
 
 The guest walk starts with one of four setups. A handoff can commit or
 stay with its predecessor when another identical request follows. For

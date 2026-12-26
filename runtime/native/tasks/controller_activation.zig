@@ -34,7 +34,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Records = @import("records.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Preview = @import("cleanup_preview.zig").Operations(Types, Self);
-        const Decision = union(enum) { prepare, cleanup_pending, activated: Step };
+        const Decision = union(enum) { prepare, previewing, cleanup_pending, activated: Step };
 
         pub fn advance(
             self: *Self,
@@ -42,7 +42,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: state.ControllerSuccession,
         ) !Decision {
-            if (!try Preview.permits(self, a, parent, initial)) return .cleanup_pending;
+            switch (try Preview.permits(self, a, parent, initial)) {
+                .refused => return .cleanup_pending,
+                .pending => return .previewing,
+                .permitted => {},
+            }
             return switch (initial.phase) {
                 .preparing => .prepare,
                 .ready => .{ .activated = try activateController(self, a, parent, initial) },
@@ -340,6 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .preserve,
                 &.{ .{ .task = value.id, .residual = records.residual.id }, .{ .task = value.id } },
             );
+            self.namespace.services.endPreviews(value.id);
             return .progressed;
         }
         fn activateDecodedController(

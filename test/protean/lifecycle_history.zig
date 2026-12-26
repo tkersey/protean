@@ -70,6 +70,7 @@ pub const Family = enum {
     restart_cancel,
     shutdown_cancel,
     guest,
+    preview,
 };
 
 pub const Guest = enum {

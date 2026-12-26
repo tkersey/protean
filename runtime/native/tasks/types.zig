@@ -187,7 +187,9 @@ pub const Work = struct {
         return true;
     }
 };
+const Preview = @import("cleanup_preview.zig").Pending;
 pub const Runnable = struct {
+    preview: ?*Preview = null,
     subject: workspace.Subject,
     authored_wait: ?state.Digest = null,
     policy_denied: bool = false,
@@ -234,10 +236,24 @@ pub const RunnableQueue = struct {
         }
         return null;
     }
+    pub fn takePreview(self: *RunnableQueue, id: state.TaskId) ?*Preview {
+        const index = self.find(.{ .task = id }, 0) orelse return null;
+        const slot = &self.rows.items(.preview)[index];
+        const held = slot.*;
+        slot.* = null;
+        return held;
+    }
+    pub fn clearPreviews(self: *RunnableQueue) void {
+        for (self.items(.preview)) |*slot| {
+            if (slot.*) |held| held.destroy();
+            slot.* = null;
+        }
+    }
     pub fn rejoin(self: *RunnableQueue, subject: workspace.Subject) void {
         const index = self.find(subject, 0) orelse return;
         if (index >= self.len or (index + 1) % self.len == self.cursor) return;
         const entry = self.rows.get(index);
+        self.items(.preview)[index] = null;
         self.removeAt(index);
         self.appendAssumeCapacity(entry);
     }
@@ -274,6 +290,7 @@ pub const RunnableQueue = struct {
             if (self.rows.items(.authored_wait)[index] != null) self.rows.swapRemove(index);
             return;
         }
+        if (self.items(.preview)[index]) |held| held.destroy();
         self.rows.orderedRemove(index);
         self.len -= 1;
         if (index < self.cursor) self.cursor -= 1;
@@ -616,6 +633,13 @@ pub const Services = struct {
             const index = queue.find(.{ .task = prior.task }, 0) orelse continue;
             const expected = queue.rows.items(.authored_wait)[index] orelse continue;
             if (same(&expected, &prior.id)) queue.removeAt(index);
+        }
+    }
+
+    pub fn endPreviews(self: Services, id: state.TaskId) void {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next) {
+            if (pool.runnable.takePreview(id)) |held| held.destroy();
         }
     }
 

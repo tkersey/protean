@@ -101,6 +101,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
             );
             try persist(self, a, value, parent.revision, "controller.preparation", .preserve);
+            if (value.controller_succession == null) self.namespace.services.endPreviews(value.id);
             if (parked) Scheduling.removeRoot(self, value.id);
             return .progressed;
         }
@@ -344,6 +345,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             converted: ?state.Reference,
         ) !Step {
             const private_ref = switch (try Activation.advance(self, a, parent, operation_value)) {
+                .previewing => return .progressed,
                 .cleanup_pending => return controllerPreparationFailure(
                     self,
                     a,

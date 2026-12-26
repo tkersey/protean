@@ -69,6 +69,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const Realization = @import("workspace_realization.zig").Operations(Types, Self);
+        const Guest = @import("workspace_guest_validation.zig").Operations(Types, Self);
         pub fn validateControllerResidual(
             self: *Self,
             allocator: std.mem.Allocator,
@@ -173,16 +174,53 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 binding.image,
                 residual.runtime,
             );
-            defer task_types.releasePrepared(host, executable.prepared);
+            var owned: ?kosmos.Prepared = executable.prepared;
+            defer if (owned) |held| task_types.releasePrepared(host, held);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
-            const origin = if (check == .advance)
-                try store(self).object(a, check.advance.value.checkpoint, null)
-            else
-                checkpoint;
             const control: data.invocation.Control = if (check == .advance)
                 try guestControl(self, a, check.advance.value, check.advance.occurrence)
             else
                 .none;
+            const sliced = check == .advance and executable.sliced();
+            const encoded = if (sliced)
+                try store(self).object(a, residual.outcome, null)
+            else
+                try observeResidualOutcome(self, a, executable, check, control, checkpoint);
+            defer a.free(encoded);
+            try validateResidualOutcome(
+                self,
+                a,
+                parent,
+                residual,
+                operation_value,
+                check != .current,
+                checkpoint,
+                encoded,
+            );
+            if (sliced) try Guest.validateResidualAdvance(
+                self,
+                a,
+                executable,
+                &owned,
+                binding.image,
+                check.advance.value.checkpoint,
+                control,
+                residual,
+            );
+        }
+        fn observeResidualOutcome(
+            self: *Self,
+            a: std.mem.Allocator,
+            executable: task_types.Executable,
+            check: ResidualCheck,
+            control: data.invocation.Control,
+            checkpoint: []const u8,
+        ) ![]const u8 {
+            const host = self.recordingHost();
+            const origin = if (check == .advance)
+                try store(self).object(a, check.advance.value.checkpoint, null)
+            else
+                checkpoint;
             const candidate = try host.restore(
                 executable.prepared,
                 self.allocator,
@@ -199,26 +237,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .checkpoint = .receipt,
                 },
             );
-            defer a.free(published.outcome.encoded);
+            errdefer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;
             defer self.allocator.free(receipt.state);
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, published.outcome.encoded);
-            defer outcome.deinit();
-            const actual = .{
-                .outcome = .{ .record = outcome.value },
-                .checkpoint = @as(?[]const u8, receipt.state),
-            };
-            try validateResidualOutcome(
-                self,
-                a,
-                parent,
-                residual,
-                operation_value,
-                check != .current,
-                checkpoint,
-                actual,
-            );
+            if (!same(checkpoint, receipt.state)) return error.InvalidArchive;
+            return published.outcome.encoded;
         }
         fn validateResidualOutcome(
             self: *Self,
@@ -228,17 +251,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_value: state.ControllerSuccession,
             historical: bool,
             checkpoint: []const u8,
-            actual: anytype,
+            encoded: []const u8,
         ) !void {
             const id = residual.id;
+            var actual = try data.invocation.decode(data.invocation.Outcome, a, encoded);
+            defer actual.deinit();
             const outcome =
-                try data.invocation.encodeOwned(data.invocation.Outcome, a, actual.outcome.record);
+                try data.invocation.encodeOwned(data.invocation.Outcome, a, actual.value);
             if (!std.meta.eql(residual.outcome, state.Reference{
                 .digest = storage.digest(outcome),
                 .bytes = outcome.len,
-            }) or !same(checkpoint, actual.checkpoint.?) or !same(
+            }) or !same(
                 @tagName(residual.outcome_kind),
-                @tagName(actual.outcome.record),
+                @tagName(actual.value),
             )) return error.InvalidArchive;
             try validateCancellation(
                 a,
@@ -246,7 +271,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .cancellation_applied = residual.cancellation_applied,
                     .cancellation = @as(?state.Reason, .{ .bytes = "Controller superseded" }),
                 },
-                actual.outcome.record,
+                actual.value,
                 checkpoint,
             );
             if (!residual.cancellation_applied and
@@ -254,12 +279,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     residual.current_occurrence,
                     operation_value.handoff,
                 ))) return error.InvalidArchive;
-            if (actual.outcome.record == .requested) {
+            if (actual.value == .requested) {
                 const occurrence_id = residual.current_occurrence orelse
                     return error.InvalidArchive;
                 var pending = try Records.read(self, a, .occurrence, occurrence_id, parent.id);
                 defer pending.deinit();
-                const bytes = actual.outcome.record.requested.request;
+                const bytes = actual.value.requested.request;
                 if (!std.meta.eql(pending.value.request_object, state.Reference{
                     .digest = storage.digest(bytes),
                     .bytes = bytes.len,

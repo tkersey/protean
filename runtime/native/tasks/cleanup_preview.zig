@@ -6,8 +6,24 @@ const state = @import("../state.zig");
 const Cleanup = @import("../store.zig").Cleanup;
 const types = @import("types.zig");
 
+const Result = enum { permitted, pending, refused };
+
+pub const Pending = struct {
+    allocator: std.mem.Allocator,
+    host: *kosmos.Host,
+    resident: kosmos.Resident,
+    key: state.Digest,
+    phase: enum { immediate, rebound, answer },
+
+    pub fn destroy(self: *Pending) void {
+        self.host.discardResident(self.resident) catch @panic("invalid preview candidate");
+        self.allocator.destroy(self);
+    }
+};
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
+        const Guest = @import("workspace_guest_validation.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Protocol = @import("controller_protocol.zig").Operations(Types, Self);
         const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
@@ -20,25 +36,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             allocator: std.mem.Allocator,
             parent: state.Task,
             initial: state.ControllerSuccession,
-        ) !bool {
+        ) !Result {
             const db = store(self);
-            if (!try Cleanup.active(db, parent)) return true;
+            if (!try Cleanup.active(db, parent)) return .permitted;
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const a = scratch.allocator();
             var pending = try Records.read(self, a, .occurrence, initial.handoff, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready or pending.value.residual != null or
-                pending.value.work != null) return false;
+                pending.value.work != null) return .refused;
             const interaction = try Cleanup.inheritedInteraction(db, pending.value, initial) orelse
-                return false;
+                return .refused;
             if (!contracts.eql(interaction.handoff, initial.handoff) or
-                interaction.model == null) return false;
+                interaction.model == null) return .refused;
             if (!contracts.eql(parent.controller_interaction, interaction.id) or
                 !contracts.eql(initial.outcome, parent.outcome)) return error.CorruptState;
             if (initial.operator_admission) |admission|
-                if (!contracts.eql(admission.occurrence, pending.value)) return false;
-            if (initial.phase == .preparing) return true;
+                if (!contracts.eql(admission.occurrence, pending.value)) return .refused;
+            if (initial.phase == .preparing) return .permitted;
             const encoded = try db.object(a, pending.value.request_object, null);
             var request = try data.invocation.decode(data.invocation.Request, a, encoded);
             defer request.deinit();
@@ -47,71 +63,177 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !contracts.eql(request.value.request_identity, pending.value.request))
                 return error.CorruptState;
             _ = try Protocol.controllerReply(self, a, parent, pending.value, request.value);
-            return finishes(self, a, parent, initial, interaction, request.value);
+            var held = self.runnable.takePreview(parent.id);
+            defer if (held) |turn| turn.destroy();
+            const proof: Proof = .{
+                .service = self,
+                .a = a,
+                .parent = parent,
+                .initial = initial,
+                .interaction = interaction,
+                .original = request.value,
+            };
+            const result = proof.advance(&held) catch |err| switch (kosmos.Scope.code(err)) {
+                error.RegistryFull, error.Limit, error.Capacity, error.Busy => {
+                    if (err != error.CapturedWorkspaceRefusal) return err;
+                    return .refused;
+                },
+                else => return err,
+            };
+            if (result == .pending) {
+                const queue = self.runnable;
+                const index = queue.find(.{ .task = parent.id }, 0) orelse
+                    return error.CorruptState;
+                if (index >= queue.len) return error.CorruptState;
+                queue.items(.preview)[index] = held.?;
+                held = null;
+            }
+            return result;
         }
 
-        fn finishes(
-            self: *Self,
+        const Proof = struct {
+            service: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             initial: state.ControllerSuccession,
             interaction: state.ControllerInteraction,
             original: data.invocation.Request,
-        ) !bool {
-            const binding = try Controller.controllerBinding(self, a, parent, initial.predecessor);
-            const host = self.recordingHost();
-            const executable = try Controller.prepareController(
-                self,
-                a,
-                parent.id,
-                binding.image,
-                parent.controller_runtime,
-            );
-            defer types.releasePrepared(host, executable.prepared);
-            const candidate = try host.restore(
-                executable.prepared,
-                self.allocator,
-                try store(self).object(a, initial.checkpoint, null),
-                executable.producer,
-            );
-            defer host.discardResident(candidate) catch @panic("invalid preview candidate");
-            const rebound = try advance(self, a, candidate, Cleanup.superseded) orelse return false;
-            if (rebound != .requested) return false;
-            var request = try data.invocation.decode(
-                data.invocation.Request,
-                a,
-                rebound.requested.request,
-            );
-            defer request.deinit();
-            if (!Cleanup.sameRebound(original, request.value)) return false;
-            const reply = try Obligation.answer(
-                self,
-                a,
-                parent,
-                initial,
-                interaction,
-                interaction.model.?,
-                request.value,
-            );
-            const bytes = try data.invocation.encodeOwned(data.invocation.Result, a, reply);
-            const result = try advance(self, a, candidate, .{ .reply = bytes }) orelse return false;
-            return result == .cancelled or result == .failed;
+
+            fn identity(proof: *const Proof, image: state.Reference) state.Digest {
+                const inputs = .{
+                    .operation = proof.initial.id,
+                    .operator = proof.initial.operator_admission != null,
+                    .controller = proof.initial.predecessor,
+                    .image = image,
+                    .checkpoint = proof.initial.checkpoint,
+                    .handoff = proof.initial.handoff,
+                    .model = proof.interaction.model.?,
+                    .offered = proof.interaction.offered,
+                    .request = proof.original.request_identity,
+                    .selected = proof.parent.controller_runtime != null,
+                    .runtime = proof.parent.controller_runtime orelse image,
+                };
+                return @import("protean_evaluator").recordDigest(@TypeOf(inputs), inputs);
+            }
+
+            fn open(proof: *const Proof, image: state.Reference, key: state.Digest) !*Pending {
+                const self = proof.service;
+                const host = self.recordingHost();
+                const executable = try Controller.prepareController(
+                    self,
+                    proof.a,
+                    proof.parent.id,
+                    image,
+                    proof.parent.controller_runtime,
+                );
+                defer types.releasePrepared(host, executable.prepared);
+                const bytes = try store(self).object(proof.a, proof.initial.checkpoint, null);
+                const resident = try host.restore(
+                    executable.prepared,
+                    self.allocator,
+                    bytes,
+                    executable.producer,
+                );
+                errdefer host.discardResident(resident) catch @panic("invalid preview candidate");
+                const sliced = executable.sliced();
+                if (sliced) try host.beginAdvance(
+                    resident,
+                    Cleanup.superseded,
+                    Cleanup.residual_quantum,
+                );
+                const turn = try self.allocator.create(Pending);
+                turn.* = .{
+                    .allocator = self.allocator,
+                    .host = host,
+                    .resident = resident,
+                    .key = key,
+                    .phase = if (sliced) .rebound else .immediate,
+                };
+                return turn;
+            }
+
+            fn advance(proof: *const Proof, held: *?*Pending) !Result {
+                const self = proof.service;
+                const a = proof.a;
+                const binding = try Controller.controllerBinding(
+                    self,
+                    a,
+                    proof.parent,
+                    proof.initial.predecessor,
+                );
+                const key = proof.identity(binding.image);
+                if (held.*) |turn| {
+                    if (!types.same(&turn.key, &key)) return error.CorruptState;
+                    const runtime = try Controller.controllerRuntime(
+                        self,
+                        a,
+                        proof.parent.id,
+                        binding.image,
+                        proof.parent.controller_runtime,
+                    );
+                    types.releaseRuntime(turn.host, runtime);
+                } else held.* = try proof.open(binding.image, key);
+                const turn = held.*.?;
+                const limit = try store(self).database.blobLimit();
+                const cut = if (turn.phase == .immediate)
+                    try publish(turn, a, Cleanup.superseded)
+                else
+                    try Guest.sliceTurn(turn.host, turn.resident, a) orelse return .pending;
+                const outcome = try validate(self, a, cut, limit) orelse return .refused;
+                if (turn.phase == .answer) return finished(outcome);
+                if (outcome != .requested) return .refused;
+                const bytes = try proof.answer(outcome.requested.request) orelse return .refused;
+                if (bytes.len > limit) return .refused;
+                const control: data.invocation.Control = .{ .reply = bytes };
+                if (turn.phase == .immediate) {
+                    const reply = try publish(turn, a, control);
+                    return finished(try validate(self, a, reply, limit) orelse return .refused);
+                }
+                try turn.host.beginAdvance(turn.resident, control, Cleanup.residual_quantum);
+                turn.phase = .answer;
+                return .pending;
+            }
+
+            fn answer(proof: *const Proof, encoded: []const u8) !?[]const u8 {
+                var request = try data.invocation.decode(data.invocation.Request, proof.a, encoded);
+                defer request.deinit();
+                if (!Cleanup.sameRebound(proof.original, request.value)) return null;
+                const reply = try Obligation.answer(
+                    proof.service,
+                    proof.a,
+                    proof.parent,
+                    proof.initial,
+                    proof.interaction,
+                    proof.interaction.model.?,
+                    request.value,
+                );
+                return try data.invocation.encodeOwned(data.invocation.Result, proof.a, reply);
+            }
+        };
+
+        fn finished(outcome: data.invocation.Outcome) Result {
+            return if (outcome == .cancelled or outcome == .failed) .permitted else .refused;
         }
 
-        fn advance(
-            self: *Self,
+        fn publish(
+            turn: *Pending,
             a: std.mem.Allocator,
-            candidate: kosmos.Resident,
             control: data.invocation.Control,
-        ) !?data.invocation.Outcome {
-            const limit = try store(self).database.blobLimit();
-            if (control == .reply and control.reply.len > limit) return null;
-            const published = try self.recordingHost().publish(
-                candidate,
+        ) !kosmos.Publication {
+            return turn.host.publish(
+                turn.resident,
                 .{ .encoded = a },
                 control,
                 .{ .quantum = Cleanup.residual_quantum, .checkpoint = .receipt },
             );
+        }
+
+        fn validate(
+            self: *Self,
+            a: std.mem.Allocator,
+            published: kosmos.Publication,
+            limit: usize,
+        ) !?data.invocation.Outcome {
             const receipt = published.checkpoint orelse return null;
             defer self.allocator.free(receipt.state);
             if (published.outcome.encoded.len > limit or receipt.state.len > limit) return null;

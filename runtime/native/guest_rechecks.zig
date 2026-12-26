@@ -14,7 +14,7 @@ pub const Recheck = struct {
     initial: []u8,
     control: []u8,
     quantum: u64,
-    guest_work: u64,
+    guest_work: ?u64,
     checkpoint: state.Reference,
     outcome: state.Reference,
     resident: ?kosmos.Resident = null,
