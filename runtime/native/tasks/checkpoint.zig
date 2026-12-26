@@ -873,14 +873,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // therefore cannot establish this agreement.
             if (value.cancellation_applied and value.cancellation == null)
                 return error.InvalidArchive;
-            var graph: ?data.state_image.Owned = null;
+            var graph: ?data.state_image.Borrowed = null;
             defer if (graph) |*decoded| decoded.deinit();
             const actual: ?data.invocation.Reason = switch (outcome) {
                 .cancelled => |cancelled| cancelled.reason,
                 .failed => |failure| failure.cancellation,
                 .completed => null,
                 else => blk: {
-                    graph = try data.state_image.decodeGraph(a, checkpoint);
+                    graph = try data.state_image.decodeGraphBorrowed(a, checkpoint, .{});
                     var found: ?data.invocation.Reason = null;
                     for (graph.?.state.nodes) |item| {
                         if (item.record != .exit) continue;

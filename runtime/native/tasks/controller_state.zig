@@ -218,12 +218,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task: state.TaskId,
             image: state.Reference,
             selected: ?state.Reference,
-        ) !task_types.Executable {
-            if (selected == null) return self.prepareStoredProgram(a, image);
+            scope: enum { all, authored },
+        ) !?task_types.Executable {
+            if (selected == null) {
+                if (scope == .authored and self.roots.producer() != .authored) return null;
+                return try self.prepareStoredProgram(a, image);
+            }
             const host = self.recordingHost();
             const runtime = try controllerRuntime(self, a, task, image, selected);
             defer task_types.releaseRuntime(host, runtime);
             const approval = try host.approval(runtime, a);
+            if (scope == .authored and approval.producer != .authored) return null;
             const bytes = try store(self).object(a, image, null);
             defer a.free(bytes);
             return .{

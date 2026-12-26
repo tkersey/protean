@@ -392,7 +392,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             const id = initial.id;
             const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
-            var decided = try cuts.decide(self, a, publication);
+            const authored = self.residents.active.?.driver.work.sliced();
+            var decided = try cuts.decide(Types, self, a, publication, null, authored);
             defer decided.deinit();
             var decision = try cuts.beginCut(
                 Types,

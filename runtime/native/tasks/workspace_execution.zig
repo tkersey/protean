@@ -2117,10 +2117,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Stepped {
             if (comptime !publishes(T) and !@import("workspace_guards.zig").publishes(T))
                 @compileError("workspace cut required");
+            const reason = cuts.cancellationAfter(initial, control);
             var decision = try cuts.begin(Types, self, a, .{
                 .task = initial.task,
                 .child = .{ .role = .work, .work = initial.id },
-            }, initial.id, publication, initial.guard != null, .forWork(initial, control));
+            }, initial.id, publication, initial.guard != null, .forWork(initial, control), reason);
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .hold or decision == .retry) return try holdWorkspace(
@@ -2229,7 +2230,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.cancellation != null) value.guard = null;
             if (value.guard) |guard| value.guard = try agreedGuard(guard);
             value.native_publication_nanoseconds +|= elapsed;
-            if (control == .cancel) value.cancellation_applied = true;
+            value.cancellation_applied = released.decided.cancellation_applied;
             if (consumed != null) {
                 value.current_occurrence = null;
                 value.current_port = null;

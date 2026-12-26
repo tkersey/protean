@@ -38,18 +38,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.ControllerSuccession,
         ) !Result {
             const db = store(self);
-            if (!try Cleanup.active(db, parent)) return .permitted;
+            const protected = try Cleanup.active(db, parent);
+            if (!protected and (initial.phase == .preparing or
+                (parent.controller_runtime == null and self.roots.producer() != .authored)))
+                return .permitted;
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const a = scratch.allocator();
             var pending = try Records.read(self, a, .occurrence, initial.handoff, parent.id);
             defer pending.deinit();
-            if (pending.value.state != .ready or pending.value.residual != null or
-                pending.value.work != null) return .refused;
+            if (pending.value.residual != null or pending.value.work != null) return .refused;
+            if (pending.value.state != .ready and (protected or pending.value.state != .not_sent))
+                return .refused;
             const interaction = try Cleanup.inheritedInteraction(db, pending.value, initial) orelse
                 return .refused;
-            if (!contracts.eql(interaction.handoff, initial.handoff) or
-                interaction.model == null) return .refused;
+            if (protected and (!contracts.eql(interaction.handoff, initial.handoff) or
+                interaction.model == null)) return .refused;
             if (!contracts.eql(parent.controller_interaction, interaction.id) or
                 !contracts.eql(initial.outcome, parent.outcome)) return error.CorruptState;
             if (initial.operator_admission) |admission|
@@ -58,11 +62,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const encoded = try db.object(a, pending.value.request_object, null);
             var request = try data.invocation.decode(data.invocation.Request, a, encoded);
             defer request.deinit();
-            const handoff = contracts.controller.handoff_identity;
-            if (!types.same(request.value.binding.semantic_identity, handoff) or
-                !contracts.eql(request.value.request_identity, pending.value.request))
+            if (!contracts.eql(request.value.request_identity, pending.value.request))
                 return error.CorruptState;
-            _ = try Protocol.controllerReply(self, a, parent, pending.value, request.value);
+            if (protected) {
+                const handoff = contracts.controller.handoff_identity;
+                if (!types.same(request.value.binding.semantic_identity, handoff))
+                    return error.CorruptState;
+                _ = try Protocol.controllerReply(self, a, parent, pending.value, request.value);
+            }
             var held = self.runnable.takePreview(parent.id);
             defer if (held) |turn| turn.destroy();
             const proof: Proof = .{
@@ -72,6 +79,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .initial = initial,
                 .interaction = interaction,
                 .original = request.value,
+                .protected = protected,
             };
             const result = proof.advance(&held) catch |err| {
                 if (err != error.CapturedWorkspaceRefusal) return err;
@@ -101,6 +109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.ControllerSuccession,
             interaction: state.ControllerInteraction,
             original: data.invocation.Request,
+            protected: bool,
 
             fn identity(proof: *const Proof, image: state.Reference) state.Digest {
                 const inputs = .{
@@ -110,7 +119,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .image = image,
                     .checkpoint = proof.initial.checkpoint,
                     .handoff = proof.initial.handoff,
-                    .model = proof.interaction.model.?,
+                    .model = proof.interaction.model orelse proof.initial.handoff,
+                    .protected = proof.protected,
                     .offered = proof.interaction.offered,
                     .request = proof.original.request_identity,
                     .selected = proof.parent.controller_runtime != null,
@@ -119,7 +129,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return @import("protean_evaluator").recordDigest(@TypeOf(inputs), inputs);
             }
 
-            fn open(proof: *const Proof, image: state.Reference, key: state.Digest) !*Pending {
+            fn open(proof: *const Proof, image: state.Reference, key: state.Digest) !?*Pending {
                 const self = proof.service;
                 const host = self.recordingHost();
                 const executable = try Controller.prepareController(
@@ -128,7 +138,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     proof.parent.id,
                     image,
                     proof.parent.controller_runtime,
-                );
+                    if (proof.protected) .all else .authored,
+                ) orelse return null;
                 defer types.releasePrepared(host, executable.prepared);
                 const bytes = try store(self).object(proof.a, proof.initial.checkpoint, null);
                 const resident = try host.restore(
@@ -175,7 +186,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         proof.parent.controller_runtime,
                     );
                     types.releaseRuntime(turn.host, runtime);
-                } else held.* = try proof.open(binding.image, key);
+                } else held.* = try proof.open(binding.image, key) orelse return .permitted;
                 const turn = held.*.?;
                 const limit = try store(self).database.blobLimit();
                 const cut = if (turn.phase == .immediate)
@@ -183,6 +194,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     try Guest.sliceTurn(turn.host, turn.resident, a) orelse return .pending;
                 const outcome = try validate(self, a, cut, limit) orelse return .refused;
+                if (!proof.protected) return .permitted;
                 if (turn.phase == .answer) return finished(outcome);
                 if (outcome != .requested) return .refused;
                 const bytes = try proof.answer(outcome.requested.request) orelse return .refused;

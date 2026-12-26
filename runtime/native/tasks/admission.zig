@@ -150,7 +150,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .certified = publication.certified,
                 .owned = publication.owned,
             };
-            var decided = try cuts.decide(self, a, published);
+            const authored = self.roots.producer() == .authored;
+            var decided = try cuts.decide(Types, self, a, published, null, authored);
             defer decided.deinit();
             var refused = cuts.refusal(&decided, published, .absent) orelse return null;
             refused.settlement = root.rejected(publication.certified);

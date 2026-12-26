@@ -491,7 +491,7 @@ pub const Cleanup = struct {
         if (!contracts.eql(expected.state, final.state)) return error.InvalidArchive;
     }
 
-    fn cutAt(p: Occurrence, cut: ?u64) !Occurrence {
+    pub fn cutAt(p: Occurrence, cut: ?u64) !Occurrence {
         if (cut == null) return p;
         if (p.state != .ready or (p.workspace_cut != null and
             p.workspace_cut != cut)) return error.StaleOccurrence;

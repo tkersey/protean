@@ -180,7 +180,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .checkpoint = publication.checkpoint,
                 .certified = publication.certified,
                 .owned = publication.owned,
-            }, &checked);
+            }, &checked, initial, control);
             defer decided.deinit();
             const ending = if (decided.outcome) |held| endingOf(held.value) else .retire;
             const validation = prepareRootPublication(self, a, initial, &decided, &checked);
@@ -213,6 +213,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 publication,
                 prepared,
                 .{
+                    .cancellation_applied = cut.decided.cancellation_applied,
                     .certified = cut.publication.certified,
                     .source = try root.source(),
                     .held = cut.comparison,
@@ -419,7 +420,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.current_occurrence = null;
             value.schedule = .active;
             value.blocker = null;
-            if (control == .cancel) value.cancellation_applied = true;
+            value.cancellation_applied = settled.cancellation_applied;
             const published = try store(self).advance(
                 Publish,
                 .{ .task = value.id },
@@ -483,6 +484,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         const Settled = struct {
+            cancellation_applied: bool,
             certified: ?evaluator.Certified,
             source: evaluator.Source,
             held: ?certification.Held,

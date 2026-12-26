@@ -173,7 +173,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 binding.image,
                 residual.runtime,
-            );
+                .all,
+            ) orelse unreachable;
             var owned: ?kosmos.Prepared = executable.prepared;
             defer if (owned) |held| task_types.releasePrepared(host, held);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
@@ -1093,7 +1094,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.blocker = null;
             const task_id = parent.id;
             const id = residual.id;
-            residual.cancellation_applied = residual.cancellation_applied or control == .cancel;
+            residual.cancellation_applied = released.decided.cancellation_applied;
             residual.execution_revision = try std.math.add(u64, residual.execution_revision, 1);
             residual.current_occurrence = null;
             turn_verdict.endOuter(&residual, null);
@@ -1237,7 +1238,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control_revision = residual.control_revision,
                 .blocker = residual.blocker,
                 .cancel = control == .cancel,
-            });
+            }, cuts.cancellationAfter(residual, control));
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .refused) {

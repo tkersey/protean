@@ -72,6 +72,8 @@ pub const Family = enum {
     guest,
     preview,
     cuts,
+    ordinary,
+    membership,
 };
 
 pub const Guest = enum {

@@ -617,18 +617,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const first = try firstPublication(self, a, driver);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
-            var publication = switch (first) {
+            var cut = switch (first) {
                 .published => |value| value,
                 .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
-            defer a.free(publication.outcome);
+            defer a.free(cut.outcome);
             const basis: stage.Basis =
                 .{ .revision = 0, .control = request, .control_revision = null };
             const work = stage.Publisher.of(subject, .work);
-            var decision = try cuts.begin(Types, self, a, work, null, publication, false, basis);
+            var decision = try cuts.begin(Types, self, a, work, null, cut, false, basis, null);
             defer decision.deinit();
             defer store(self).rollback();
-            if (decision == .refused) return refuseStartedCut(self, driver, decision, publication);
+            if (decision == .refused) return refuseStartedCut(self, driver, decision, cut);
             var blocker: ?state.Blocker = null;
             if (decision != .release) {
                 blocker = initialBlocker(decision);
@@ -639,7 +639,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &latest,
                     id,
                     image,
-                    &publication,
+                    &cut,
                     basis,
                     blocker,
                 );
@@ -704,7 +704,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
             const work = stage.Publisher.of(subject, .work);
             const decision =
-                try cuts.begin(Types, self, a, work, null, publication.*, false, basis);
+                try cuts.begin(Types, self, a, work, null, publication.*, false, basis, null);
             if (decision == .refused) {
                 var refused = decision.refused;
                 if (refused.settles()) {

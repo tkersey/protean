@@ -727,11 +727,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer residual.deinit();
                     const entry =
                         validation.residuals.getPtr(id) orelse return error.InvalidArchive;
-                    const last = entry.publication orelse return error.InvalidArchive;
                     const kept = try residualPublication(
                         validation.service,
                         validation.a,
                         residual.value,
+                    );
+                    const last = try entry.beforePublication(
+                        validation.service,
+                        validation.a,
+                        validation.parent,
+                        kept,
+                        validation.parent.event_high,
                     );
                     const turn: turn_verdict.Turn = .{ .residual = &residual.value };
                     try entry.turn.stamp(last.cut, kept.cut);

@@ -11,7 +11,15 @@ const Driver = evaluator.Driver;
 const Outcome = data.invocation.Outcome;
 const Request = data.invocation.Request;
 
+pub fn cancellationAfter(value: anytype, control: data.invocation.Control) ?state.Reason {
+    if (!value.cancellation_applied and control != .cancel) return null;
+    if (@TypeOf(value) == state.ControllerResidual)
+        return .{ .bytes = @import("../store.zig").Cleanup.superseded.cancel.text };
+    return value.cancellation.?;
+}
+
 pub const Decided = struct {
+    cancellation_applied: bool = false,
     outcome: ?data.invocation.Owned(Outcome) = null,
     request: ?data.invocation.Owned(Request) = null,
     cause: ?evaluator.Cut = null,
@@ -29,7 +37,14 @@ pub const Decided = struct {
     }
 };
 
-pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Publication) !Decided {
+pub fn decide(
+    comptime Types: type,
+    service: anytype,
+    a: std.mem.Allocator,
+    publication: Driver.Publication,
+    reason: ?state.Reason,
+    authored: bool,
+) !Decided {
     var decided: Decided = .{};
     errdefer decided.deinit();
     if (Driver.cutOf(publication.owned)) |cause| {
@@ -55,6 +70,20 @@ pub fn decide(service: anytype, a: std.mem.Allocator, publication: Driver.Public
     const limit = try service.namespace.store.database.blobLimit();
     if (publication.outcome.len > limit or publication.checkpoint.len > limit)
         decided.refuse(.oversize, error.Capacity);
+    if (decided.cause != null) return decided;
+    const outcome = decided.outcome.?.value;
+    if (!authored and reason == null and outcome != .cancelled and outcome != .failed)
+        return decided;
+    const Checkpoint = @import("checkpoint.zig").Operations(Types, @TypeOf(service.*));
+    Checkpoint.validateCancellation(a, .{
+        .cancellation_applied = reason != null,
+        .cancellation = reason,
+    }, outcome, publication.checkpoint) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        decided.refuse(.undecodable, err);
+        return decided;
+    };
+    decided.cancellation_applied = reason != null;
     return decided;
 }
 
@@ -93,8 +122,12 @@ pub fn decideRoot(
     a: std.mem.Allocator,
     publication: Driver.Publication,
     result: *Result(Types),
+    initial: state.Task,
+    control: data.invocation.Control,
 ) !Decided {
-    var decided = try decide(service, a, publication);
+    const selected = initial.controller_runtime != null or service.roots.producer() == .authored;
+    const reason = cancellationAfter(initial, control);
+    var decided = try decide(Types, service, a, publication, reason, selected);
     errdefer decided.deinit();
     if (decided.cause != null) return decided;
     const limit = try service.namespace.store.database.blobLimit();
@@ -188,8 +221,10 @@ pub fn begin(
     publication: evaluator.Driver.Publication,
     guarded: bool,
     basis: stage.Basis,
+    reason: ?state.Reason,
 ) !Decision {
-    var decided = try decide(service, a, publication);
+    const driver = service.residents.active.?.driver.work;
+    var decided = try decide(Types, service, a, publication, reason, driver.sliced());
     defer decided.deinit();
     return beginCut(
         Types,
@@ -200,7 +235,7 @@ pub fn begin(
         publication,
         guarded,
         basis,
-        try service.residents.active.?.driver.work.source(),
+        try driver.source(),
         &decided,
     );
 }

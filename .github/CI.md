@@ -980,8 +980,9 @@ bounds the number of pumps between shutdown requests to less than the
 depth, with zero pumps at depth zero.
 
 The workspace suite covers `workspace` (sibling cleanup), `guest`
-(controller succession), `preview` (cleanup during replacement) and `cuts`
-(guest progress under operator-approved runtimes).
+(controller succession), `preview` (cleanup during replacement), `cuts`
+(guest progress under operator-approved runtimes), `ordinary` (adoption
+before cleanup) and `membership` (workspace reads during cleanup).
 Leave the variable unset for qualification.
 
 The `cuts` walk installs a controller that can make another request in
@@ -990,6 +991,13 @@ returns after accepting each reply. Both exercise a gap between the reply
 and the next request. Seeds 2 and 0 exercise a runtime that ignores or
 declines cancellation. The predecessor must keep and answer the request.
 For example, run `PROTEAN_HISTORY=cuts,2,1` with the workspace command above.
+
+At depth one, `ordinary` varies a refused cancellation, a ready or unsent
+request and a restart before resuming the predecessor. Seed 2 exercises
+ignored cancellation with an unsent request. The `membership` walk at depth
+one covers a rejected lookup (seed 112) and a wait that handles the missing
+view (seed 111). Both acquire the view after the request and replay the
+earlier observation. Use `all` to include the corresponding ordinary reads.
 
 The preview walk fills the prepared registry at a ready handoff, retires an
 authored controller, or replaces one during a protected cleanup. Steps

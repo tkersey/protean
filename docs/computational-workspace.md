@@ -519,6 +519,15 @@ preparation reports `ControllerCleanupPending` and the predecessor keeps the
 request. In particular, a second deliberate request in that preview requires
 the predecessor to continue.
 
+Before replacing an authored controller during ordinary execution, the
+service previews the first supersession turn in the same slices as live
+cleanup. The guest must record the cancellation reason. It may pause or
+issue a fresh cleanup request. For operator adoption, a guest that ignores
+or declines cancellation keeps its request. The service parks that controller
+and reports `ControllerCleanupPending`.
+A turn that keeps running without a result can keep preparation pending.
+The owner can still run other tasks between slices.
+
 Inspect residual references through `work.inspect`. Use `work.park`, `advance`
 or `cancel` with the observed execution and control revisions. An already
 committed handoff receives the recorded response once, without another
