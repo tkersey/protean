@@ -681,7 +681,13 @@ const Audit = struct {
         };
         var route = try self.record(.execution_route, key.task, item.occurrence);
         defer route.deinit();
-        try self.recoveryRoute(key, item, route.value, &binding);
+        var attempt = try self.record(.attempt, key.task, item.attempt);
+        defer attempt.deinit();
+        if (!contracts.eql(attempt.value.id, item.attempt) or
+            !contracts.eql(attempt.value.occurrence, item.occurrence)) return error.CorruptState;
+        if (attempt.value.preparation_cut) |at|
+            binding.consumer_cut = try self.recoveryCut(task, at);
+        try self.recoveryRoute(key, attempt.value, route.value, &binding);
         const finding = try self.store.project(
             registry.RecoveryFinding,
             self.a,
@@ -701,10 +707,32 @@ const Audit = struct {
         );
         try self.recoveryFinding(key, item, finding);
     }
+    fn recoveryCut(self: *Audit, task: state.Task, at: u64) !registry.ConsumerCut {
+        if (at == 0 or at >= task.event_high) return error.CorruptState;
+        var cursor = task.controller;
+        var after: ?u64 = null;
+        while (cursor) |id| {
+            var saved = try self.record(.controller_binding, task.id, id);
+            defer saved.deinit();
+            const controller = saved.value;
+            if (after) |later| if (controller.activated_at >= later) return error.CorruptState;
+            if (controller.activated_at <= at) break;
+            after = controller.activated_at;
+            cursor = controller.predecessor;
+        }
+        const history = @import("tasks/consumer_cut.zig");
+        const a = self.store.allocator;
+        return .{
+            .event_watermark = at,
+            .controller = cursor,
+            .controller_epoch = try history.controllerEpochAt(self.store, a, task, at),
+            .next_message = try history.controllerNextMessageAt(self.store, a, task, at),
+        };
+    }
     fn recoveryRoute(
         self: *Audit,
         key: Key,
-        item: state.Reconciliation,
+        attempt: state.Attempt,
         route: storage.Record("execution_route"),
         binding: *registry.ProjectionBinding,
     ) !void {
@@ -716,34 +744,59 @@ const Audit = struct {
                 defer trial.deinit();
                 binding.trial = .{ .work = id, .view = trial.value.view };
             }
+            return;
         }
-        if (route.work == null and
-            route.residual == null) if (route.interaction) |id|
-        {
-            var interaction = try self.record(.controller_interaction, key.task, id);
-            defer interaction.deinit();
-            var controller = try self.record(
-                .controller_binding,
-                key.task,
-                interaction.value.controller,
-            );
-            defer controller.deinit();
-            if (!std.meta.eql(
-                route.controller,
-                controller.value.id,
-            ) or !std.meta.eql(
-                interaction.value.model,
-                item.occurrence,
-            )) return error.CorruptState;
-            var attempt = try self.record(.attempt, key.task, item.attempt);
-            defer attempt.deinit();
-            const context = attempt.value.controller_context orelse return error.CorruptState;
-            binding.controller = .{
-                .binding = controller.value.id,
-                .epoch = context.epoch,
-                .program = controller.value.program_identity,
-                .overlay = context.overlay,
-            };
+        if (route.residual) |id| {
+            if (attempt.controller_context == null) return;
+            if (!attempt.inference) return error.CorruptState;
+            var row = try self.record(.controller_residual, key.task, id);
+            defer row.deinit();
+            var op = try self.record(.controller_succession, key.task, row.value.succession);
+            defer op.deinit();
+            var origin = try self.record(.execution_route, key.task, op.value.handoff);
+            defer origin.deinit();
+            if (op.value.operator_admission == null or op.value.phase != .activated or
+                !contracts.eql(op.value.residual, id) or
+                !contracts.eql(route.controller, op.value.predecessor) or
+                !contracts.eql(origin.value.controller, route.controller))
+                return error.CorruptState;
+            return self.recoveryController(key, attempt, origin.value, binding, true);
+        }
+        if (route.interaction != null)
+            try self.recoveryController(key, attempt, route, binding, false);
+    }
+    fn recoveryController(
+        self: *Audit,
+        key: Key,
+        attempt: state.Attempt,
+        route: storage.Record("execution_route"),
+        binding: *registry.ProjectionBinding,
+        inherited: bool,
+    ) !void {
+        const id = route.interaction orelse return error.CorruptState;
+        var interaction = try self.record(.controller_interaction, key.task, id);
+        defer interaction.deinit();
+        var controller = try self.record(
+            .controller_binding,
+            key.task,
+            interaction.value.controller,
+        );
+        defer controller.deinit();
+        const model = if (inherited) route.id else attempt.occurrence;
+        if (!contracts.eql(route.controller, controller.value.id) or
+            !contracts.eql(interaction.value.model, model)) return error.CorruptState;
+        const context = attempt.controller_context orelse return error.CorruptState;
+        if (inherited and !contracts.eql(context, .{
+            .epoch = interaction.value.epoch,
+            .event_cut = interaction.value.event_cut,
+            .next_message = interaction.value.next_message,
+            .overlay = interaction.value.overlay,
+        })) return error.CorruptState;
+        binding.controller = .{
+            .binding = controller.value.id,
+            .epoch = context.epoch,
+            .program = controller.value.program_identity,
+            .overlay = context.overlay,
         };
     }
     fn recoveryFinding(

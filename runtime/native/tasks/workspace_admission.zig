@@ -632,13 +632,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: @This(),
                     selection: @FieldType(workspace.PublicationCommand, "residual"),
                 ) !state.Digest {
-                    return try operation(workspace.ResidualControlRequest, ctx.a, .{
+                    const request = try operation(workspace.ResidualControlRequest, ctx.a, .{
                         .task = ctx.parent.id,
                         .residual = ctx.admission.work,
                         .execution = selection.execution,
                         .control = selection.control,
                         .command = selection.command,
                     });
+                    if (selection.command == .infer_once) {
+                        const Grant = @import("cleanup_grant.zig").Operations(Types, Self);
+                        const ref = try Grant.observation(
+                            ctx.self,
+                            ctx.a,
+                            ctx.event_value,
+                            ctx.admission.work,
+                            selection.command.infer_once.operation,
+                            request,
+                        ) orelse return error.InvalidArchive;
+                        if (!contracts.eql(ctx.admission.observation, ref))
+                            return error.InvalidArchive;
+                    }
+                    return request;
                 }
 
                 fn requestSpecialize(

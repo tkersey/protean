@@ -511,13 +511,38 @@ Unknown or active dispatch and unavailable private-state translation block recov
 Conversion uses current owner facts; failed operator preparation leaves the old
 controller parked. Replaying the same operation returns its original admission.
 
-The superseded execution becomes a residual under its original image. It may
-only unwind qualified cleanup. Inspect residual references through `work.inspect`
-and use `work.park`, `advance` or `cancel` with their execution/control revisions.
+The superseded execution becomes a residual under its original image. The
+service owns its outstanding guest requests. A successor can take over during
+a protected handoff when the service can reproduce the pending request under
+supersession and prove that its bound answer finishes cleanup. Otherwise
+preparation reports `ControllerCleanupPending` and the predecessor keeps the
+request. In particular, a second deliberate request in that preview requires
+the predecessor to continue.
+
+Inspect residual references through `work.inspect`. Use `work.park`, `advance`
+or `cancel` with the observed execution and control revisions. An already
+committed handoff receives the recorded response once, without another
+adoption. An explicit operator replacement returns the response with
+`ControllerSuperseded`. No residual can select a controller.
+
+An older build using the same state format could transfer an unsent model
+request during operator adoption. Cancelling ordinary body execution
+can also enter cleanup that makes a fresh request. The first case preserves
+the original offer and controller context. In the second case the service
+prepares the new offer without a controller role. Each model request waits for
+the native service owner to call
+`Service.authorizeCleanup(allocator, operation_id, task_id, residual_id, execution_revision, control_revision, occurrence_id)`.
+Use the current residual occurrence after supersession. The grant allows one
+attempt under normal capability checks and task accounting. A later control
+supersedes it. Replaying a receipt, advancing or cancelling cannot renew it.
+Confirmed non-transmission requires a new grant for the same occurrence.
+
 Retained observations preserve the published cleanup state at their event cut.
-Unknown delivery remains unresolved and cannot be reinterpreted as completion.
-Root completion does not imply that residual cleanup is complete. The existing
-reconciliation API handles an unknown residual occurrence using its real binding.
+Root completion does not imply that residual cleanup is complete. Reconcile
+unknown delivery against the original attempt. A refused capture retains its
+evidence until the owner supplies an admissible disposition. The grant is a
+native service operation. It adds no method to the agent protocol. Readers
+predating the grant cannot replay histories that contain it.
 
 A controller `work.start` requires an explicit `trial` binding. Synthetic bindings
 name exact typed payload/response pairs and a frozen task view. Unseen requests

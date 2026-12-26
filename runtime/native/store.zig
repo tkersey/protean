@@ -325,24 +325,118 @@ pub const Cleanup = struct {
         if (@TypeOf(next) == state.Task and next.controller != null and
             next.controller_succession == null and !old.cancellation_applied and !old.cancelling and
             (prior.value.state == .ready or prior.value.state == .not_sent) and
-            contracts.eql(prior.value.id, id) and !try active(db, old))
+            contracts.eql(prior.value.id, id))
         {
-            if (try successionTransferred(db, h.task, old)) return;
+            if (try successionTransferred(db, prior.value, old)) return;
         }
         return error.UnsettledOccurrence;
     }
 
-    fn successionTransferred(db: *Store, task_id: state.TaskId, old: Row) !bool {
+    fn successionTransferred(db: *Store, prior: Occurrence, old: Row) !bool {
+        const task_id = prior.task;
         var task = try db.decodedTask(db.allocator, task_id);
         defer task.deinit();
         const seq = task.value.controller_succession orelse return false;
         var transfer = try read(db, "controller_succession", seq, task_id);
         defer transfer.deinit();
         const moved = transfer.value.residual orelse return false;
-        const residual = try subject(db, .{ .task = task_id, .residual = moved });
-        return transfer.value.phase == .activated and residual.schedule != .parked and
-            residual.outcome_kind != .completed and residual.outcome_kind != .failed and
-            residual.outcome_kind != .cancelled and old.sameState(residual);
+        var saved = try read(db, "controller_residual", moved, task_id);
+        defer saved.deinit();
+        const residual = saved.value;
+        if (transfer.value.phase != .activated or residual.schedule == .parked or
+            residual.outcome_kind != .requested or !old.sameState(residual)) return false;
+        if (!try active(db, old)) return true;
+        const interaction = try inherited(db, residual, prior, transfer.value) orelse return false;
+        return prior.state == .ready and contracts.eql(interaction.handoff, prior.id);
+    }
+
+    const invocation = @import("horos_data").invocation;
+    pub const residual_quantum: u64 = 256;
+    pub const superseded: invocation.Control = .{ .cancel = .{ .text = "Controller superseded" } };
+
+    pub fn inherited(
+        db: *Store,
+        residual: state.ControllerResidual,
+        p: Occurrence,
+        op: state.ControllerSuccession,
+    ) !?state.ControllerInteraction {
+        if (residual.cancellation_applied or p.work != null or p.residual != null or
+            (p.state != .ready and p.state != .not_sent) or
+            !contracts.eql(residual.current_occurrence, p.id) or
+            !contracts.eql(residual.task, p.task) or !contracts.eql(op.task, p.task) or
+            !contracts.eql(residual.succession, op.id) or
+            !contracts.eql(op.residual, residual.id) or
+            op.phase != .activated or op.activation_event == null or op.activated_epoch == null or
+            !contracts.eql(op.predecessor, residual.controller) or
+            !contracts.eql(op.checkpoint, residual.initial_checkpoint) or
+            !contracts.eql(op.checkpoint, residual.checkpoint) or
+            !contracts.eql(op.outcome, residual.outcome) or !contracts.eql(op.handoff, p.id))
+            return null;
+        const interaction = try inheritedInteraction(db, p, op) orelse return null;
+        if (p.state == .ready and contracts.eql(interaction.handoff, p.id)) return interaction;
+        if (op.operator_admission != null and interaction.handoff == null and
+            contracts.eql(interaction.model, p.id)) return interaction;
+        return null;
+    }
+
+    pub fn inheritedInteraction(
+        db: *Store,
+        p: Occurrence,
+        op: state.ControllerSuccession,
+    ) !?state.ControllerInteraction {
+        if (!contracts.eql(op.handoff, p.id) or !contracts.eql(op.task, p.task)) return null;
+        var route = try read(db, "execution_route", p.id, p.task);
+        defer route.deinit();
+        const id = route.value.interaction orelse return null;
+        if (route.value.work != null or route.value.residual != null or
+            !contracts.eql(route.value.controller, op.predecessor)) return null;
+        var saved = try read(db, "controller_interaction", id, p.task);
+        defer saved.deinit();
+        const interaction = saved.value;
+        if (!contracts.eql(interaction.id, id) or !contracts.eql(interaction.task, p.task) or
+            !contracts.eql(interaction.controller, op.predecessor)) return null;
+        if (op.operator_admission == null and !contracts.eql(op.id, id)) return null;
+        return interaction;
+    }
+
+    pub fn mayRebind(db: *Store, residual: state.ControllerResidual, p: Occurrence) !bool {
+        var op = try read(db, "controller_succession", residual.succession, p.task);
+        defer op.deinit();
+        return try inherited(db, residual, p, op.value) != null;
+    }
+
+    pub fn sameRebound(before: invocation.Request, after: invocation.Request) bool {
+        var expected = before.binding;
+        expected.pending_state_digest = after.binding.pending_state_digest;
+        return !contracts.eql(before.request_identity, after.request_identity) and
+            contracts.eql(expected, after.binding);
+    }
+
+    fn consumeRebound(
+        db: *Store,
+        h: Handle,
+        p: Occurrence,
+        reason: invocation.Reason,
+        outcome: []const u8,
+    ) !Occurrence {
+        const id = h.residual orelse return error.UnsettledOccurrence;
+        if (!contracts.eql(superseded.cancel, reason)) return error.InvalidControl;
+        var saved = try read(db, "controller_residual", id, h.task);
+        defer saved.deinit();
+        if (!try mayRebind(db, saved.value, p)) return error.UnsettledOccurrence;
+        const a = db.allocator;
+        var decoded = try invocation.decode(invocation.Outcome, a, outcome);
+        defer decoded.deinit();
+        if (decoded.value != .requested) return error.UnsettledOccurrence;
+        const bytes = try db.object(a, p.request_object, null);
+        defer a.free(bytes);
+        var before = try invocation.decode(invocation.Request, a, bytes);
+        defer before.deinit();
+        var after = try invocation.decode(invocation.Request, a, decoded.value.requested.request);
+        defer after.deinit();
+        if (!contracts.eql(before.value.request_identity, p.request) or
+            !sameRebound(before.value, after.value)) return error.UnsettledOccurrence;
+        return occurrence.consumed(p, p.binding(h.task), .cancel, .preempt);
     }
 
     pub fn reopened(db: *Store, row: anytype, p: Occurrence) !void {
@@ -603,7 +697,6 @@ pub const Cleanup = struct {
         if (pending.value.residual == null or pending.value.state != .refused or
             !contracts.eql(pending.value.state.refused.id, attempt))
             return error.UnsettledOccurrence;
-        const invocation = @import("horos_data").invocation;
         const bytes = try invocation.encodeOwned(invocation.Result, db.allocator, .{
             .request_identity = pending.value.request,
             .value = answer_event.value.bytes,
@@ -2356,6 +2449,7 @@ pub const Store = struct {
                 @import("tasks/workspace_waits.zig"),
                 @import("tasks/workspace_interaction.zig"),
                 @import("tasks/controller_succession.zig"),
+                @import("tasks/controller_residuals.zig"),
             })) @compileError("immediate settlement belongs to effect owners"),
             .answered => if (!@import("tasks/messages.zig").publishes(T))
                 @compileError("question answers belong to message handling"),
@@ -2483,7 +2577,11 @@ pub const Store = struct {
         if (h.residual != null and !row.cancellation_applied and choice != .cancel)
             return error.InvalidControl;
         const cancelling = row.cancelling or (h.work != null and choice != .reply);
-        const next = try Cleanup.consumeAt(self, row, p, p.binding(h.task), choice, cancelling);
+        const next = if (h.residual != null and choice == .cancel and
+            try Cleanup.protectedAt(self, row, p))
+            try Cleanup.consumeRebound(self, h, p, guest_control.cancel, publication.outcome)
+        else
+            try Cleanup.consumeAt(self, row, p, p.binding(h.task), choice, cancelling);
         try self.replaceRecord(occurrence.Occurrence, "occurrence", id, h.task, next);
         cut.consumed = next;
         return cut;

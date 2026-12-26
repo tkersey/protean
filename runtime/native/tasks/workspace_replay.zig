@@ -111,6 +111,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer replies.deinit();
             var residuals: std.AutoHashMap(state.Digest, ResidualValidation.History) = .init(a);
             defer residuals.deinit();
+            var issued: std.AutoHashMap(state.Digest, void) = .init(a);
+            defer issued.deinit();
             var boots: std.AutoHashMap(state.Digest, BootCut) = .init(a);
             defer boots.deinit();
             var validation: PublicationValidation = .{
@@ -127,6 +129,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .admissions = &admissions,
                 .replies = &replies,
                 .residuals = &residuals,
+                .issued_occurrences = &issued,
                 .boots = &boots,
             };
             try validation.admitReceipts();
@@ -164,6 +167,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, ResidualValidation.History),
+                issued_occurrences: *std.AutoHashMap(state.Digest, void),
                 boots: *std.AutoHashMap(state.Digest, BootCut),
                 root_record: ?state.CutRecord = null,
                 root_turn: turn_verdict.TurnHistory = .{},
@@ -430,6 +434,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                         const position_row = try validation.residuals.getOrPut(item.value.id);
                         if (!position_row.found_existing) position_row.value_ptr.* = .{};
+                        const history = position_row.value_ptr;
+                        if (item.occurrence) |pending| {
+                            if (history.publication == null or
+                                (event_value.kind == .workspace_progress and
+                                    history.publication.?.value.execution_revision !=
+                                        item.value.execution_revision))
+                            {
+                                const known =
+                                    try validation.issued_occurrences.getOrPut(pending.id);
+                                if (known.found_existing) return error.InvalidArchive;
+                            }
+                        }
                         if (validation.root_history.waking(event_value.revision))
                             try position_row.value_ptr.requireWake(item);
                         const writer = try ResidualValidation.validateResidualPublication(

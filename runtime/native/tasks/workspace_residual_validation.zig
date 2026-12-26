@@ -22,11 +22,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const validateControllerReadCut = Replay.validateControllerReadCut;
         const validateResidualObservation = Residuals.validateResidualObservation;
         const workspaceInterruptedAt = Access.workspaceInterruptedAt;
+        const Grant = @import("cleanup_grant.zig").Operations(Types, Self);
+        const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
+        const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         pub fn workspacePublicationAt(
@@ -317,17 +320,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ) catch return error.InvalidArchive;
                     var dispatched = ctx.before;
                     if (ctx.before.state == .ready) {
-                        const bytes =
-                            try store(ctx.self).object(ctx.a, ctx.before.request_object, null);
-                        defer ctx.a.free(bytes);
-                        var request =
-                            try data.invocation.decode(data.invocation.Request, ctx.a, bytes);
-                        defer request.deinit();
-                        const entry = try ctx.self.handlers.resolve(
-                            request.value,
-                            try occurrenceImage(ctx.self, ctx.a, ctx.parent, ctx.before),
-                        );
-                        if (entry.declaration.kind != .workspace) return error.InvalidArchive;
                         dispatched = occurrence.dispatch(
                             ctx.before,
                             ctx.binding,
@@ -352,6 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub const History = struct {
             publication: ?state.ResidualPublication = null,
+            authorized: ?state.Digest = null,
             turn: turn_verdict.TurnHistory = .{},
 
             pub fn requireWake(history: *const History, item: state.ResidualPublication) !void {
@@ -389,6 +382,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validation.run();
             if (item.value.schedule != .parked) history.turn.hold = .open;
             history.publication = item;
+            history.authorized = validation.authorized;
             return validation.recording;
         }
         const ResidualPublicationValidation = residualPublicationValidationType();
@@ -405,6 +399,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value: state.ControllerResidualObservation,
                 expected: state.ControllerResidualObservation,
                 recording: ?state.Digest = null,
+                authorized: ?state.Digest = null,
                 fn run(ctx: *@This()) !void {
                     if (!std.meta.eql(ctx.value.task, ctx.parent.id)) return error.InvalidArchive;
                     try ctx.occurrenceIdentity();
@@ -433,12 +428,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn occurrenceIdentity(ctx: *@This()) !void {
                     if (ctx.item.occurrence) |pending| {
+                        const residual = if (ctx.value.cancellation_applied) ctx.value.id else null;
                         if (!std.meta.eql(ctx.value.current_occurrence, pending.id) or
                             !std.meta.eql(pending.task, ctx.parent.id) or pending.work != null or
-                            (ctx.value.cancellation_applied and !std.meta.eql(
-                                pending.residual,
-                                ctx.value.id,
-                            ))) return error.InvalidArchive;
+                            !contracts.eql(pending.residual, residual)) return error.InvalidArchive;
                         var current = try Records.read(
                             ctx.self,
                             ctx.a,
@@ -447,7 +440,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.parent.id,
                         );
                         defer current.deinit();
-                        if (!std.meta.eql(pending.request, current.value.request) or !std.meta.eql(
+                        occurrence.current(current.value, pending.binding(ctx.parent.id)) catch
+                            return error.InvalidArchive;
+                        if (!contracts.eql(
                             pending.request_object,
                             current.value.request_object,
                         )) return error.InvalidArchive;
@@ -456,6 +451,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 return error.InvalidArchive;
                         }
                     } else if (ctx.value.current_occurrence != null) return error.InvalidArchive;
+                }
+
+                fn eventsBefore(ctx: *@This(), first: u64) !@import("../sqlite.zig").Statement {
+                    return store(ctx.self).database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                            "WHERE e.task=? AND e.seq>=? AND e.seq<? ORDER BY e.seq",
+                        &.{
+                            .{ .blob = &ctx.parent.id },
+                            .{ .integer = std.math.cast(i64, first) orelse
+                                return error.InvalidArchive },
+                            .{ .integer = std.math.cast(i64, ctx.event_value.seq) orelse
+                                return error.InvalidArchive },
+                        },
+                    );
+                }
+
+                fn inheritedOccurrence(
+                    ctx: *@This(),
+                    original: state.ControllerSuccession,
+                ) !void {
+                    const pending = ctx.item.occurrence orelse return error.InvalidArchive;
+                    const admitted = original.operator_admission orelse {
+                        if (pending.state != .ready) return error.InvalidArchive;
+                        return;
+                    };
+                    var expected = admitted.occurrence;
+                    if (expected.state == .not_sent) {
+                        var query = try ctx.eventsBefore(admitted.event);
+                        defer query.deinit();
+                        while (try query.step() == .row) {
+                            const a = ctx.self.allocator;
+                            const body = try query.bytes(0);
+                            var event = try contracts.decodeOwned(state.Event, a, body);
+                            defer event.deinit();
+                            if (event.value.kind != .resumed) continue;
+                            const binding = expected.binding(ctx.parent.id);
+                            expected = occurrence.rearm(expected, binding) catch
+                                return error.InvalidArchive;
+                            break;
+                        }
+                    }
+                    if (!contracts.eql(pending, expected)) return error.InvalidArchive;
                 }
 
                 fn initialPublication(ctx: *@This()) !void {
@@ -478,6 +515,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     defer succession.deinit();
                     const original = succession.value;
+                    try ctx.inheritedOccurrence(original);
                     if (original.phase != .activated or
                         original.activation_event != ctx.event_value.seq or
                         !std.meta.eql(original.residual, ctx.value.id) or !std.meta.eql(
@@ -605,50 +643,124 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx.expected.blocker =
                         Residuals.controlledBlocker(before.value.blocker, command, refused);
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
-                    if (selected.residual.command == .dispose and before.occurrence == null)
+                    try ctx.commandOccurrence(before, command);
+                    try ctx.receiptObservation(admitted, before, abandoned);
+                }
+
+                fn commandOccurrence(
+                    ctx: *@This(),
+                    before: state.ResidualPublication,
+                    command: workspace.ResidualCommand,
+                ) !void {
+                    if (command == .dispose and before.occurrence == null)
                         return error.InvalidArchive;
+                    if (command == .infer_once) {
+                        try Grant.require(
+                            ctx.self,
+                            ctx.a,
+                            before.value,
+                            before.occurrence orelse return error.InvalidArchive,
+                            command.infer_once.occurrence,
+                        );
+                        ctx.authorized = command.infer_once.occurrence;
+                    }
                     var pending = before.occurrence;
                     if (pending) |*old| {
-                        if (selected.residual.command == .dispose) old.* =
-                            try Residuals.disposedCleanup(
-                                ctx.self,
-                                ctx.a,
-                                before.value,
-                                old.*,
-                                selected.residual.command.dispose,
-                            );
+                        if (command == .dispose) old.* = try Residuals.disposedCleanup(
+                            ctx.self,
+                            ctx.a,
+                            before.value,
+                            old.*,
+                            command.dispose,
+                        );
                         if (old.state == .unknown or old.state == .dispatching)
                             return error.InvalidArchive;
-                        if (old.state == .not_sent and
-                            selected.residual.command != .park) old.* = occurrence.rearm(
+                        if (old.state == .not_sent and command != .park) old.* = occurrence.rearm(
                             old.*,
-                            .{
-                                .id = old.id,
-                                .task = ctx.parent.id,
-                                .residual = old.residual,
-                                .request = old.request,
-                            },
+                            old.binding(ctx.parent.id),
                         ) catch return error.InvalidArchive;
                     }
                     if (!std.meta.eql(pending, ctx.item.occurrence)) return error.InvalidArchive;
-                    try ctx.receiptObservation(admitted, before, abandoned);
+                }
+
+                fn preparationRejected(
+                    ctx: *@This(),
+                    pending: occurrence.Occurrence,
+                ) !void {
+                    if (ctx.event_value.seq <= 1) return error.InvalidArchive;
+                    const seq = ctx.event_value.seq - 1;
+                    var query = try ctx.eventsBefore(seq);
+                    defer query.deinit();
+                    if (try query.step() != .row) return error.InvalidArchive;
+                    var event = try contracts.decodeOwned(state.Event, ctx.a, try query.bytes(0));
+                    defer event.deinit();
+                    const previous = event.value;
+                    const rejection = previous.preparation_rejection orelse
+                        return error.InvalidArchive;
+                    if (previous.seq != seq or previous.revision != ctx.event_value.revision or
+                        !contracts.eql(previous.task, ctx.parent.id) or
+                        previous.kind != .preparation_rejected or
+                        !contracts.eql(rejection.occurrence, pending)) return error.InvalidArchive;
+                }
+
+                fn acquisition(ctx: *@This(), pending: occurrence.Occurrence) !void {
+                    if (pending.residual == null) return error.InvalidArchive;
+                    const bytes = try store(ctx.self).object(ctx.a, pending.request_object, null);
+                    defer ctx.a.free(bytes);
+                    var request = try data.invocation.decode(data.invocation.Request, ctx.a, bytes);
+                    defer request.deinit();
+                    const identity = request.value.binding.semantic_identity;
+                    if (task_types.same(identity, contracts.controller.handoff_identity) or
+                        task_types.same(identity, contracts.controller.offer_identity))
+                    {
+                        if (pending.state != .settled_reply) return error.InvalidArchive;
+                        const proof = try Obligation.lookup(ctx.self, ctx.a, ctx.parent, pending);
+                        if ((proof orelse return error.InvalidArchive) == .model)
+                            return error.InvalidArchive;
+                        return;
+                    }
+                    const entry = try ctx.self.handlers.resolve(
+                        request.value,
+                        try occurrenceImage(ctx.self, ctx.a, ctx.parent, pending),
+                    );
+                    const inference = entry.declaration.inference;
+                    if (inference or entry.controller_envelope) {
+                        if (!Worker.isControllerInference(entry) or
+                            !contracts.eql(ctx.history.authorized, pending.id))
+                            return error.InvalidArchive;
+                    }
+                    if (pending.state == .settled_reply) {
+                        if (inference) return ctx.preparationRejected(pending);
+                        if (entry.declaration.kind != .workspace) return error.InvalidArchive;
+                        return;
+                    }
+                    const id = pending.state.dispatching.id;
+                    var attempt = try Records.read(ctx.self, ctx.a, .attempt, id, ctx.parent.id);
+                    defer attempt.deinit();
+                    const saved = attempt.value;
+                    if (saved.inference != inference or !contracts.eql(saved.id, id) or
+                        !contracts.eql(saved.task, ctx.parent.id) or
+                        !contracts.eql(saved.occurrence, pending.id) or
+                        !contracts.eql(saved.request, pending.request_object))
+                        return error.InvalidArchive;
                 }
 
                 fn deliveryProgress(ctx: *@This(), before: state.ResidualPublication) !void {
                     const pending = ctx.item.occurrence orelse return error.InvalidArchive;
-                    if (before.occurrence == null or !std.meta.eql(
-                        pending.id,
-                        before.occurrence.?.id,
-                    )) return error.InvalidArchive;
+                    const prior = before.occurrence orelse return error.InvalidArchive;
+                    if (!contracts.eql(pending.id, prior.id)) return error.InvalidArchive;
                     if (before.value.schedule == .parked and
-                        before.occurrence.?.state != .unknown and
+                        prior.state != .unknown and
                         (pending.state != .ready or ctx.value.blocker != null))
                         return error.InvalidArchive;
+                    if (prior.state == .ready and
+                        (pending.state == .dispatching or pending.state == .settled_reply))
+                        try ctx.acquisition(pending);
                     try validateResidualDelivery(
                         ctx.self,
                         ctx.a,
                         ctx.parent,
-                        before.occurrence.?,
+                        prior,
                         pending,
                         ctx.event_value.revision,
                     );
@@ -740,14 +852,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 !contracts.eql(before.value.checkpoint, origin))
                                 return error.InvalidArchive;
                             try Cleanup.replayCancellation(db, prior);
-                            return Residuals.validateResidualHistory(
-                                ctx.self,
-                                ctx.a,
-                                ctx.value,
-                                .rebound,
-                            );
-                        }
-                        try Cleanup.replayAdvance(
+                        } else try Cleanup.replayAdvance(
                             db,
                             before.value,
                             prior,
@@ -758,7 +863,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             true,
                         );
                     }
-                    try validateResidualObservation(ctx.self, ctx.a, ctx.value);
+                    try Residuals.validateResidualHistory(
+                        ctx.self,
+                        ctx.a,
+                        ctx.value,
+                        .{ .advance = before },
+                    );
                 }
 
                 fn progress(ctx: *@This(), before: state.ResidualPublication) !void {

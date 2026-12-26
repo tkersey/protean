@@ -32,7 +32,6 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const activateController = Activation.activateController;
         const blockedOccurrence = Root.blockedOccurrence;
         const compatible = ControllerState.compatible;
         const controllerBinding = ControllerState.controllerBinding;
@@ -246,7 +245,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     kosmos.Scope.report(err),
                 );
             if (operation_value.phase == .ready)
-                return advanceControllerBoot(self, a, parent, operation_value, .activate);
+                return advanceControllerBoot(self, a, parent, operation_value, null);
             if (operation_value.conversion_work == null) {
                 return startControllerConversion(self, a, parent, operation_value);
             }
@@ -334,28 +333,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         error.ControllerConversionFailed },
                 );
-            return advanceControllerBoot(self, a, parent, operation_value, .{
-                .prepare = conversion.value.result orelse return error.CorruptState,
-            });
+            const converted = conversion.value.result orelse return error.CorruptState;
+            return advanceControllerBoot(self, a, parent, operation_value, converted);
         }
         fn advanceControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             operation_value: state.ControllerSuccession,
-            action: union(enum) { prepare: state.Reference, activate },
+            converted: ?state.Reference,
         ) !Step {
-            if (try storage.Cleanup.active(store(self), parent))
-                return controllerPreparationFailure(
+            const private_ref = switch (try Activation.advance(self, a, parent, operation_value)) {
+                .cleanup_pending => return controllerPreparationFailure(
                     self,
                     a,
                     parent,
                     operation_value,
                     .{ .failure = error.ControllerCleanupPending },
-                );
-            const private_ref = switch (action) {
-                .prepare => |converted| converted,
-                .activate => return activateController(self, a, parent, operation_value),
+                ),
+                .prepare => converted orelse return error.CorruptState,
+                .activated => |step| return step,
             };
             const private = try store(self).object(a, private_ref, null);
             defer a.free(private);

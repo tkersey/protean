@@ -31,6 +31,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspacePrepareSemanticBuild = Builds.workspacePrepareSemanticBuild;
         const workspaceSemanticReply = Builds.workspaceSemanticReply;
         const Occurrences = @import("archive_occurrences.zig").Operations(Types, Self);
+        const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
@@ -488,9 +489,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const cleanup = validation.saved.residual orelse return error.InvalidArchive;
                     const settled = occurrence.settled(validation.saved.state) orelse
                         return error.InvalidArchive;
-                    if (validation.capture.projection != null or validation.attempt.inference or
+                    if (validation.capture.projection != null or
                         !contracts.eql(settled.attempt, validation.capture.attempt))
                         return error.InvalidArchive;
+                    if (validation.attempt.inference) {
+                        const proof = try Obligation.lookup(
+                            validation.service,
+                            validation.a,
+                            validation.value,
+                            validation.saved,
+                        ) orelse return error.InvalidArchive;
+                        if (proof != .model)
+                            return error.InvalidArchive;
+                    }
                     var query = try store(validation.service).database.prepare(
                         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
                             "WHERE e.task=?",

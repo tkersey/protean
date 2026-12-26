@@ -336,6 +336,33 @@ pub fn Service(comptime Types: type) type {
                 .{ .dispose = disposition },
             );
         }
+        pub fn authorizeCleanup(
+            self: *Self,
+            a: std.mem.Allocator,
+            operation_id: []const u8,
+            task_id: state.TaskId,
+            residual: state.Digest,
+            execution_revision: u64,
+            control: u64,
+            occurrence_id: state.Digest,
+        ) !Admission {
+            if (self.owner_operation != null) return error.InvalidControl;
+            const Records = @import("tasks/records.zig").Operations(Types, Self);
+            const owner = @import("tasks/controller_residuals.zig").Operations(Types, Self);
+            return owner.controllerResidualControl(
+                self,
+                a,
+                operation_id,
+                task_id,
+                residual,
+                execution_revision,
+                control,
+                .{ .infer_once = .{
+                    .occurrence = occurrence_id,
+                    .operation = try Records.operationKey(self, a, operation_id),
+                } },
+            );
+        }
         pub fn resumeTask(
             self: *Self,
             a: std.mem.Allocator,

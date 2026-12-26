@@ -8446,6 +8446,17 @@ const RetainedCaptureObservation = struct {
     original_result: []const u8 = undefined,
 };
 
+fn retainedPrepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+    const Prepared = struct {
+        cut: native.registry.ConsumerCut,
+        payload: contracts.Bytes(null),
+    };
+    return contracts.encodeOwned(Prepared, ctx.allocator, .{
+        .cut = ctx.consumer_cut orelse return error.MissingConsumerCut,
+        .payload = .{ .bytes = payload },
+    });
+}
+
 fn retainedCaptureHandlers(a: std.mem.Allocator, scenario: RetainedCaptureCase) !native.Registry {
     var leaf = native.leaf(
         u32,
@@ -8461,7 +8472,10 @@ fn retainedCaptureHandlers(a: std.mem.Allocator, scenario: RetainedCaptureCase) 
         };
     } else {
         leaf.capture = .{
-            .prepare = FairCapture.prepare,
+            .prepare = if (scenario == .verified_capture)
+                retainedPrepare
+            else
+                FairCapture.prepare,
             .acquire = FairCapture.acquire,
             .interpret = FairCapture.interpret,
             .dependencies = native.registry.opaqueProjection,

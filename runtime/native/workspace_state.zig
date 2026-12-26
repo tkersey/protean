@@ -81,6 +81,7 @@ pub const ResidualCommand = union(enum) {
     delegate: RunPolicy,
     cancel: state.Reason,
     dispose: ResidualDisposition,
+    infer_once: struct { occurrence: state.Digest, operation: [64]u8 },
 
     pub fn from(command: Command) !ResidualCommand {
         return switch (command) {

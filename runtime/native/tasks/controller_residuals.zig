@@ -33,6 +33,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerBinding = ControllerState.controllerBinding;
         const controllerRuntime = ControllerState.controllerRuntime;
         const controllerRuntimeAt = Realization.controllerRuntimeAt;
+        const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
+        const Grant = @import("cleanup_grant.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const blockedOccurrence = Root.blockedOccurrence;
         const dispatch = Worker.dispatch;
@@ -87,7 +89,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return validateControllerResidualValue(self, allocator, parent, saved.value, .current);
         }
-        const ResidualCheck = enum { current, historical, rebound };
+        const ResidualCheck = union(enum) {
+            current,
+            historical,
+            advance: state.ResidualPublication,
+        };
 
         fn validateControllerResidualValue(
             self: *Self,
@@ -160,28 +166,38 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
             const host = self.recordingHost();
-            const executable = try self.prepareStoredProgram(a, binding.image);
+            const executable = try ControllerState.prepareController(
+                self,
+                a,
+                parent.id,
+                binding.image,
+                residual.runtime,
+            );
             defer task_types.releasePrepared(host, executable.prepared);
-            const producing =
-                try controllerRuntime(self, a, parent.id, binding.image, residual.runtime);
-            defer task_types.releaseRuntime(host, producing);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
-            const origin = if (check == .rebound)
-                try store(self).object(a, residual.initial_checkpoint, null)
+            const origin = if (check == .advance)
+                try store(self).object(a, check.advance.value.checkpoint, null)
             else
                 checkpoint;
+            const control: data.invocation.Control = if (check == .advance)
+                try guestControl(self, a, check.advance.value, check.advance.occurrence)
+            else
+                .none;
             const candidate = try host.restore(
                 executable.prepared,
                 self.allocator,
                 origin,
-                (try host.approval(producing, a)).producer,
+                executable.producer,
             );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const published = try host.publish(
                 candidate,
                 .{ .encoded = a },
-                if (check == .rebound) superseded else .none,
-                .{ .quantum = if (check == .rebound) 256 else 0, .checkpoint = .receipt },
+                control,
+                .{
+                    .quantum = if (check == .advance) Cleanup.residual_quantum else 0,
+                    .checkpoint = .receipt,
+                },
             );
             defer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;
@@ -429,12 +445,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: workspace.ResidualCommand,
         ) !?occurrence.Occurrence {
             var rearmed: ?occurrence.Occurrence = null;
+            if (command == .infer_once and
+                !contracts.eql(value.current_occurrence, command.infer_once.occurrence))
+                return error.StaleOccurrence;
             if (command == .dispose and
                 (!value.cancellation_applied or value.current_occurrence == null))
                 return error.InvalidControl;
             if (value.current_occurrence) |current| {
                 var pending = try Records.read(self, a, .occurrence, current, task_id);
                 defer pending.deinit();
+                if (command == .infer_once) try Grant.require(
+                    self,
+                    a,
+                    value,
+                    pending.value,
+                    command.infer_once.occurrence,
+                );
                 if (command == .dispose) return try disposedCleanup(
                     self,
                     a,
@@ -478,8 +504,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer parent.deinit();
             const image = try Root.occurrenceImage(self, a, parent.value, pending);
             const entry = try self.handlers.resolve(request.value, image);
-            if (entry.declaration.kind != .leaf or entry.declaration.inference or
-                entry.declaration.capture == null) return error.InvalidControl;
+            if (entry.declaration.kind != .leaf or entry.declaration.capture == null)
+                return error.InvalidControl;
+            if (entry.declaration.inference) {
+                const proof = try Obligation.lookup(self, a, parent.value, pending) orelse
+                    return error.InvalidControl;
+                if (proof != .model) return error.InvalidControl;
+            }
             var schema = try data.schema.decode(a, entry.resume_schema);
             defer schema.deinit();
             data.schema.validateValue(a, schema.descriptor, disposition.value.bytes) catch |err|
@@ -816,9 +847,64 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return pumpResidentResidual(self, a, parent.value, residual);
         }
-        const superseded: data.invocation.Control = .{
-            .cancel = .{ .text = "Controller superseded" },
-        };
+
+        pub fn answerCleanupRequest(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            pending: occurrence.Occurrence,
+        ) !Step {
+            const id = pending.residual orelse return error.InvalidControl;
+            const Succession = @import("controller_succession.zig").Operations(Types, Self);
+            const answer = Obligation.pendingReply(self, a, parent, pending) catch |err|
+                return Succession.blockControllerRequest(self, a, parent, pending, err);
+            const result = answer orelse
+                return blockedOccurrence(self, a, parent, pending, .denied);
+            defer a.free(result.value);
+            const bytes = try data.invocation.encodeOwned(data.invocation.Result, a, result);
+            defer a.free(bytes);
+            var attempt: state.Digest = undefined;
+            try self.io.randomSecure(&attempt);
+            var value = parent;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            try requireCustody(self, a, parent.id, null);
+            var saved = try Records.read(self, a, .controller_residual, id, parent.id);
+            defer saved.deinit();
+            const residual = saved.value;
+            if (!residual.cancellation_applied or residual.schedule == .parked or
+                !contracts.eql(residual.current_occurrence, pending.id))
+                return error.StaleOccurrence;
+            const reply = try db.putObject(bytes);
+            _ = try db.settle(Publish, pending.binding(parent.id), .immediate, .{
+                .attempt = attempt,
+                .reply = reply.digest,
+            });
+            try residualProgressEvent(self, a, &value, residual);
+            try persist(self, a, value, parent.revision, "controller.handoff", .preserve);
+            return .progressed;
+        }
+
+        fn guestControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            residual: state.ControllerResidualObservation,
+            pending: ?occurrence.Occurrence,
+        ) !data.invocation.Control {
+            if (!residual.cancellation_applied) return Cleanup.superseded;
+            if (pending) |p| {
+                if (p.state != .settled_reply) return error.UnsettledOccurrence;
+                const reply = try store(self).acquiredObject(a, p.state.settled_reply.reply, null);
+                return .{ .reply = reply };
+            }
+            return switch (residual.outcome_kind) {
+                .yielded => .resume_yield,
+                .progressed => .none,
+                else => error.InvalidControl,
+            };
+        }
 
         fn prepareResidualControl(
             self: *Self,
@@ -829,12 +915,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Step {
             const task_id = parent.id;
 
-            var control: data.invocation.Control = .none;
-            var reply_bytes: ?[]u8 = null;
-            defer if (reply_bytes) |bytes| a.free(bytes);
-            if (!residual.cancellation_applied) {
-                control = superseded;
-            } else if (current) |item| switch (item.value.state) {
+            const pending = if (current) |item| item.value else null;
+            if (residual.cancellation_applied) if (current) |item| switch (item.value.state) {
                 .ready => return try dispatch(self, a, parent, item.value),
                 .captured => return try interpretCapture(self, a, parent, item.value),
                 .refused => return try blockedOccurrence(
@@ -844,10 +926,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     item.value,
                     .unavailable_environment,
                 ),
-                .settled_reply => |reply| {
-                    reply_bytes = try store(self).acquiredObject(a, reply.reply, null);
-                    control = .{ .reply = reply_bytes.? };
-                },
+                .settled_reply => {},
                 .unknown => |attempt| {
                     if (try pendingRecovery(
                         self,
@@ -866,35 +945,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .dispatching, .not_sent => return .idle,
                 else => return error.CorruptState,
-            } else if (residual.outcome_kind == .yielded) control = .resume_yield;
+            };
+            const control = try guestControl(self, a, .from(residual), pending);
+            defer if (control == .reply) a.free(control.reply);
             const encoded =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
             self.residents.active.?.root_control = encoded;
-            self.residents.active.?.root_quantum = 256;
+            self.residents.active.?.root_quantum = Cleanup.residual_quantum;
 
             return null;
-        }
-        fn consumeResidualOccurrence(
-            self: *Self,
-            residual: state.ControllerResidual,
-            control: data.invocation.Control,
-            current: ?contracts.Decoded(occurrence.Occurrence),
-        ) !?occurrence.Occurrence {
-            var consumed: ?occurrence.Occurrence = null;
-            if (current) |item| {
-                if (control == .reply or control == .cancel) consumed = try Cleanup.consumeAt(
-                    store(self),
-                    residual,
-                    item.value,
-                    item.value.binding(residual.task),
-                    if (control == .cancel) .cancel else .{
-                        .reply = storage.digest(control.reply),
-                    },
-                    true,
-                );
-            }
-
-            return consumed;
         }
         fn pumpResidentResidual(
             self: *Self,
@@ -910,7 +969,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (residual.current_occurrence) |occurrence_id| current =
                 try Records.read(self, a, .occurrence, occurrence_id, task_id);
             if (!residual.cancellation_applied and current != null and
-                try Cleanup.protectedAt(store(self), residual, current.?.value))
+                try Cleanup.protectedAt(store(self), residual, current.?.value) and
+                !try Cleanup.mayRebind(store(self), residual, current.?.value))
                 return rejectResidual(self, a, latest, residual, .{ .hold = .denied });
             if (self.residents.active.?.root_control == null) {
                 if (try prepareResidualControl(
@@ -925,7 +985,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try contracts.decodeOwned(data.invocation.Control, a, encoded);
             defer decoded.deinit();
             const control = decoded.value;
-            _ = try consumeResidualOccurrence(self, residual, control, current);
             return advanceResidualController(self, a, latest, residual, driver, control);
         }
         fn storeResidualRequest(

@@ -35,6 +35,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const controller_context_ops = @import("controller_context.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
+        const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
+        const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
+        const Grant = @import("cleanup_grant.zig").Operations(Types, Self);
         const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const reconciliation_ops = @import("reconciliation.zig").Operations(Types, Self);
@@ -48,7 +51,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Decoded = contracts.Decoded;
         const InboxReply = contracts.InboxReply;
         const blockedOccurrence = Root.blockedOccurrence;
-        const canonical = json.canonical;
         const controllerAt = Controller.controllerAt;
         const controllerBinding = Controller.controllerBinding;
         const controllerEpochAt = Controller.controllerEpochAt;
@@ -56,7 +58,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerOverlay = controller_context_ops.controllerOverlay;
         const decodeOwned = contracts.decodeOwned;
         const digest = storage.digest;
-        const dispatchController = Succession.dispatchController;
         const dispatchWorkspace = Builds.dispatchWorkspace;
         const effectSchedule = Root.effectSchedule;
         const encodeOwned = contracts.encodeOwned;
@@ -69,7 +70,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const record = Records.record;
         const refreshControllerOverlay = Succession.refreshControllerOverlay;
         const requireCustody = Lifecycle.requireCustody;
-        const resourceIdentity = registry.resourceIdentity;
         const retire = Lifecycle.retire;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
@@ -95,17 +95,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer request.deinit();
             const subject = try occurrenceSubject(self, a, initial, pending);
             if (!same(&request.value.request_identity, &pending.request)) return error.CorruptState;
-            if (pending.residual != null and controllerInternal(
-                request.value.binding.semantic_identity,
-            )) return blockedOccurrence(self, a, initial, pending, .denied);
-            if (controllerInternal(
-                request.value.binding.semantic_identity,
-            )) return dispatchController(self, a, initial, pending, request.value);
+            if (controllerInternal(request.value.binding.semantic_identity)) {
+                if (pending.residual != null)
+                    return Residuals.answerCleanupRequest(self, a, initial, pending);
+                return Succession.dispatchController(self, a, initial, pending, request.value);
+            }
             const entry = self.handlers.admit(
                 request.value,
                 self.profile.authority,
                 subject.image,
-                resourceIdentity(
+                registry.resourceIdentity(
                     self.application.image_identity,
                     initial.profile.digest,
                     initial.resources.items,
@@ -122,7 +121,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 (pending.work != null or
                     (pending.residual != null and entry.declaration.kind != .workspace)))
                 return blockedOccurrence(self, a, initial, pending, .missing_capability);
-            if (pending.residual != null and entry.declaration.inference)
+            if (pending.residual != null and
+                !try permitsResidual(self, a, initial, pending, entry))
                 return blockedOccurrence(self, a, initial, pending, .denied);
             if (entry.declaration.kind == .leaf and
                 !self.attempts.admits(occurrenceAttemptSubject(pending))) return .idle;
@@ -136,6 +136,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 subject,
                 entry,
             );
+        }
+        fn permitsResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: Occurrence,
+            entry: registry.Entry,
+        ) !bool {
+            if (!entry.declaration.inference and !entry.controller_envelope) return true;
+            if (!isControllerInference(entry)) return false;
+            if (!try Grant.authorized(self, a, initial, pending)) return false;
+            const proof = try Obligation.lookup(self, a, initial, pending) orelse return false;
+            return proof == .model;
+        }
+        pub fn isControllerInference(entry: registry.Entry) bool {
+            return entry.declaration.kind == .leaf and entry.declaration.inference and
+                entry.controller_envelope;
         }
         fn dispatchQuestion(
             self: *Self,
@@ -158,7 +175,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .environment = self.profile.environment,
                 .checks = self.workChecks(),
             };
-            const prompt = try canonical(
+            const prompt = try json.canonical(
                 a,
                 try entry.declaration.present.?(ctx, request.binding.payload),
             );
@@ -222,7 +239,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .pending_digest = question.pending_digest,
             });
             const event_data = try state.questionData(a, question, prompt);
-            const event_bytes = try canonical(a, event_data);
+            const event_bytes = try json.canonical(a, event_data);
             defer a.free(event_bytes);
             try event(self, value, .input_required, event_bytes);
             try persist(self, a, value.*, initial.revision, "question.awaiting", .preserve);
@@ -869,7 +886,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: state.Task,
             pending: Occurrence,
         ) !?state.ControllerContext {
-            if (pending.work != null or pending.residual != null) return null;
+            if (pending.work != null) return null;
+            if (pending.residual != null) {
+                const proof = try Obligation.lookup(self, a, value, pending) orelse return null;
+                if (proof != .model) return error.InvalidControllerBinding;
+                return proof.context();
+            }
             var route = try Records.read(self, a, .execution_route, pending.id, value.id);
             defer route.deinit();
             const id = route.value.interaction orelse return null;
@@ -898,9 +920,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !registry.ProjectionBinding {
             var binding = projectionBinding(self, value);
             binding.execution = try occurrenceImage(self, a, value, pending);
-            if ((pending.work != null or pending.residual != null) and context != null)
-                return error.InvalidControllerBinding;
             if (pending.work) |id| {
+                if (context != null) return error.InvalidControllerBinding;
                 var child = try workspaceWork(self, a, value.id, id);
                 defer child.deinit();
                 if (child.value.trial) |trial_id| {
@@ -917,7 +938,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return binding;
             }
-            if (pending.residual != null) return binding;
+            if (pending.residual != null) {
+                const proof = try Obligation.lookup(self, a, value, pending) orelse {
+                    if (context != null) return error.InvalidControllerBinding;
+                    return binding;
+                };
+                if (proof != .model or !contracts.eql(context, proof.context()))
+                    return error.InvalidControllerBinding;
+                const origin = proof.model orelse return binding;
+                binding.controller = try controllerProjectionAt(
+                    self,
+                    a,
+                    value,
+                    origin.original_model,
+                    context,
+                    origin.interaction,
+                    origin.controller,
+                );
+                return binding;
+            }
             var route = try Records.read(self, a, .execution_route, pending.id, value.id);
             defer route.deinit();
             if (route.value.interaction) |id| {
@@ -925,7 +964,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self,
                     a,
                     value,
-                    pending,
+                    pending.id,
                     context,
                     id,
                     route.value.controller,
@@ -937,7 +976,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
-            pending: Occurrence,
+            model_id: state.Digest,
             context: ?state.ControllerContext,
             id: state.Digest,
             controller_id: ?state.Digest,
@@ -951,9 +990,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
             );
             defer interaction.deinit();
-            if (!std.meta.eql(controller_id, interaction.value.controller) or !std.meta.eql(
+            if (!contracts.eql(controller_id, interaction.value.controller) or !contracts.eql(
                 interaction.value.model,
-                pending.id,
+                model_id,
             )) return error.InvalidControllerBinding;
             const controller =
                 try controllerBinding(self, a, value, interaction.value.controller);

@@ -33,7 +33,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        pub fn activateController(
+        const Preview = @import("cleanup_preview.zig").Operations(Types, Self);
+        const Decision = union(enum) { prepare, cleanup_pending, activated: Step };
+
+        pub fn advance(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerSuccession,
+        ) !Decision {
+            if (!try Preview.permits(self, a, parent, initial)) return .cleanup_pending;
+            return switch (initial.phase) {
+                .preparing => .prepare,
+                .ready => .{ .activated = try activateController(self, a, parent, initial) },
+                else => error.CorruptState,
+            };
+        }
+
+        fn activateController(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,

@@ -8,7 +8,6 @@ const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
-const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
@@ -119,63 +118,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             watermark: u64,
         ) !u64 {
-            if (watermark > parent.event_high) return error.InvalidArchive;
-            var epoch: u64 = 0;
-            var rows = try store(self).database.prepare(
-                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq",
-                &.{ .{ .blob = &parent.id }, .{
-                    .integer = std.math.cast(i64, watermark) orelse return error.InvalidArchive,
-                } },
-            );
-            defer rows.deinit();
-            while (try rows.step() == .row) {
-                var event_value = try contracts.decodeOwned(state.Event, a, try rows.bytes(0));
-                defer event_value.deinit();
-                const saved_event = event_value.value;
-                if (saved_event.kind != .controller and saved_event.kind != .imported) continue;
-                var parsed = try json.parse(a, saved_event.data.bytes, .{});
-                defer parsed.deinit();
-                if (saved_event.kind == .controller) {
-                    const next = try json.decimal(u64, json.get(parsed.value, "epoch") orelse
-                        return error.InvalidArchive);
-                    if (next != (std.math.add(u64, epoch, 1) catch return error.InvalidArchive))
-                        return error.InvalidArchive;
-                    epoch = next;
-                } else {
-                    epoch = try importedControllerEpoch(self, a, parent.id, parsed.value, epoch);
-                }
-            }
-            return epoch;
-        }
-        fn importedControllerEpoch(
-            self: *Self,
-            a: std.mem.Allocator,
-            task_id: state.TaskId,
-            event_data: json.Value,
-            epoch: u64,
-        ) !u64 {
-            var id: state.Digest = undefined;
-            _ = std.fmt.hexToBytes(&id, try json.text(json.get(event_data, "archive_sha256") orelse
-                return error.InvalidArchive)) catch return error.InvalidArchive;
-            var origin = try record(self, state.Origin, a, "origin", id, task_id);
-            defer origin.deinit();
-            if (origin.value.transfer) |transfer| {
-                const p = @import("../placement.zig");
-                var succession =
-                    try record(self, p.Succession, a, "placement_succession", transfer, task_id);
-                defer succession.deinit();
-                const intent = succession.value.offer.value.intent;
-                try p.matchDecision(a, succession.value.offer.value, succession.value.decision);
-                if (succession.value.decision.value.verdict != .accepted or
-                    !std.meta.eql(intent.subject.task, task_id)) return error.InvalidArchive;
-                if (intent.subject.work == null) {
-                    if (intent.epoch != epoch) return error.InvalidArchive;
-                    return succession.value.decision.value.epoch;
-                }
-            }
-
-            return epoch;
+            const history = @import("consumer_cut.zig");
+            return history.controllerEpochAt(store(self), a, parent, watermark);
         }
         pub fn rootRouteImage(
             self: *Self,
@@ -267,6 +211,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtime,
                 .reference,
             );
+        }
+        pub fn prepareController(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            image: state.Reference,
+            selected: ?state.Reference,
+        ) !task_types.Executable {
+            if (selected == null) return self.prepareStoredProgram(a, image);
+            const host = self.recordingHost();
+            const runtime = try controllerRuntime(self, a, task, image, selected);
+            defer task_types.releaseRuntime(host, runtime);
+            const approval = try host.approval(runtime, a);
+            const bytes = try store(self).object(a, image, null);
+            defer a.free(bytes);
+            return .{
+                .prepared = try host.prepareWithRuntime(
+                    self.allocator,
+                    bytes,
+                    runtime,
+                    approval.policy(),
+                ),
+                .producer = approval.producer,
+            };
         }
         pub fn controllerRuntime(
             self: *Self,
@@ -660,6 +628,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer command.deinit();
             if (command.value != .advance or
                 command.value.advance.quantum != pending.guest_quantum or
+                (residual != null and pending.guest_quantum != Cleanup.residual_quantum) or
                 (pending.guest_quantum == 0 and accepted.value != .reply))
                 return error.InvalidArchive;
             const actual = command.value.advance.control;
@@ -717,6 +686,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     if (historical and current.value.state == .admitted) {
                         if (current.value.state.admitted != .cancelled)
+                            return error.InvalidArchive;
+                    } else if (try Cleanup.protectedAt(store(self), retired, current.value)) {
+                        if (!try Cleanup.mayRebind(store(self), retired, current.value))
                             return error.InvalidArchive;
                     } else _ = try Cleanup.consumeAt(
                         store(self),
