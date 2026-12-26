@@ -9,16 +9,30 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
+const succession_cut = turn_verdict.succession_cut;
+const root_cut = turn_verdict.root_cut;
 const CompilerReadPosition = task_types.CompilerReadPosition;
 const Step = task_types.Step;
 const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+fn eventSubjectId(
+    a: std.mem.Allocator,
+    event_value: state.Event,
+    kind: @FieldType(wc.Ref, "kind"),
+) !state.Digest {
+    const bytes = event_value.data.bytes;
+    var parsed = try json.parseAsset(a, bytes, bytes.len);
+    defer parsed.deinit();
+    const text = try json.text(parsed.value.object.get("workspace_id") orelse
+        return error.InvalidArchive);
+    return wp.identity(.{ .kind = kind, .id = .{ .bytes = text } }, kind);
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const controllerAt = Controller.controllerAt;
         const controllerBinding = Controller.controllerBinding;
         const controllerEpochAt = Controller.controllerEpochAt;
@@ -27,7 +41,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const copyWorkspaceGuard = Access.copyWorkspaceGuard;
         const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         const observerHeadOrder = Observers.observerHeadOrder;
-        const operationKey = Records.operationKey;
         const placementReplyCopy = Transport.placementReplyCopy;
         const record = Records.record;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
@@ -45,6 +58,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceInteractionReply = Admission.workspaceInteractionReply;
         const workspaceInterruptedAt = Access.workspaceInterruptedAt;
         const workspaceIsRead = Access.workspaceIsRead;
+        const workspaceRefusalRejection = Commands.workspaceRefusalRejection;
         const workspaceRejection = Commands.workspaceRejection;
         const workspaceScopeAt = Access.workspaceScopeAt;
         const workspaceSemanticPolicy = Observations.workspaceSemanticPolicy;
@@ -68,6 +82,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
         const Waits = @import("workspace_waits.zig").Operations(Types, Self);
         const Consumers = @import("workspace_consumers.zig").Operations(Types, Self);
+        const Refusals = turn_verdict.Operations(Types, Self);
         pub fn validateWorkspacePublications(
             self: *Self,
             a: std.mem.Allocator,
@@ -94,8 +109,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer admissions.deinit();
             var replies: std.AutoHashMap(state.Digest, void) = .init(a);
             defer replies.deinit();
-            var residuals: std.AutoHashMap(state.Digest, state.ResidualPublication) = .init(a);
+            var residuals: std.AutoHashMap(state.Digest, ResidualValidation.History) = .init(a);
             defer residuals.deinit();
+            var issued: std.AutoHashMap(state.Digest, void) = .init(a);
+            defer issued.deinit();
+            var boots: std.AutoHashMap(state.Digest, BootCut) = .init(a);
+            defer boots.deinit();
             var validation: PublicationValidation = .{
                 .service = self,
                 .a = a,
@@ -110,6 +129,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .admissions = &admissions,
                 .replies = &replies,
                 .residuals = &residuals,
+                .issued_occurrences = &issued,
+                .boots = &boots,
             };
             try validation.admitReceipts();
             try validation.events();
@@ -117,6 +138,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try validation.observerHeads();
             try validation.finish();
         }
+        const BootCut = struct { record: state.CutRecord, blocked: bool };
+
+        fn blocksAfter(
+            blocked: bool,
+            after: state.CutRecord,
+            moment: ?turn_verdict.Moment,
+        ) !bool {
+            const action = moment orelse return false;
+            if (blocked and action == .refusal) return error.InvalidArchive;
+            return turn_verdict.publicationVerdict(after, action) == .blocks;
+        }
+
         const PublicationValidation = publicationValidationType();
         fn publicationValidationType() type {
             return struct {
@@ -133,7 +166,81 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 successor_ids: *std.AutoHashMap(state.Digest, state.Digest),
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
-                residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
+                residuals: *std.AutoHashMap(state.Digest, ResidualValidation.History),
+                issued_occurrences: *std.AutoHashMap(state.Digest, void),
+                boots: *std.AutoHashMap(state.Digest, BootCut),
+                root_record: ?state.CutRecord = null,
+                root_turn: turn_verdict.TurnHistory = .{},
+                executable: ?state.Digest = null,
+                origins: []const state.Origin = &.{},
+                latest_build: ?state.Reference = null,
+                initial_root_checkpoint: ?state.Digest = null,
+
+                fn recorded(validation: *@This(), executable: state.Digest) !void {
+                    if (validation.executable) |prior| {
+                        if (!same(&prior, &executable)) return error.InvalidArchive;
+                    }
+                    validation.executable = executable;
+                }
+
+                fn earlier(_: void, left: state.Origin, right: state.Origin) bool {
+                    return left.source_revision < right.source_revision;
+                }
+
+                fn recordings(validation: *@This()) ![]state.Origin {
+                    var all: std.ArrayList(state.Origin) = .empty;
+                    errdefer all.deinit(validation.a);
+                    for (validation.records) |row| {
+                        if (row.kind != .origin) continue;
+                        var saved = try record(
+                            validation.service,
+                            state.Origin,
+                            validation.a,
+                            "origin",
+                            row.id,
+                            validation.parent.id,
+                        );
+                        defer saved.deinit();
+                        const origin = saved.value;
+                        if (!same(&origin.id, &row.id) or
+                            !same(&origin.task, &validation.parent.id))
+                            return error.InvalidArchive;
+                        if (origin.source_revision >= validation.parent.revision)
+                            return error.InvalidArchive;
+                        try all.append(validation.a, origin);
+                    }
+                    std.mem.sort(state.Origin, all.items, {}, earlier);
+                    return all.toOwnedSlice(validation.a);
+                }
+
+                fn recording(validation: *@This()) void {
+                    const view = validation.service.carried_fences orelse return;
+                    view.select(if (validation.origins.len != 0)
+                        validation.origins[0].build
+                    else
+                        validation.latest_build);
+                }
+
+                fn imported(validation: *@This(), item: state.Event) !void {
+                    if (validation.origins.len == 0) return error.InvalidArchive;
+                    const origin = validation.origins[0];
+                    const bytes = item.data.bytes;
+                    var parsed = try json.parseAsset(validation.a, bytes, bytes.len);
+                    defer parsed.deinit();
+                    if (parsed.value != .object) return error.InvalidArchive;
+                    const key = parsed.value.object.get("archive_sha256") orelse
+                        return error.InvalidArchive;
+                    const hex = try json.text(key);
+                    var id: state.Digest = undefined;
+                    if (hex.len != 2 * id.len) return error.InvalidArchive;
+                    _ = std.fmt.hexToBytes(&id, hex) catch return error.InvalidArchive;
+                    if (!same(&origin.id, &id) or item.revision == 0 or
+                        origin.source_revision != item.revision - 1) return error.InvalidArchive;
+                    try validation.recorded(origin.native_identity);
+                    validation.executable = null;
+                    validation.origins = validation.origins[1..];
+                    validation.recording();
+                }
                 fn admitReceipts(validation: *@This()) !void {
                     var operations = try store(validation.service).database.prepare(
                         "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.rec" ++
@@ -161,6 +268,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
                 fn events(validation: *@This()) !void {
+                    const self = validation.service;
+                    const all = try validation.recordings();
+                    defer validation.a.free(all);
+                    validation.origins = all;
+                    const latest = self.carried_fences;
+                    var local: @import("../certification_archive.zig").ReplayFences = undefined;
+                    if (latest) |view| {
+                        validation.latest_build = view.recording;
+                    } else if (all.len != 0) {
+                        if (self.certifier) |owner| {
+                            local = .{ .allocator = validation.a, .owner = owner };
+                            self.carried_fences = &local;
+                        }
+                    }
+                    defer {
+                        if (latest) |view| {
+                            view.select(validation.latest_build);
+                        } else if (self.carried_fences != null) local.deinit();
+                        self.carried_fences = latest;
+                    }
+                    var first = true;
                     var query = try store(validation.service).database.prepare(
                         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                             "ERE e.task=? ORDER BY e.seq",
@@ -174,8 +302,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             try query.bytes(0),
                         );
                         defer saved.deinit();
+                        if (first) {
+                            if (validation.parent.event_floor > 1) {
+                                const revision = saved.value.revision;
+                                while (validation.origins.len != 0 and
+                                    validation.origins[0].source_revision + 1 < revision)
+                                    validation.origins = validation.origins[1..];
+                            }
+                            validation.recording();
+                            first = false;
+                        }
                         try validation.event(saved.value);
                     }
+                    if (!first and validation.origins.len != 0) return error.InvalidArchive;
+                    try validation.recorded(validation.parent.runtime_identity);
                 }
                 fn validateCommand(
                     validation: *@This(),
@@ -217,86 +357,238 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 admission.?.value.work,
                                 cut,
                             );
-                        if (event_value.residual_publications.items.len != @as(
+                        if (event_value.subject_publications.items.len != @as(
                             usize,
                             if (command.*.?.value == .residual) 1 else 0,
                         )) return error.InvalidArchive;
-                        if (command.*.?.value == .interact) {
-                            const reply = try workspaceInteractionReply(
-                                validation.service,
-                                validation.a,
-                                validation.parent.id,
-                                command.*.?.value.interact,
-                            );
-                            try requireArchiveRecord(
-                                validation.records,
-                                .workspace_port_reply,
-                                reply.id,
-                            );
-                            if ((try validation.replies.getOrPut(reply.id)).found_existing)
+                        if (command.*.?.value == .interact)
+                            try validation.interactionReply(command.*.?.value.interact);
+                    } else if (event_value.workspace_command) |ref| {
+                        const published =
+                            event_value.kind == .workspace_progress or event_value.kind == .cut;
+                        if (!published or event_value.controller_read != null)
+                            return error.InvalidArchive;
+                        command.* = try contracts.decodeOwned(
+                            workspace.PublicationCommand,
+                            validation.a,
+                            try store(validation.service).object(validation.a, ref, null),
+                        );
+                        if (command.*.?.value == .request_cut) {
+                            if (event_value.kind != .workspace_progress or
+                                event_value.workspace_publications.items.len != 1 or
+                                event_value.subject_publications.items.len != 0)
                                 return error.InvalidArchive;
-                        }
-                    } else if (event_value.workspace_command != null or
-                        (event_value.kind != .workspace_read and
-                            event_value.controller_read != null))
+                        } else if (command.*.?.value != .lift) return error.InvalidArchive;
+                    } else if (event_value.kind != .workspace_read and
+                        event_value.controller_read != null)
                         return error.InvalidArchive;
                 }
-                fn residualEvents(
+                fn interactionReply(
+                    validation: *@This(),
+                    interact: @FieldType(workspace.PublicationCommand, "interact"),
+                ) !void {
+                    const reply = try workspaceInteractionReply(
+                        validation.service,
+                        validation.a,
+                        validation.parent.id,
+                        interact,
+                    );
+                    try requireArchiveRecord(validation.records, .workspace_port_reply, reply.id);
+                    if ((try validation.replies.getOrPut(reply.id)).found_existing)
+                        return error.InvalidArchive;
+                }
+                fn subjectEvents(
                     validation: *@This(),
                     event_value: state.Event,
                     command: ?contracts.Decoded(workspace.PublicationCommand),
                     admission: anytype,
                 ) !void {
+                    const subjects = event_value.subject_publications.items;
                     if (event_value.kind == .workspace_progress and
                         event_value.workspace_publications.items.len == 0 and
-                        event_value.residual_publications.items.len == 0)
+                        subjects.len == 0)
                         return error.InvalidArchive;
-                    if (event_value.kind == .controller and
-                        event_value.residual_publications.items.len != 1)
-                        return error.InvalidArchive;
-                    if (event_value.residual_publications.items.len > 1)
-                        return error.InvalidArchive;
-                    for (event_value.residual_publications.items) |item| {
+                    const single = event_value.kind == .controller or event_value.kind == .cut;
+                    if (single and subjects.len != 1) return error.InvalidArchive;
+                    if (subjects.len > 1) return error.InvalidArchive;
+                    for (subjects) |subject| {
+                        if ((subject == .residual) == (event_value.kind == .cut))
+                            return error.InvalidArchive;
+                        const item = switch (subject) {
+                            .residual => |item| item,
+                            .succession => |cut| {
+                                const lift = if (command) |issued| issued.value else null;
+                                try validation.successionCut(event_value, lift, cut);
+                                continue;
+                            },
+                            .root => |cut| {
+                                const lift = if (command) |issued| issued.value else null;
+                                try validation.rootCut(event_value, lift, cut);
+                                continue;
+                            },
+                        };
                         try requireArchiveRecord(
                             validation.records,
                             .controller_residual,
                             item.value.id,
                         );
-                        try ResidualValidation.validateResidualPublication(
+                        const position_row = try validation.residuals.getOrPut(item.value.id);
+                        if (!position_row.found_existing) position_row.value_ptr.* = .{};
+                        const history = position_row.value_ptr;
+                        if (item.occurrence) |pending| {
+                            if (history.publication == null or
+                                (event_value.kind == .workspace_progress and
+                                    history.publication.?.value.execution_revision !=
+                                        item.value.execution_revision))
+                            {
+                                const known =
+                                    try validation.issued_occurrences.getOrPut(pending.id);
+                                if (known.found_existing) return error.InvalidArchive;
+                            }
+                        }
+                        if (validation.root_history.waking(event_value.revision))
+                            try position_row.value_ptr.requireWake(item);
+                        const writer = try ResidualValidation.validateResidualPublication(
                             validation.service,
                             validation.a,
                             validation.parent,
                             event_value,
                             item,
-                            validation.residuals.get(item.value.id),
+                            position_row.value_ptr,
                             if (command) |decoded| decoded.value else null,
                             if (admission) |entry| entry.value else null,
                         );
                         if (event_value.kind != .controller) {
-                            var parsed = try json.parseAsset(
-                                validation.a,
-                                event_value.data.bytes,
-                                event_value.data.bytes.len,
-                            );
-                            defer parsed.deinit();
-                            const text = try json.text(
-                                parsed.value.object.get("workspace_id") orelse
-                                    return error.InvalidArchive,
-                            );
-                            if (!std.meta.eql(
-                                try wp.identity(
-                                    .{
-                                        .kind = .residual,
-                                        .id = .{ .bytes = text },
-                                    },
-                                    .residual,
-                                ),
-
-                                item.value.id,
-                            )) return error.InvalidArchive;
+                            const id = try eventSubjectId(validation.a, event_value, .residual);
+                            if (!contracts.eql(id, item.value.id)) return error.InvalidArchive;
                         }
-                        try validation.residuals.put(item.value.id, item);
+                        if (writer) |executable| try validation.recorded(executable);
                     }
+                }
+                fn successionCut(
+                    validation: *@This(),
+                    event_value: state.Event,
+                    command: ?workspace.PublicationCommand,
+                    item: state.CutPublication,
+                ) !void {
+                    try requireArchiveRecord(validation.records, .controller_succession, item.id);
+                    if (!same(event_value.data.bytes, succession_cut)) return error.InvalidArchive;
+                    const a = validation.a;
+                    const bytes = try store(validation.service).object(a, item.observation, null);
+                    var observed = try contracts.decodeOwned(state.ControllerSuccession, a, bytes);
+                    defer observed.deinit();
+                    const row = &observed.value;
+                    if (!contracts.eql(row.id, item.id) or
+                        !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
+                    const after = row.cut orelse return error.InvalidArchive;
+                    try validation.recorded(after.executable);
+                    const last = validation.boots.get(item.id);
+                    const moment = try Refusals.cutPublished(
+                        validation.service,
+                        a,
+                        validation.parent,
+                        .{ .succession = row },
+                        if (last) |boot| boot.record else null,
+                        after,
+                        try lifts(command),
+                        null,
+                    );
+                    const blocked = try blocksAfter(last != null and last.?.blocked, after, moment);
+                    try validation.boots.put(item.id, .{ .record = after, .blocked = blocked });
+                }
+                fn rootCheckpoint(validation: *@This(), seq: u64) !state.Digest {
+                    if (validation.root_history.current) |held| return held.checkpoint;
+                    if (validation.initial_root_checkpoint) |known| return known;
+                    var query = try store(validation.service).database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                            "ERE e.task=? AND e.seq>? ORDER BY e.seq",
+                        &.{
+                            .{ .blob = &validation.parent.id },
+                            .{ .integer = @intCast(seq) },
+                        },
+                    );
+                    defer query.deinit();
+                    while (try query.step() == .row) {
+                        var saved = try contracts.decodeOwned(
+                            state.Event,
+                            validation.a,
+                            try query.bytes(0),
+                        );
+                        defer saved.deinit();
+                        if (saved.value.root_publication) |pub_value| {
+                            validation.initial_root_checkpoint = pub_value.before.checkpoint;
+                            return pub_value.before.checkpoint;
+                        }
+                    }
+                    validation.initial_root_checkpoint = validation.parent.checkpoint.digest;
+                    return validation.parent.checkpoint.digest;
+                }
+                fn rootCut(
+                    validation: *@This(),
+                    event_value: state.Event,
+                    command: ?workspace.PublicationCommand,
+                    item: state.CutPublication,
+                ) !void {
+                    try requireArchiveRecord(validation.records, .root_operation, item.id);
+                    if (!same(event_value.data.bytes, root_cut)) return error.InvalidArchive;
+                    const a = validation.a;
+                    const bytes = try store(validation.service).object(a, item.observation, null);
+                    var observed = try contracts.decodeOwned(state.RootOperation, a, bytes);
+                    defer observed.deinit();
+                    const row = &observed.value;
+                    if (!contracts.eql(row.id, item.id) or
+                        !contracts.eql(row.task, validation.parent.id)) return error.InvalidArchive;
+                    try validation.root_history.observeRevision(row.execution_revision);
+                    const after = row.cut orelse return error.InvalidArchive;
+                    try validation.recorded(after.executable);
+                    const lift = try lifts(command);
+                    const service = validation.service;
+                    const parent = validation.parent;
+                    const runtime = try controllerRuntimeAt(service, a, parent, event_value.seq);
+                    var at = parent;
+                    at.checkpoint.digest = try validation.rootCheckpoint(event_value.seq);
+                    if (parent.event_floor == 1 and !validation.root_history.cancellation_requested)
+                        at.cancellation = null;
+                    at.controller_runtime = runtime.runtime;
+                    at.realization_revision = runtime.realization_revision;
+                    const turn: turn_verdict.Turn = .{ .root = row };
+                    const prior = try validation.observeRoot(row);
+                    const moment =
+                        try Refusals.cutAdmitted(service, a, at, turn, prior, after, lift);
+                    const blocked = validation.root_turn.hold != .open;
+                    const blocks = try blocksAfter(blocked, after, moment);
+                    validation.root_turn.hold = if (blocks) .fixed else .open;
+                    if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
+                        validation.root_history.cancellation_requested)
+                    {
+                        if (row.execution_revision == 0 and !after.cancel)
+                            return error.InvalidArchive;
+                        if (row.execution_revision == parent.execution_revision and
+                            parent.current_occurrence == null and
+                            after.cancel == parent.cancellation_applied)
+                            return error.InvalidArchive;
+                    }
+                    validation.root_record = after;
+                }
+                fn observeRoot(
+                    validation: *@This(),
+                    row: *state.RootOperation,
+                ) !?state.CutRecord {
+                    try validation.root_turn.stamp(validation.root_record, row.cut);
+                    try Refusals.observeTurn(
+                        validation.service,
+                        validation.a,
+                        &validation.root_turn,
+                        .{ .root = row },
+                    );
+                    return validation.root_record;
+                }
+                fn lifts(command: ?workspace.PublicationCommand) !bool {
+                    const issued = command orelse return false;
+                    if (issued != .lift) return error.InvalidArchive;
+                    if (issued.lift.execution != 0 or issued.lift.control != 0)
+                        return error.InvalidArchive;
+                    return true;
                 }
                 fn readEvent(validation: *@This(), event_value: state.Event) !void {
                     if (event_value.kind == .workspace_read) {
@@ -337,17 +629,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 validation.parent.id,
                             );
                             defer evidence.deinit();
+                            if (evidence.value.evidence.authorizationRejected())
+                                return validation.rejectionEvent(event_value, id);
                             if (evidence.value.evidence != .read) return error.InvalidArchive;
-                            const at = switch (evidence.value.evidence.read) {
-                                .immutable => return error.InvalidArchive,
-                                .semantic_policy => |value| value.event_watermark,
-                                .scope => |value| value,
-                                .controller => |value| value.event_watermark,
-                                .residual => |value| value.event_watermark,
-                                .works => |value| value.event_watermark,
-                                .wait => |value| value.event_watermark,
-                                .consumer => |value| value.controller.event_watermark,
-                            };
+                            const at = evidence.value.evidence.read.watermark() orelse
+                                return error.InvalidArchive;
                             if (event_value.seq == 0 or at != event_value.seq - 1)
                                 return error.InvalidArchive;
                             try validateControllerReadCut(
@@ -357,26 +643,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         }
                     }
                 }
+                fn rejectionEvent(
+                    validation: *@This(),
+                    event_value: state.Event,
+                    id: state.Digest,
+                ) !void {
+                    var pending = try Records.read(
+                        validation.service,
+                        validation.a,
+                        .occurrence,
+                        id,
+                        validation.parent.id,
+                    );
+                    defer pending.deinit();
+                    const at = pending.value.workspace_cut orelse return error.InvalidArchive;
+                    if (event_value.controller_read != null or event_value.seq == 0 or
+                        at != event_value.seq - 1) return error.InvalidArchive;
+                }
                 fn workEvents(
                     validation: *@This(),
                     event_value: state.Event,
                     command: ?contracts.Decoded(workspace.PublicationCommand),
                     admission: anytype,
                 ) !void {
-                    if (event_value.workspace_publications.items.len != 0 and
+                    const reopened = event_value.kind == .resumed;
+                    if (event_value.workspace_publications.items.len != 0 and !reopened and
                         event_value.kind != .workspace and event_value.kind != .workspace_progress)
                         return error.InvalidArchive;
-                    if (event_value.workspace_publications.items.len != 0) {
-                        var parsed = try json.parseAsset(
-                            validation.a,
-                            event_value.data.bytes,
-                            event_value.data.bytes.len,
-                        );
-                        defer parsed.deinit();
-                        const text = try json.text(parsed.value.object.get("workspace_id") orelse
-                            return error.InvalidArchive);
-                        const id =
-                            try wp.identity(.{ .kind = .work, .id = .{ .bytes = text } }, .work);
+                    if (event_value.workspace_publications.items.len != 0 and !reopened) {
+                        const id = try eventSubjectId(validation.a, event_value, .work);
                         if (!std.meta.eql(id, event_value.workspace_publications.items[0].work))
                             return error.InvalidArchive;
                     }
@@ -394,6 +689,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.captured_read += 1;
                     }
                     try validation.root_history.observe(event_value);
+                    if (event_value.root_publication) |publication| {
+                        validation.root_record = null;
+                        switch (publication.outcome) {
+                            .committed => validation.root_turn = .{},
+                            .abandoned => |floor| {
+                                if (validation.parent.cancellation == null)
+                                    return error.InvalidArchive;
+                                try validation.root_turn.abandon(floor);
+                            },
+                        }
+                    }
+                    if (event_value.kind == .imported) try validation.imported(event_value);
                     errdefer std.debug.print("workspace publication: {s} at {d}\n", .{
                         @tagName(event_value.kind),
                         event_value.seq,
@@ -405,38 +712,82 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         null;
                     try validation.validateCommand(event_value, &command, admission);
-                    try validation.residualEvents(event_value, command, admission);
+                    try validation.subjectEvents(event_value, command, admission);
                     try validation.readEvent(event_value);
                     try validation.workEvents(event_value, command, admission);
+                }
+                fn finalResidual(validation: *@This(), id: state.Digest) !void {
+                    var residual = try Records.read(
+                        validation.service,
+                        validation.a,
+                        .controller_residual,
+                        id,
+                        validation.parent.id,
+                    );
+                    defer residual.deinit();
+                    const entry =
+                        validation.residuals.getPtr(id) orelse return error.InvalidArchive;
+                    const last = entry.publication orelse return error.InvalidArchive;
+                    const kept = try residualPublication(
+                        validation.service,
+                        validation.a,
+                        residual.value,
+                    );
+                    const turn: turn_verdict.Turn = .{ .residual = &residual.value };
+                    try entry.turn.stamp(last.cut, kept.cut);
+                    try Refusals.observeTurn(validation.service, validation.a, &entry.turn, turn);
+                    try Refusals.residualCarried(
+                        validation.service,
+                        validation.a,
+                        validation.parent,
+                        turn,
+                        last,
+                        kept,
+                    );
                 }
                 fn finalRecords(validation: *@This()) !void {
                     if (validation.admissions.count() != 0 or
                         validation.compiler_reads.count() != 0)
                         return error.InvalidArchive;
                     for (validation.records) |row| {
-                        if (row.kind == .workspace_port_reply and
-                            !validation.replies.contains(row.id)) return error.InvalidArchive;
-                        if (row.kind == .controller_residual) {
-                            var residual = try record(
+                        if (row.kind == .controller_succession) {
+                            var succession = try record(
                                 validation.service,
-                                state.ControllerResidual,
+                                state.ControllerSuccession,
                                 validation.a,
-                                "controller_residual",
+                                "controller_succession",
                                 row.id,
                                 validation.parent.id,
                             );
-                            defer residual.deinit();
-                            const last =
-                                validation.residuals.get(row.id) orelse return error.InvalidArchive;
-                            if (!std.meta.eql(
-                                last,
-                                try residualPublication(
-                                    validation.service,
-                                    validation.a,
-                                    residual.value,
-                                ),
-                            )) return error.InvalidArchive;
+                            defer succession.deinit();
+                            const last: ?state.CutRecord = if (validation.boots.get(row.id)) |boot|
+                                boot.record
+                            else
+                                null;
+                            if (!contracts.eql(succession.value.cut, last))
+                                return error.InvalidArchive;
                         }
+                        if (row.kind == .root_operation) {
+                            var root = try Records.read(
+                                validation.service,
+                                validation.a,
+                                .root_operation,
+                                row.id,
+                                validation.parent.id,
+                            );
+                            defer root.deinit();
+                            const value = &root.value;
+                            const prior = try validation.observeRoot(value);
+                            const parent = validation.parent;
+                            const turn: turn_verdict.Turn = .{ .root = value };
+                            const service = validation.service;
+                            const a = validation.a;
+                            try Refusals.cutCarried(service, a, parent, turn, prior, value.cut);
+                        }
+                        if (row.kind == .workspace_port_reply and
+                            !validation.replies.contains(row.id)) return error.InvalidArchive;
+                        if (row.kind == .controller_residual)
+                            try validation.finalResidual(row.id);
                         if (row.kind != .workspace_work) continue;
                         const current = try freezeWorkspaceWork(
                             validation.service,
@@ -488,6 +839,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     for (validation.captured_reads[validation.captured_read..]) |read|
                         try validation.root_history.observeRead(read);
                     try validation.root_history.finish(validation.parent);
+                    if (validation.root_history.advance != .committed)
+                        try Controller.validateAbandonedRoot(
+                            validation.service,
+                            validation.a,
+                            validation.parent,
+                        );
                 }
                 fn workEvent(
                     validation: *@This(),
@@ -518,7 +875,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             entry.value_ptr.* = item.work;
                         };
                     }
-                    try ControlValidation.validateWorkspaceControl(
+                    const executable = try ControlValidation.validateWorkspaceControl(
                         validation.service,
                         validation.a,
                         validation.parent,
@@ -534,6 +891,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.prefix,
                         &validation.checked.observer_successors.histories,
                     );
+                    if (executable) |identity| try validation.recorded(identity);
                     var retained = item;
                     if (item.observer) |observer| retained.observer =
                         try @import(
@@ -702,8 +1060,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             pending: occurrence.Occurrence,
             stage: @FieldType(@FieldType(workspace.ReplyEvidence, "rejected"), "stage"),
-            err: anyerror,
+            failure: @import("kosmos").Report,
         ) !Step {
+            const err = failure.failure;
             if (store(self).fenced or err == error.OutOfMemory or err == error.StorageUnavailable)
                 return err;
             return settleWorkspaceReply(
@@ -711,8 +1070,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 pending,
-                try workspaceRejection(a, err),
-                .{ .rejected = .{ .stage = stage, .code = try name(@errorName(err)) } },
+                try workspaceRejection(a, failure.name(), failure.reason),
+                .reject(stage, try name(failure.name()), failure.reason),
             );
         }
         pub fn validateHistoricalOccurrence(
@@ -725,8 +1084,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(work.current_occurrence, pending.id) or
                     !std.meta.eql(pending.task, work.task) or !std.meta.eql(pending.work, work.id))
                     return error.InvalidArchive;
-                var current =
-                    try record(self, occurrence.Occurrence, a, "occurrence", pending.id, work.task);
+                var current = try Records.read(self, a, .occurrence, pending.id, work.task);
                 defer current.deinit();
                 if (!std.meta.eql(current.value.request, pending.request) or !std.meta.eql(
                     current.value.request_object,
@@ -734,18 +1092,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 )) return error.InvalidArchive;
                 // A settled observation must name the same acquired evidence;
                 // later admission may change only its enclosing state tag.
-                const acquired: ?occurrence.Acquired = switch (pending.state) {
-                    .settled_reply => |r| r,
-                    .admitted => |v| if (v == .reply) v.reply else null,
-                    else => null,
-                };
-                if (acquired) |expected| {
-                    const actual = switch (current.value.state) {
-                        .settled_reply => |r| r,
-                        .admitted => |v| if (v == .reply) v.reply else return error.InvalidArchive,
-                        else => return error.InvalidArchive,
-                    };
-                    if (!std.meta.eql(expected, actual)) return error.InvalidArchive;
+                if (occurrence.settled(pending.state)) |reply| {
+                    if (!contracts.eql(occurrence.settled(current.value.state), reply))
+                        return error.InvalidArchive;
                 }
             } else if (work.current_occurrence != null) return error.InvalidArchive;
         }
@@ -927,14 +1276,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(all_residuals);
             var count: usize = 0;
             for (all_residuals) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, id, parent.id);
                 defer residual.deinit();
                 var operation_value = try record(
                     self,
@@ -1085,19 +1427,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checked: *Snapshots.SnapshotValidation,
         ) anyerror!void {
             try validateWorkspaceReplyIdentity(parent, pending, saved);
-            const authorized_bytes = authorizeWorkspaceOccurrence(
-                self,
-                a,
-                parent,
-                pending,
-                entry,
-                request.binding.payload,
-            ) catch |err| {
+            var missing = false;
+            const payload = request.binding.payload;
+            const decision = Access.authorizeAt(self, a, parent, pending, entry, payload, &missing);
+            var authorized = decision catch |err| {
+                if (missing != (pending.workspace_cut != null)) return error.InvalidArchive;
+                if (pending.workspace_cut) |cut|
+                    _ = try workspaceReplyReadCut(self, a, parent, pending, cut);
                 try validateWorkspaceAuthorizationFailure(a, saved, reply, err);
                 return;
             };
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, authorized_bytes);
             defer authorized.deinit();
+            if (missing != (pending.workspace_cut != null)) return error.InvalidArchive;
             const command = authorized.value.command;
             const operation_id = std.fmt.bytesToHex(pending.id, .lower);
             const expected: wc.Reply = switch (saved.evidence) {
@@ -1131,15 +1472,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     records,
                     checked,
                 ),
-                .rejected => |failure| try workspaceReplyRejected(
+                .rejected, .kosmos_rejected, .refusal_rejected => try workspaceReplyRejected(
                     self,
                     a,
-                    failure,
+                    saved.evidence,
                     command,
                     &operation_id,
                 ),
             };
-            if (!same(reply, try contracts.encodeOwned(wc.Reply, a, expected)))
+            if (!same(reply, try expected.encodeOwned(a)))
                 return error.InvalidArchive;
         }
         fn validateWorkspaceAuthorizationFailure(
@@ -1148,14 +1489,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reply: []const u8,
             err: anyerror,
         ) !void {
-            if (saved.evidence != .rejected or saved.evidence.rejected.stage != .authorization or
+            if (!saved.evidence.authorizationRejected() or
                 !same(saved.evidence.rejected.code.bytes, @errorName(err)))
                 return error.InvalidArchive;
-            const expected =
-                try contracts.encodeOwned(wc.Reply, a, try workspaceRejection(a, err));
+            const rejected = try workspaceRejection(a, @errorName(err), null);
+            const expected = try rejected.encodeOwned(a);
             if (!same(reply, expected)) return error.InvalidArchive;
         }
-        fn validateWorkspaceReplyIdentity(
+        pub fn validateWorkspaceReplyIdentity(
             parent: state.Task,
             pending: occurrence.Occurrence,
             saved: workspace.ReplyObservation,
@@ -1222,7 +1563,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (basis == .consumer)
                 try Consumers.validateRequestBinding(a, basis.consumer, authorized);
 
-            const controller_read = try workspaceReplyReadCut(self, a, parent, pending, basis);
+            const controller_read =
+                try workspaceReplyReadCut(self, a, parent, pending, basis.watermark());
             try validateWorkspaceReadIn(
                 self,
                 a,
@@ -1248,19 +1590,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             pending: occurrence.Occurrence,
-            basis: workspace.ReadObservation,
+            watermark: ?u64,
         ) !?state.ControllerReadCut {
             var controller_read: ?state.ControllerReadCut = null;
-            const watermark: ?u64 = switch (basis) {
-                .immutable => null,
-                .semantic_policy => |observed| observed.event_watermark,
-                .scope => |at| at,
-                .controller => |observed| observed.event_watermark,
-                .residual => |observed| observed.event_watermark,
-                .works => |works| works.event_watermark,
-                .wait => |wait| wait.event_watermark,
-                .consumer => |observed| observed.controller.event_watermark,
-            };
             if (watermark) |at| {
                 // The read's own journal position anchors its prefix;
                 // a forged cutoff cannot hide already-published work.
@@ -1280,6 +1612,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 controller_read = event_value.value.controller_read;
                 var event_data = try json.parse(a, event_value.value.data.bytes, .{});
                 defer event_data.deinit();
+                if (event_data.value.object.get("attempt_id") != null) return error.InvalidArchive;
                 const id = try json.text(event_data.value.object.get("occurrence_id") orelse
                     return error.InvalidArchive);
                 if (!same(id, &std.fmt.bytesToHex(pending.id, .lower))) return error.InvalidArchive;
@@ -1300,6 +1633,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
             if (workspaceIsRead(command) or workspaceCompiles(command))
                 return error.InvalidArchive;
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             if (self.workspace_replay != null) return error.InvalidArchive;
             self.workspace_replay = .{
                 .replayed = admitted.replayed,
@@ -1322,27 +1657,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn workspaceReplyRejected(
             self: *Self,
             a: std.mem.Allocator,
-            failure: @FieldType(workspace.ReplyEvidence, "rejected"),
+            evidence: workspace.ReplyEvidence,
             command: wc.Command,
             operation_id: []const u8,
         ) !wc.Reply {
+            const failure = switch (evidence) {
+                .rejected => |r| r,
+                .kosmos_rejected => |r| r.rejection,
+                .refusal_rejected => |r| r.rejection,
+                else => return error.InvalidArchive,
+            };
+            const reason = if (evidence == .kosmos_rejected)
+                evidence.kosmos_rejected.reason.bytes
+            else
+                null;
             if (failure.stage == .authorization or failure.code.bytes.len == 0)
                 return error.InvalidArchive;
+            try @import("kosmos").Report.validate(failure.code.bytes, reason != null);
             if (failure.stage == .preparation) {
                 if (!workspaceCompiles(command)) return error.InvalidArchive;
             }
-            const key = try operationKey(self, a, operation_id);
-            if (try store(self).savedReceipt(a, &key)) |committed| {
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
+            const key = try Records.issuedKey(self, a, operation_id);
+            if (try store(self).savedReceipt(a, key.bytes())) |committed| {
                 a.free(committed);
                 return error.InvalidArchive;
             }
+            if (evidence == .refusal_rejected) {
+                const refusal = evidence.refusal_rejected.refusal;
+                const err_name = try refusal.@"error".text();
+                _ = try refusal.reason.text();
+                const is_refused = same(failure.code.bytes, "PublicationRefused");
+                if (failure.stage != .operation or !is_refused or
+                    err_name.len == 0 or refusal.count == 0)
+                    return error.InvalidArchive;
+                return workspaceRefusalRejection(a, failure.code.bytes, refusal);
+            }
             // A captured operation failure is a diagnostic event. It
             // can carry no result, selected view, program or evidence.
-            var observation = json.object();
-            try json.put(a, &observation, "error", json.string(failure.code.bytes));
-            return .{ .disposition = .rejected, .observation_json = .{
-                .bytes = try json.canonical(a, observation),
-            } };
+            return workspaceRejection(a, failure.code.bytes, reason);
         }
     };
 }

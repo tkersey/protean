@@ -83,7 +83,7 @@ export function deployment(source, name) {
         assert(traces.length > 0, 'deployment must have an executed trace');
         for (const name of traces) {
           for await (const execution of traceExecutions(join(controller, name))) {
-            assert(execution.path === '/usr/bin/bwrap' || execution.path === executable, `unexpected deployment executable: ${execution.path}`);
+            assert(['/usr/bin/bwrap', executable, '/proc/self/exe'].includes(execution.path), `unexpected deployment executable: ${execution.path}`);
             if (execution.path === executable) executions++;
           }
         }

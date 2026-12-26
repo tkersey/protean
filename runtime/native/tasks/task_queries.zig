@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -7,6 +8,7 @@ const discovery = @import("../discovery.zig");
 const workspace = @import("../workspace_state.zig");
 const archive_api = @import("../archive.zig");
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const FrozenInputs = task_types.FrozenInputs;
 const Status = task_types.Status;
 const Work = task_types.Work;
@@ -24,9 +26,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const occurrenceImage = Root.occurrenceImage;
         const record = Records.record;
+        const recoveryRecord = Recovery.recoveryRecord;
         const remoteDisposed = RemoteWork.remoteDisposed;
         const remoteWorkState = RemoteWork.remoteWorkState;
-        const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const stopLocalWorkspaceObserver = Recovery.stopLocalWorkspaceObserver;
         const store = Lifecycle.store;
         const workspaceIds = Recovery.workspaceIds;
@@ -38,22 +40,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Control = @import("workspace_control.zig").Operations(Types, Self);
-        const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn task(
             self: *Self,
             a: std.mem.Allocator,
             id: state.TaskId,
         ) !contracts.Decoded(state.Task) {
             try allowed(self);
-            const bytes = try store(self).taskBytes(a, id);
-            defer a.free(bytes);
-            var decoded = try contracts.decodeOwned(state.Task, a, bytes);
+            var decoded = try store(self).decodedTask(a, id);
             errdefer decoded.deinit();
             if (!same(decoded.value.principal.bytes, self.profile.authority.principal) or !same(
                 decoded.value.tenant.bytes,
                 self.profile.authority.tenant,
             )) return error.Denied;
-            if (!same(&decoded.value.id, &id)) return error.CorruptState;
             return decoded;
         }
         pub fn schemaArtifact(self: *Self, id: state.Digest) !discovery.Artifact {
@@ -66,8 +64,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: []const u8,
         ) !?contracts.Decoded(state.Receipt) {
             try allowed(self);
-            const key = try Records.operationKey(self, a, id);
-            const bytes = (try store(self).savedReceipt(a, &key)) orelse return null;
+            const key = try Records.issuedKey(self, a, id);
+            const bytes = try store(self).findReceipt(a, key.bytes(), null, true) orelse
+                return null;
             defer a.free(bytes);
             var receipt = try contracts.decodeOwned(state.Receipt, a, bytes);
             errdefer receipt.deinit();
@@ -132,7 +131,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 const bytes = try query.bytes(0);
                 if (bytes.len != 32) return error.CorruptState;
-                var attempt = try record(self, state.Attempt, a, "attempt", bytes[0..32].*, id);
+                var attempt = try Records.read(self, a, .attempt, bytes[0..32].*, id);
                 defer attempt.deinit();
                 if (!same(attempt.value.capability.bytes, capability)) continue;
                 if (attempt.value.operation != .environment) return error.CorruptState;
@@ -225,7 +224,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     1,
                 ),
                 .unknown => try includeUncapturedNotification(self, a, history, attempt),
-                .complete => {
+                .complete, .operator_disposed => {
                     history.complete_captures = try std.math.add(u64, history.complete_captures, 1);
                     history.captured = if (history.complete_captures == 1) .{
                         .attempt = attempt.id,
@@ -261,14 +260,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try rows.step() == .row) {
                 const id = try rows.bytes(0);
                 if (id.len != 32) return error.CorruptState;
-                var saved = try record(
-                    self,
-                    state.Reconciliation,
-                    a,
-                    "reconciliation",
-                    id[0..32].*,
-                    attempt.task,
-                );
+                var saved = try Records.read(self, a, .reconciliation, id[0..32].*, attempt.task);
                 defer saved.deinit();
                 const item = saved.value;
                 if (!same(&item.attempt, &attempt.id) or item.outcome != .not_sent) continue;
@@ -300,8 +292,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const owners = try store(self).projectionOwners(a, task_id, id);
             defer a.free(owners);
             for (owners) |owner| {
-                var attempt =
-                    try record(self, state.Attempt, a, "attempt", owner.attempt, task_id);
+                var attempt = try Records.read(self, a, .attempt, owner.attempt, task_id);
                 defer attempt.deinit();
                 if (!std.meta.eql(attempt.value.profile, value.value.profile))
                     return error.CorruptState;
@@ -309,14 +300,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 var request = try data.invocation.decode(data.invocation.Request, a, bytes);
                 defer request.deinit();
-                var pending = try record(
-                    self,
-                    occurrence.Occurrence,
-                    a,
-                    "occurrence",
-                    attempt.value.occurrence,
-                    task_id,
-                );
+                var pending =
+                    try Records.read(self, a, .occurrence, attempt.value.occurrence, task_id);
                 defer pending.deinit();
                 const entry = try self.handlers.resolve(
                     request.value,
@@ -361,14 +346,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = try task(self, a, id);
             defer value.deinit();
             const current = value.value.current_occurrence orelse return null;
-            var saved =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, id);
+            var saved = try Records.read(self, a, .occurrence, current, id);
             defer saved.deinit();
             const question_id = switch (saved.value.state) {
                 .awaiting => |waiting| waiting.question,
                 else => return null,
             };
             return try record(self, state.Question, a, "question", question_id, id);
+        }
+        fn occurrenceInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
+            const work = self.namespace.services.find(.{ .task = task_id }) orelse return false;
+            return same(&work.occurrence, &id);
         }
         pub fn status(self: *Self, a: std.mem.Allocator, value: state.Task) !Status {
             switch (value.outcome_kind) {
@@ -378,27 +366,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => {},
             }
             if (value.current_occurrence) |id| {
-                var saved =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+                var saved = try Records.read(self, a, .occurrence, id, value.id);
                 defer saved.deinit();
                 if (saved.value.state == .unknown or (saved.value.state == .dispatching and
-                    (self.work == null or !same(&self.work.?.occurrence, &id)))) return .unknown;
+                    !occurrenceInFlight(self, value.id, id))) return .unknown;
                 if (saved.value.state == .awaiting and
-                    (value.cancellation == null or value.cancellation_applied))
+                    !try Cleanup.preempts(store(self), value))
                     return .waiting_input;
             }
             if (value.blocker != null) return .blocked;
             if (value.cancellation != null) return .cancelling;
             // Worker-owned execution is active while ineligible for another turn.
-            if (self.work) |work| if (same(&work.task, &value.id)) return .running;
-            for (self.runnable.items) |subject| if (subject.work == null and same(
+            if (self.namespace.services.busy(value.id)) return .running;
+            for (self.runnable.items(.subject)) |subject| if (subject.work == null and same(
                 &subject.task,
                 &value.id,
             )) return if (value.schedule == .queued) .queued else .running;
             return .parked;
         }
         pub fn taskCleanupComplete(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
-            if (!value.terminal()) return false;
+            if (!value.terminal() or value.current_occurrence != null) return false;
             const bytes = try store(self).object(a, value.outcome, null);
             defer a.free(bytes);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, bytes);
@@ -437,7 +424,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!try hasLocalCustody(self, temporary, task_id, id)) {
                     if (try hasFrozenCustody(self, temporary, task_id, id)) {
                         var frozen =
-                            try retainedWorkspaceWork(self, temporary, task_id, id);
+                            try recoveryRecord(self, workspace.Work, temporary, task_id, id);
                         defer frozen.deinit();
                         if (require_disposal or require_park or frozen.value.cancellation != null)
                             return false;
@@ -465,7 +452,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     continue;
                 }
-                var child = try retainedWorkspaceWork(self, temporary, task_id, id);
+                var child = try recoveryRecord(self, workspace.Work, temporary, task_id, id);
                 defer child.deinit();
                 if (!try workspaceWorkSettled(
                     self,
@@ -487,6 +474,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (require_disposal and child.observer != null and !child.observer.?.stopped and
                 child.observer.?.successor == null) return false;
             if (child.terminal()) {
+                if (child.current_occurrence != null) return false;
                 const outcome_bytes = try store(self).object(a, child.outcome, null);
                 defer a.free(outcome_bytes);
                 var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
@@ -497,11 +485,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 child.schedule != .parked))
                 return false;
             if (child.current_occurrence) |current| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", current, child.task);
+                var pending = try Records.read(self, a, .occurrence, current, child.task);
                 defer pending.deinit();
                 switch (pending.value.state) {
-                    .dispatching, .unknown, .captured, .settled_reply => return false,
+                    .dispatching, .unknown, .captured, .refused, .settled_reply => return false,
                     else => {},
                 }
             }
@@ -513,7 +500,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             work_id: state.Digest,
         ) !bool {
-            var child = try retainedWorkspaceWork(self, a, task_id, work_id);
+            var child = try recoveryRecord(self, workspace.Work, a, task_id, work_id);
             defer child.deinit();
             return child.value.terminal() and
                 try workspaceWorkSettled(self, a, child.value, true, false);
@@ -527,6 +514,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try hasFrozenCustody(self, a, id, null);
                 if (controller) {
                     if (value.terminal()) {
+                        if (value.current_occurrence != null) return true;
                         const bytes = try store(self).object(a, value.outcome, null);
                         defer a.free(bytes);
                         var outcome = try data.invocation.decode(data.invocation.Outcome, a, bytes);
@@ -569,8 +557,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(id, .lower),
                     });
                     defer a.free(operation_id);
-                    _ = try self.requestCancel(a, operation_id, id, reason);
-                    continue;
+                    const prior_issuer = Records.issue(self, operation_id);
+                    defer self.owner_operation = prior_issuer;
+                    const admitted = self.requestCancel(a, operation_id, id, reason) catch |err|
+                        if (turn_verdict.isRefusal(err)) null else return err;
+                    if (admitted != null) continue;
                 }
                 const children = try workspaceIds(self, a, id);
                 defer a.free(children);
@@ -594,21 +585,109 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .task = id,
                         .work = work_id,
                     });
-                    const operation_id = try std.fmt.allocPrint(a, "shutdown-work-{s}", .{
-                        std.fmt.bytesToHex(identity, .lower),
-                    });
-                    defer a.free(operation_id);
-                    _ = try self.workspaceControl(
-                        a,
-                        operation_id,
-                        id,
-                        work_id,
-                        child.value.execution_revision,
+                    const subject: workspace.Subject = .{ .task = id, .work = work_id };
+                    if (try cancelForShutdown(self, a, &child.value, identity, reason)) {
+                        _ = self.shutdown_pending.swapRemove(subject);
+                        continue;
+                    }
+                    const pending = try task_types.ShutdownCancellation.init(
+                        identity,
                         child.value.control_revision,
-                        .{ .cancel = .{ .bytes = reason } },
+                        reason,
                     );
+                    try self.shutdown_pending.put(self.allocator, subject, pending);
                 }
             }
+        }
+        fn cancelForShutdown(
+            self: *Self,
+            a: std.mem.Allocator,
+            child: *const workspace.Work,
+            identity: state.Digest,
+            reason: []const u8,
+        ) !bool {
+            const operation_id = "shutdown-work-" ++ std.fmt.bytesToHex(identity, .lower);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
+            _ = self.workspaceControl(
+                a,
+                operation_id[0..],
+                child.task,
+                child.id,
+                child.execution_revision,
+                child.control_revision,
+                .{ .cancel = .{ .bytes = reason } },
+            ) catch |err| {
+                if (err == error.Overloaded) return false;
+                if (turn_verdict.isRefusal(err)) return true;
+                if (err == error.OperationConflict and try repeatedShutdown(
+                    self,
+                    a,
+                    child,
+                    operation_id,
+                    reason,
+                )) return true;
+                return err;
+            };
+            return true;
+        }
+        fn repeatedShutdown(
+            self: *Self,
+            a: std.mem.Allocator,
+            child: *const workspace.Work,
+            operation_id: []const u8,
+            reason: []const u8,
+        ) !bool {
+            var saved = try operationLookup(self, a, operation_id) orelse return false;
+            defer saved.deinit();
+            const receipt = saved.value;
+            if (receipt.method != .workspace or receipt.workspace_kind != .work or
+                !contracts.eql(receipt.task, child.task) or
+                !contracts.eql(receipt.workspace, child.id)) return false;
+            const reference = receipt.workspace_observation orelse return false;
+            const bytes = try store(self).object(a, reference, null);
+            defer a.free(bytes);
+            var observation = try contracts.decodeBorrowed(workspace.WorkObservation, a, bytes);
+            defer observation.deinit();
+            const frozen = observation.value.work;
+            if (frozen.control_revision == 0 or frozen.cancellation == null) return false;
+            for ([_]u64{ frozen.execution_revision, frozen.execution_revision -| 1 }) |execution| {
+                const request = try operation(workspace.ControlRequest, a, .{
+                    .task = child.task,
+                    .work = child.id,
+                    .execution = execution,
+                    .control = frozen.control_revision - 1,
+                    .command = .{ .cancel = .{ .bytes = reason } },
+                });
+                if (contracts.eql(receipt.request_digest, request)) return true;
+            }
+            return false;
+        }
+        pub fn pumpShutdownCancellation(self: *Self, a: std.mem.Allocator) !bool {
+            const pending = &self.shutdown_pending;
+            for (pending.keys(), 0..) |subject, index| {
+                if (self.runnableWaits(subject)) continue;
+                const request = pending.values()[index];
+                for (self.owned.items) |id| {
+                    if (!same(&id, &subject.task)) continue;
+                    if (!try hasLocalCustody(self, a, id, subject.work)) break;
+                    var child = try self.workspaceWork(a, id, subject.work.?);
+                    defer child.deinit();
+                    if (child.value.terminal() or
+                        child.value.control_revision != request.control_revision) break;
+                    if (!try cancelForShutdown(
+                        self,
+                        a,
+                        &child.value,
+                        request.identity,
+                        request.reason[0..request.reason_len],
+                    )) return false;
+                    break;
+                }
+                pending.swapRemoveAt(index);
+                return true;
+            }
+            return false;
         }
         pub fn placementActive(self: *const Self) bool {
             return self.placement_job != null or self.placement_pending.items.len != 0;

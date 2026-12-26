@@ -9,6 +9,12 @@ const Step = task_types.Step;
 const operation = task_types.operation;
 const same = task_types.same;
 
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const controllerBinding = Controller.controllerBinding;
@@ -17,7 +23,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const placementSite = Lifecycle.placementSite;
         const putRootOperation = Controller.putRootOperation;
         const residualPublication = Residuals.residualPublication;
-        const retire = Lifecycle.retire;
         const rootIdentity = Controller.rootIdentity;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
@@ -28,7 +33,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        pub fn activateController(
+        const Preview = @import("cleanup_preview.zig").Operations(Types, Self);
+        const Decision = union(enum) { prepare, previewing, cleanup_pending, activated: Step };
+
+        pub fn advance(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerSuccession,
+        ) !Decision {
+            switch (try Preview.permits(self, a, parent, initial)) {
+                .refused => return .cleanup_pending,
+                .pending => return .previewing,
+                .permitted => {},
+            }
+            return switch (initial.phase) {
+                .preparing => .prepare,
+                .ready => .{ .activated = try activateController(self, a, parent, initial) },
+                else => error.CorruptState,
+            };
+        }
+
+        fn activateController(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
@@ -130,7 +156,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.controller_epoch = epoch;
             value.controller_interaction = null;
             value.controller_succession = null;
-            value.controller_runtime = null;
             value.realization_revision = 0;
             value.checkpoint = boot.checkpoint;
             value.outcome = boot.outcome;
@@ -216,6 +241,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 records.binding,
             );
+            if (self.certifier) |owner|
+                try owner.activateController(value.id, records.residual.id, initial.id);
             try store(self).createRecord(
                 state.ControllerResidual,
                 "controller_residual",
@@ -247,18 +274,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: data.invocation.Request,
             request_bytes: []const u8,
         ) !void {
-            try store(self).createRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                occurrence_id,
-                value.id,
-                .{
-                    .id = occurrence_id,
-                    .task = value.id,
-                    .request = request.request_identity,
-                    .request_object = try store(self).putObject(request_bytes),
-                },
-            );
+            _ = try store(self).issue(Publish, .{
+                .id = occurrence_id,
+                .task = value.id,
+                .request = request.request_identity,
+            }, request_bytes);
             try store(self).createRecord(
                 workspace.ExecutionRoute,
                 "execution_route",
@@ -309,9 +329,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = value.execution_revision,
                 .pending = null,
             });
-            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{
-                try residualPublication(self, a, records.residual),
-            }, null, null, .{ .before = .from(parent), .after = .from(value.*) });
+            try subjectPublicationEvent(self, value, .controller, event_data, &.{}, &.{.{
+                .residual = try residualPublication(self, a, records.residual),
+            }}, null, null, .{
+                .before = .from(parent),
+                .outcome = .{ .committed = .from(value.*) },
+            });
             try persistScheduled(
                 self,
                 a,
@@ -321,6 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .preserve,
                 &.{ .{ .task = value.id, .residual = records.residual.id }, .{ .task = value.id } },
             );
+            self.namespace.services.endPreviews(value.id);
             return .progressed;
         }
         fn activateDecodedController(
@@ -349,21 +373,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer a.free(event_data);
             try self.runnable.ensureUnusedCapacity(self.allocator, 2);
-            try retire(self, a);
+            var latest = parent;
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
             var value = try activatedControllerTask(
-                parent,
+                latest,
                 initial.boot.?,
                 binding_id,
                 occurrence_id,
                 epoch,
             );
+            value.controller_runtime = try Controller.successionRuntime(self, a, initial);
             var operation_value = initial;
             operation_value.phase = .activated;
             operation_value.activated_epoch = epoch;
             operation_value.activation_event = try std.math.add(u64, value.event_high, 1);
             operation_value.residual = residual_id;
             const records = controllerActivationRecords(
-                parent,
+                latest,
                 initial,
                 program,
                 old,
@@ -376,7 +402,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return commitControllerActivation(
                 self,
                 a,
-                parent,
+                latest,
                 &value,
                 initial,
                 operation_value,

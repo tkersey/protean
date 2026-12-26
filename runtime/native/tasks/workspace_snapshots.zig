@@ -16,12 +16,12 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspace = Access.authorizeWorkspace;
+        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const capsuleDependencies = Realization.capsuleDependencies;
         const compatibleApplication = Admission.compatibleApplication;
         const compilerReference = Compiler.compilerReference;
         const controllerRuntimeAt = Realization.controllerRuntimeAt;
-        const inspectionRuntime = Inspection.inspectionRuntime;
+        const executionRuntime = Inspection.executionRuntime;
         const occurrenceImage = Root.occurrenceImage;
         const prepareCompilerFacts = Compiler.prepareCompilerFacts;
         const record = Records.record;
@@ -116,14 +116,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireArchiveRecord(records, .occurrence, value.parent_occurrence);
             try requireArchiveRecord(records, .workspace_work, value.instrument);
             try requireArchiveRecord(records, .workspace_work, value.work);
-            var original = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                value.parent_occurrence,
-                parent.id,
-            );
+            var original =
+                try Records.read(self, a, .occurrence, value.parent_occurrence, parent.id);
             defer original.deinit();
             if (original.value.work != null or !std.meta.eql(
                 original.value.request_object,
@@ -140,10 +134,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try occurrenceImage(self, a, parent, original.value),
             );
             if (entry.declaration.kind != .workspace) return error.InvalidArchive;
-            var authorized = try contracts.decodeOwned(
-                workspace.Authorized,
+            var authorized = try authorizeWorkspaceOccurrence(
+                self,
                 a,
-                try authorizeWorkspace(self, a, parent, entry, request.value.binding.payload),
+                parent,
+                original.value,
+                entry,
+                request.value.binding.payload,
             );
             defer authorized.deinit();
             if (authorized.value.command != .work or authorized.value.command.work != .delegate)
@@ -235,12 +232,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (mode == .inspect) .inspect else .retain,
                     &checked,
                 );
-            try validateWorkspaceRecordBodies(self, a, parent.id, records, &checked);
+            try validateWorkspaceRecordBodies(self, a, parent, records, &checked);
         }
         fn validateWorkspaceRecordBodies(
             self: *Self,
             allocator: std.mem.Allocator,
-            task_id: state.TaskId,
+            recording: state.Task,
             records: []const state.ArchiveRecord,
             checked: *SnapshotValidation,
         ) !void {
@@ -249,7 +246,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var parent = try self.task(a, task_id);
+            var parent = try self.task(a, recording.id);
             defer parent.deinit();
             try compatibleApplication(self, parent.value);
             const runtime_cut =
@@ -258,7 +255,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 runtime_cut.realization_revision != parent.value.realization_revision)
                 return error.InvalidArchive;
             phase = "publications";
-            try validateWorkspacePublications(self, a, parent.value, records, checked);
+            var recorded = parent.value;
+            recorded.runtime_identity = recording.runtime_identity;
+            try validateWorkspacePublications(self, a, recorded, records, checked);
             phase = "receipts";
             try validateWorkspaceReceipts(self, a, parent.value, records, checked);
             phase = "controller bindings";
@@ -490,11 +489,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (child.answer_value != null) return error.InvalidArchive;
                 return;
             }
-            var pending = try record(
+            var pending = try Records.read(
                 self,
-                occurrence.Occurrence,
                 a,
-                "occurrence",
+                .occurrence,
                 child.instrument_occurrence orelse return error.InvalidArchive,
                 parent.id,
             );
@@ -527,7 +525,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn validateCapsuleProvenance(
             work: workspace.Work,
-            record_value: kosmos.RuntimeCapsule.Record,
+            record_value: kosmos.Capsule.Record,
         ) !void {
             if (!std.meta.eql(record_value.provenance.execution, work.id) or
                 !std.meta.eql(record_value.provenance.custody, storage.digest(&work.task)) or
@@ -539,29 +537,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
         }
         fn validateCapsuleObservation(
-            candidate: anytype,
-            selected: anytype,
-            expected: kosmos.RuntimeInstrumentation.Output,
+            host: *kosmos.Host,
+            a: std.mem.Allocator,
+            candidate: kosmos.Resident,
+            selected: kosmos.RuntimeArtifact,
+            record_value: kosmos.Capsule.Record,
+            expected: kosmos.Instrumentation.Output,
         ) !void {
-            // Re-run only the source observer on a private candidate. A
-            // zero-quantum advance does not perform a guest transition.
-            if (!std.meta.eql(expected.source, selected.content.value.manifest.source) or
-                !std.meta.eql(expected.realization, selected.identity) or
-                !std.meta.eql(expected.guest, candidate.guest.admitted().identity()) or
-                expected.guest_revision != candidate.guest_revision)
+            const recorded = record_value.last_cut orelse return error.InvalidArchive;
+            if (!contracts.eql(recorded.trace, @as(?kosmos.Instrumentation.Trace, expected.trace)))
                 return error.InvalidArchive;
-            var observation =
-                try candidate.exchange(.{ .advance = .{
-                    .control = .none,
-                    .quantum = 0,
-                } });
-            defer observation.deinit();
-            if (observation.value != .cut or
-                observation.value.cut.guest_work != 0 or
-                !std.meta.eql(
-                    observation.value.cut.trace,
-                    @as(?kosmos.RuntimeInstrumentation.Trace, expected.trace),
-                )) return error.InvalidArchive;
+            const guest = record_value.guest.identity;
+            const manifest = try host.runtimeManifest(selected, a);
+            defer a.free(manifest.text);
+            const binding = try host.runtimeBinding(candidate);
+            if (!contracts.eql(expected.source, manifest.source) or
+                !contracts.eql(expected.realization, try host.artifactIdentity(selected)) or
+                !contracts.eql(expected.guest, guest) or
+                expected.guest_revision != binding.guest_revision)
+                return error.InvalidArchive;
+            try host.beginAdvance(candidate, .none, 0);
+            const observation = try host.pump(candidate, std.math.maxInt(u64));
+            if (observation != .cut or
+                observation.cut.guest_work != 0 or
+                !contracts.eql(observation.cut.trace, recorded.trace)) return error.InvalidArchive;
         }
         fn validateDelegationSelection(
             a: std.mem.Allocator,
@@ -696,12 +695,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             work: workspace.Work,
             ref: state.Reference,
-            trace: ?kosmos.RuntimeInstrumentation.Output,
+            trace: ?kosmos.Instrumentation.Output,
             pending_operation: ?workspace.OuterOperation,
-            record_value: kosmos.RuntimeCapsule.Record,
+            record_value: kosmos.Capsule.Record,
             command: anytype,
         ) !void {
             if (pending_operation) |pending| {
+                try pending.validateOrigin(record_value.outer_revision);
                 if (trace != null or
                     record_value.operation != .advance or
                     record_value.kind != .outer_execution or
@@ -760,7 +760,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .model => blk: {
                     var capture_value =
-                        try record(self, state.Capture, a, "capture", admitted.attempt, parent.id);
+                        try Records.read(self, a, .capture, admitted.attempt, parent.id);
                     defer capture_value.deinit();
                     break :blk .{
                         .kind = .judgment,
@@ -810,22 +810,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             runtime_ref: state.Reference,
             expected_runtime: ?state.Reference,
-            image: []const u8,
         ) !kosmos.RuntimeArtifact {
+            const host = self.recordingHost();
             return if (expected_runtime) |expected| chosen: {
-                if (!std.meta.eql(runtime_ref, expected)) return error.InvalidArchive;
                 var owned = try workspaceRuntime(self, a, work.task, expected.digest, work.program);
                 defer owned.deinit();
-                if (!std.meta.eql(owned.record.value.artifact, expected))
+                if (!contracts.eql(owned.record.value.artifact, runtime_ref) or
+                    !contracts.eql(try workspace.runtimeSelection(a, owned.record.value), expected))
                     return error.InvalidArchive;
-                break :chosen try owned.admitted.clone();
+                break :chosen try host.copyRuntime(owned.admitted);
             } else chosen: {
-                var packaged = try self.program.prepare(a, image);
-                defer packaged.deinit();
-                if (!std.meta.eql(runtime_ref.digest, packaged.runtime.identity) or
-                    runtime_ref.bytes != packaged.runtime.core.?.encoded_length)
+                const packaged = try self.roots.retainRuntime();
+                errdefer task_types.releaseRuntime(host, packaged);
+                if (!contracts.eql(runtime_ref.digest, try host.artifactIdentity(packaged)) or
+                    !contracts.eql(
+                        runtime_ref,
+                        try store(self).objectReference(runtime_ref.digest, null),
+                    ))
                     return error.InvalidArchive;
-                break :chosen try packaged.runtime.clone();
+                break :chosen packaged;
             };
         }
         fn validateSnapshotCurrent(
@@ -874,7 +877,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var selected =
                     try workspaceRuntime(self, a, parent.id, ref.digest, value.program);
                 defer selected.deinit();
-                if (!std.meta.eql(ref, selected.record.value.artifact)) return error.InvalidArchive;
+                if (!contracts.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
+                    return error.InvalidArchive;
                 try requireArchiveRecord(records, .workspace_runtime, selected.record.value.id);
             }
             if (value.outer_operation) |pending| {
@@ -1081,25 +1085,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_program: bool,
             checked: *SnapshotValidation,
         ) !void {
-            var prepared = try inspectionRuntime(self, self.allocator, value);
-            defer prepared.deinit();
+            const host = self.recordingHost();
+            const executable = try executionRuntime(self, self.allocator, value);
+            defer task_types.releasePrepared(host, executable.prepared);
             const checkpoint = try store(self).object(a, value.checkpoint, null);
             defer a.free(checkpoint);
-            var candidate = try kosmos.Session.restore(self.allocator, &prepared, checkpoint);
-            defer candidate.deinit();
-            var finished = try kosmos.invocation.finishPublication(a, &candidate, .receipt, null);
-            defer finished.outcome.deinit();
-            defer self.allocator.free(finished.checkpoint.?);
-            try validateGuardAgreement(self, a, value, &candidate);
+            const candidate = try host.restore(
+                executable.prepared,
+                self.allocator,
+                checkpoint,
+                executable.producer,
+            );
+            defer host.discardResident(candidate) catch @panic("invalid validation candidate");
+            const finished = try host.publish(candidate, .{ .encoded = a }, .none, .{
+                .quantum = 0,
+                .checkpoint = .receipt,
+            });
+            defer a.free(finished.outcome.encoded);
+            const receipt = finished.checkpoint.?;
+            defer self.allocator.free(receipt.state);
+            const observed_view = try host.runtimeObservation(candidate, a);
+            defer a.free(observed_view.observation);
+            try validateGuardAgreement(self, a, value, observed_view.observation);
             const publication = .{
-                .outcome = try data.invocation.encodeOwned(
-                    data.invocation.Outcome,
-                    a,
-                    finished.outcome.record,
-                ),
-                .checkpoint = finished.checkpoint.?,
+                .outcome = finished.outcome.encoded,
+                .checkpoint = receipt.state,
             };
-            defer a.free(publication.outcome);
             if (!std.meta.eql(storage.digest(publication.outcome), value.outcome.digest) or
                 publication.outcome.len != value.outcome.bytes or
                 !std.meta.eql(storage.digest(publication.checkpoint), value.checkpoint.digest) or
@@ -1130,21 +1141,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             switch (observed) {
                 .requested => |pending| {
                     const id = value.current_occurrence orelse return error.InvalidArchive;
-                    var occurrence_value =
-                        try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+                    var occurrence_value = try Records.read(self, a, .occurrence, id, parent.id);
                     defer occurrence_value.deinit();
                     if (!std.meta.eql(occurrence_value.value.request_object, state.Reference{
                         .digest = storage.digest(pending.request),
                         .bytes = pending.request.len,
                     })) return error.InvalidArchive;
-                    var route = try record(
-                        self,
-                        workspace.ExecutionRoute,
-                        a,
-                        "execution_route",
-                        id,
-                        parent.id,
-                    );
+                    var route = try Records.read(self, a, .execution_route, id, parent.id);
                     defer route.deinit();
                     if (!std.meta.eql(value.current_port, route.value.port))
                         return error.InvalidArchive;
@@ -1252,17 +1255,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
         }
         pub fn validateCapsuleCheckpoint(
+            package: *kosmos.PackageHost,
             a: std.mem.Allocator,
             work: workspace.Work,
-            candidate: anytype,
-            selected: anytype,
-            trace: ?kosmos.RuntimeInstrumentation.Output,
+            candidate: kosmos.Resident,
+            selected: kosmos.RuntimeArtifact,
+            record_value: kosmos.Capsule.Record,
+            trace: ?kosmos.Instrumentation.Output,
         ) !void {
-            const checkpoint = try candidate.checkpoint(a);
+            const host = kosmos.recordingHost(package);
+            const checkpoint = (try host.checkpoint(candidate, a)).state;
             defer a.free(checkpoint);
+            try expectWorkCheckpoint(work, checkpoint);
+            const expected = trace orelse return;
+            try validateCapsuleObservation(
+                host,
+                a,
+                candidate,
+                selected,
+                record_value,
+                expected,
+            );
+        }
+        fn expectWorkCheckpoint(work: workspace.Work, checkpoint: []const u8) !void {
             if (!std.meta.eql(storage.digest(checkpoint), work.checkpoint.digest) or
                 checkpoint.len != work.checkpoint.bytes) return error.InvalidArchive;
-            if (trace) |expected| try validateCapsuleObservation(candidate, selected, expected);
         }
         pub fn validateWaitSelection(
             self: *Self,

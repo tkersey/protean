@@ -15,48 +15,57 @@ const same = task_types.same;
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const projectionBinding = Worker.projectionBinding;
-        const record = Records.record;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const store = Lifecycle.store;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
-        pub fn authorizeWorkspace(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            entry: registry.Entry,
-            payload: []const u8,
-        ) ![]u8 {
-            return authorizeWorkspaceRequest(self, a, initial, entry, payload, null);
-        }
-        fn authorizeWorkspaceRequest(
-            self: *Self,
-            a: std.mem.Allocator,
-            initial: state.Task,
-            entry: registry.Entry,
+        const Authorization = struct {
+            authorize: *const fn (registry.ProjectionContext, []const u8) anyerror![]u8,
             payload: []const u8,
             root_request: ?registry.RootWorkspaceRequest,
-        ) ![]u8 {
-            return store(self).project([]u8, a, self.handlers, projectionBinding(
-                self,
-                initial,
-            ), struct {
-                authorize: *const fn (registry.ProjectionContext, []const u8) anyerror![]u8,
+            residual: bool,
+
+            fn init(
+                initial: state.Task,
+                pending: occurrence.Occurrence,
+                entry: registry.Entry,
                 payload: []const u8,
-                root_request: ?registry.RootWorkspaceRequest,
-                pub fn run(this: @This(), ctx: registry.ProjectionContext) ![]u8 {
-                    var scoped = ctx;
-                    scoped.root_workspace_request = this.root_request;
-                    return this.authorize(scoped, this.payload);
-                }
-            }{
-                .authorize = entry.declaration.workspace.?,
-                .payload = payload,
-                .root_request = root_request,
-            });
-        }
+            ) !Authorization {
+                const root = pending.work == null and pending.residual == null;
+                return .{
+                    .authorize = entry.declaration.workspace orelse return error.InvalidArchive,
+                    .payload = payload,
+                    .root_request = if (root)
+                        .{ .request = pending.request_object, .input = initial.input }
+                    else
+                        null,
+                    .residual = pending.residual != null,
+                };
+            }
+
+            pub fn run(this: Authorization, ctx: registry.ProjectionContext) ![]u8 {
+                var scoped = ctx;
+                scoped.root_workspace_request = this.root_request;
+                return this.authorize(scoped, this.payload);
+            }
+
+            fn decode(
+                this: Authorization,
+                a: std.mem.Allocator,
+                bytes: []u8,
+            ) !contracts.Decoded(workspace.Authorized) {
+                defer a.free(bytes);
+                var authorized = try contracts.decodeOwned(workspace.Authorized, a, bytes);
+                errdefer authorized.deinit();
+                const command = authorized.value.command;
+                if (command == .program and command.program == .adopt)
+                    return error.ControllerHandoffRequired;
+                if (this.residual and !workspaceIsRead(command)) return error.Denied;
+                return authorized;
+            }
+        };
         pub fn authorizeWorkspaceOccurrence(
             self: *Self,
             a: std.mem.Allocator,
@@ -64,21 +73,76 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             entry: registry.Entry,
             payload: []const u8,
-        ) ![]u8 {
-            const root_request = pending.work == null and pending.residual == null;
-            const source: ?registry.RootWorkspaceRequest = if (root_request)
-                .{ .request = pending.request_object, .input = initial.input }
-            else
-                null;
-            const bytes = try authorizeWorkspaceRequest(self, a, initial, entry, payload, source);
-            errdefer a.free(bytes);
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, bytes);
-            defer authorized.deinit();
-            const command = authorized.value.command;
-            if (command == .program and command.program == .adopt)
-                return error.ControllerHandoffRequired;
-            if (pending.residual != null and !workspaceIsRead(command)) return error.Denied;
-            return bytes;
+        ) !contracts.Decoded(workspace.Authorized) {
+            return authorizeAt(self, a, initial, pending, entry, payload, null);
+        }
+        pub fn authorizeAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            entry: registry.Entry,
+            payload: []const u8,
+            missing: ?*bool,
+        ) !contracts.Decoded(workspace.Authorized) {
+            const operation = try Authorization.init(initial, pending, entry, payload);
+            var binding = try authorizationBinding(self, initial, pending);
+            binding.missing_membership = missing;
+            return operation.decode(a, try store(self).project(
+                []u8,
+                a,
+                self.handlers,
+                binding,
+                operation,
+            ));
+        }
+        fn authorizationBinding(
+            self: *Self,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+        ) !registry.ProjectionBinding {
+            var binding = projectionBinding(self, initial);
+            if (pending.workspace_cut) |cut| {
+                if (cut == 0 or cut > initial.event_high) return error.InvalidArchive;
+                binding.workspace_cut = cut;
+            }
+            return binding;
+        }
+        pub fn authorizeArchivedRead(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            manifest: *const state.Archive,
+            objects: registry.ReadView,
+            saved: workspace.ReplyObservation,
+        ) !contracts.Decoded(workspace.Authorized) {
+            const protocol = @import("horos_data").invocation;
+            const Replay = @import("workspace_replay.zig").Operations(Types, Self);
+            const ref = @import("../archive.zig").record(manifest.*, .occurrence, saved.id) orelse
+                return error.InvalidArchive;
+            const bytes = try objects.object(a, ref, std.math.maxInt(usize));
+            defer a.free(bytes);
+            var pending = try contracts.decodeOwned(occurrence.Occurrence, a, bytes);
+            defer pending.deinit();
+            try Replay.validateWorkspaceReplyIdentity(initial, pending.value, saved);
+            const invoked = try objects.object(a, saved.request, std.math.maxInt(usize));
+            defer a.free(invoked);
+            var request = try protocol.decode(protocol.Request, a, invoked);
+            defer request.deinit();
+            const entry =
+                try self.handlers.resolve(request.value, request.value.binding.program_identity);
+            const scope: storage.Store.ArchiveProjection = .{
+                .manifest = manifest,
+                .binding = try authorizationBinding(self, initial, pending.value),
+                .objects = objects,
+            };
+            const operation = try Authorization.init(
+                initial,
+                pending.value,
+                entry,
+                request.value.binding.payload,
+            );
+            return operation.decode(a, try scope.project(a, operation));
         }
         pub fn workspaceIsRead(command: wc.Command) bool {
             return switch (command) {
@@ -148,10 +212,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return parent.terminal() or parent.cancellation != null or
                 if (self.remote_stopped_parent) |id| std.meta.eql(id, parent.id) else false;
         }
-        pub fn workspaceInteractionAllowed(parent_stopped: bool, child: workspace.Work) bool {
-            return !child.terminal() and
-                (child.cancellation == null or child.cancellation_applied) and
-                (!parent_stopped or child.cancellation_applied);
+        pub fn workspaceInteractionAllowed(
+            self: *Self,
+            parent_stopped: bool,
+            child: workspace.Work,
+        ) !bool {
+            if (child.terminal()) return false;
+            if (child.cancellation == null) return !parent_stopped;
+            return !try storage.Cleanup.preempts(store(self), child);
         }
         pub fn workspaceStoppedAt(
             self: *Self,
@@ -244,12 +312,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.guard) |guard| work.guard = try copyWorkspaceGuard(a, guard);
             errdefer if (work.guard) |guard| {
                 if (guard.failure) |failure| a.free(failure.bytes);
+                if (guard.reason) |reason| a.free(reason.bytes);
                 if (guard.reference_operation) |reference| a.free(reference.dependencies.items);
             };
             var pending: ?occurrence.Occurrence = null;
             if (work.current_occurrence) |id| {
-                var decoded =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+                var decoded = try Records.read(self, a, .occurrence, id, task_id);
                 defer decoded.deinit();
                 pending = decoded.value;
             }
@@ -263,6 +331,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (guard.failure) |failure|
                 guard.failure = .{ .bytes = try a.dupe(u8, failure.bytes) };
             errdefer if (guard.failure) |failure| a.free(failure.bytes);
+            if (guard.reason) |text| guard.reason = .{ .bytes = try a.dupe(u8, text.bytes) };
+            errdefer if (guard.reason) |text| a.free(text.bytes);
             if (guard.reference_operation) |*pending|
                 pending.dependencies.items =
                     try a.dupe(state.Reference, pending.dependencies.items);
@@ -274,6 +344,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.WorkPublication {
             const bytes = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
             defer a.free(bytes);
+            return publicationOf(observed, storage.digest(bytes));
+        }
+        pub fn publicationOf(
+            observed: workspace.WorkObservation,
+            digest: state.Digest,
+        ) state.WorkPublication {
             return .{
                 .observer = observed.work.observer,
                 .work = observed.work.id,
@@ -291,7 +367,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     null,
                 .checkpoint = observed.work.checkpoint,
-                .observation = storage.digest(bytes),
+                .observation = digest,
                 .control = workspace.ControlObservation.from(observed),
             };
         }
@@ -336,7 +412,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 before.trial)) after.delivery = .ready;
             const cancel_ready = before.cancellation != null and !before.cancellation_applied and
                 (after.delivery == .ready or after.delivery == .awaiting or
-                    after.delivery == .not_sent);
+                    after.delivery == .not_sent or after.delivery == .refused);
             const runnable = has_outer or
                 after.delivery == null or
                 after.delivery == .settled_reply or

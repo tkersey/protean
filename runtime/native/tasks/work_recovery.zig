@@ -1,4 +1,10 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
@@ -7,6 +13,7 @@ const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
 const Work = task_types.Work;
+const same = task_types.same;
 const cleanupComplete = task_types.cleanupComplete;
 const operation = task_types.operation;
 
@@ -15,13 +22,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const activeObserver = Observers.activeObserver;
         const effectSchedule = Root.effectSchedule;
         const event = Records.event;
-        const finishRecovery = reconciliation_ops.finishRecovery;
+        const failRecovery = reconciliation_ops.failRecovery;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const parkWorkspaceOnClose = control_ops.parkWorkspaceOnClose;
         const pendingRecovery = reconciliation_ops.pendingRecovery;
         const persist = Records.persist;
         const record = Records.record;
-        const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const settleRemoteWork = RemoteWork.settleRemoteWork;
         const stopRemoteObserverOne = RemoteWork.stopRemoteObserverOne;
         const store = Lifecycle.store;
@@ -31,6 +37,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const reconciliation_ops = @import("reconciliation.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const RemoteWork = @import("remote_work.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -83,15 +90,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ids = try controllerResidualIds(self, a, task_id);
             defer a.free(ids);
             for (ids) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    task_id,
-                );
+                var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
                 defer residual.deinit();
+                if (residual.value.current_occurrence != null) return false;
+                if (residual.value.outcome_kind != .completed and
+                    residual.value.outcome_kind != .failed and
+                    residual.value.outcome_kind != .cancelled) return false;
                 const bytes = try store(self).object(a, residual.value.outcome, null);
                 defer a.free(bytes);
                 var outcome = try data.invocation.decode(data.invocation.Outcome, a, bytes);
@@ -109,14 +113,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ids = try controllerResidualIds(self, a, task_id);
             defer a.free(ids);
             for (ids) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    task_id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, id, task_id);
                 defer residual.deinit();
                 if (residual.value.schedule != .parked) try subjects.append(a, .{
                     .task = task_id,
@@ -138,29 +135,52 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else => return err,
                 };
                 defer authorized.deinit();
+                const parent = authorized.value;
+                if (parent.terminal() or parent.cancellation != null) {
+                    const stages = @import("request_stage.zig");
+                    if (self.certifier) |owner| {
+                        if (owner.holds(task_id) and try hasLocalCustody(self, a, task_id, null))
+                            try stages.retireStopped(owner, task_id, .recovery);
+                    }
+                }
                 const ids = try controllerResidualIds(self, a, task_id);
                 defer a.free(ids);
                 for (ids) |id| {
-                    try recoverControllerResidual(self, a, task_id, id);
+                    try recoverControllerResidual(self, a, task_id, id, selected != null);
                 }
             }
+        }
+        pub fn recoveryRecord(
+            self: *Self,
+            comptime T: type,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            id: state.Digest,
+        ) !contracts.Decoded(T) {
+            if (T == workspace.Work) return Programs.retainedWorkspaceWork(self, a, task, id);
+            var saved = try record(self, T, a, "controller_residual", id, task);
+            errdefer saved.deinit();
+            if (!contracts.eql(saved.value.id, id) or !contracts.eql(saved.value.task, task))
+                return error.CorruptState;
+            return saved;
         }
         fn recoverControllerResidual(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
             id: state.Digest,
+            imported: bool,
         ) !void {
-            var residual =
-                try record(self, state.ControllerResidual, a, "controller_residual", id, task_id);
+            var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
             defer residual.deinit();
             const current = residual.value.current_occurrence orelse return;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
+            var pending = try Records.read(self, a, .occurrence, current, task_id);
             defer pending.deinit();
             var parent = try self.task(a, task_id);
             defer parent.deinit();
+            try Cleanup.reopened(store(self), residual.value, pending.value);
             if (pending.value.state == .dispatching) {
+                if (try preserveDispatch(self, a, parent.value, pending.value)) return;
                 try recoverDispatchedResidual(
                     self,
                     a,
@@ -178,25 +198,57 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     current,
                     pending.value.state.unknown.id,
                 )) orelse return;
-                var recovery = try record(
-                    self,
-                    state.Reconciliation,
-                    a,
-                    "reconciliation",
-                    recovery_id,
-                    task_id,
-                );
+                var recovery = try Records.read(self, a, .reconciliation, recovery_id, task_id);
                 defer recovery.deinit();
-                try finishRecovery(
-                    self,
-                    a,
-                    parent.value,
-                    pending.value,
-                    recovery.value,
-                    null,
-                    .interrupted,
+                if (!imported and liveRecovery(self, recovery.value)) return;
+                const rec = recovery.value;
+                try failRecovery(self, a, parent.value, pending.value, rec, .interrupted);
+            }
+        }
+        fn liveRecovery(self: *Self, saved: state.Reconciliation) bool {
+            return self.namespace.services.recoveryOwner(&saved) != null;
+        }
+        fn preserveDispatch(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            pending: occurrence.Occurrence,
+        ) !bool {
+            const attempt = pending.state.dispatching.id;
+            if (self.namespace.services.find(.{
+                .task = parent.id,
+                .work = pending.work,
+                .residual = pending.residual,
+            })) |work| {
+                if (same(&work.occurrence, &pending.id) and same(&work.attempt, &attempt))
+                    return true;
+            }
+            if (!try store(self).dispatchWasUnsealed(attempt)) return false;
+            var value = parent;
+            value.revision = try std.math.add(u64, parent.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            const database = store(self);
+            _ = try database.markNotSent(Publish, pending.binding(parent.id), attempt);
+            var saved = try Records.read(self, a, .attempt, attempt, parent.id);
+            defer saved.deinit();
+            if (saved.value.operation != .workspace_build) {
+                if (saved.value.prepared) |prepared| try database.recordNotSent(
+                    parent.id,
+                    pending.id,
+                    attempt,
+                    prepared,
                 );
             }
+            try database.consumeUnsealedDispatch(attempt);
+            try effectSchedule(self, a, &value, pending, .parked, .unavailable_environment);
+            if (pending.work == null and pending.residual == null) {
+                value.schedule = .parked;
+                value.blocker = .unavailable_environment;
+                try event(self, &value, .blocked, "{}");
+            }
+            try persist(self, a, value, parent.revision, "effect.recover-not-sent", .preserve);
+            return true;
         }
         fn recoverDispatchedResidual(
             self: *Self,
@@ -207,21 +259,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             pending: occurrence.Occurrence,
         ) !void {
-            const lost = try occurrence.unknown(
-                pending,
-                .{
-                    .id = current,
-                    .task = task_id,
-                    .residual = id,
-                    .request = pending.request,
-                },
-                pending.state.dispatching.id,
-            );
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
-            try store(self).putRecord(occurrence.Occurrence, "occurrence", current, task_id, lost);
+            _ = try store(self).change(.{
+                .id = current,
+                .task = task_id,
+                .residual = id,
+                .request = pending.request,
+            }, .{ .unknown = pending.state.dispatching.id });
             try effectSchedule(self, a, &value, pending, .parked, .unavailable_environment);
             try persist(self, a, value, parent.revision, "controller.recover-cleanup", .preserve);
         }
@@ -240,52 +287,86 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     // Reopening classifies lost delivery before the launch
                     // profile is selected. This transition uses retained task
                     // custody, and grants no new execution authority.
-                    var child = try retainedWorkspaceWork(self, a, task_id, id);
+                    var child = try recoveryRecord(self, workspace.Work, a, task_id, id);
                     defer child.deinit();
                     const current = child.value.current_occurrence orelse continue;
-                    var pending =
-                        try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
+                    var pending = try Records.read(self, a, .occurrence, current, task_id);
                     defer pending.deinit();
+                    try Cleanup.reopened(store(self), child.value, pending.value);
                     if (pending.value.state != .dispatching) continue;
-                    const lost = try occurrence.unknown(
-                        pending.value,
-                        .{
-                            .id = current,
-                            .task = task_id,
-                            .work = id,
-                            .request = pending.value.request,
-                        },
-                        pending.value.state.dispatching.id,
-                    );
-                    var value = parent.value;
-                    value.revision = try std.math.add(u64, value.revision, 1);
-                    try store(self).begin();
-                    defer store(self).rollback();
-                    try store(self).putRecord(
-                        occurrence.Occurrence,
-                        "occurrence",
-                        current,
-                        task_id,
-                        lost,
-                    );
-                    try effectSchedule(
-                        self,
-                        a,
-                        &value,
-                        pending.value,
-                        .parked,
-                        .unavailable_environment,
-                    );
-                    try persist(
-                        self,
-                        a,
-                        value,
-                        parent.value.revision,
-                        "work.recover-unknown",
-                        .preserve,
-                    );
+                    if (try preserveDispatch(self, a, parent.value, pending.value)) continue;
+                    try recoverDispatchedChild(self, a, parent.value, child.value, pending.value);
                 }
             }
+        }
+        fn recoverDispatchedChild(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            child: workspace.Work,
+            pending: occurrence.Occurrence,
+        ) !void {
+            const binding: occurrence.Binding = .{
+                .id = child.current_occurrence.?,
+                .task = parent.id,
+                .work = child.id,
+                .request = pending.request,
+            };
+            const attempt_id = pending.state.dispatching.id;
+            var saved = try Records.read(self, a, .attempt, attempt_id, parent.id);
+            defer saved.deinit();
+            const frozen = saved.value.operation == .frozen_capture;
+            var value = parent;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            const next = if (frozen)
+                try recoverFrozenCapture(self, a, pending, binding, saved.value)
+            else
+                try store(self).change(binding, .{ .unknown = attempt_id });
+            try effectSchedule(
+                self,
+                a,
+                &value,
+                pending,
+                if (next.state == .captured) .queued else .parked,
+                if (next.state == .captured) null else .unavailable_environment,
+            );
+            try persist(self, a, value, parent.revision, "work.recover-dispatch", .preserve);
+        }
+        fn recoverFrozenCapture(
+            self: *Self,
+            a: std.mem.Allocator,
+            pending: occurrence.Occurrence,
+            binding: occurrence.Binding,
+            attempt: state.Attempt,
+        ) !occurrence.Occurrence {
+            const id = pending.state.dispatching.id;
+            if (!contracts.eql(attempt.id, id) or !contracts.eql(attempt.task, pending.task) or
+                !contracts.eql(attempt.occurrence, pending.id) or
+                !contracts.eql(attempt.request, pending.request_object) or
+                attempt.operation != .frozen_capture) return error.CorruptState;
+            const request = attempt.prepared orelse return error.CorruptState;
+            const bytes = try store(self).object(a, request, null);
+            defer a.free(bytes);
+            const instrument = @import("../workspace_instrument.zig");
+            const raw = instrument.frozenCapture(a, bytes) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidPreparedRequest => {
+                    try store(self).recordNotSent(pending.task, pending.id, id, request);
+                    return store(self).markNotSent(Publish, binding, id);
+                },
+            };
+            defer a.free(raw);
+            try store(self).createRecord(state.Capture, "capture", id, pending.task, .{
+                .task = pending.task,
+                .occurrence = pending.id,
+                .attempt = id,
+                .request = request,
+                .response = try store(self).putObject(raw),
+                .disposition = .complete,
+            });
+            return store(self).change(binding, .{ .captured = id });
         }
         pub fn retainsController(
             self: *Self,
@@ -346,6 +427,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             child: workspace.Work,
         ) !bool {
             if (child.schedule != .parked) return false;
+            if (child.cancellation != null and state.Blocker.certificationDecided(child.blocker))
+                return true;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
@@ -401,15 +484,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.shutdown_cancel_requested and
                 try stopLocalWorkspaceObserver(self, a, child.value)) return true;
             if (child.value.terminal()) return false;
+            if (child.value.cancellation != null and child.value.schedule != .parked) {
+                try subjectAdd(self, .{ .task = parent.id, .work = id });
+                return false;
+            }
             if (!controller or parent.cancellation == null) {
-                if (child.value.cancellation != null and
-                    child.value.schedule != .parked) try subjectAdd(
-                    self,
-                    .{
-                        .task = parent.id,
-                        .work = id,
-                    },
-                );
                 if (controller and parent.terminal() and child.value.cancellation == null and
                     child.value.schedule != .parked)
                 {
@@ -419,13 +498,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return false;
             }
-            if (child.value.cancellation != null and (child.value.schedule != .parked or
-                !try workspaceCancellationPending(self, a, parent.id, id)))
-            {
-                if (child.value.schedule != .parked) try subjectAdd(self, .{
-                    .task = parent.id,
-                    .work = id,
-                });
+            const readiness = try Refusals.cancelReadiness(self, a, parent, &child.value);
+            if (readiness == .blocked) return false;
+            if (readiness == .delayed and !self.shutdown_cancel_requested) return false;
+            const intent = if (child.value.cancellation != null) try cancellationIntent(
+                self,
+                a,
+                child.value,
+                parent.event_high,
+            ) else .pending;
+            if (intent == .stopped) return false;
+            if (readiness == .delayed) {
+                self.scheduling.shutdown_rescan = true;
+                return false;
+            }
+            if (intent == .retry) {
+                try subjectAdd(self, .{ .task = parent.id, .work = id });
                 return false;
             }
             const operation_id = try std.fmt.allocPrint(a, "task-cancel-{s}-{d}", .{
@@ -433,6 +521,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 child.value.control_revision,
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = try self.workspaceControl(
                 a,
                 operation_id,
@@ -471,6 +561,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(child.id, .lower), child.control_revision,
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             _ = try self.workspaceStopObserving(a, operation_id, child.task, .{
                 .work = try wp.reference(a, .work, child.id),
                 .execution_revision = child.execution_revision,
@@ -478,39 +570,51 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             return true;
         }
-        fn workspaceCancellationPending(
+        pub fn cancellationIntent(
             self: *Self,
             a: std.mem.Allocator,
-            task_id: state.TaskId,
-            work_id: state.Digest,
-        ) !bool {
+            child: workspace.Work,
+            watermark: u64,
+        ) !enum { pending, retry, stopped } {
             // Only a newer parent cancellation overrides an explicit child park.
             // Capture and execution publications do not acknowledge that intent.
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? ORDER BY e.seq DESC",
-                &.{.{ .blob = &task_id }},
+                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
+                &.{ .{ .blob = &child.task }, .{
+                    .integer = std.math.cast(i64, watermark) orelse return error.InvalidArchive,
+                } },
             );
             defer query.deinit();
+            var acknowledged = false;
+            var deferred = child.blocker == .certification_deferred;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested) return true;
-                const concerns_child = for (saved.value.workspace_publications.items) |item| {
-                    if (std.meta.eql(item.work, work_id)) break true;
-                } else false;
-                if (!concerns_child) continue;
+                if (saved.value.kind == .cancellation_requested)
+                    return if (acknowledged) .retry else .pending;
+                if (acknowledged) continue;
+                const publication = for (saved.value.workspace_publications.items) |item| {
+                    if (contracts.eql(item.work, child.id)) break item;
+                } else continue;
+                if (state.Blocker.certificationDecided(publication.control.blocker))
+                    deferred = false;
                 const ref = saved.value.workspace_command orelse continue;
                 const bytes = try store(self).object(a, ref, null);
                 defer a.free(bytes);
                 var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
                 defer command.deinit();
-                if (command.value != .control or (command.value.control.command != .park and
-                    command.value.control.command != .cancel))
-                    continue;
-                return false;
+                if (command.value != .control) continue;
+                switch (command.value.control.command) {
+                    .park => return .stopped,
+                    .cancel, .cancel_unknown => {
+                        if (!deferred) return .stopped;
+                        acknowledged = true;
+                    },
+                    else => {},
+                }
             }
-            return false;
+            return .stopped;
         }
         pub fn recover(self: *Self, a: std.mem.Allocator, selected: ?state.TaskId) !void {
             const ids = try store(self).taskIds(a, true);
@@ -521,18 +625,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             for (ids) |id| {
                 if (selected) |task_id| if (!std.meta.eql(id, task_id)) continue;
-                try recoverUnknownTask(self, a, id);
+                try recoverUnknownTask(self, a, id, selected != null);
             }
         }
-        fn recoverUnknownTask(self: *Self, a: std.mem.Allocator, id: state.TaskId) !void {
+        fn recoverUnknownTask(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: state.TaskId,
+            imported: bool,
+        ) !void {
             var decoded = self.task(a, id) catch |err| switch (err) {
                 error.Denied => return,
                 else => return err,
             };
             defer decoded.deinit();
             const current = decoded.value.current_occurrence orelse return;
-            var saved =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, id);
+            var saved = try Records.read(self, a, .occurrence, current, id);
             defer saved.deinit();
             if (saved.value.state != .unknown) return;
             const pending = try pendingRecovery(
@@ -542,10 +650,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 current,
                 saved.value.state.unknown.id,
             ) orelse return;
-            var item =
-                try record(self, state.Reconciliation, a, "reconciliation", pending, id);
+            var item = try Records.read(self, a, .reconciliation, pending, id);
             defer item.deinit();
-            try finishRecovery(self, a, decoded.value, saved.value, item.value, null, .interrupted);
+            if (!imported and liveRecovery(self, item.value)) return;
+            try failRecovery(self, a, decoded.value, saved.value, item.value, .interrupted);
         }
         fn recoverDispatchedTask(self: *Self, a: std.mem.Allocator, id: state.TaskId) !void {
             var decoded = self.task(a, id) catch |err| switch (err) {
@@ -555,31 +663,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             var value = decoded.value;
             const current = value.current_occurrence orelse return;
-            var saved =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, id);
+            var saved = try Records.read(self, a, .occurrence, current, id);
             defer saved.deinit();
+            try Cleanup.reopened(store(self), value, saved.value);
             if (saved.value.state != .dispatching) return;
+            if (try preserveDispatch(self, a, value, saved.value)) return;
             const binding: occurrence.Binding = .{
                 .id = current,
                 .task = id,
                 .request = saved.value.request,
             };
-            var attempt =
-                try record(self, state.Attempt, a, "attempt", saved.value.state.dispatching.id, id);
+            const attempt_id = saved.value.state.dispatching.id;
+            var attempt = try Records.read(self, a, .attempt, attempt_id, id);
             defer attempt.deinit();
             const compiling = attempt.value.operation == .workspace_build;
-            const lost = if (compiling) try occurrence.notSent(
-                saved.value,
-                binding,
-                saved.value.state.dispatching.id,
-            ) else try occurrence.unknown(saved.value, binding, saved.value.state.dispatching.id);
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
             value.schedule = .parked;
             value.blocker = .unavailable_environment;
             try store(self).begin();
             defer store(self).rollback();
-            try store(self).putRecord(occurrence.Occurrence, "occurrence", current, id, lost);
+            _ = if (compiling)
+                try store(self).markNotSent(Publish, binding, attempt_id)
+            else
+                try store(self).change(binding, .{ .unknown = attempt_id });
             try event(self, &value, if (compiling) .blocked else .delivery_unknown, "{}");
             try persist(self, a, value, previous, "process.recover-dispatched", .preserve);
         }

@@ -8,7 +8,7 @@ comptime {
 }
 
 pub fn main(init: std.process.Init) void {
-    const code = native.run(types, environment, init, .{
+    const code = native.run(types, environment, @import("protean_launch"), init, .{
         .image = @embedFile("native_image"),
         .application = @embedFile("native_application"),
         .manifest = @embedFile("native_manifest"),

@@ -17,7 +17,13 @@ pub const Attempt = struct { id: Digest };
 pub const Waiting = struct { attempt: Digest, question: Digest, pending_digest: Digest };
 pub const Answer = struct { question: Digest, pending_digest: Digest, digest: Digest };
 pub const Acquired = struct { attempt: Digest, reply: Digest, answer: ?Answer = null };
-pub const Admitted = union(enum) { reply: Acquired, cancelled: ?Waiting };
+pub const UnknownCancellation = struct { id: Digest, publication: u64 };
+pub const Admitted = union(enum) {
+    reply: Acquired,
+    cancelled: ?Waiting,
+    disposed: Attempt,
+    cancelled_unknown: UnknownCancellation,
+};
 pub const State = union(enum) {
     ready,
     dispatching: Attempt,
@@ -27,6 +33,7 @@ pub const State = union(enum) {
     admitted: Admitted,
     not_sent: Attempt,
     captured: Attempt,
+    refused: Attempt,
 };
 pub const Occurrence = struct {
     id: Digest,
@@ -36,6 +43,17 @@ pub const Occurrence = struct {
     request_object: @import("state.zig").Reference,
     work: ?Digest = null,
     residual: ?Digest = null,
+    workspace_cut: ?u64 = null,
+
+    pub fn binding(self: Occurrence, task: TaskId) Binding {
+        return .{
+            .id = self.id,
+            .task = task,
+            .work = self.work,
+            .residual = self.residual,
+            .request = self.request,
+        };
+    }
 };
 pub const Binding = struct {
     id: Digest,
@@ -59,16 +77,17 @@ pub fn current(value: Occurrence, binding: Binding) Error!void {
         ) or (value.work != null and value.residual != null)) return error.StaleOccurrence;
 }
 
+pub const Cancellation = enum { none, preempt, preserve };
+
 pub fn dispatch(
     value: Occurrence,
     binding: Binding,
     attempt: Digest,
-    cancellation_pending: bool,
-    cleanup: bool,
+    cancellation: Cancellation,
 ) Error!Occurrence {
     try current(value, binding);
     if (value.state != .ready) return error.UnsettledOccurrence;
-    if (cancellation_pending and !cleanup) return error.CancellationPending;
+    if (cancellation == .preempt) return error.CancellationPending;
     var next = value;
     next.state = .{ .dispatching = .{ .id = attempt } };
     return next;
@@ -80,9 +99,9 @@ pub fn awaiting(
     value: Occurrence,
     binding: Binding,
     pending: Waiting,
-    cancellation_pending: bool,
+    cancellation: Cancellation,
 ) Error!Occurrence {
-    var next = try dispatch(value, binding, pending.attempt, cancellation_pending, false);
+    var next = try dispatch(value, binding, pending.attempt, cancellation);
     next.state = .{ .awaiting = pending };
     return next;
 }
@@ -123,7 +142,10 @@ pub fn rearm(value: Occurrence, binding: Binding) Error!Occurrence {
 pub fn nonTransmissionConsistent(value: State, attempt: Digest) bool {
     return switch (value) {
         .ready, .not_sent => true,
-        .dispatching, .unknown, .captured => |current_attempt| !equal(current_attempt.id, attempt),
+        .dispatching, .unknown, .captured, .refused => |current_attempt| !equal(
+            current_attempt.id,
+            attempt,
+        ),
         .awaiting => |waiting| !equal(waiting.attempt, attempt),
         .settled_reply => |reply| !equal(reply.attempt, attempt),
         .admitted => |admitted| switch (admitted) {
@@ -132,6 +154,8 @@ pub fn nonTransmissionConsistent(value: State, attempt: Digest) bool {
                 !equal(pending.attempt, attempt)
             else
                 true,
+            .disposed => |disposed| !equal(disposed.id, attempt),
+            .cancelled_unknown => |cancel| !equal(cancel.id, attempt),
         },
     };
 }
@@ -153,6 +177,7 @@ test "non-transmission evidence survives a successor but cannot contradict the s
         .{ .settled_reply = reply },
         .{ .admitted = .{ .reply = reply } },
         .{ .admitted = .{ .cancelled = waiting } },
+        .{ .admitted = .{ .disposed = .{ .id = later } } },
     }) |value| {
         try std.testing.expect(nonTransmissionConsistent(value, earlier));
         try std.testing.expect(!nonTransmissionConsistent(value, later));
@@ -165,6 +190,42 @@ test "non-transmission evidence survives a successor but cannot contradict the s
         try std.testing.expect(nonTransmissionConsistent(value, earlier));
         try std.testing.expect(nonTransmissionConsistent(value, later));
     }
+}
+
+pub fn settled(value: State) ?Acquired {
+    return switch (value) {
+        .settled_reply => |reply| reply,
+        .admitted => |admitted| if (admitted == .reply) admitted.reply else null,
+        else => null,
+    };
+}
+
+pub fn unknownAttempt(value: State) ?Digest {
+    return switch (value) {
+        .unknown => |attempt| attempt.id,
+        .admitted => |admitted| if (admitted == .cancelled_unknown)
+            admitted.cancelled_unknown.id
+        else
+            null,
+        else => null,
+    };
+}
+
+pub fn uninterpretedCapture(value: State) ?Digest {
+    return switch (value) {
+        .captured, .refused => |attempt| attempt.id,
+        .admitted => |admitted| if (admitted == .disposed) admitted.disposed.id else null,
+        else => null,
+    };
+}
+
+pub fn refused(value: Occurrence, binding: Binding, attempt: Digest) Error!Occurrence {
+    try current(value, binding);
+    if (value.state != .captured) return error.UnsettledOccurrence;
+    if (!equal(value.state.captured.id, attempt)) return error.StaleOccurrence;
+    var next = value;
+    next.state = .{ .refused = value.state.captured };
+    return next;
 }
 
 pub fn acquired(
@@ -192,7 +253,6 @@ pub fn acquired(
 }
 
 /// Exact external bytes are durable, but no interpretation is admitted yet.
-/// This state cannot dispatch again or be replaced by cancellation.
 pub fn captured(value: Occurrence, binding: Binding, attempt: Digest) Error!Occurrence {
     try current(value, binding);
     if (value.state != .dispatching or !equal(
@@ -233,10 +293,10 @@ pub fn answered(
     pending_digest: Digest,
     answer: Digest,
     reply: Digest,
-    cancellation_pending: bool,
+    cancellation: Cancellation,
 ) Error!Occurrence {
     try current(value, binding);
-    if (cancellation_pending) return error.CancellationPending;
+    if (cancellation == .preempt) return error.CancellationPending;
     const pending = switch (value.state) {
         .awaiting => |item| item,
         // Historical answer replay belongs to the Store's immutable operation
@@ -257,7 +317,15 @@ pub fn answered(
     return next;
 }
 
-pub const Control = union(enum) { reply: Digest, cancel };
+pub const Control = union(enum) { reply: Digest, cancel, cancel_unknown: UnknownCancellation };
+
+pub fn controlOf(control: @import("horos_data").invocation.Control) ?Control {
+    return switch (control) {
+        .reply => |reply| .{ .reply = @import("protean_content").digest(reply) },
+        .cancel => .cancel,
+        else => null,
+    };
+}
 
 /// A received client message is not a Control. Only a durably acquired bound
 /// reply or an admitted cancellation can retire an external occurrence.
@@ -265,10 +333,11 @@ pub fn consumed(
     value: Occurrence,
     binding: Binding,
     control: Control,
-    cancellation_pending: bool,
+    cancellation: Cancellation,
 ) Error!Occurrence {
     try current(value, binding);
     var next = value;
+    if (control != .reply and cancellation == .preserve) return error.UnsettledOccurrence;
     switch (control) {
         .reply => |reply| {
             if (value.state != .settled_reply or !equal(
@@ -277,16 +346,20 @@ pub fn consumed(
             )) return error.UnsettledOccurrence;
             next.state = .{ .admitted = .{ .reply = value.state.settled_reply } };
         },
+        .cancel_unknown => |selected| {
+            if (cancellation == .none or value.work == null) return error.InvalidControl;
+            if (value.state != .unknown) return error.UnsettledOccurrence;
+            if (selected.publication == 0 or !equal(value.state.unknown.id, selected.id))
+                return error.StaleOccurrence;
+            next.state = .{ .admitted = .{ .cancelled_unknown = selected } };
+        },
         .cancel => {
-            if (!cancellation_pending) return error.InvalidControl;
-            if (value.state != .ready and
-                value.state != .awaiting and
-                value.state != .not_sent)
-            {
-                return error.UnsettledOccurrence;
-            }
-            next.state = .{ .admitted = .{
-                .cancelled = if (value.state == .awaiting) value.state.awaiting else null,
+            if (cancellation == .none) return error.InvalidControl;
+            next.state = .{ .admitted = switch (value.state) {
+                .ready, .not_sent => .{ .cancelled = null },
+                .awaiting => |pending| .{ .cancelled = pending },
+                .refused => |attempt| .{ .disposed = attempt },
+                else => return error.UnsettledOccurrence,
             } };
         },
     }
@@ -304,20 +377,23 @@ test "unknown delivery cannot become dispatchable or cancelled without an acquir
             .bytes = 0,
         },
     };
-    const sent = try dispatch(initial, binding, @splat(4), false, false);
+    const sent = try dispatch(initial, binding, @splat(4), .none);
     const lost = try unknown(sent, binding, @splat(4));
     try std.testing.expectError(
         error.UnsettledOccurrence,
-        dispatch(lost, binding, @splat(5), false, false),
+        dispatch(lost, binding, @splat(5), .none),
     );
-    try std.testing.expectError(error.UnsettledOccurrence, consumed(lost, binding, .cancel, true));
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        consumed(lost, binding, .cancel, .preempt),
+    );
     const saved = try acquired(lost, binding, @splat(4), @splat(6));
     try std.testing.expectError(
         error.ReplyConflict,
         acquired(saved, binding, @splat(4), @splat(7)),
     );
     try std.testing.expectEqualDeep(saved, try acquired(saved, binding, @splat(4), @splat(6)));
-    const done = try consumed(saved, binding, .{ .reply = @splat(6) }, true);
+    const done = try consumed(saved, binding, .{ .reply = @splat(6) }, .preempt);
     try std.testing.expect(done.state == .admitted);
 }
 
@@ -336,15 +412,15 @@ test "question acquisition binds the pending occurrence and serializes against c
         initial,
         binding,
         .{ .attempt = @splat(4), .question = @splat(5), .pending_digest = @splat(6) },
-        false,
+        .none,
     );
     try std.testing.expectError(
         error.QuestionMismatch,
-        answered(waiting, binding, @splat(7), @splat(6), @splat(8), @splat(9), false),
+        answered(waiting, binding, @splat(7), @splat(6), @splat(8), @splat(9), .none),
     );
     try std.testing.expectError(
         error.CancellationPending,
-        answered(waiting, binding, @splat(5), @splat(6), @splat(8), @splat(9), true),
+        answered(waiting, binding, @splat(5), @splat(6), @splat(8), @splat(9), .preempt),
     );
     const result = try answered(
         waiting,
@@ -353,14 +429,14 @@ test "question acquisition binds the pending occurrence and serializes against c
         @splat(6),
         @splat(8),
         @splat(9),
-        false,
+        .none,
     );
     try std.testing.expect(result.state == .settled_reply);
     try std.testing.expectError(
         error.UnsettledOccurrence,
-        consumed(result, binding, .cancel, true),
+        consumed(result, binding, .cancel, .preempt),
     );
-    try std.testing.expect((try consumed(waiting, binding, .cancel, true)).state == .admitted);
+    try std.testing.expect((try consumed(waiting, binding, .cancel, .preempt)).state == .admitted);
 }
 
 test "positive no-invocation evidence permits cancellation or explicit rearm" {
@@ -374,9 +450,9 @@ test "positive no-invocation evidence permits cancellation or explicit rearm" {
             .bytes = 0,
         },
     };
-    const sent = try dispatch(initial, binding, @splat(4), false, false);
+    const sent = try dispatch(initial, binding, @splat(4), .none);
     const stopped = try notSent(sent, binding, @splat(4));
-    try std.testing.expect((try consumed(stopped, binding, .cancel, true)).state == .admitted);
+    try std.testing.expect((try consumed(stopped, binding, .cancel, .preempt)).state == .admitted);
     try std.testing.expect((try rearm(stopped, binding)).state == .ready);
     try std.testing.expectError(
         error.UnsettledOccurrence,
@@ -388,7 +464,7 @@ test "positive no-invocation evidence permits cancellation or explicit rearm" {
     );
 }
 
-test "durable raw capture advances through interpretation, never redispatch or cancellation" {
+test "durable raw capture advances through interpretation or cancellation, never redispatch" {
     const binding: Binding = .{ .id = @splat(1), .task = @splat(2), .request = @splat(3) };
     const initial: Occurrence = .{
         .id = binding.id,
@@ -399,14 +475,23 @@ test "durable raw capture advances through interpretation, never redispatch or c
             .bytes = 0,
         },
     };
-    const sent = try dispatch(initial, binding, @splat(4), false, false);
+    const sent = try dispatch(initial, binding, @splat(4), .none);
     try std.testing.expectError(error.UnsettledOccurrence, captured(sent, binding, @splat(5)));
     const raw = try captured(sent, binding, @splat(4));
     try std.testing.expectError(
         error.UnsettledOccurrence,
-        dispatch(raw, binding, @splat(5), false, false),
+        dispatch(raw, binding, @splat(5), .none),
     );
-    try std.testing.expectError(error.UnsettledOccurrence, consumed(raw, binding, .cancel, true));
+    try std.testing.expectError(error.InvalidControl, consumed(raw, binding, .cancel, .none));
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        consumed(raw, binding, .cancel, .preempt),
+    );
+    const rejected = try refused(raw, binding, @splat(4));
+    try std.testing.expectEqualDeep(
+        Admitted{ .disposed = .{ .id = @splat(4) } },
+        (try consumed(rejected, binding, .cancel, .preempt)).state.admitted,
+    );
     try std.testing.expectError(error.UnsettledOccurrence, unknown(raw, binding, @splat(4)));
     try std.testing.expectError(error.UnsettledOccurrence, notSent(raw, binding, @splat(4)));
     try std.testing.expectError(
@@ -415,7 +500,7 @@ test "durable raw capture advances through interpretation, never redispatch or c
     );
     const reply = try acquired(raw, binding, @splat(4), @splat(6));
     try std.testing.expect(
-        (try consumed(reply, binding, .{ .reply = @splat(6) }, true)).state == .admitted,
+        (try consumed(reply, binding, .{ .reply = @splat(6) }, .preempt)).state == .admitted,
     );
 }
 
@@ -430,7 +515,7 @@ test "recovery capture admission binds the original unknown attempt" {
             .bytes = 0,
         },
     };
-    const sent = try dispatch(initial, binding, @splat(4), false, false);
+    const sent = try dispatch(initial, binding, @splat(4), .none);
     try std.testing.expectError(
         error.UnsettledOccurrence,
         recoveredCapture(sent, binding, @splat(4)),
@@ -444,9 +529,14 @@ test "recovery capture admission binds the original unknown attempt" {
         error.UnsettledOccurrence,
         recoveredCapture(recovered, binding, @splat(4)),
     );
-    try std.testing.expectError(
-        error.UnsettledOccurrence,
-        consumed(recovered, binding, .cancel, true),
+    try std.testing.expectEqualDeep(
+        Admitted{ .disposed = .{ .id = @splat(4) } },
+        (try consumed(
+            try refused(recovered, binding, @splat(4)),
+            binding,
+            .cancel,
+            .preempt,
+        )).state.admitted,
     );
     try std.testing.expectError(error.UnsettledOccurrence, rearm(recovered, binding));
     try std.testing.expect(
@@ -465,7 +555,7 @@ test "root and child occurrence bindings cannot consume each other" {
     const root: Binding = .{ .id = child.id, .task = child.task, .request = child.request };
     try std.testing.expectError(
         error.StaleOccurrence,
-        dispatch(child, root, @splat(6), false, false),
+        dispatch(child, root, @splat(6), .none),
     );
     const correct: Binding = .{
         .id = child.id,
@@ -473,5 +563,5 @@ test "root and child occurrence bindings cannot consume each other" {
         .work = child.work,
         .request = child.request,
     };
-    _ = try dispatch(child, correct, @splat(6), false, false);
+    _ = try dispatch(child, correct, @splat(6), .none);
 }

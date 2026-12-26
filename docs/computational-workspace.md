@@ -33,7 +33,7 @@ capabilities, cells and resumptions cannot cross this export boundary.
 Program admission does not certify that an algorithm answers the user's question.
 
 `workspace_build.zig` runs compilation on the existing worker using immutable
-inputs. The worker owns neither Store nor Resident. The Service validates the
+inputs. The Service owns the Store and task residents. It validates the
 capture and publishes the program, schema/source/image closure and operation
 receipt in one transaction. Same-image recompilation establishes exact image
 identity; behavioral comparison never substitutes foreign request digests.
@@ -59,8 +59,8 @@ Input may be JSON text, a stored source, or a retained value with the exact
 derivation-document schema. Equal-looking JSON with another typed schema rejects.
 
 For example, inspect the bound call in `source.examples.consumerComposition`,
-run Kosmos's authored `RuntimeTransformation.consumer` on that source and site,
-then place its candidate and record steps in the derivation document. Submit it
+compose it with Horos's `source.consumer.compose` on that source and site, then
+place its candidate and record steps in the derivation document. Submit it
 through `program.build`, inspect any rejection, and run the admitted program on
 the desired inputs. A well-typed result-changing candidate rejects at the
 relation phase. A known continuation mismatch can additionally report
@@ -94,8 +94,10 @@ alongside the retained reference; explicit expansion reports `Overflow`.
 The operation remains admitted. These reads use the existing task-owned records.
 
 All authoritative workspace mutations commit through `workspaceCommit` or the
-existing occurrence transaction. Kernel publication happens before durable
-receipt transfer; failure after publication fences the owner. Receipt replay
+existing occurrence transaction. Kernel publication precedes durable receipt
+transfer. If Kosmos refuses trace capture, the owner rejects a new start or
+records the refusal against the existing work, preserving its last committed
+guest cut. A storage failure after publication fences the owner. Receipt replay
 returns the original immutable work and occurrence observation even if either
 has since advanced. Ordinary workspace replies retain the inputs to their
 projection: immutable content, historical work/checkpoint observations, or the
@@ -104,23 +106,35 @@ claims against Kosmos; a changed reply and recomputed digest are insufficient.
 Initial inputs retain either the explicitly selected value's ancestry or the
 constructor's empty-source hypothesis. Equal payloads cannot substitute a
 different derivation across the current record and its publication history.
-Scope and wait observations also use the retained event prefix. Captured native
+Scope and wait observations also use the retained event prefix. A workspace
+authorization callback can encounter a view or consumer observation that the
+task has yet to acquire. The occurrence retains the journal position of that
+lookup, even if the callback handles the absence and returns a command.
+Replay uses that prefix for membership. Command execution still checks current
+custody and readiness. Captured native
 rejections carry diagnostics only, with no result or authority references.
 Applied-cancellation markers on both root and child checkpoints must agree with
 the kernel's actual reason, including the outermost exit of unfinished cleanup.
 Admission reads the public checkpoint graph without advancing cleanup.
 Parent-wait eligibility and queue capacity are prepared before
-the transaction commits. A failure while notifying a child after capture publication
-fences the owner; the durable capture remains available after reopening and cannot
-be dispatched again. Completed
+the transaction commits. Capture and interpretation can remain staged through
+pure computation until dispatch, publication, idle wait or close. A failure
+while notifying a child rolls back the failing transition and seals earlier
+transitions before fencing. If the process dies or SQLite has already rolled
+the whole transaction back before sealing, the original physical attempt
+recovers as unknown. Completed
 delegated answers remain eligible for delivery after explicit task resumption.
 Host shutdown preserves admitted child scheduling intent; reopening alone does
 not resume execution, and explicit controller parks remain parked. Task
 cancellation also reaches unfinished children after the root has completed,
 without replacing its saved result. A new cancellation request after reopening
 can continue already admitted cleanup.
-A fresh parent cancellation also resumes cleanup explicitly parked before that
-request; a later child park remains respected until another cancellation.
+A fresh parent cancellation resumes cleanup that was explicitly parked or
+held for certification. A pending cancellation can reach the child once even
+if a certification hold intervenes. After acknowledgement, a later park or
+certification decision stops automatic cleanup until a new cancellation.
+An unresolved delivery still needs a disposition for that exact occurrence
+and attempt. A retry can use an existing matching disposition.
 Cancellation may retain pending cleanup or unknown delivery. Neither is rendered
 as successful disposal. Independent work is interleaved; alternative tokens stay
 inside their work's checkpoint and do not imply parallel parent agents.
@@ -309,14 +323,18 @@ fold finishes; `work.stop_observing` explicitly ends the subscription. A later
 explicit source park remains parked after the fold finishes. An observer failure
 does not become a guest-language failure. Failed successor preparation retains the
 last completed fold and an `incomplete` diagnostic bound to the source publication
-and runtime. It does not retry that source revision automatically or release a
-lossless subscription. Sampling can continue when the source revision advances.
+and runtime. A refused successor start reports `publication_refused` there. It
+does not retry that source revision automatically or release a lossless
+subscription. Sampling can continue when the source revision advances.
 Historical replies retain the blocking state of their original event prefix.
 The envelope reports `one_guest_step` only for an observed segment containing at
 most one guest step; an already pending larger segment retains its actual scope.
 Archive admission checks the count by privately executing the retained segment
 with its original control and guest allowance, comparing the resulting checkpoint
-and outcome. This execution does not dispatch external effects. Publications
+and outcome. A held request retried after an interruption keeps the allowance of
+its original attempt when a `one_guest_step` observer has since attached or
+stopped. Admission accepts that allowance only if it was available at the
+source's current execution revision. This execution does not dispatch external effects. Publications
 retain their immutable work observations through collection and transfer.
 
 Logical annotations can be ordinary immutable `{domain, key, metadata}` values
@@ -398,14 +416,50 @@ The operator's current application configuration may contain:
 Omission or `null` grants no selected-runtime trust, including built-in
 specializations. Roots come from operator approval of the actual source summary;
 proposals cannot select new trust roots.
+Protean passes Kosmos no allowance. Kosmos never bounds pumped guest work; it
+bounds each call on an approved source root that cannot pause, such as a
+checkpoint or publication, by `kosmos.authoredCallLimit` of its state size, and
+refuses it with `Limit` beyond that.
+Guest work on an approved source root runs only in pausable slices of 65,536 base
+transitions, one per owner step, so a long or looping turn shares the owner with
+other work. Its start replies at revision 1, `progressed` and `queued`, with no
+guest work; the owner runs the first turn, and its result arrives through
+`work.wait`, `collect` or `inspect`. A turn begun by the start, the owner,
+`advance`, a cancel or a reply stays queued across slices until its cut. A command
+writes the slice it runs; between the owner's own slices the turn stays in memory
+and is written only at its cut, or as a pending outer operation at host park,
+close or shutdown. A crash, or any other write of the work such as a park, ends a
+turn held in memory, and the work runs it again from its last written state. The
+owner parks unfinished work when its task finishes. Ordinary `advance` and
+`pump` cannot restart that work. Cancellation can still initiate cleanup,
+and a `pump` can continue it. Cancelling a work whose turn is still unpublished
+abandons that turn and runs the cancellation from the last published checkpoint.
+A program that loops inside its own cancellation still never stops. Archive import and export,
+offline commands, replay such a turn in the same slices. A placement freeze or
+accept instead queues it for the owner, which replays one slice per step between
+its other work, taking the queued re-checks in turn so that one that never ends
+does not hold up the rest. While preparation is pending, placement answers
+`Overloaded` with `retry_same_operation_or_inspect` and sets
+`error.data.preparation_pending` to `true`. A source retries staged acceptance
+only on that signal. A shared replay counts as pending. A full queue with no
+replay for this request, or an allocation failure opening the archive, leaves
+the move available for inspection and explicit retry or withdrawal.
+A replay that fails for a reason a retry could change, such as
+memory or capacity, restarts from its original inputs on retry. Cancel-mode
+shutdown retains the re-checks needed to drain pending moves until they settle
+or the host parks. Parking drops all outstanding re-checks. Packaged and built
+roots keep one-call turns.
 The existing build/run and realization permissions still apply. The policy
 participates in the frozen profile identity, while native trust is taken only
 from explicit current launch configuration. Reopening or importing profile bytes
 alone cannot install it. Destination use revalidates under its current root and
 checker policy; a sender signature is not a semantic proof. Start, realization
 selection and execution check the current policy, including after restoration.
-Revocation preserves receipt replay, return to the packaged runtime and retained
-cancellation cleanup.
+For a work on a derived runtime, revocation preserves receipt replay, return to
+the packaged runtime and retained cancellation cleanup. For a work on an approved
+source root, revocation preserves receipt replay and retained cancellation
+cleanup, but a return to the packaged runtime is refused with
+`IncompatibleRuntime`.
 
 ## Reconstructing the active controller
 
@@ -457,13 +511,38 @@ Unknown or active dispatch and unavailable private-state translation block recov
 Conversion uses current owner facts; failed operator preparation leaves the old
 controller parked. Replaying the same operation returns its original admission.
 
-The superseded execution becomes a residual under its original image. It may
-only unwind qualified cleanup. Inspect residual references through `work.inspect`
-and use `work.park`, `advance` or `cancel` with their execution/control revisions.
+The superseded execution becomes a residual under its original image. The
+service owns its outstanding guest requests. A successor can take over during
+a protected handoff when the service can reproduce the pending request under
+supersession and prove that its bound answer finishes cleanup. Otherwise
+preparation reports `ControllerCleanupPending` and the predecessor keeps the
+request. In particular, a second deliberate request in that preview requires
+the predecessor to continue.
+
+Inspect residual references through `work.inspect`. Use `work.park`, `advance`
+or `cancel` with the observed execution and control revisions. An already
+committed handoff receives the recorded response once, without another
+adoption. An explicit operator replacement returns the response with
+`ControllerSuperseded`. No residual can select a controller.
+
+An older build using the same state format could transfer an unsent model
+request during operator adoption. Cancelling ordinary body execution
+can also enter cleanup that makes a fresh request. The first case preserves
+the original offer and controller context. In the second case the service
+prepares the new offer without a controller role. Each model request waits for
+the native service owner to call
+`Service.authorizeCleanup(allocator, operation_id, task_id, residual_id, execution_revision, control_revision, occurrence_id)`.
+Use the current residual occurrence after supersession. The grant allows one
+attempt under normal capability checks and task accounting. A later control
+supersedes it. Replaying a receipt, advancing or cancelling cannot renew it.
+Confirmed non-transmission requires a new grant for the same occurrence.
+
 Retained observations preserve the published cleanup state at their event cut.
-Unknown delivery remains unresolved and cannot be reinterpreted as completion.
-Root completion does not imply that residual cleanup is complete. The existing
-reconciliation API handles an unknown residual occurrence using its real binding.
+Root completion does not imply that residual cleanup is complete. Reconcile
+unknown delivery against the original attempt. A refused capture retains its
+evidence until the owner supplies an admissible disposition. The grant is a
+native service operation. It adds no method to the agent protocol. Readers
+predating the grant cannot replay histories that contain it.
 
 A controller `work.start` requires an explicit `trial` binding. Synthetic bindings
 name exact typed payload/response pairs and a frozen task view. Unseen requests
@@ -494,9 +573,17 @@ Its `origin_program` names the first source artifact used to admit that runtime;
 `guest` identifies the exact compiled guest image. Distinct task-owned sources
 with that same image can share the runtime, while each work item retains its own
 source, exposed ports and authority. Copying runtime bytes grants no task custody.
+The compile job that produces the runtime also validates it and builds its
+execution plan in the process's shared plan table on a Host of its own, as does
+the worker job that validates a derived candidate; the owner then finds both by
+lookup instead of building the plan when a work first runs on that runtime.
 `work.start.runtime` selects that runtime or the packaged generic evaluator.
 `work.realize` switches at the exact execution, control and realization revision;
-the guest checkpoint and execution revision stay fixed. `work.request_cut`
+the guest checkpoint and execution revision stay fixed. The switch runs on a Host
+of its own from the work's parked capsule while other subjects keep running; the
+owner checks the command, the work and its fences again before it commits, and
+the work's next turn starts from its committed checkpoint on the new runtime.
+`work.request_cut`
 publishes either a guest cut or an outer execution capsule. These operations are
 optional and never grant environmental authority.
 
@@ -527,11 +614,17 @@ Materializing or querying a view does not advance the inspected work.
 The selection's `level` distinguishes `guest_cut` from `outer_execution`;
 unfinished physical evaluator progress is not a new committed guest cut.
 
-The native controller also advances in bounded physical steps. Its guest
-execution revision changes only when a guest cut is published. Parking,
-eviction, export, or placement retains an unfinished operation as an outer
-capsule with its exact accepted control. Recovery resumes that operation before
-applying newer cancellation intent; an acquired response is consumed once.
+The [native controller](native-single-binary.md) chooses how to advance a root
+from its origin and whether Kosmos already holds the turn. A fresh turn of the
+packaged program with its packaged runtime publishes one guest cut in a single
+operation on every realization. Selected roots and turns already handed to
+Kosmos run in bounded physical steps on the core. Parking, eviction, export or
+placement can preserve an unfinished turn as an outer capsule with its exact
+accepted control. Recovery resumes a retained operation before applying newer
+cancellation intent and consumes an acquired response once. The next fresh
+turn follows the root's current program and runtime. Physical steps leave the
+guest execution revision unchanged. Publication of a guest cut or abandonment
+of the turn advances it.
 
 ### Optional native placement
 
@@ -602,10 +695,15 @@ Disclosures default to denied. Optional `denied_objects`,
 `maximum_object_bytes` and peer `archive_limit` constrain the actual retained
 closure, including code, constants, runtime metadata and observations.
 Optional `staging_limits` bounds aggregate incoming archive bytes and file count
-under the spool lock. Omission imposes no application quota; filesystem capacity
-remains the limit. Durable acceptance or refusal retires the staged archive and
-the source transport copy. Restart completes interrupted retirement from retained
-decisions, while undecided transfers preserve resumable bytes.
+under the spool lock. Staging returns `Denied` when an offer exceeds a fixed
+limit. It returns `Overloaded` when other staged files occupy the space the
+offer needs. The source retries the same staging request once after 100 ms.
+If the peer is still overloaded, the move records the error for inspection
+and explicit retry or withdrawal. This leaves acceptance re-checks free to
+continue retrying after staging. With quotas omitted, filesystem capacity sets
+the limit. Durable acceptance or refusal retires the staged archive and the source
+transport copy. Restart completes interrupted retirement from retained decisions,
+while undecided transfers preserve resumable bytes.
 
 `placement.retry` continues a retained transfer. `placement.withdraw` cancels an
 unsent transfer locally or asks the destination for its signed decision. A lost
@@ -643,6 +741,12 @@ incomplete; a stale local work copy cannot certify remote cleanup. A fresh paren
 cancellation after reopening retries an unanswered idempotent control whose
 transport has not recorded a failure. Recorded failures require explicit retry
 or reconciliation.
+When an executor is waiting for a work retry deadline, it can return
+`Overloaded` with `work_retry_pending` set to `true` before admitting an
+automatic cleanup control. The controller retries the same signed request.
+This temporary response leaves the final control receipt open. Other overloads
+retain their existing failure and retry behavior.
+
 Each automatic cleanup request names the controller's durable cancellation
 event. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and
@@ -650,12 +754,27 @@ resumes when an abort or refusal restores local custody. Cancel-mode shutdown
 drains active placement transport within its existing deadline and reports
 unresolved cleanup as incomplete.
 
-Destination admission currently requires an empty task namespace. Placement
-does not merge independently advancing task archives. Acceptance retains the
-continuation without automatically resuming it; an explicit native resume or
-remote work command selects subsequent execution. The subprocess channel closes
-after the signed response, so long-running remote execution needs a continuing
-native owner. The protocol preserves custody across that process lifetime.
+Placement admits a returning controller into an occupied namespace when its signed
+lineage continues that namespace's recorded departure, the task is its only task,
+and it retains no child custody. A return into a namespace that still holds a
+child of that task is refused as `ChildCustodyRetained` and preserves the
+departure: the home child and the returning archive advanced independently, and
+placement does not merge independently advancing task archives. Move that child
+first. Finishing it does not undo that divergence.
+
+Home keeps the receipts and replies for child operations admitted after
+the controller froze. A lost-acknowledgement retry at home returns the original
+reply even after a controller return and restart. These local receipts grant
+no custody and stay outside the returning controller's archive. A return that
+would bind one operation key to two different receipts fails atomically.
+
+A task-level transfer freezes
+only settled occurrences, so its import requires them settled and recovers none.
+Acceptance retains the continuation without automatically resuming it; an
+explicit native resume or remote work command selects subsequent execution. The
+subprocess channel closes after the signed response, so long-running remote
+execution needs a continuing native owner. The protocol preserves custody across
+that process lifetime.
 
 `program.describe` sections `retention_query` and `divergence_query` return
 ordinary Horos source records for building reusable query programs. The retention
@@ -664,6 +783,9 @@ with explicit bindings and completeness. Results distinguish partial absence,
 observed finite agreement and incomparable controls. Preserve the view references
 in `context.materialize.sources` when constructing a query input, then start the
 query from that value reference so its result retains the inspection ancestry.
+These sections and `hypothetical_reply` are informative: Kosmos generates them
+outside its stable contract, so their records may change with any Kosmos release.
+Build from the records a describe call returns, never from remembered bytes.
 
 These are bounded discriminators, not a proof of arbitrary algorithm correctness.
 The acceptance IDs identify the requested relationships. Owner/source inspection
@@ -698,7 +820,7 @@ is distinguished from concrete execution where it supplies the argument.
 | CTX-09 | Existing long catalogs/input/resources and large prompt/result tests retained; workspace source/value/view pages report completeness and coverage. First and final source pages of a billion-unit frozen input fit a 16 MiB allocator. |
 | CTX-10 | Exact snapshot/resource and ancestry checks in `workspaceValueReference`, `workspaceSnapshotAccess`, archive admission and the existing profile binding; no cross-universe value cache. |
 | OWN-02–07, OWN-10, OWN-14 | Delegation fixture uses the same typed input directly, from pure computation and from explicit inference; distinct occurrences, wrong callback rejection, parent amendment, pre-dispatch revocation, malformed capture and cancellation/unknown cases. Rehashed answer provenance, omitted answers and an alternative same-program checkpoint are rejected; valid unavailable answers and model/snapshot handoffs survive recovery. |
-| OWN-08 | Actual SQLite write denial after kernel publication fences the owner and prevents subsequent dispatch. |
+| OWN-08 | Actual SQLite write denial after kernel publication fences the owner. An authorized original send waits at adapter hand-off while work is unsealed. A fenced owner hands off no further sends (`public session holds an authorized send until staged work seals`, `public session prevents an authorized send after a storage fence`). The fence records beside the seal up to 64 authorised sends it never handed to an adapter, across all services in the namespace. Reopening reports the recorded sends as definitely not sent. Any excess and sends handed off before the fence reopen with unknown delivery (`public session reopens a fenced unsent attempt as definitely not sent`, `public session reopens a send handed before the fence as unknown`). With two agents in flight, nothing is handed to an adapter after the fence; on reopen the agent whose send never reached the adapter is definitely not sent and the one handed before the fence is unknown (`public session sends nothing after a fence with two agents in flight`). A dispatch whose commit landed but whose seal failed is recorded by the same fence and reopens as definitely not sent; the fenced connection commits nothing after the fence (`public session commits nothing after a failed dispatch seal and reopens it not sent`). When the seal file itself cannot be written the dispatch reopens as unknown (`public session refuses a worker start on an unsealed head and reopens it unknown`). |
 | OWN-09, OWN-12 | Frozen receipt replay after work/occurrence advancement and owner replacement, completed-answer handoff after namespace reopen, interrupted/captured build recovery, independent archive mutation, exact child/result restoration and private capture checks. Existing process-kill recovery matrix remains enabled. |
 | OWN-13 | Prior application parked at a question, temporary installation retains its exact binary, and the old task completes through that retained runtime. |
 
@@ -731,9 +853,9 @@ quality adjudication explicit. No live model efficacy or token-saving percentage
 is claimed.
 
 Application 9.0.0 uses `protean-workspace/6`, context v8, output v5 and native
-state format 22. Older namespaces require their compatible executable. The
-[dependency lock](../conformance/protean/dependencies.lock.json) binds the published
-Horos 8.2.0 and Kosmos 9.4.0 source archives and their exact commits. The
+state format 40. Older namespaces require their compatible executable. The
+[dependency lock](../conformance/protean/dependencies.lock.json) binds the selected Horos and Kosmos packages
+to their exact source archives. The
 [implementation report](semantic-construction-report.md) records the original
 construction qualification, including remote archive transport. `describe-build` records
 the exact compiler, image, package and executable hashes for each platform.

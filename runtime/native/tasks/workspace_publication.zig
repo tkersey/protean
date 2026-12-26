@@ -4,6 +4,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const workspace = @import("../workspace_state.zig");
+const certification = @import("../certification.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
 const task_types = @import("types.zig");
@@ -16,24 +17,19 @@ const same = task_types.same;
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const prepareCommit = prepareWorkspaceCommitPublication;
-        const freezeWorkspaceWork = Access.freezeWorkspaceWork;
         const hasFrozenCustody = Lifecycle.hasFrozenCustody;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
-        const operationKey = Records.operationKey;
         const persistScheduled = Records.persistScheduled;
         const publicationReadsController = Replay.publicationReadsController;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const residualPublication = Residuals.residualPublication;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
-        const subjectRemove = Scheduling.subjectRemove;
         const unclaim = Scheduling.unclaim;
         const validateControllerInteraction = ControllerProtocol.validateControllerInteraction;
         const validateControllerResidual = Residuals.validateControllerResidual;
         const validateControllerSuccession = SuccessionValidation.validateControllerSuccession;
-        const workPublication = Access.workPublication;
         const workspaceOuterCursor = Observers.workspaceOuterCursor;
         const workspaceParentStopped = Access.workspaceParentStopped;
         const workspaceRunnable = Execution.workspaceRunnable;
@@ -73,7 +69,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return workspaceCommitRelated(
                 self,
                 a,
-                initial,
+                try Revision.next(initial),
                 operation_id,
                 request,
                 identity,
@@ -83,10 +79,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
         }
+        pub const Revision = struct {
+            initial: state.Task,
+            current: state.Task,
+
+            pub fn next(initial: state.Task) !Revision {
+                var current = initial;
+                current.revision = try std.math.add(u64, initial.revision, 1);
+                return .{ .initial = initial, .current = current };
+            }
+        };
+
         pub fn workspaceCommitRelated(
             self: *Self,
             a: std.mem.Allocator,
-            initial: state.Task,
+            revision: Revision,
             operation_id: ?[]const u8,
             request: state.Digest,
             identity: state.Digest,
@@ -95,16 +102,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             related: ?state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Admission {
-            var parent = initial;
-            parent.revision = try std.math.add(u64, parent.revision, 1);
+            const initial = revision.initial;
+            var parent = revision.current;
             const event_data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
                 std.fmt.bytesToHex(identity, .lower),
             });
             defer a.free(event_data);
             var commit: WorkspaceCommitPublication = .{ .frozen = observation };
             defer if (commit.decoded_work) |*work| work.deinit();
+            defer if (commit.related_work) |*work| work.deinit();
+            const key = if (operation_id) |op| try Records.issuedKey(self, a, op) else null;
             var receipt_id: state.Digest = undefined;
-            try self.io.randomSecure(&receipt_id);
+            if (key != null and key.?.owner) {
+                receipt_id = key.?.identity(request);
+            } else try self.io.randomSecure(&receipt_id);
             try prepareCommit(self, a, parent.id, identity, kind, observation, related, &commit);
             try publishWorkspaceCommitEvent(
                 self,
@@ -128,11 +139,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .workspace_kind = kind,
                 .workspace_observation = commit.frozen,
             };
-            if (operation_id) |op| {
+            if (key) |issued| {
                 const bytes = try contracts.encodeOwned(state.Receipt, a, saved);
                 defer a.free(bytes);
-                const key = try operationKey(self, a, op);
-                try store(self).putReceipt(&key, request, bytes);
+                try store(self).putReceipt(issued.bytes(), request, bytes);
             }
             try scheduleWorkspaceCommit(
                 self,
@@ -152,6 +162,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             authorized: workspace.Authorized,
         ) !Admission {
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             const selection = authorized.command.work.delegate;
             const Request = workspace.DelegationRequest;
             const request = try operation(Request, a, .{ .task = task_id, .command = selection });
@@ -163,14 +175,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidDelegation;
             const operation_name = std.fmt.bytesToHex(parent_occurrence, .lower);
             if (!same(operation_id, &operation_name)) return error.InvalidDelegation;
-            var original = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                parent_occurrence,
-                task_id,
-            );
+            var original = try Records.read(self, a, .occurrence, parent_occurrence, task_id);
             defer original.deinit();
             if (original.value.work != null or original.value.state != .ready)
                 return error.InvalidDelegation;
@@ -205,10 +210,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
             );
         }
-        pub fn writeWorkspaceWork(self: *Self, work: *workspace.Work, mode: enum {
-            create,
-            replace,
-        }) !void {
+        pub fn writeWorkspaceWork(
+            self: *Self,
+            work: *workspace.Work,
+            mode: enum { create, replace, hold, refusal },
+        ) !void {
+            try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
             switch (mode) {
                 .create => try store(self).createRecord(
@@ -218,14 +225,61 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.task,
                     work.*,
                 ),
-                .replace => try store(self).putRecord(
-                    workspace.Work,
-                    "workspace_work",
-                    work.id,
-                    work.task,
-                    work.*,
-                ),
+                .replace => try putWorkspaceWork(self, work.*, .ordinary),
+                .hold => try putWorkspaceWork(self, work.*, .hold),
+                .refusal => try putWorkspaceWork(self, work.*, .refusal),
             }
+        }
+        pub fn putWorkspaceWork(
+            self: *Self,
+            work: workspace.Work,
+            mode: enum { ordinary, hold, refusal },
+        ) !void {
+            const Row = workspace.Work;
+            const a = self.allocator;
+            var prior: ?contracts.Decoded(Row) = if (self.certifier != null)
+                try Programs.retainedWorkspaceWork(self, a, work.task, work.id)
+            else
+                null;
+            defer if (prior) |*held| held.deinit();
+            try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
+            const stored = prior orelse return;
+            const superseded = switch (mode) {
+                .ordinary => stored.value.control_revision != work.control_revision,
+                .hold => state.Blocker.certificationDecided(work.blocker),
+                .refusal => false,
+            };
+            if (superseded) try certification.request_stage.supersedeWork(self.certifier.?, work);
+            const keys = certification.workAttempts;
+            const before = keys(stored.value);
+            const after = keys(work);
+            try Lifecycle.discardDisplaced(
+                self,
+                .{ .task = work.task, .work = work.id },
+                &before,
+                &after,
+            );
+            const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+            try self.certifier.?.retireDisplaced(subject, &before, &after);
+        }
+        pub fn publishObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            work: workspace.Work,
+            publication: *state.WorkPublication,
+        ) !state.Reference {
+            var observed: workspace.WorkObservation = .{ .work = work, .occurrence = null };
+            if (work.current_occurrence) |id| {
+                var pending = try Records.read(self, a, .occurrence, id, task_id);
+                defer pending.deinit();
+                observed.occurrence = pending.value;
+            }
+            const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
+            defer a.free(snapshot);
+            const frozen = try store(self).putObject(snapshot);
+            publication.* = Access.publicationOf(observed, frozen.digest);
+            return frozen;
         }
         fn prepareWorkspaceCommitPublication(
             self: *Self,
@@ -241,44 +295,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const bytes = try store(self).object(a, observation, null);
                 defer a.free(bytes);
                 publication.decoded_work = try contracts.decodeOwned(workspace.Work, a, bytes);
-                const work = publication.decoded_work.?;
-                var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
-                defer if (pending) |*value| value.deinit();
-                if (work.value.current_occurrence) |id| pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
-                const observed: workspace.WorkObservation = .{
-                    .work = work.value,
-                    .occurrence = if (pending) |value| value.value else null,
-                };
-                publication.publications[publication.publication_count] =
-                    try workPublication(a, observed);
+                publication.frozen = try publishObservation(
+                    self,
+                    a,
+                    task_id,
+                    publication.decoded_work.?.value,
+                    &publication.publications[publication.publication_count],
+                );
                 publication.publication_count += 1;
-                const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
-                defer a.free(snapshot);
-                publication.frozen = try store(self).putObject(snapshot);
             }
             if (kind == .residual) {
-                var saved_residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    identity,
-                    task_id,
-                );
+                var saved_residual =
+                    try Records.read(self, a, .controller_residual, identity, task_id);
                 defer saved_residual.deinit();
                 publication.residuals[0] =
-                    try residualPublication(self, a, saved_residual.value);
+                    .{ .residual = try residualPublication(self, a, saved_residual.value) };
                 publication.residual_count = 1;
             }
             if (related) |id| {
-                const observed =
-                    try freezeWorkspaceWork(self, a, task_id, try wp.reference(a, .work, id), true);
-                const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
-                defer a.free(snapshot);
-                _ = try store(self).putObject(snapshot);
-                publication.publications[publication.publication_count] =
-                    try workPublication(a, observed);
+                publication.related_work = try Programs.retainedWorkspaceWork(self, a, task_id, id);
+                _ = try publishObservation(
+                    self,
+                    a,
+                    task_id,
+                    publication.related_work.?.value,
+                    &publication.publications[publication.publication_count],
+                );
                 publication.publication_count += 1;
             }
         }
@@ -287,10 +329,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return struct {
                 publications: [2]state.WorkPublication = undefined,
                 publication_count: usize = 0,
-                residuals: [1]state.ResidualPublication = undefined,
+                residuals: [1]state.SubjectPublication = undefined,
                 residual_count: usize = 0,
                 frozen: state.Reference,
                 decoded_work: ?contracts.Decoded(workspace.Work) = null,
+                related_work: ?contracts.Decoded(workspace.Work) = null,
             };
         }
         fn scheduleWorkspaceCommit(
@@ -312,14 +355,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     scheduled_count += 1;
                 } else stopped = subject;
             } else if (kind == .residual) {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    identity,
-                    parent.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, identity, parent.id);
                 defer residual.deinit();
                 const subject: workspace.Subject = .{ .task = parent.id, .residual = identity };
                 if (residual.value.schedule == .queued) {
@@ -341,7 +377,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .acquire,
                 scheduled[0..scheduled_count],
             );
-            if (stopped) |subject| subjectRemove(self, subject);
+            if (stopped) |subject| Scheduling.withdraw(self, subject);
             if (disposed) unclaim(self, parent.id);
         }
         fn validateDelegatePort(
@@ -364,8 +400,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(try wp.identity(selected_port, .port), port.id) or
                 generation != port.generation or port.interface.class == .observation)
                 return error.StaleOccurrence;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", port.occurrence, task_id);
+            var pending = try Records.read(self, a, .occurrence, port.occurrence, task_id);
             defer pending.deinit();
             if (pending.value.state != .ready) return error.UnsettledOccurrence;
         }
@@ -551,10 +586,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 program,
                 null,
             );
-            try self.checked_workspace_programs.put(
+            try store(self).rememberValidation(
                 self.allocator,
+                &self.checked_workspace_programs,
                 program.digest,
-                store(self).integrity_epoch,
             );
             return program;
         }

@@ -2,7 +2,7 @@
 const contracts = @import("protean_contracts");
 const state = @import("state.zig");
 const std = @import("std");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 pub fn custodyId(a: std.mem.Allocator, task: state.TaskId, content: state.Digest) !state.Digest {
     const Key = struct { task: state.TaskId, program: state.Digest };
@@ -57,7 +57,39 @@ pub const Operation = enum {
     observe,
     stop_observing,
 };
-pub const Command = union(enum) { advance, park, delegate: RunPolicy, cancel: state.Reason };
+pub const Command = union(enum) {
+    advance,
+    park,
+    delegate: RunPolicy,
+    cancel: state.Reason,
+    cancel_unknown: struct {
+        occurrence: state.Digest,
+        attempt: state.Digest,
+        reason: state.Reason,
+    },
+};
+
+pub const ResidualDisposition = struct {
+    occurrence: state.Digest,
+    attempt: state.Digest,
+    value: contracts.Bytes(null),
+};
+
+pub const ResidualCommand = union(enum) {
+    advance,
+    park,
+    delegate: RunPolicy,
+    cancel: state.Reason,
+    dispose: ResidualDisposition,
+    infer_once: struct { occurrence: state.Digest, operation: [64]u8 },
+
+    pub fn from(command: Command) !ResidualCommand {
+        return switch (command) {
+            .cancel_unknown => error.InvalidControl,
+            inline else => |payload, tag| @unionInit(ResidualCommand, @tagName(tag), payload),
+        };
+    }
+};
 
 pub const RunPolicy = contracts.workspace.Policy;
 
@@ -136,6 +168,28 @@ pub const Runtime = struct {
     validation: ?ValidationFact = null,
 };
 
+const binding_domain = "protean.runtime-binding/2";
+const BindingBytes = [binding_domain.len + 4 + 16 + 32 + 8 + 32]u8;
+
+pub fn runtimeBinding(task: state.TaskId, code: state.Reference, guest: state.Digest) BindingBytes {
+    var length: [8]u8 = undefined;
+    std.mem.writeInt(u64, &length, code.bytes, .little);
+    return binding_domain.* ++ [1]u8{task.len} ++ task ++ [1]u8{code.digest.len} ++
+        code.digest ++ [1]u8{length.len} ++ length ++ [1]u8{guest.len} ++ guest;
+}
+
+pub fn runtimeSelection(a: std.mem.Allocator, row: Runtime) !state.Reference {
+    if (contracts.eql(row.id, try custodyId(a, row.task, row.artifact.digest)))
+        return error.InvalidRuntime;
+    return .{ .digest = row.id, .bytes = @sizeOf(BindingBytes) };
+}
+
+pub fn validateRuntimeBinding(_: std.mem.Allocator, row: Runtime, guest: state.Digest) !void {
+    const binding = runtimeBinding(row.task, row.artifact, guest);
+    if (!contracts.eql(row.id, @import("protean_content").digest(&binding)))
+        return error.InvalidRuntime;
+}
+
 pub const CandidateArtifact = struct {
     version: u32 = 1,
     ancestor: state.Reference,
@@ -177,7 +231,7 @@ pub const SemanticObservation = struct {
 
 /// One source-derived cut observation and the exact machine that produced it.
 pub const RuntimeTrace = struct {
-    output: @import("kosmos").RuntimeInstrumentation.Output,
+    output: @import("kosmos").Instrumentation.Output,
     capsule: state.Reference,
     dependencies: contracts.Vector(state.Reference, null),
 };
@@ -194,6 +248,7 @@ pub const Guard = struct {
     guest_quantum: u64 = 0,
     disposition: enum { ready, agreed, incomplete, diverged } = .ready,
     failure: ?state.Name = null,
+    reason: ?contracts.Utf8 = null,
     agreed_segments: u64 = 0,
     reference_nanoseconds: u64 = 0,
     candidate_nanoseconds: u64 = 0,
@@ -224,7 +279,7 @@ pub const Observer = struct {
         revision: u64,
         source: state.Reference,
         runtime_code: state.Reference,
-        diagnostic: enum { invalid_disclosure, outer_cut_unavailable },
+        diagnostic: enum { invalid_disclosure, outer_cut_unavailable, publication_refused },
     };
 
     stopped: bool = false,
@@ -275,6 +330,8 @@ pub const Work = struct {
     runtime_capsule: ?state.Reference = null,
     runtime_trace: ?RuntimeTrace = null,
     outer_operation: ?OuterOperation = null,
+    cut: ?state.CutRecord = null,
+    floor: ?u64 = null,
     runtime_dependencies: contracts.Vector(state.Reference, null) = .{ .items = &.{} },
     input: state.Reference,
     input_value: ?state.Reference = null,
@@ -303,6 +360,11 @@ pub const Work = struct {
     guard: ?Guard = null,
     guest_work: u64 = 0,
     outer_cursor: OuterCursor = .{},
+
+    pub fn validateGuardExclusion(self: *const Work) error{InvalidArchive}!void {
+        if (self.guard != null and (self.outer_operation != null or self.cancellation != null))
+            return error.InvalidArchive;
+    }
 
     pub fn terminal(self: Work) bool {
         return switch (self.outcome_kind) {
@@ -422,7 +484,7 @@ pub const ResidualControlRequest = struct {
     residual: state.Digest,
     execution: u64,
     control: u64,
-    command: Command,
+    command: ResidualCommand,
 };
 pub const ControlRequest = struct {
     method: state.Method = .workspace,
@@ -480,7 +542,8 @@ pub const ControllerRealization = struct {
 pub const PublicationCommand = union(enum) {
     realize_controller: ControllerRealization,
     stop_observing: contracts.workspace.Expected,
-    residual: struct { execution: u64, control: u64, command: Command },
+    residual: struct { execution: u64, control: u64, command: ResidualCommand },
+    lift: struct { execution: u64, control: u64 },
     build,
     specialize: struct { program: state.Digest, hooks: contracts.workspace.RuntimeHooks = .{} },
     semantic: struct {
@@ -586,6 +649,15 @@ pub const ReadObservation = union(enum) {
     },
     semantic_policy: struct { policy: ?SemanticPolicyObservation, event_watermark: u64 },
     consumer: ConsumerObservation,
+
+    pub fn watermark(basis: ReadObservation) ?u64 {
+        return switch (basis) {
+            .immutable => null,
+            .scope => |at| at,
+            .consumer => |value| value.controller.event_watermark,
+            inline else => |value| value.event_watermark,
+        };
+    }
 };
 
 /// The local operation owns these inputs; reply JSON is always a projection.
@@ -594,10 +666,37 @@ pub const ReplyEvidence = union(enum) {
     read: ReadObservation,
     admitted: struct { replayed: bool },
     placement: state.Reference,
-    rejected: struct {
+    rejected: Rejection,
+    kosmos_rejected: struct { rejection: Rejection, reason: contracts.Utf8 },
+    refusal_rejected: struct { rejection: Rejection, refusal: CutRefusal },
+
+    pub fn authorizationRejected(evidence: ReplyEvidence) bool {
+        return evidence == .rejected and evidence.rejected.stage == .authorization;
+    }
+
+    pub const Rejection = struct {
         stage: enum { authorization, preparation, operation },
         code: state.Name,
-    },
+    };
+
+    pub const CutRefusal = struct {
+        @"error": state.CutName,
+        class: state.CutClass,
+        count: u32,
+        reason: state.CutName,
+    };
+
+    pub fn reject(
+        stage: @FieldType(Rejection, "stage"),
+        code: state.Name,
+        reason: ?[]const u8,
+    ) ReplyEvidence {
+        const rejection: Rejection = .{ .stage = stage, .code = code };
+        return if (reason) |text|
+            .{ .kosmos_rejected = .{ .rejection = rejection, .reason = .{ .bytes = text } } }
+        else
+            .{ .rejected = rejection };
+    }
 };
 pub const ReplyObservation = struct {
     id: state.Digest,

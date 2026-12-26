@@ -24,11 +24,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const record = Records.record;
         const requireCustody = Lifecycle.requireCustody;
         const store = Lifecycle.store;
-        const subjectAddAssumeCapacity = Scheduling.subjectAddAssumeCapacity;
         const workspaceExplicitlyParked = Recovery.workspaceExplicitlyParked;
         const workspaceWorkSettled = Tasks.workspaceWorkSettled;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
+        const Custody = @import("placement_custody.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -355,6 +355,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .page = expand.page,
             } } } else .{ .work = value.command };
             const reply = reply: {
+                const prior_issuer = Records.issue(self, operation_name);
+                defer self.owner_operation = prior_issuer;
                 const previous = self.remote_stopped_parent;
                 self.remote_stopped_parent = if (value.parent_stopped) value.subject.task else null;
                 defer self.remote_stopped_parent = previous;
@@ -398,6 +400,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: @import("../placement.zig").Control,
         ) !@import("../placement.zig").WorkState {
             const p = @import("../placement.zig");
+            try self.namespace.barrier();
             var observed_work =
                 try self.workspaceWork(a, value.subject.task, value.subject.work.?);
             defer observed_work.deinit();
@@ -406,7 +409,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
             defer outcome.deinit();
             const observed: p.WorkState = .{
-                .observed_at = store(self).head.generation,
+                .observed_at = store(self).sealed_generation orelse return error.InvalidState,
                 .execution_revision = observed_work.value.execution_revision,
                 .control_revision = observed_work.value.control_revision,
                 .outcome = observed_work.value.outcome_kind,
@@ -424,10 +427,61 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     false,
                     true,
                 ),
+                .observed_attempt = try placementObservedAttempt(
+                    self,
+                    a,
+                    value.subject,
+                    observed_work.value,
+                ),
             };
             var lifecycle = observed;
             lifecycle.observer_active = activeObserver(self, observed_work.value);
             return lifecycle;
+        }
+        fn placementObservedAttempt(
+            self: *Self,
+            a: std.mem.Allocator,
+            subject: @import("../placement.zig").Subject,
+            work: @import("../workspace_state.zig").Work,
+        ) !@import("../placement.zig").ObservedAttempt {
+            if (work.outer_operation) |pending| if (pending.attempt) |attempt|
+                return .{ .open = attempt.key };
+            if (work.guard) |guard| if (guard.reference_operation) |pending|
+                if (pending.attempt) |attempt|
+                    return .{ .open = attempt.key };
+            const stages = @import("request_stage.zig");
+            const publisher = stages.Publisher.of(.{
+                .task = subject.task,
+                .work = subject.work,
+            }, .work);
+            if (try stages.stagedKey(a, store(self), publisher)) |key|
+                return .{ .open = key };
+            return .none;
+        }
+        fn placementCurrentWorkState(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            control: @import("../placement.zig").Control,
+            report: @import("../placement.zig").Report,
+        ) !?@import("../placement.zig").WorkState {
+            const journal = @import("../placement_journal.zig");
+            const work_id = control.subject.work orelse return null;
+            const observed = report.work_state orelse return null;
+            var executor = try journal.custody(store(self), a, .{
+                .task = task_id,
+                .work = work_id,
+            }) orelse return null;
+            defer executor.deinit();
+            if (executor.value.phase != .away or
+                !contracts.eql(report.executor, executor.value.owner) or
+                report.custody_epoch != executor.value.epoch) return null;
+            var controller = try journal.custody(store(self), a, .{ .task = task_id }) orelse
+                return null;
+            defer controller.deinit();
+            if (!contracts.eql(control.controller, controller.value.owner) or
+                control.controller_epoch != controller.value.epoch) return null;
+            return observed;
         }
         pub fn placementFollowExecutor(
             self: *Self,
@@ -466,21 +520,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var updated = saved.value;
             updated.route = .{ .items = route };
             updated.last_error = null;
+            updated.last_error_reason = null;
             try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, updated);
-            if (update) {
-                directory.value.owner = successor.site;
-                directory.value.epoch = successor.epoch;
-                directory.value.intent = next.offer.value.intent;
-                directory.value.offer = next.offer;
-                directory.value.decision = next.decision;
-                try journal.putCustody(store(self), a, directory.value);
-            }
+            if (update) try followMove(self, a, directory.value, next.offer, next.decision);
             try self.namespace.commit("placement.executor-succession");
             self.placement_pending.appendAssumeCapacity(.{
-                .task = task_id,
+                .subject = control.subject,
                 .id = control_id,
                 .kind = .control,
             });
@@ -512,25 +560,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             saved.value.report = report;
             saved.value.last_error = null;
-            const wake = (parent.value.cancellation != null or parent.value.terminal()) and
+            saved.value.last_error_reason = null;
+            const cleanup = (parent.value.cancellation != null or parent.value.terminal()) and
                 try hasLocalCustody(self, a, task_id, null);
-            if (wake) {
-                try ensureOwnershipCapacity(self, task_id);
-                try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            }
+            if (cleanup) try ensureOwnershipCapacity(self, task_id);
             try store(self).begin();
             defer store(self).rollback();
             try journal.putControl(store(self), a, saved.value);
+            if (self.certifier) |owner| if (try placementCurrentWorkState(
+                self,
+                a,
+                task_id,
+                control,
+                report.value,
+            )) |observed| try owner.reconcileRemoteWork(.{
+                .task = task_id,
+                .work = control.subject.work,
+            }, observed);
             try self.namespace.commit("placement.acknowledge-control");
-            if (wake) {
-                claim(self, task_id);
-                if (parent.value.cancellation != null) subjectAddAssumeCapacity(
-                    self,
-                    .{
-                        .task = task_id,
-                    },
-                );
-            }
+            if (cleanup) claim(self, task_id);
         }
         pub fn placementFollowBehavior(
             self: *Self,
@@ -621,16 +669,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 source_peer_value.site,
             )) return error.StaleController;
             try journal.requireSettled(store(self), a, subject, site);
-            saved.value.owner = decision.value.destination;
-            saved.value.epoch = decision.value.epoch;
-            saved.value.phase = .away;
-            saved.value.intent = offer.value.intent;
-            saved.value.offer = offer;
-            saved.value.decision = decision;
             try store(self).begin();
             defer store(self).rollback();
-            try journal.putCustody(store(self), a, saved.value);
+            try followMove(self, a, saved.value, offer, decision);
             try self.namespace.commit("placement.controller-succession");
+        }
+        pub fn followMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            prior: @import("../placement.zig").Custody,
+            offer: @import("../placement.zig").Signed(@import("../placement.zig").Offer),
+            decision: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
+        ) !void {
+            try Custody.settleCustodyMove(self, a, try placementSite(self), prior);
+            var next = prior;
+            next.owner = decision.value.destination;
+            next.epoch = decision.value.epoch;
+            next.phase = .away;
+            next.intent = offer.value.intent;
+            next.offer = offer;
+            next.decision = decision;
+            try @import("../placement_journal.zig").putCustody(store(self), a, next);
         }
         pub fn placementAbortUnsent(
             self: *Self,
@@ -652,12 +711,59 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(saved.value.owner, try placementSite(self)) or
                 !std.meta.eql(saved.value.intent.?.transfer, transfer))
                 return error.InvalidTransfer;
-            saved.value.phase = .local;
-            saved.value.intent = null;
             try store(self).begin();
             defer store(self).rollback();
-            try journal.putCustody(store(self), a, saved.value);
+            try restoreUnsent(self, a, saved.value);
+            const cancelled = try cancelUnsentMove(self, a, saved.value.intent.?);
             try self.namespace.commit("placement.withdraw-unsent");
+            if (cancelled) retireMove(self, subject.task, transfer);
+        }
+        fn cancelUnsentMove(
+            self: *Self,
+            a: std.mem.Allocator,
+            intent: @import("../placement.zig").Intent,
+        ) !bool {
+            const p = @import("../placement.zig");
+            const bytes = try store(self).recordBytes(
+                a,
+                "placement_move",
+                intent.transfer,
+                intent.subject.task,
+            ) orelse return false;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(p.Move, a, bytes);
+            defer saved.deinit();
+            const move = &saved.value;
+            if (!contracts.eql(move.id, intent.transfer) or
+                !contracts.eql(move.task, intent.subject.task)) return error.CorruptState;
+            if (move.cancelled or move.decision != null or
+                !contracts.eql(move.owner, intent.source) or
+                !contracts.eql(move.subject, intent.subject)) return false;
+            move.cancelled = true;
+            try putWithdrawal(self, move.*);
+            return true;
+        }
+        fn putWithdrawal(self: *Self, move: @import("../placement.zig").Move) !void {
+            var value = move;
+            value.withdraw_requested = true;
+            value.last_error = null;
+            value.last_error_reason = null;
+            const p = @import("../placement.zig");
+            try store(self).putRecord(p.Move, "placement_move", value.id, value.task, value);
+        }
+        fn restoreUnsent(
+            self: *Self,
+            a: std.mem.Allocator,
+            frozen: @import("../placement.zig").Custody,
+        ) !void {
+            std.debug.assert(frozen.phase == .frozen and frozen.offer == null);
+            const intent = frozen.intent.?;
+            if (self.certifier) |owner|
+                try @import("../adaptive_transfer.zig").closeEscrow(owner, intent, .restore);
+            var local = frozen;
+            local.phase = .local;
+            local.intent = null;
+            try @import("../placement_journal.zig").putCustody(store(self), a, local);
         }
         pub fn placementWithdraw(
             self: *Self,
@@ -678,19 +784,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(saved.value.owner, site)) return error.CustodyNotLocal;
             if (saved.value.decision != null or saved.value.cancelled) return;
             try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
-            if (self.placement_job) |running| if (running.kind == .move and
-                std.meta.eql(running.id, transfer))
-            {
-                running.job.deinit();
-                self.placement_job = null;
-            };
-            var i: usize = 0;
-            while (i < self.placement_pending.items.len) {
-                const pending = self.placement_pending.items[i];
-                if (pending.kind == .move and std.meta.eql(pending.id, transfer)) {
-                    _ = self.placement_pending.orderedRemove(i);
-                } else i += 1;
-            }
+            const joined = try Transport.joinMove(self, a, saved.value.subject, transfer);
             var custody = try journal.custody(store(self), a, saved.value.subject);
             defer if (custody) |*value| value.deinit();
             const same_transfer =
@@ -702,28 +796,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     false;
             const offered = same_transfer and custody.?.value.offer != null;
-            saved.value.withdraw_requested = true;
-            saved.value.last_error = null;
             try store(self).begin();
             defer store(self).rollback();
             if (same_transfer and custody.?.value.decision != null) {
                 saved.value.decision = custody.?.value.decision;
             } else if (!offered) {
-                if (same_transfer and custody.?.value.phase == .frozen) {
-                    custody.?.value.phase = .local;
-                    custody.?.value.intent = null;
-                    try journal.putCustody(store(self), a, custody.?.value);
-                }
+                if (same_transfer and custody.?.value.phase == .frozen)
+                    try restoreUnsent(self, a, custody.?.value);
                 saved.value.cancelled = true;
             }
-            try store(self).putRecord(p.Move, "placement_move", transfer, task_id, saved.value);
+            try putWithdrawal(self, saved.value);
             try self.namespace.commit("placement.withdraw-requested");
-            if (offered and saved.value.decision == null) placementQueue(
-                self,
-                task_id,
-                transfer,
-                .move,
-            );
+            if (joined) Transport.releasePlacementJob(self);
+            retireMove(self, task_id, transfer);
+            if (offered and saved.value.decision == null) placementQueue(self, .{
+                .subject = saved.value.subject,
+                .id = transfer,
+                .kind = .move,
+            });
+        }
+        fn retireMove(self: *Self, task: state.TaskId, transfer: state.Digest) void {
+            self.namespace.services.releaseFreezeWait(task, transfer);
+            var i: usize = 0;
+            while (i < self.placement_pending.items.len) {
+                const pending = self.placement_pending.items[i];
+                if (pending.kind == .move and std.meta.eql(pending.id, transfer)) {
+                    _ = self.placement_pending.orderedRemove(i);
+                } else i += 1;
+            }
+            self.rechecks.retire(self.allocator, transfer);
         }
     };
 }

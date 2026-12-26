@@ -5,6 +5,7 @@ auditor_revision=ac19a3fabd0b32fae3f6bf1becf5368c724e96f3
 auditor_url=https://github.com/tkersey/skills-zig.git
 
 unset_repository_environment() {
+    unset GIT_LITERAL_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE GIT_REPLACE_REF_BASE \
         GIT_PREFIX GIT_SHALLOW_FILE GIT_CEILING_DIRECTORIES GIT_NAMESPACE GIT_QUARANTINE_PATH GIT_ATTR_SOURCE
@@ -107,25 +108,32 @@ fetch_auditor "$scratch/auditor"
 printf 'TigerStyle: base=%s head=%s auditor=%s\n' "$base" "$head" "$auditor_revision"
 "$zig" test "$scratch/auditor/tools/tiger_style/main.zig"
 if [[ "$1" == --all ]]; then
-    paths=()
     git ls-files --stage -z -- '*.zig' > "$scratch/sources"
-    while IFS= read -r -d '' entry; do
-        metadata=${entry%%$'\t'*}
-        path=${entry#*$'\t'}
-        mode=${metadata%% *}
-        if [[ "$mode" != 100644 && "$mode" != 100755 ]] ||
-            [[ ! -f "$path" || -L "$path" ]]; then
-            printf 'TigerStyle requires regular tracked Zig files: %s\n' "$path" >&2
-            exit 1
-        fi
-        paths+=("$path")
-    done < "$scratch/sources"
-    if [[ ${#paths[@]} -eq 0 ]]; then
-        printf 'TigerStyle requires at least one tracked Zig file.\n' >&2
+else
+    changed=()
+    while IFS= read -r -d '' change; do
+        changed+=(":(literal)${change#*$'\t'*$'\t'}")
+    done < "$scratch/changes"
+    if [[ ${#changed[@]} -eq 0 ]]; then
+        printf 'TigerStyle passed: files=0 lines=0 diagnostics=0\n'
+        exit
+    fi
+    git ls-files --stage -z -- "${changed[@]}" > "$scratch/sources"
+fi
+paths=()
+while IFS= read -r -d '' entry; do
+    metadata=${entry%%$'\t'*}
+    path=${entry#*$'\t'}
+    mode=${metadata%% *}
+    if [[ "$mode" != 100644 && "$mode" != 100755 ]] ||
+        [[ ! -f "$path" || -L "$path" ]]; then
+        printf 'TigerStyle requires regular tracked Zig files: %s\n' "$path" >&2
         exit 1
     fi
-    "$zig" run "$scratch/auditor/tools/tiger_style/main.zig" -- audit-files "${paths[@]}"
-    exit
+    paths+=("$path")
+done < "$scratch/sources"
+if [[ ${#paths[@]} -eq 0 ]]; then
+    printf 'TigerStyle requires at least one tracked Zig file.\n' >&2
+    exit 1
 fi
-"$zig" run "$scratch/auditor/tools/tiger_style/main.zig" -- \
-    audit-diff --base "$base" --head "$head"
+"$zig" run "$scratch/auditor/tools/tiger_style/main.zig" -- audit-files "${paths[@]}"

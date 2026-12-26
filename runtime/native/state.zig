@@ -4,16 +4,23 @@ const contracts = @import("protean_contracts");
 const std = @import("std");
 const json = @import("json.zig");
 const occurrence = @import("occurrence.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 pub const Digest = occurrence.Digest;
 pub const TaskId = occurrence.TaskId;
 pub const Name = contracts.Text(128);
 pub const Reason = contracts.Text(256);
-pub const Reference = struct { digest: Digest, bytes: u64 };
+pub const Reference = @import("protean_content").Reference;
 /// Declared host references are the shared source for archive closure and
 /// Store retention. Opaque payloads need their registered application codec;
 /// byte arrays and JSON never acquire reference meaning from their shape.
-pub fn visitReferences(comptime T: type, value: T, collector: anytype) anyerror!void {
+pub fn visitReferences(
+    a: std.mem.Allocator,
+    comptime T: type,
+    value: T,
+    collector: anytype,
+) anyerror!void {
+    const workspace = @import("workspace_state.zig");
+    if (T == workspace.Runtime) try collector.add(try workspace.runtimeSelection(a, value));
     return visitReferencesAs(T, Reference, value, collector);
 }
 /// Application codecs supply their exact nominal reference type. Matching
@@ -24,43 +31,76 @@ pub inline fn visitReferencesAs(
     value: T,
     collector: anytype,
 ) anyerror!void {
-    @setEvalBranchQuota(100_000);
+    if (comptime !Referencing(T, Ref).reaches) return;
     if (T == Ref) return collector.add(.{ .digest = value.digest, .bytes = value.bytes });
     if (T == occurrence.Acquired) try collector.reply(value);
     if (T == @import("workspace_state.zig").Observer.Incomplete)
         try collector.observerSource(value.source);
     switch (@typeInfo(T)) {
-        .@"struct" => |info| {
-            inline for (info.field_names, info.field_types) |name, Field| {
-                try visitReferencesAs(Field, Ref, @field(value, name), collector);
-            }
-        },
+        .@"struct" => try visitProduct(T, Ref, value, collector),
+        .@"union" => try visitSum(T, Ref, value, collector),
         .optional => |info| if (value) |child| try visitReferencesAs(
             info.child,
             Ref,
             child,
             collector,
         ),
-        .@"union" => |info| inline for (info.field_names, info.field_types) |name, Field| {
-            if (std.mem.eql(
-                u8,
-                @tagName(value),
-                name,
-            )) try visitReferencesAs(
-                Field,
-                Ref,
-                @field(value, name),
-                collector,
-            );
-        },
         .pointer => |info| if (info.size == .slice and info.child != u8) {
-            for (value) |child| try visitReferencesAs(info.child, Ref, child, collector);
+            try visitElements(T, Ref, value, collector);
         },
         .array => |info| if (info.child != u8) {
-            for (value) |child| try visitReferencesAs(info.child, Ref, child, collector);
+            try visitElements([]const info.child, Ref, &value, collector);
         },
         else => {},
     }
+}
+
+fn visitProduct(comptime T: type, comptime Ref: type, value: T, collector: anytype) anyerror!void {
+    @setEvalBranchQuota(100_000);
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, Field| {
+        try visitReferencesAs(Field, Ref, @field(value, name), collector);
+    }
+}
+
+fn visitSum(comptime T: type, comptime Ref: type, value: T, collector: anytype) anyerror!void {
+    switch (value) {
+        inline else => |payload| try visitReferencesAs(@TypeOf(payload), Ref, payload, collector),
+    }
+}
+
+fn visitElements(
+    comptime Slice: type,
+    comptime Ref: type,
+    elements: Slice,
+    collector: anytype,
+) anyerror!void {
+    const Element = @typeInfo(Slice).pointer.child;
+    for (elements) |element| try visitReferencesAs(Element, Ref, element, collector);
+}
+
+fn Referencing(comptime T: type, comptime Ref: type) type {
+    return struct {
+        const reaches: bool = referencing(T, Ref);
+    };
+}
+
+fn referencing(comptime T: type, comptime Ref: type) bool {
+    @setEvalBranchQuota(100_000);
+    if (T == Ref) return true;
+    const own = T == occurrence.Acquired or T == @import("workspace_state.zig").Observer.Incomplete;
+    return switch (@typeInfo(T)) {
+        .optional => |info| Referencing(info.child, Ref).reaches or own,
+        .pointer => |info| (info.size == .slice and info.child != u8 and
+            Referencing(info.child, Ref).reaches) or own,
+        .array => |info| (info.child != u8 and Referencing(info.child, Ref).reaches) or own,
+        inline .@"struct", .@"union" => |info| blk: {
+            var reaches = own;
+            for (info.field_types) |Field| reaches = Referencing(Field, Ref).reaches or reaches;
+            break :blk reaches;
+        },
+        else => own,
+    };
 }
 
 pub fn visitObserverSource(
@@ -141,21 +181,124 @@ pub const Blocker = enum {
     unsupported_inference_capability,
     chatgpt_sign_in_required,
     chatgpt_plan_usage_disabled,
+    certification_suspect,
+    certification_mismatch,
+    certification_incomplete,
+    certification_deferred,
+    publication_refused,
+
+    pub fn certification(blocker: ?Blocker) bool {
+        return blocker == .certification_deferred or certificationDecided(blocker);
+    }
+
+    pub fn held(blocker: ?Blocker) bool {
+        return certification(blocker) or blocker == .publication_refused;
+    }
+
+    pub fn certificationDecided(blocker: ?Blocker) bool {
+        return switch (blocker orelse return false) {
+            .certification_suspect,
+            .certification_mismatch,
+            .certification_incomplete,
+            => true,
+            else => false,
+        };
+    }
 };
 
 /// Physical controller progress is independent of the last published guest cut.
 /// This row is replaced on suspension and cleared atomically with the next cut.
+pub const OpenAttempt = struct {
+    key: @import("protean_evaluator").AttemptKey,
+    artifact: Digest,
+    compiler: Digest,
+    code: Digest,
+    record: Reference,
+};
 pub const OuterOperation = struct {
     capsule: Reference,
+    origin: u64 = 1,
     dependencies: contracts.Vector(Reference, null),
     control: Reference,
     guest_quantum: u64,
+    attempt: ?OpenAttempt = null,
+    omission: ?@import("protean_evaluator").Omission = null,
+    pair: ?CutPair = null,
+
+    pub fn resumeOmission(self: *const OuterOperation) ?@import("protean_evaluator").Omission {
+        if (self.omission) |missing| return missing;
+        if (self.attempt != null) return null;
+        const prior = self.pair orelse return null;
+        return .{
+            .pair = .{ .artifact = prior.artifact, .compiler = prior.compiler, .code = prior.code },
+            .reason = .evidence_unavailable,
+        };
+    }
+
+    pub fn validateOrigin(self: *const OuterOperation, revision: u64) error{InvalidArchive}!void {
+        if (self.origin == 0 or self.origin >= revision) return error.InvalidArchive;
+    }
+};
+pub const CutClass = enum { transient, deterministic, unclassified };
+pub const CutName = struct {
+    len: u8 = 0,
+    bytes: [64]u8 = @splat(0),
+
+    pub fn of(bytes: []const u8) CutName {
+        var name: CutName = .{ .len = @intCast(@min(bytes.len, 64)) };
+        @memcpy(name.bytes[0..name.len], bytes[0..name.len]);
+        return name;
+    }
+    pub fn text(self: *const CutName) error{InvalidArchive}![]const u8 {
+        if (self.len > self.bytes.len) return error.InvalidArchive;
+        const bytes = self.bytes[0..self.len];
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidArchive;
+        return bytes;
+    }
+};
+pub const CutPair = struct { artifact: Digest, compiler: Digest, code: Digest };
+pub const CutRecord = struct {
+    premises: Digest,
+    executable: Digest = @splat(0),
+    pair: ?CutPair = null,
+    refusals: u32 = 0,
+    reopens: u32 = 0,
+    class: ?CutClass = null,
+    cancel: bool = false,
+    @"error": CutName = .{},
+    reason: CutName = .{},
+    at: ?CutAt = null,
+
+    pub fn validateNames(self: *const CutRecord) error{InvalidArchive}!void {
+        if (self.at) |position| try position.validate();
+        _ = try self.@"error".text();
+        _ = try self.reason.text();
+    }
+};
+pub const CutAt = struct {
+    capsule: ?Reference = null,
+    revision: u64,
+    origin: u64 = 1,
+
+    pub fn validate(self: CutAt) error{InvalidArchive}!void {
+        if (self.origin == 0 or self.origin > self.revision or
+            (self.origin == self.revision and self.capsule != null)) return error.InvalidArchive;
+    }
+
+    pub fn advances(self: CutAt, before: CutAt) error{InvalidArchive}!bool {
+        try self.validate();
+        try before.validate();
+        return self.revision > before.revision and
+            self.revision - self.origin > before.revision - before.origin;
+    }
 };
 pub const RootOperation = struct {
     id: Digest,
     task: TaskId,
     execution_revision: u64,
     pending: ?OuterOperation,
+    cut: ?CutRecord = null,
+    floor: ?u64 = null,
 };
 
 /// Growing task metadata retains immutable object identities without a count quota.
@@ -216,6 +359,7 @@ pub const ControllerSuccession = struct {
         event: u64,
         occurrence: @import("occurrence.zig").Occurrence,
     } = null,
+    cut: ?CutRecord = null,
 };
 pub const ControllerAdoptionRequest = struct {
     method: Method = .adopt,
@@ -240,6 +384,8 @@ pub const ControllerResidual = struct {
     blocker: ?Blocker = null,
     outer_operation: ?OuterOperation = null,
     runtime: ?Reference = null,
+    cut: ?CutRecord = null,
+    floor: ?u64 = null,
 };
 
 pub const ControllerResidualObservation = struct {
@@ -270,10 +416,13 @@ pub const ControllerResidualObservation = struct {
 
     pub fn retained(value: ControllerResidualObservation) ControllerResidual {
         var result: ControllerResidual = undefined;
-        inline for (@typeInfo(
-            ControllerResidualObservation,
-        ).@"struct".field_names) |field| @field(result, field) = @field(value, field);
-        result.outer_operation = null;
+        const fields = @typeInfo(ControllerResidual).@"struct";
+        inline for (fields.field_names, fields.field_types, fields.field_attrs) |name, T, attr| {
+            @field(result, name) = if (@hasField(ControllerResidualObservation, name))
+                @field(value, name)
+            else
+                comptime attr.defaultValue(T).?;
+        }
         return result;
     }
 };
@@ -281,6 +430,22 @@ pub const ControllerResidualObservation = struct {
 pub const ResidualPublication = struct {
     value: ControllerResidualObservation,
     occurrence: ?@import("occurrence.zig").Occurrence,
+    cut: ?CutRecord = null,
+};
+
+pub const CutPublication = struct { id: Digest, observation: Reference };
+
+pub const SubjectPublication = union(enum) {
+    residual: ResidualPublication,
+    succession: CutPublication,
+    root: CutPublication,
+
+    pub fn residualOf(self: SubjectPublication) ?ResidualPublication {
+        return switch (self) {
+            .residual => |item| item,
+            .succession, .root => null,
+        };
+    }
 };
 
 pub const Task = struct {
@@ -514,6 +679,7 @@ pub const EventType = enum {
     execution,
     preparation,
     preparation_rejected,
+    cut,
 };
 pub const ControllerReadCut = struct {
     event_watermark: u64,
@@ -539,11 +705,56 @@ pub const Event = struct {
     /// Snapshots still require checkpoint, occurrence, and provenance validation.
     workspace_publications: contracts.Vector(WorkPublication, null) = .{ .items = &.{} },
     workspace_command: ?Reference = null,
-    residual_publications: contracts.Vector(ResidualPublication, null) = .{ .items = &.{} },
+    subject_publications: contracts.Vector(SubjectPublication, null) = .{ .items = &.{} },
     controller_read: ?ControllerReadCut = null,
     root_publication: ?RootPublication = null,
     preparation_attempt: ?Reference = null,
     preparation_rejection: ?PreparationRejection = null,
+
+    pub fn childBlockRevision(self: *const Event) ?u64 {
+        if (self.kind != .workspace and self.kind != .workspace_progress) return null;
+        for (self.workspace_publications.items) |*work| {
+            if (work.control.blocker == .publication_refused) return self.revision;
+        }
+        for (self.subject_publications.items) |*subject| {
+            if (subject.* == .residual and subject.residual.value.blocker == .publication_refused)
+                return self.revision;
+        }
+        return null;
+    }
+
+    pub const Block = union(enum) {
+        root,
+        refusal,
+        cleanup: struct { residual: Digest, control: u64, premises: Digest },
+    };
+
+    pub fn block(self: *const Event, a: std.mem.Allocator) !Block {
+        std.debug.assert(self.kind == .blocked);
+        var parsed = try json.parse(a, self.data.bytes, .{});
+        defer parsed.deinit();
+        const data = parsed.value;
+        if (json.get(data, "error") == null or json.get(data, "class") == null or
+            json.get(data, "count") == null) return .root;
+        if (data.object.count() == 3) return .refusal;
+        const residual = json.get(data, "residual") orelse return .root;
+        if (data.object.count() != 6) return .root;
+        const control = json.get(data, "control") orelse return .root;
+        const premises = json.get(data, "premises") orelse return .root;
+        return .{ .cleanup = .{
+            .residual = try blockDigest(residual),
+            .control = json.decimal(u64, control) catch return error.InvalidArchive,
+            .premises = try blockDigest(premises),
+        } };
+    }
+
+    fn blockDigest(value: json.Value) !Digest {
+        const text = json.text(value) catch return error.InvalidArchive;
+        var id: Digest = undefined;
+        if (text.len != 2 * id.len) return error.InvalidArchive;
+        _ = std.fmt.hexToBytes(&id, text) catch return error.InvalidArchive;
+        return id;
+    }
 };
 
 pub const PreparationRejection = struct {
@@ -562,16 +773,26 @@ pub const RootCut = struct {
 
 pub const RootPublication = struct {
     before: RootCut,
-    after: RootCut,
+    outcome: union(enum) { committed: RootCut, abandoned: ?u64 },
+
+    pub fn after(self: RootPublication) RootCut {
+        return switch (self.outcome) {
+            .committed => |cut| cut,
+            .abandoned => self.before,
+        };
+    }
 };
 
 pub const RootHistory = struct {
     advances: u64 = 0,
     origin: ?u64,
     event_watermark: u64,
-    cut: ?RootCut = null,
+    current: ?RootCut = null,
     advance_revision: u64 = 0,
     previous_revision: u64 = 0,
+    advance: enum { committed, abandoned } = .committed,
+    wakes_only: bool = false,
+    cancellation_requested: bool = false,
 
     pub fn init(task: Task) RootHistory {
         return .{
@@ -580,7 +801,7 @@ pub const RootHistory = struct {
         };
     }
 
-    fn observeRevision(self: *RootHistory, execution_revision: u64) !void {
+    pub fn observeRevision(self: *RootHistory, execution_revision: u64) !void {
         const origin = std.math.sub(u64, execution_revision, self.advances) catch
             return error.InvalidArchive;
         if (self.origin) |expected| if (origin != expected) return error.InvalidArchive;
@@ -588,13 +809,47 @@ pub const RootHistory = struct {
     }
 
     pub fn observeCut(self: *RootHistory, cut: RootCut) !void {
-        if (self.cut) |expected| if (!std.meta.eql(expected, cut)) return error.InvalidArchive;
-        self.cut = cut;
+        if (self.current) |expected| if (!contracts.eql(expected, cut)) return error.InvalidArchive;
+        self.current = cut;
     }
 
     pub fn observeRead(self: *RootHistory, read: ControllerReadCut) !void {
         if (read.event_watermark != self.event_watermark) return error.InvalidArchive;
         try self.observeRevision(read.execution_revision);
+    }
+
+    pub fn waking(self: *const RootHistory, revision: u64) bool {
+        return self.wakes_only and revision == self.advance_revision;
+    }
+
+    fn followAdvance(self: *RootHistory, event: Event) !void {
+        if (self.advance_revision == 0 or self.previous_revision != event.revision or
+            event.controller_read != null or
+            event.workspace_command != null or event.workspace_publications.items.len != 0)
+            return error.InvalidArchive;
+        const subjects = event.subject_publications.items;
+        if (!self.wakes_only) {
+            if (self.advance == .abandoned) {
+                if (event.kind == .cancellation_requested and subjects.len == 0) {
+                    self.wakes_only = true;
+                    return;
+                }
+                if (!self.cancellation_requested) return error.InvalidArchive;
+            } else if (subjects.len == 0) return switch (event.kind) {
+                .message_consumed, .message_not_consumed, .completed, .failed, .cancelled => {},
+                else => error.InvalidArchive,
+            };
+        }
+        if (event.kind != .workspace_progress or subjects.len != 1) return error.InvalidArchive;
+        const item = subjects[0].residualOf() orelse return error.InvalidArchive;
+        const pending = item.occurrence orelse return error.InvalidArchive;
+        const value = item.value;
+        if (value.schedule != .queued or value.blocker != null or !value.cancellation_applied or
+            pending.state != .ready or pending.work != null or
+            !contracts.eql(value.current_occurrence, pending.id) or
+            !contracts.eql(pending.residual, value.id) or !contracts.eql(value.task, event.task) or
+            !contracts.eql(pending.task, event.task)) return error.InvalidArchive;
+        self.wakes_only = true;
     }
 
     pub fn observe(self: *RootHistory, event: Event) !void {
@@ -614,15 +869,17 @@ pub const RootHistory = struct {
             if (event.revision <= self.previous_revision) return error.InvalidArchive;
             const same_controller = std.meta.eql(
                 publication.before.controller,
-                publication.after.controller,
+                publication.after().controller,
             );
             if (same_controller != (event.kind == .execution)) return error.InvalidArchive;
             if (event.kind == .execution and (event.workspace_command != null or
                 event.workspace_publications.items.len != 0 or
-                event.residual_publications.items.len != 0)) return error.InvalidArchive;
+                event.subject_publications.items.len != 0)) return error.InvalidArchive;
             if (event.kind == .controller) {
-                if (event.residual_publications.items.len != 1) return error.InvalidArchive;
-                const residual = event.residual_publications.items[0].value;
+                if (event.subject_publications.items.len != 1) return error.InvalidArchive;
+                const published = event.subject_publications.items[0].residualOf() orelse
+                    return error.InvalidArchive;
+                const residual = published.value;
                 try self.observeRevision(residual.execution_revision);
                 if (!std.meta.eql(
                     publication.before.controller,
@@ -635,14 +892,15 @@ pub const RootHistory = struct {
                     return error.InvalidArchive;
             }
             try self.observeCut(publication.before);
-            self.cut = publication.after;
+            self.current = publication.after();
+            self.advance = if (publication.outcome == .abandoned) .abandoned else .committed;
+            self.wakes_only = false;
             self.advances = std.math.add(u64, self.advances, 1) catch
                 return error.InvalidArchive;
             self.advance_revision = event.revision;
-        } else if (event.revision == self.advance_revision) switch (event.kind) {
-            .message_consumed, .message_not_consumed, .completed, .failed, .cancelled => {},
-            else => return error.InvalidArchive,
-        };
+        } else if (event.revision == self.advance_revision) try self.followAdvance(event);
+
+        if (event.kind == .cancellation_requested) self.cancellation_requested = true;
         self.previous_revision = event.revision;
         self.event_watermark = event.seq;
     }
@@ -682,8 +940,17 @@ pub const Artifact = struct {
     schema_id: ?Name,
 };
 
-pub const CaptureDisposition = enum { complete, definitely_not_sent, unknown };
-pub const AttemptOperation = enum { environment, workspace_build };
+pub const CaptureDisposition = enum {
+    complete,
+    definitely_not_sent,
+    unknown,
+    operator_disposed,
+
+    pub fn hasResponse(self: CaptureDisposition) bool {
+        return self == .complete or self == .operator_disposed;
+    }
+};
+pub const AttemptOperation = enum { environment, workspace_build, frozen_capture };
 pub const ControllerContext = struct {
     epoch: u64,
     event_cut: u64,
@@ -864,7 +1131,7 @@ pub fn visitWorkspaceReceipt(
             const T = entry[1];
             var decoded = try contracts.decodeOwned(T, a, bytes);
             defer decoded.deinit();
-            try validateWorkspaceReceiptValue(T, decoded.value, id, receipt, ref);
+            try validateWorkspaceReceiptValue(T, a, decoded.value, id, receipt, ref);
             try collector.typed(T, ref, decoded.value);
             return;
         }
@@ -879,6 +1146,19 @@ pub fn visitWorkspaceEvent(
     event: Event,
     collector: anytype,
 ) anyerror!void {
+    for (event.subject_publications.items) |subject| switch (subject) {
+        .residual => {},
+        inline .root, .succession => |cut, kind| {
+            const T = if (kind == .root) RootOperation else ControllerSuccession;
+            const bytes = try store.object(a, cut.observation, null);
+            defer a.free(bytes);
+            var snapshot = try contracts.decodeOwned(T, a, bytes);
+            defer snapshot.deinit();
+            if (!contracts.eql(snapshot.value.task, event.task) or
+                !contracts.eql(snapshot.value.id, cut.id)) return error.CorruptState;
+            try collector.typed(T, cut.observation, snapshot.value);
+        },
+    };
     for (event.workspace_publications.items) |publication| {
         const ref = try store.objectReference(publication.observation, null);
         const bytes = try store.object(a, ref, null);
@@ -915,7 +1195,38 @@ pub const ArchiveRecord = struct { kind: RecordKind, id: Digest, body: Reference
 pub const ArchiveEvent = struct { seq: u64, revision: u64, body: Reference };
 pub const ArchiveOperation = struct { key: Name, request: Digest, body: Reference };
 pub const ArchiveSchema = struct { name: Name, definition: Reference };
+pub const ArchivePair = struct { artifact: Digest, compiler: Digest, code: Digest };
+pub const ArchiveWitness = struct { issuer: u64, sequence: u64, step: u64, field: u64 };
+pub const ArchiveFence = struct { pair: ArchivePair, witness: ArchiveWitness };
+pub const ArchiveExposure = struct {
+    work: ?Digest,
+    pair: ArchivePair,
+    uses: u64,
+    fixed: @import("certification.zig").Unchecked,
+    shared: u64 = 0,
+    replay: ?@import("certification.zig").ExposureWindow.Entry = null,
+    suspect: bool,
+    witness: ArchiveWitness,
+};
+pub const ArchiveStage = struct {
+    child: ?ArchivePublisher,
+    key: ?@import("certification.zig").Id = null,
+};
+pub const ArchivePublisher = struct { work: Digest, role: enum { work, boot, residual } };
+pub const ArchiveCertification = struct {
+    hold: bool,
+    stages: contracts.Vector(ArchiveStage, null),
+    fences: contracts.Vector(ArchiveFence, null),
+    exposures: contracts.Vector(ArchiveExposure, null),
+
+    pub fn stagesHeld(self: ArchiveCertification) bool {
+        return self.hold or self.stages.items.len == 0;
+    }
+};
+
 pub const Archive = struct {
+    pub const wire_version: u32 = 11;
+
     version: u32,
     classification: enum { private },
     profile: enum { offline_copy },
@@ -926,7 +1237,48 @@ pub const Archive = struct {
     events: contracts.Vector(ArchiveEvent, null),
     operations: contracts.Vector(ArchiveOperation, null),
     objects: contracts.Vector(Reference, null),
+    certification: ArchiveCertification,
+
+    pub fn validateFormat(self: *const Archive) error{ NonPortable, InvalidArchive }!void {
+        if (self.version != wire_version) return error.NonPortable;
+        try @import("certification_archive.zig").validate(self.certification);
+    }
 };
+
+test "the reference visitor walks under-aligned slices in declared order" {
+    const Held = struct {
+        first: Reference,
+        loose: []align(1) const Reference,
+        choice: union(enum) { none, one: Reference },
+        maybe: ?Reference,
+        pair: [2]Reference,
+    };
+    var references: [7]Reference = undefined;
+    for (&references, 0..) |*ref, index| ref.* = .{ .digest = @splat(@intCast(index)), .bytes = 1 };
+    var bytes: [2 * @sizeOf(Reference) + 1]u8 align(@alignOf(Reference)) = undefined;
+    const many: [*]align(1) Reference = @ptrCast(bytes[1..].ptr);
+    many[0] = references[1];
+    many[1] = references[2];
+    const value: Held = .{
+        .first = references[0],
+        .loose = many[0..2],
+        .choice = .{ .one = references[3] },
+        .maybe = references[4],
+        .pair = .{ references[5], references[6] },
+    };
+    var seen: [7]u8 = undefined;
+    var collector = struct {
+        seen: []u8,
+        count: usize = 0,
+        pub fn add(self: *@This(), ref: Reference) !void {
+            self.seen[self.count] = ref.digest[0];
+            self.count += 1;
+        }
+    }{ .seen = &seen };
+    try visitReferencesAs(Held, Reference, value, &collector);
+    try std.testing.expectEqual(seen.len, collector.count);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6 }, &seen);
+}
 
 test "task metadata retains resource and input identities past former capacities" {
     const a = std.testing.allocator;
@@ -1047,6 +1399,7 @@ fn visitReconciliationCapture(
 
 fn validateWorkspaceReceiptValue(
     comptime T: type,
+    a: std.mem.Allocator,
     value: T,
     id: Digest,
     receipt: Receipt,
@@ -1070,7 +1423,8 @@ fn validateWorkspaceReceiptValue(
             receipt.task,
         )) return error.CorruptState;
     } else if (T == w.Runtime) {
-        if (!std.meta.eql(value.artifact.digest, id) or !std.meta.eql(
+        const selection = try w.runtimeSelection(a, value);
+        if (!contracts.eql(selection.digest, id) or !contracts.eql(
             value.task,
             receipt.task,
         )) return error.CorruptState;

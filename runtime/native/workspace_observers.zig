@@ -3,7 +3,7 @@ const data = @import("horos_data");
 const kosmos = @import("kosmos");
 const c = @import("protean_contracts");
 const w = c.workspace;
-const views = kosmos.RuntimeViews;
+const views = kosmos.Views;
 const state = @import("state.zig");
 const projection = @import("workspace_projection.zig");
 
@@ -74,10 +74,16 @@ pub const PublicationPrefix = struct {
     const Set = std.AutoHashMapUnmanaged(state.Digest, void);
     const Active = std.AutoArrayHashMapUnmanaged(state.Digest, void);
     const Position = struct { publication: state.WorkPublication, seq: u64 };
+    const Allowances = struct {
+        execution_revision: u64 = 0,
+        single_step: bool = false,
+        full_turn: bool = false,
+    };
     const Source = struct {
         lossless: Active = .empty,
         outer: Set = .empty,
         single_step: Set = .empty,
+        offered: Allowances = .{},
     };
 
     latest: std.AutoHashMap(state.Digest, Position),
@@ -110,8 +116,36 @@ pub const PublicationPrefix = struct {
         _ = group.single_step.remove(id);
     }
 
+    fn rememberAllowance(self: *PublicationPrefix, id: state.Digest) !void {
+        const prior = self.latest.get(id) orelse return;
+        const entry = try self.sources.getOrPut(self.latest.allocator, id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const group = entry.value_ptr;
+        const work = prior.publication;
+        if (group.offered.execution_revision != work.execution_revision)
+            group.offered = .{ .execution_revision = work.execution_revision };
+        if (try self.blocked(id, work.execution_revision, prior.seq, work.outer_operation orelse
+            work.runtime_capsule)) return;
+        if (group.single_step.count() != 0)
+            group.offered.single_step = true
+        else
+            group.offered.full_turn = true;
+    }
+
+    pub fn offered(self: *const PublicationPrefix, id: state.Digest, quantum: u64) bool {
+        const prior = self.latest.get(id) orelse return false;
+        const group = self.sources.get(id) orelse return false;
+        if (group.offered.execution_revision != prior.publication.execution_revision) return false;
+        return switch (quantum) {
+            1 => group.offered.single_step,
+            256 => group.offered.full_turn,
+            else => false,
+        };
+    }
+
     pub fn put(self: *PublicationPrefix, item: state.WorkPublication, seq: u64) !void {
         const a = self.latest.allocator;
+        if (item.observer) |observer| try self.rememberAllowance(observer.source_work);
         if (self.latest.get(item.work)) |before| if (before.publication.observer) |observer|
             self.remove(observer.source_work, item.work);
         if (item.observer) |observer| {

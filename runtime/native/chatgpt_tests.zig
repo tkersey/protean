@@ -59,6 +59,10 @@ test "ChatGPT acquisition binds authority route and source before any helper loo
         .source = .{ .chatgpt_plan = .{ .selection = selection, .binding = plan.binding.? } },
     };
     var authority: registry.Authority = .{ .grants = &.{}, .principal = "test", .tenant = "test" };
+    const checks = try @import("kosmos").Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
+    defer checks.release();
     const ctx: registry.Context = .{
         .allocator = a,
         .io = std.testing.io,
@@ -66,6 +70,7 @@ test "ChatGPT acquisition binds authority route and source before any helper loo
         .task_id = "fixture",
         .profile = try frozenProfile(a, plan),
         .environment = &env,
+        .checks = checks,
     };
     var config = settings(plan);
     try notSent(ctx, config, error.Denied);
@@ -107,6 +112,10 @@ test "API acquisition rereads rotated keys and detects decoded credential inputs
         .tenant = "test",
         .inference = true,
     };
+    const checks = try @import("kosmos").Checks.create(
+        @import("protean_evaluator").check_capacities,
+    );
+    defer checks.release();
     const ctx: registry.Context = .{
         .allocator = a,
         .io = io,
@@ -114,6 +123,7 @@ test "API acquisition rereads rotated keys and detects decoded credential inputs
         .task_id = "fixture",
         .profile = "opaque embedding profile",
         .environment = &env,
+        .checks = checks,
     };
     var config = settings(.{});
     config.endpoint.bytes = env.approved_endpoint;

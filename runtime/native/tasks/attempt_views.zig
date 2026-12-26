@@ -103,17 +103,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const scratch = arena.allocator();
-            var saved = try Records.record(self, state.Attempt, scratch, "attempt", id, owner.id);
+            var saved = try Records.read(self, scratch, .attempt, id, owner.id);
             defer saved.deinit();
             const attempt = saved.value;
-            var pending = try Records.record(
-                self,
-                occurrence.Occurrence,
-                scratch,
-                "occurrence",
-                attempt.occurrence,
-                owner.id,
-            );
+            var pending =
+                try Records.read(self, scratch, .occurrence, attempt.occurrence, owner.id);
             defer pending.deinit();
             if (!std.meta.eql(attempt.task, owner.id) or !std.meta.eql(attempt.id, id) or
                 !std.meta.eql(attempt.profile, owner.profile) or
@@ -166,7 +160,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(capture.occurrence, attempt.occurrence) or
                 attempt.prepared == null or
                 !std.meta.eql(capture.request, attempt.prepared.?) or
-                (capture.disposition == .complete) != (capture.response != null))
+                capture.disposition.hasResponse() != (capture.response != null))
                 return error.CorruptState;
             try validateCaptureState(capture, pending);
             if (capture.response) |reference| try requireReference(self, reference);

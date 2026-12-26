@@ -88,11 +88,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: data.invocation.Request,
             offered: []const u8,
         ) !void {
-            var prior = try record(
+            var prior = try Records.read(
                 self,
-                occurrence.Occurrence,
                 a,
-                "occurrence",
+                .occurrence,
                 interaction.model orelse return error.InvalidControllerBinding,
                 parent.id,
             );
@@ -120,14 +119,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             request: data.invocation.Request,
         ) ![]u8 {
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                pending.id,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, pending.id, parent.id);
             defer route.deinit();
             if (pending.work != null or route.value.controller == null or !std.meta.eql(
                 try rootRouteImage(self, a, parent, route.value),
@@ -271,14 +263,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 ordinary[0 .. ordinary.len - 1],
             )) orelse return ordinary;
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                pending.id,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, pending.id, parent.id);
             defer route.deinit();
             const id = route.value.interaction orelse return error.InvalidArchive;
             const bytes = (try store(self).recordBytes(
@@ -371,8 +356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 records,
                 occurrence_id,
             );
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", occurrence_id, parent.id);
+            var pending = try Records.read(self, a, .occurrence, occurrence_id, parent.id);
             defer pending.deinit();
             var request = try data.invocation.decode(
                 data.invocation.Request,
@@ -449,14 +433,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             try requireArchiveRecord(records, .occurrence, occurrence_id);
             try requireArchiveRecord(records, .execution_route, occurrence_id);
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                occurrence_id,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, occurrence_id, parent.id);
             defer route.deinit();
             if (route.value.work != null or !std.meta.eql(
                 route.value.controller,
@@ -500,12 +477,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             records: []const state.ArchiveRecord,
         ) ![]const u8 {
             try requireArchiveRecord(records, .occurrence, id);
-            var offer =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            var offer = try Records.read(self, a, .occurrence, id, parent.id);
             defer offer.deinit();
             try requireArchiveRecord(records, .execution_route, id);
-            var offer_route =
-                try record(self, workspace.ExecutionRoute, a, "execution_route", id, parent.id);
+            var offer_route = try Records.read(self, a, .execution_route, id, parent.id);
             defer offer_route.deinit();
             if (offer_route.value.work != null or !std.meta.eql(
                 offer_route.value.controller,

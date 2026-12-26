@@ -1,0 +1,362 @@
+import assert from 'node:assert/strict';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import test from 'node:test';
+
+const root = new URL('../..', import.meta.url).pathname;
+const essential = ['storage', 'tigerstyle', 'tigerstyle-integration', 'setup', 'product', 'native-smoke', 'native-placement',
+  'realization-placement', 'concurrency', 'ahead', 'downstream-identity', 'realization-direct-tests',
+  'realization-direct-recovery', 'realization-direct', 'realization-lockstep-tests',
+  'realization-lockstep-recovery', 'realization-lockstep'];
+const hosts = [
+  {platform: 'darwin', arch: 'arm64', required: ['native-build-and-tests', 'promotion']},
+  {platform: 'linux', arch: 'x64', required: ['authoring-https', 'laws', 'direct-smoke', 'owner-tasks', 'workspace-general']},
+];
+
+function list({platform, arch}, ...options) {
+  const scratch = mkdtempSync(join(tmpdir(), 'protean-plan-'));
+  const host = `Object.defineProperty(process,'platform',{value:'${platform}'});` +
+    `Object.defineProperty(process,'arch',{value:'${arch}'});`;
+  try {
+    return execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(host),
+      'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '', '--list', ...options],
+    {cwd: root, encoding: 'utf8', env: {...process.env, PROTEAN_ZIG_EXE: 'zig'}});
+  } finally {
+    rmSync(scratch, {recursive: true, force: true});
+  }
+}
+
+function lanes(output) {
+  const pattern = /^(?:Full qualification lane|Lane) (\S+)(?: \((\d+) s\))? runs (.*)$/;
+  return output.split('\n').filter(line => pattern.test(line)).map(line => {
+    const [, name, seconds, groups] = line.match(pattern);
+    return {name, seconds: Number(seconds), groups: groups.split(', ').map(entry => {
+      const [, group, budget] = entry.match(/^(\S+)(?: \((\d+) s\))?$/);
+      return {group, budget: Number(budget)};
+    })};
+  });
+}
+
+for (const host of hosts) {
+  test(`full qualification on ${host.platform} ${host.arch} runs every required group`, () => {
+    const planned = new Set(lanes(list(host)).flatMap(lane => lane.groups.map(entry => entry.group)));
+    assert.deepEqual([...essential, ...host.required].filter(group => !planned.has(group)), []);
+  });
+}
+
+test('hosted owner and workspace suites build once and run from the handed-off executable', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'protean-handoff-'));
+  try {
+    for (const suite of ['owner-tasks', 'workspace-general']) {
+      const plan = (...mode) => lanes(list(hosts[1], ...mode, '--group', suite))[0].groups.map(row => row.group);
+      assert.deepEqual(plan('--build-only', directory), ['setup', suite + '-tests']);
+      mkdirSync(join(directory, suite + '-tests'));
+      assert.deepEqual(plan('--prebuilt', directory), [suite]);
+    }
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
+test('every group a promotion lane runs receives a budget it admits', () => {
+  for (const host of hosts) {
+    const [lane] = lanes(list(host, '--group', 'promotion'));
+    assert.equal(lane.seconds, 5400);
+    for (const {group, budget} of lane.groups)
+      assert(budget <= (group === 'promotion-tests' ? lane.seconds : 900), group);
+  }
+});
+
+test('only a lane that builds the promotion proof receives the extended budget', () => {
+  for (const host of hosts) {
+    const [proof] = lanes(list(host, '--group', 'promotion'));
+    const proven = new Set(proof.groups.map(({group}) => group));
+    for (const lane of lanes(list(host))) {
+      const extended = lane.groups.every(({group}) => proven.has(group));
+      assert.equal(lane.seconds, extended ? 5400 : 600, lane.name);
+    }
+  }
+});
+
+test('a hosted build job may extend its lane only to the budget of the build it runs', () => {
+  const linux = hosts[1];
+  const budget = (seconds, groups) => lanes(list(linux, '--budget-seconds', String(seconds), '--group', groups))[0];
+  const product = budget(1500, 'native-smoke,native-placement,realization-placement');
+  assert.equal(product.seconds, 1500);
+  assert(product.groups.some(({group, budget}) => group === 'product' && budget === 1500));
+  assert.equal(budget(5400, 'promotion').seconds, 5400);
+  assert.equal(budget(900, 'concurrency').seconds, 900);
+  assert.throws(() => list(linux, '--budget-seconds', '901', '--group', 'promotion,concurrency'));
+  assert.throws(() => list(linux, '--budget-seconds', '1501', '--group', 'native-smoke'));
+  for (const groups of ['concurrency', 'ahead', 'laws'])
+    assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
+});
+
+test('ahead roots preserve adjacent files, the source and prior outputs', t => {
+  const source = mkdtempSync(join(tmpdir(), 'protean-ahead-'));
+  t.after(() => rmSync(source, {recursive: true, force: true}));
+  const core = Buffer.from([0, 42, 255]);
+  const name = createHash('sha256').update(core).digest('hex') + '.kar';
+  const write = directory => execFileSync(process.execPath, ['tools/native/ahead_roots.mjs', source, directory],
+    {cwd: root, stdio: 'pipe'});
+  mkdirSync(join(source, 'src'));
+  writeFileSync(join(source, 'src/semantic-core.kar'), core);
+  const output = join(source, 'build/roots');
+  write(output);
+  assert.deepEqual(readdirSync(output), [name]);
+  writeFileSync(join(output, 'existing.kar'), 'other');
+  write(output);
+  assert.deepEqual(readFileSync(join(output, name)), core);
+  assert.equal(readFileSync(join(output, 'existing.kar'), 'utf8'), 'other');
+  write(source);
+  assert.deepEqual(readFileSync(join(source, 'src/semantic-core.kar')), core);
+  writeFileSync(join(source, name), 'conflict');
+  assert.throws(() => write(source));
+  assert.equal(readFileSync(join(source, name), 'utf8'), 'conflict');
+});
+
+function checkDeadlines(repo, scratch, env, zig) {
+  const clock = `
+    import child from 'node:child_process';
+    import fs from 'node:fs';
+    import {syncBuiltinESMExports} from 'node:module';
+    let elapsed = 0;
+    performance.now = () => elapsed;
+    const {spawn} = child, {rmSync} = fs;
+    child.spawn = (program, args, options) => {
+      const command = spawn(program, args, options);
+      command.once('exit', () => {
+        if (args.includes('tools/native/dependencies.zig')) elapsed += Number(process.env.SETUP_MS);
+        if (args.includes('protean')) elapsed += Number(process.env.PRODUCT_MS);
+      });
+      return command;
+    };
+    fs.rmSync = (path, options) => {
+      if (path.endsWith('/run 0') && fs.existsSync(path)) {
+        if (process.env.RELEASE_MS === 'fail') throw Error('workspace release failed');
+        if (process.env.RELEASE_MS === 'abort') process.kill(process.pid, 'SIGTERM');
+        else elapsed += Number(process.env.RELEASE_MS);
+      }
+      return rmSync(path, options);
+    };
+    syncBuiltinESMExports();
+  `;
+  for (const [setup, product, release, failure] of [
+    [899999, 500000, 99999, null],
+    [900000, 1, 0, /deadline/],
+    [0, 1490000, 0, null],
+    [1, 1499999, 0, /deadline/],
+    [1, 1, 1499998, /deadline/],
+    [1, 1, 'fail', /workspace release failed/],
+    [1, 1, 'abort', /SIGTERM/],
+  ]) {
+    const artifacts = mkdtempSync(join(scratch, 'timed-'));
+    const build = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(clock),
+      'tools/native/qualify.mjs', join(scratch, 'local'), mkdtempSync(join(scratch, 'timed-global-')), '',
+      '--build-only', artifacts, '--group', 'product', '--budget-seconds', '1500'],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: zig,
+      SETUP_MS: String(setup), PRODUCT_MS: String(product), RELEASE_MS: String(release)}});
+    const log = build.stdout + build.stderr;
+    if (failure) {
+      assert.notEqual(build.status, 0, log);
+      assert.match(build.stderr, failure, log);
+      assert.doesNotMatch(build.stdout, /^(Passed lane|Selected groups passed|Qualified|Build-only complete)/m);
+    } else assert.equal(build.status, 0, log);
+    assert.equal(existsSync(join(artifacts, 'candidate')), !failure, log);
+    if (release) assert(existsSync(join(artifacts, 'product/bin/protean')), log);
+  }
+}
+
+test('the qualification loop preserves selected groups, Linux owner assignments and macOS native configurations', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'protean-loop-'));
+  const repo = join(scratch, 'repo');
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    key === 'PROTEAN_QUALIFICATION_GROUPS' || !/^(GIT_|PROTEAN_(QUALIFICATION|PRODUCT|DOWNSTREAM|PROMOTION)_)/.test(key)));
+  try {
+    mkdirSync(join(repo, 'tools/native'), {recursive: true});
+    for (const file of readdirSync(join(root, 'tools/native')).filter(name => /\.(mjs|json)$/.test(name)))
+      copyFileSync(join(root, 'tools/native', file), join(repo, 'tools/native', file));
+    writeFileSync(join(repo, 'tools/tiger-style.sh'), 'test "$1 $2" = "--all HEAD"\n');
+    mkdirSync(join(repo, 'conformance/protean'), {recursive: true});
+    for (const file of ['dependencies.lock.json', 'native-dependencies.lock.json'])
+      copyFileSync(join(root, 'conformance/protean', file), join(repo, 'conformance/protean', file));
+    writeFileSync(join(repo, 'tools/test-tiger-style.sh'), 'exit "${TIGER_EXIT:-77}"\n');
+    mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
+    writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
+    mkdirSync(join(repo, 'test/protean'), {recursive: true});
+    writeFileSync(join(repo, 'tools/native/verify_product.mjs'), `import {mkdirSync, writeFileSync} from 'node:fs';
+mkdirSync(process.argv[4] + '/bin', {recursive: true});
+writeFileSync(process.argv[4] + '/bin/protean', 'installed');
+console.log('verify archive', process.argv[2]);
+`);
+    writeFileSync(join(repo, 'test/protean/installations.mjs'), `import {readFileSync} from 'node:fs';
+console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
+`);
+    for (const file of ['native_placement', 'native_adaptive'])
+      writeFileSync(join(repo, 'test/protean', file + '.mjs'), "console.log('product probe', process.argv.slice(1));\n");
+    writeFileSync(join(repo, 'test/protean/native_recovery_crash.mjs'), "console.log('recovery probe', process.argv[2]);\n");
+    writeFileSync(join(repo, 'tools/native/qualification_tests.mjs'),
+      "console.log('owner assignment', process.argv[6]); console.log('partition', process.argv[6], process.argv[7]); console.log('suite binary', process.argv[2], process.argv[3]);\n");
+    const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false',
+      '-c', 'user.name=qualification', '-c', 'user.email=qualification@example.invalid', '-C', repo, ...args], {env});
+    git('init', '--quiet');
+    git('add', '.');
+    git('commit', '--quiet', '-m', 'fixture');
+    const result = spawnSync(process.execPath, ['tools/native/qualify.mjs', join(scratch, 'local'),
+      join(scratch, 'global'), '', '--group', 'tigerstyle'],
+    {cwd: repo, encoding: 'utf8', timeout: 120_000, env: {...env, PROTEAN_ZIG_EXE: 'zig'}});
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.match(result.stdout, /^Passed tigerstyle \d+\.\d{3}s$/m);
+    assert.match(result.stdout, /^Passed lane selected \d+\.\d{3}s$/m);
+    assert.match(result.stdout, /^Selected groups passed: tigerstyle$/m);
+    const artifacts = join(scratch, 'artifacts');
+    const assignments = ['owner-tasks', 'workspace-general', 'laws', 'concurrency'];
+    for (const lane of assignments) mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
+    writeFileSync(join(artifacts, 'candidate'), git('rev-parse', 'HEAD').toString().trimEnd());
+    const linux = "Object.defineProperty(process,'platform',{value:'linux'});Object.defineProperty(process,'arch',{value:'x64'});";
+    const built = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
+      'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
+      '--build-only', join(scratch, 'owner-build'), '--group', 'owner-tasks'],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true'}});
+    assert.match(built, /^Passed owner-tasks-tests /m);
+    assert.doesNotMatch(built, /^(owner assignment|Selected groups passed|Qualified|Passed lane)/m);
+    assert(built.includes('Build-only complete for ' + git('rev-parse', 'HEAD').toString().trimEnd()));
+    for (const [prebuilt, actions] of [[false, ''], [true, ''], [true, 'true']]) {
+      const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
+        'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
+        ...(prebuilt ? ['--prebuilt', artifacts] : []), '--group', assignments.join(',')],
+      {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: prebuilt ? undefined : '/usr/bin/true', GITHUB_ACTIONS: actions}});
+      assert.deepEqual([...output.matchAll(/^owner assignment (.+)$/gm)].map(row => row[1]), assignments);
+    }
+    const qualifyShard = (lane, prebuilt) => execFileSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), '', ...(prebuilt ? ['--prebuilt', artifacts] : []),
+      '--group', lane], {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: prebuilt ? undefined : '/usr/bin/true',
+        PROTEAN_QUALIFICATION_SHARD: '2/3'}});
+    for (const lane of ['owner-tasks', 'workspace-general']) {
+      assert(qualifyShard(lane, true).includes('partition ' + lane + ' 2/3'));
+      assert.throws(() => qualifyShard(lane, false), /requires one prebuilt Linux/);
+    }
+    assert.throws(() => qualifyShard('laws', true), /requires one prebuilt Linux/);
+    for (const lane of ['realization-direct', 'realization-lockstep']) {
+      mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
+      for (const prebuilt of [false, true]) {
+        const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
+          'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
+          ...(prebuilt ? ['--prebuilt', artifacts] : []), '--group', lane],
+        {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true'}});
+        assert.match(output, /recovery probe .*native-recovery-crash/);
+        assert(output.includes('owner assignment ' + (prebuilt ? lane : 'undefined')));
+      }
+    }
+    mkdirSync(join(artifacts, 'product/bin'), {recursive: true});
+    writeFileSync(join(artifacts, 'product/bin/protean'), 'raw');
+    const runPrebuilt = (group, overrides, flag = '--group') => execFileSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), '', '--prebuilt', artifacts, flag, group],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: undefined,
+      PROTEAN_PRODUCT_ARCHIVE: join(artifacts, 'release.tar.gz'), ...overrides}});
+    const release = runPrebuilt('native-smoke,native-placement,realization-placement');
+    assert.match(release, /verify archive .*release.tar.gz/);
+    assert.equal([...release.matchAll(/installed\/bin\/protean/g)].length, 3);
+    assert.throws(() => runPrebuilt('storage'), /not a prebuilt executable check/);
+    assert.throws(() => runPrebuilt('downstream-identity'), /not a prebuilt executable check/);
+    const compiler = {PROTEAN_ZIG_EXE: '/usr/bin/true'};
+    for (const output of [runPrebuilt('downstream', compiler, '--lane'),
+      runPrebuilt('downstream-identity,native-smoke', compiler)]) {
+      assert.equal([...output.matchAll(/^verify archive /gm)].length, 1);
+      assert.match(output, /downstream reference installed/);
+    }
+    const raw = runPrebuilt('downstream-identity', {...compiler, PROTEAN_PRODUCT_ARCHIVE: undefined});
+    assert.doesNotMatch(raw, /verify archive/);
+    assert.match(raw, /downstream reference raw/);
+    const fakeZig = join(scratch, 'zig.mjs');
+    writeFileSync(fakeZig, `#!${process.execPath}
+import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+const args = process.argv.slice(2);
+if (args[0] === 'build') {
+  console.log('zig args', JSON.stringify(args));
+  if (args.includes('protean')) {
+    const directory = join(args[args.indexOf('--prefix') + 1], 'bin');
+    mkdirSync(directory, {recursive: true});
+    writeFileSync(join(directory, 'protean'), 'binary');
+  }
+  if (process.env.PAIR) {
+    const core = args.includes('check-realization-blind');
+    writeFileSync(join(process.env.PAIR, String(core)), '');
+    const end = Date.now() + 3000;
+    while (!existsSync(join(process.env.PAIR, String(!core)))) {
+      if (Date.now() > end) throw Error('the two native builds never overlapped');
+      await delay(10);
+    }
+  }
+}
+`);
+    chmodSync(fakeZig, 0o755);
+    checkDeadlines(repo, scratch, env, fakeZig);
+    const darwin = "Object.defineProperty(process,'platform',{value:'darwin'});Object.defineProperty(process,'arch',{value:'arm64'});";
+    const mac = (options, opts) => execFileSync(process.execPath, ['--import', 'data:text/javascript,' +
+      encodeURIComponent(darwin), 'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '', ...options],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: fakeZig, ...opts}});
+    const calls = output => [...output.matchAll(/^zig args (.+)$/gm)].map(row => JSON.parse(row[1]));
+    const linuxBuilds = group => calls(execFileSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), '', '--group', group],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: fakeZig}}));
+    const generator = '-Ddirect-ahead-generator=true';
+    const packaged = linuxBuilds('product,ahead-tests');
+    assert.equal(packaged.length, 2);
+    assert(packaged.every(args => args.includes(generator) && !args.includes('-Dnative-direct=true')));
+    const storage = linuxBuilds('storage')[0];
+    assert(storage.includes('check-native-units') && storage.includes('check-native-recovery-crash'));
+    assert(!storage.includes('check-storage-power') && !storage.includes(generator));
+    const macStorage = calls(mac(['--lane', 'storage']))[0];
+    assert([storage, macStorage].every(args => args.includes('-Dqualify-storage=true')));
+    assert(macStorage.includes('check-storage-power') && macStorage.includes('check-native-units') &&
+      macStorage.includes('check-native-recovery-crash'));
+    const output = mac(['--lane', 'native'], {PAIR: scratch});
+    const builds = calls(output);
+    assert.equal(builds.length, 2);
+    assert(builds.every(args => !args.includes(generator)));
+    const core = builds.find(args => args.includes('check-realization-blind'));
+    const ahead = builds.find(args => args.includes('protean'));
+    assert.deepEqual(core.slice(1, core.indexOf('-Doptimize=safe')), ['check-protean', 'check-native-hash',
+      'check-native-https', 'check-realization-blind', 'build-native-owner-laws-concurrency-check']);
+    assert.deepEqual(ahead.slice(1, ahead.indexOf('-Doptimize=safe')), ['protean', 'build-native-ahead-check']);
+    assert(output.indexOf('Passed ahead-roots ') < output.indexOf('Starting product + ahead-tests'));
+    assert(output.indexOf('Starting product + ahead-tests') < output.indexOf('Passed tigerstyle '));
+    assert(output.indexOf('Skipped tigerstyle-integration ') < output.indexOf('Starting native-build-and-tests'));
+    const cache = args => args[args.indexOf('--cache-dir') + 1];
+    assert.notEqual(cache(core), cache(ahead));
+    assert(!core.some(arg => arg.startsWith('-Dahead=')));
+    assert(ahead.some(arg => arg.startsWith('-Dahead=')));
+    const suite = output.match(/^suite binary .*native-checks\/verification\/native-owner-laws-concurrency (.*)$/m);
+    assert(suite);
+    const groups = JSON.parse(readFileSync(join(root, 'tools/native/qualification_groups.json')));
+    assert.deepEqual(JSON.parse(suite[1]), [...groups.laws, ...groups.concurrency.map(index => groups.owner[index])]);
+    assert.match(mac(['--lane', 'native'], {TIGER_EXIT: '0'}), /^Passed tigerstyle-integration /m);
+    assert.throws(() => mac(['--lane', 'native'], {TIGER_EXIT: '1'}), error =>
+      /exit 1/.test(error.stderr) && !/^Passed lane native /m.test(error.stdout));
+    assert.match(output, /suite binary .*product\/verification\/native-ahead/);
+    for (const group of ['native-smoke', 'native-placement', 'realization-placement', 'concurrency', 'ahead'])
+      assert.equal([...output.matchAll(new RegExp('^Passed ' + group + ' ', 'gm'))].length, 1, group);
+    const [explicit] = calls(mac(['--group', 'native-build-and-tests']));
+    assert(explicit.includes('check-native-laws') && !explicit.includes('check-realization-blind'));
+    const individual = calls(mac(['--group', 'concurrency-tests,ahead-tests']));
+    assert.equal(individual.length, 2);
+    const ordinaryJobs = Number(individual[0].find(arg => /^-j[0-9]+$/.test(arg)).slice(2));
+    const pairedJobs = '-j' + Math.min(4, ordinaryJobs);
+    assert(builds.every(args => args.includes(pairedJobs)));
+    assert(individual.every(args => !args.includes('check-native-laws') && !args.includes('protean')));
+    assert(individual[0].includes('build-native-owner-concurrency-check'));
+    assert(individual[0].some(arg => arg.endsWith('/concurrency-tests')));
+    assert(individual[1].some(arg => arg.endsWith('/ahead-tests')));
+  } finally {
+    rmSync(scratch, {recursive: true, force: true});
+  }
+});

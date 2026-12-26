@@ -446,7 +446,7 @@ test "Protean compilation keeps typed Horos hints in the admitted image" {
     const identity = try data.program_image.identity(a, compiled.image());
     try std.testing.expectEqual(identity, admitted.identity());
     const plain = try data.program_image.identity(a, .unhinted(compiled.program));
-    try std.testing.expect(!std.meta.eql(plain, admitted.identity()));
+    try std.testing.expect(!std.mem.eql(u8, &plain, &admitted.identity()));
     try std.testing.expectError(error.InvalidCorrespondence, protean.compileObserved(
         a,
         HintedSystem,

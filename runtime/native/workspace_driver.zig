@@ -640,6 +640,47 @@ fn defineClause(
     );
     return clause;
 }
+fn portNode(state: data.process_state.State, ref: data.graph.NodeRef) !data.process_state.Node {
+    if (ref.id >= state.nodes.len) return error.InvalidState;
+    return state.nodes[@intCast(ref.id)];
+}
+
+pub fn cleanupPort(state: data.process_state.State, pending: data.graph.NodeRef) !bool {
+    const request = (try portNode(state, pending)).record;
+    if (request != .pending) return error.InvalidState;
+    const frame = try portNode(state, request.pending.continuation);
+    const activation = frame.activation orelse return error.InvalidState;
+    for (activation.bindings) |binding| {
+        if (binding.value.body != .owned) continue;
+        const token = (try portNode(state, binding.value.body.owned.node)).record;
+        if (token == .one_shot and try resumesCleanup(state, token.one_shot)) return true;
+    }
+    return false;
+}
+
+fn resumesCleanup(state: data.process_state.State, token: data.graph.Capture) !bool {
+    var cursor = token.capture;
+    for (0..state.nodes.len) |_| {
+        const ref = cursor orelse return error.InvalidState;
+        if (ref.id == token.delimiter.id) return false;
+        const node = (try portNode(state, ref)).record;
+        cursor = switch (node) {
+            .cleanup_return => |frame| {
+                const owner = (try portNode(state, frame.obligation.node)).record;
+                if (owner != .obligation or owner.obligation.status != .running or
+                    owner.obligation.status.running.id != ref.id) return error.InvalidState;
+                return true;
+            },
+            inline .control, .continuation, .disposal_return => |frame| frame.parent,
+            inline .attachment, .region_scope, .protection => |frame| frame.return_to,
+            .injection => |frame| frame.continuation,
+            .unwind => |frame| frame.cursor,
+            else => return error.InvalidState,
+        };
+    }
+    return error.InvalidState;
+}
+
 fn defineResumedValue(
     b: *source.Builder,
     function: Id,

@@ -1,0 +1,6 @@
+[environment]
+python-version = "3.14"
+root = ["test/protean/storage"]
+
+[rules]
+all = "error"

@@ -3,8 +3,9 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
-const kosmos = @import("kosmos");
+const evaluator = @import("protean_evaluator");
+const cuts = @import("certified_publication.zig");
+const stage = @import("request_stage.zig");
 const workspace = @import("../workspace_state.zig");
 const instrument = @import("../workspace_instrument.zig");
 const wp = @import("../workspace_projection.zig");
@@ -16,6 +17,7 @@ const StartDelegation = task_types.StartDelegation;
 const Work = task_types.Work;
 const operation = task_types.operation;
 const same = task_types.same;
+const start_revision: u64 = 1;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -23,12 +25,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const controllerView = Context.controllerView;
         const createCustody = Lifecycle.createCustody;
         const freeControllerViewWorks = Context.freeControllerViewWorks;
+        const governedRuntime = Programs.governedRuntime;
         const observerHeadIndex = Observers.observerHeadIndex;
         const observerHeadsAfter = Observers.observerHeadsAfter;
         const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
-        const requireSemanticPolicy = Observations.requireSemanticPolicy;
         const retire = Lifecycle.retire;
         const snapshotRecord = Records.snapshotRecord;
         const store = Lifecycle.store;
@@ -37,12 +39,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceParentStopped = Access.workspaceParentStopped;
         const workspacePublication = Execution.workspacePublication;
         const workspacePublishValue = Inspection.workspacePublishValue;
-        const workspaceRuntime = Programs.workspaceRuntime;
         const workspaceValueReference = Contexts.workspaceValueReference;
         const writeWorkspaceWork = publication_ops.writeWorkspaceWork;
         const Context = @import("controller_context.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
@@ -212,8 +214,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             start: WorkspaceStartAdmission,
             id: state.Digest,
             image: storage.Content,
+            execution: evaluator.Execution,
         ) !*evaluator.Driver {
-            var selected: ?SelectedRuntime = if (start.runtime) |ref| try workspaceRuntime(
+            var selected: ?SelectedRuntime = if (start.runtime) |ref| try governedRuntime(
                 self,
                 a,
                 start.task_id,
@@ -222,28 +225,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ) else null;
             defer if (selected) |*value| value.deinit();
             if (selected) |value| {
-                if (!std.meta.eql(start.runtime.?, value.record.value.artifact))
-                    return error.InvalidRuntime;
-                try requireSemanticPolicy(
-                    self,
-                    kosmos.RuntimeCompiler.approvedRootIdentity(&value.admitted),
-                    kosmos.RuntimeCompiler.checker_identity,
-                );
+                const realized = try workspace.runtimeSelection(a, value.record.value);
+                if (!contracts.eql(start.runtime.?, realized)) return error.InvalidRuntime;
             }
-            var packaged = try self.program.retainRuntime();
-            defer packaged.deinit();
+            const host = self.recordingHost();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
             const driver = try evaluator.Driver.openSelected(
                 self.allocator,
+                host.package(),
                 image,
                 .{ .initial_args = start.input },
-                if (selected) |*value| &value.admitted else &packaged,
+                if (selected) |value| value.admitted else packaged,
+                execution,
             );
-            self.active = .{
+            Lifecycle.install(self, .{
                 .task = start.task_id,
                 .subject = .{ .work = id },
                 .execution_revision = 0,
-                .driver = driver,
-            };
+                .driver = .{ .work = driver },
+            });
             return driver;
         }
         fn workspaceStartDelegation(
@@ -341,6 +342,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             predecessor: ?*workspace.Work,
             id: state.Digest,
         ) !void {
+            if (start.observer) |bound|
+                try Lifecycle.dropTurn(self, .{ .task = start.task_id, .work = bound.source_work });
             if (predecessor) |prior| {
                 prior.*.observer.?.successor = id;
                 prior.*.control_revision = try std.math.add(u64, prior.*.control_revision, 1);
@@ -381,7 +384,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const admitted = try workspaceCommitRelated(
                 self,
                 a,
-                parent,
+                try publication_ops.Revision.next(parent),
                 start.operation_id,
                 request,
                 id,
@@ -405,7 +408,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .task = start.task_id,
                 .work = prior.*.id,
             });
-            self.active.?.execution_revision = saved.execution_revision;
+            self.residents.active.?.execution_revision = saved.execution_revision;
+            self.residents.active.?.driver.revise(
+                try std.math.add(u64, saved.execution_revision, 1),
+            );
             return admitted;
         }
         fn workspaceInitialWork(
@@ -416,6 +422,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             trial_ref: ?state.Digest,
             delegation_ref: ?state.Reference,
             native_ns: u64,
+            released: cuts.Released,
         ) !workspace.Work {
             return .{
                 .observer = start.observer,
@@ -427,10 +434,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .delegation = delegation_ref,
                 .origin_work = if (start.delegated) |bound| bound.record.work else null,
                 .input = try store(self).putObject(start.input),
-                .checkpoint = undefined,
-                .outcome = undefined,
+                .checkpoint = try store(self).putObject(released.publication.checkpoint),
+                .outcome = try store(self).putObject(released.publication.outcome),
                 .outcome_kind = .progressed,
-                .execution_revision = 1,
+                .execution_revision = start_revision,
                 .native_publication_nanoseconds = native_ns,
                 .control_revision = 1,
                 .schedule = .parked,
@@ -442,20 +449,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             start: WorkspaceStartAdmission,
-            initial_parent: state.Task,
+            parent: state.Task,
             artifact: workspace.Program,
             predecessor: ?*workspace.Work,
             heads: ?[]state.Digest,
             id: state.Digest,
             trial_view: anytype,
             responses: anytype,
-            publication: evaluator.Driver.Publication,
+            released: cuts.Released,
+            blocker: ?state.Blocker,
+            sliced: bool,
             native_ns: u64,
             request: state.Digest,
         ) !Admission {
-            const parent = initial_parent;
-            try store(self).begin();
-            defer store(self).rollback();
             const delegation_ref = try workspaceStartDelegation(self, a, start, parent);
             const trial_ref =
                 try workspaceStartTrial(self, start, parent, id, trial_view, responses);
@@ -467,6 +473,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 trial_ref,
                 delegation_ref,
                 native_ns,
+                released,
             );
             try workspaceStartTrialInputs(self, a, start.task_id, trial_ref, &saved);
             defer if (trial_ref != null) a.free(saved.inputs.items);
@@ -486,8 +493,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .sources = .{ .items = observer_inputs },
                 },
             );
-            try workspacePublication(self, a, &saved, publication);
+            if (try workspacePublication(self, a, &saved, released)) |why|
+                return refuseStartedPublication(self, released, why);
+            if (sliced and blocker == null) saved.schedule = .queued;
+            if (blocker) |reason|
+                try stage.bindInitialCheckpoint(a, store(self), request, &saved, reason);
             defer if (saved.runtime_trace) |trace| a.free(trace.dependencies.items);
+            try Execution.workspaceCertify(self, saved, released);
             try writeWorkspaceWork(self, &saved, .create);
             try createCustody(self, a, start.task_id, id);
             try workspaceStartRelated(self, start, parent, predecessor, id);
@@ -543,6 +555,45 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return predecessor;
         }
+        fn initialBlocker(decision: cuts.Decision) ?state.Blocker {
+            return switch (decision) {
+                .hold => |reason| reason,
+                .retry => .certification_deferred,
+                else => null,
+            };
+        }
+        fn restartForInitialCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            start: WorkspaceStartAdmission,
+            id: state.Digest,
+            image: storage.Content,
+            blocker: ?state.Blocker,
+        ) !evaluator.Driver.Published {
+            const reference = try workspaceStartDriver(self, a, start, id, image, .reference);
+            return reference.publish(a, .none, startQuantum(reference, blocker));
+        }
+        fn startQuantum(driver: *evaluator.Driver, blocker: ?state.Blocker) u64 {
+            return if (blocker != null or driver.sliced()) 0 else 256;
+        }
+        fn firstPublication(
+            self: *Self,
+            a: std.mem.Allocator,
+            driver: *evaluator.Driver,
+        ) !evaluator.Driver.Published {
+            return Refusals.firstTurn(self, evaluator.Driver.publish, .{
+                driver, a, .none, startQuantum(driver, null),
+            });
+        }
+        fn refuseStartedPublication(
+            self: *Self,
+            released: cuts.Released,
+            why: evaluator.Driver.Refused,
+        ) anyerror {
+            store(self).rollback();
+            const driver = self.residents.active.?.driver.work;
+            return Refusals.refuseRequest(self, released.reject(driver, why));
+        }
         fn workspacePublishStartedDriver(
             self: *Self,
             a: std.mem.Allocator,
@@ -554,32 +605,140 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
             trial_view: anytype,
             responses: anytype,
-            driver: *evaluator.Driver,
+            image: storage.Content,
             request: state.Digest,
         ) !Admission {
+            const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
+            const execution = self.execution(subject, start_revision);
+            var latest = parent;
+            const driver = try workspaceStartDriver(self, a, start, id, image, execution);
             const native_started = std.Io.Clock.awake.now(self.io);
-            const publication = try driver.drive(a, .none, 256);
-            const native_ns = std.math.cast(
-                u64,
-                @max(0, std.Io.Clock.awake.now(self.io).nanoseconds - native_started.nanoseconds),
-            ) orelse std.math.maxInt(u64);
+            const sliced = driver.sliced();
+            const first = try firstPublication(self, a, driver);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            var publication = switch (first) {
+                .published => |value| value,
+                .refused => |refused| return Refusals.refuseRequest(self, refused),
+            };
             defer a.free(publication.outcome);
-            errdefer store(self).fence();
-            return workspaceCreateStartedWork(
+            const basis: stage.Basis =
+                .{ .revision = 0, .control = request, .control_revision = null };
+            const work = stage.Publisher.of(subject, .work);
+            var decision = try cuts.begin(Types, self, a, work, null, publication, false, basis);
+            defer decision.deinit();
+            defer store(self).rollback();
+            if (decision == .refused) return refuseStartedCut(self, driver, decision, publication);
+            var blocker: ?state.Blocker = null;
+            if (decision != .release) {
+                blocker = initialBlocker(decision);
+                decision = try restartInitialPublication(
+                    self,
+                    a,
+                    start,
+                    &latest,
+                    id,
+                    image,
+                    &publication,
+                    basis,
+                    blocker,
+                );
+            }
+            const admitted = try workspaceCreateStartedWork(
                 self,
                 a,
                 start,
-                parent,
+                latest,
                 artifact,
                 predecessor,
                 heads,
                 id,
                 trial_view,
                 responses,
-                publication,
-                native_ns,
+                decision.release,
+                blocker,
+                sliced,
+                task_types.elapsedSince(self.io, native_started),
                 request,
             );
+            if (blocker != null) try retire(self, a);
+            return admitted;
+        }
+        fn refuseStartedCut(
+            self: *Self,
+            driver: *evaluator.Driver,
+            decision: cuts.Decision,
+            publication: evaluator.Driver.Publication,
+        ) anyerror {
+            var refused = decision.refused;
+            if (refused.settles()) refused.settlement = driver.rejected(publication.certified);
+            return Refusals.refuseRequest(self, refused);
+        }
+        fn restartInitialPublication(
+            self: *Self,
+            a: std.mem.Allocator,
+            start: WorkspaceStartAdmission,
+            parent: *state.Task,
+            id: state.Digest,
+            image: storage.Content,
+            publication: *evaluator.Driver.Publication,
+            initial_basis: stage.Basis,
+            blocker: ?state.Blocker,
+        ) !cuts.Decision {
+            try Lifecycle.displaceFor(self, a, parent, .retire);
+            const restored = switch (try restartForInitialCut(
+                self,
+                a,
+                start,
+                id,
+                image,
+                blocker,
+            )) {
+                .published => |value| value,
+                .refused => |refused| return Refusals.refuseRequest(self, refused),
+            };
+            a.free(publication.outcome);
+            publication.* = restored;
+            var basis = initial_basis;
+            basis.foundation = blocker != null;
+            const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
+            const work = stage.Publisher.of(subject, .work);
+            const decision =
+                try cuts.begin(Types, self, a, work, null, publication.*, false, basis);
+            if (decision == .refused) {
+                var refused = decision.refused;
+                if (refused.settles()) {
+                    const driver = self.residents.active.?.driver.work;
+                    refused.settlement = driver.rejected(publication.certified);
+                }
+                return Refusals.refuseRequest(self, refused);
+            }
+            if (decision != .release) return error.InvalidInitialCheckpoint;
+            return decision;
+        }
+        const WorkIdentity = struct {
+            namespace: state.Digest,
+            task: state.TaskId,
+            operation: []const u8,
+            request: state.Digest,
+        };
+        fn workIdentity(
+            self: *Self,
+            start: WorkspaceStartAdmission,
+            request: state.Digest,
+        ) state.Digest {
+            if (start.delegated) |bound| return bound.record.instrument;
+            if (comptime @import("builtin").is_test) if (self.work_identity_probe) |id| return id;
+            const namespace = if (Records.ownerIssued(self, start.operation_id))
+                storage.digest("protean.owner-work/1" ++ self.namespace.identity)
+            else
+                self.namespace.identity;
+            return evaluator.recordDigest(WorkIdentity, .{
+                .namespace = namespace,
+                .task = start.task_id,
+                .operation = start.operation_id,
+                .request = request,
+            });
         }
         fn workspaceStartPrepared(
             self: *Self,
@@ -610,6 +769,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const image =
                 try store(self).objectContent(a, artifact.value.description.image, null);
             defer a.free(image.bytes);
+            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
+            try Lifecycle.displaceFor(self, a, &parent.value, .shelve);
             const trial_view = if (start.trial != .none)
                 try controllerView(self, a, parent.value)
             else
@@ -618,11 +779,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a.free(view.bytes);
                 freeControllerViewWorks(a, view.works);
             };
-            try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try retire(self, a);
-            var id: state.Digest = undefined;
-            if (start.delegated) |bound| id =
-                bound.record.instrument else try self.io.randomSecure(&id);
+            const id = workIdentity(self, start, request);
             const heads = if (start.observer != null)
                 try observerHeadsAfter(
                     a,
@@ -633,9 +790,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             defer if (heads) |items| a.free(items);
-            const driver = try workspaceStartDriver(self, a, start, id, image);
-            errdefer if (!store(self).fenced) retire(self, a) catch
-                store(self).fence();
             return workspacePublishStartedDriver(
                 self,
                 a,
@@ -647,7 +801,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 id,
                 trial_view,
                 responses,
-                driver,
+                image,
                 request,
             );
         }

@@ -11,18 +11,44 @@ const Ownership = task_types.Ownership;
 const name = task_types.name;
 const operation = task_types.operation;
 
+pub const Transition = union(enum) {
+    durable: []const u8,
+    root_cut,
+    capture,
+    interpretation,
+
+    fn finish(self: Transition, namespace: *@import("../namespace.zig").Namespace) !void {
+        const label = switch (self) {
+            .durable => |label| return namespace.commit(label),
+            .root_cut => "world.advance",
+            .capture => "effect.capture",
+            .interpretation => "effect.interpret",
+        };
+        try namespace.stage(label);
+    }
+};
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const allowed = Lifecycle.allowed;
         const claim = Scheduling.claim;
         const ensureOwnershipCapacity = Scheduling.ensureOwnershipCapacity;
         const store = Lifecycle.store;
-        const subjectAddAssumeCapacity = Scheduling.subjectAddAssumeCapacity;
         const workspaceWaitWakeups = Waits.workspaceWaitWakeups;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Waits = @import("workspace_waits.zig").Operations(Types, Self);
+        pub fn read(
+            self: *Self,
+            a: std.mem.Allocator,
+            comptime kind: storage.RecordKind,
+            id: state.Digest,
+            task_id: state.TaskId,
+        ) !contracts.Decoded(storage.Record(@tagName(kind))) {
+            const key = @tagName(kind);
+            return record(self, storage.Record(key), a, key, id, task_id);
+        }
         pub fn record(
             self: *Self,
             comptime T: type,
@@ -35,6 +61,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = (try store(self).recordBytes(a, kind, id, task_id)) orelse
                 return error.CorruptState;
             defer a.free(bytes);
+            const placement = @import("../placement.zig");
+            if (T == placement.Snapshot) return placement.decodeSnapshot(a, bytes);
             return contracts.decodeOwned(T, a, bytes);
         }
         pub fn replay(
@@ -44,9 +72,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
         ) !?Admission {
             try allowed(self);
-            _ = try name(id);
-            const key = try operationKey(self, a, id);
-            const bytes = (try store(self).receipt(a, &key, request)) orelse {
+            const key = try issuedKey(self, a, id);
+            const live = self.workspace_replay == null;
+            const bytes = try store(self).findReceipt(a, key.bytes(), request, live) orelse {
                 if (self.workspace_replay != null) return error.InvalidArchive;
                 return null;
             };
@@ -65,6 +93,45 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .receipt = saved,
                 .replayed = if (self.workspace_replay) |replay_only| replay_only.replayed else true,
             };
+        }
+        pub fn issue(self: *Self, id: []const u8) ?[]const u8 {
+            const prior = self.owner_operation;
+            self.owner_operation = id;
+            return prior;
+        }
+        pub fn ownerIssued(self: *Self, id: []const u8) bool {
+            const issued = self.owner_operation orelse return false;
+            return std.mem.eql(u8, id, issued);
+        }
+        pub const IssuedKey = struct {
+            tagged: [65]u8,
+            owner: bool,
+
+            pub fn bytes(key: *const IssuedKey) []const u8 {
+                return if (key.owner) &key.tagged else key.tagged[1..];
+            }
+            pub fn identity(key: *const IssuedKey, request: state.Digest) state.Digest {
+                return storage.digest("protean.owner-receipt/1" ++ key.tagged ++ request);
+            }
+        };
+        pub fn issuedKey(self: *Self, a: std.mem.Allocator, id: []const u8) !IssuedKey {
+            return .{
+                .tagged = [1]u8{'!'} ++ try operationKey(self, a, id),
+                .owner = ownerIssued(self, id),
+            };
+        }
+        pub fn receiptKey(
+            self: *Self,
+            a: std.mem.Allocator,
+            stored: []const u8,
+            value: state.Receipt,
+        ) !IssuedKey {
+            var key = try issuedKey(self, a, value.client_operation_id.bytes);
+            key.owner = stored.len == key.tagged.len;
+            if (key.owner and ((value.method != .workspace and value.method != .cancel) or
+                !contracts.eql(key.identity(value.request_digest), value.id)))
+                return error.InvalidArchive;
+            return key;
         }
         pub fn operationKey(self: *Self, a: std.mem.Allocator, id: []const u8) ![64]u8 {
             const Key = struct {
@@ -117,8 +184,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             question: ?state.Digest,
             reconciliation_id: ?state.Digest,
         ) !Admission {
+            const key = try issuedKey(self, a, id);
             var identity: state.Digest = undefined;
-            try self.io.randomSecure(&identity);
+            if (key.owner) {
+                identity = key.identity(request);
+            } else try self.io.randomSecure(&identity);
             const saved: state.Receipt = .{
                 .id = identity,
                 .client_operation_id = try name(id),
@@ -133,8 +203,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const bytes = try contracts.encodeOwned(state.Receipt, a, saved);
             defer a.free(bytes);
-            const key = try operationKey(self, a, id);
-            try store(self).putReceipt(&key, request, bytes);
+            try store(self).putReceipt(key.bytes(), request, bytes);
             return .{ .receipt = saved, .replayed = false };
         }
         pub fn event(
@@ -171,7 +240,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             kind: state.EventType,
             bytes: []const u8,
             publications: []const state.WorkPublication,
-            residuals: []const state.ResidualPublication,
+            subjects: []const state.SubjectPublication,
             command: ?state.Reference,
             controller_read: ?state.ControllerReadCut,
             root_publication: ?state.RootPublication,
@@ -185,7 +254,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .data = .{ .bytes = bytes },
                 .workspace_publications = .{ .items = publications },
                 .workspace_command = command,
-                .residual_publications = .{ .items = residuals },
+                .subject_publications = .{ .items = subjects },
                 .controller_read = controller_read,
                 .root_publication = root_publication,
             });
@@ -221,20 +290,43 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ownership: Ownership,
             scheduled: []const workspace.Subject,
         ) !void {
+            return persistTransition(
+                self,
+                a,
+                value,
+                previous,
+                .{ .durable = transition },
+                ownership,
+                scheduled,
+            );
+        }
+        pub fn persistTransition(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            previous: u64,
+            transition: Transition,
+            ownership: Ownership,
+            scheduled: []const workspace.Subject,
+        ) !void {
             var successor = value;
             // Eligibility is derived from the transaction's complete successor.
             // Reserve before commit: an acknowledged event cannot lose its
             // wake-up to allocation failure, or require each producer to notify.
-            var wake: std.ArrayList(workspace.Subject) = .empty;
+            var wake: std.ArrayList(Waits.Wakeup) = .empty;
             defer wake.deinit(a);
             try workspaceWaitWakeups(self, a, &successor, ownership, &wake);
-            try wake.appendSlice(a, scheduled);
             if (ownership == .acquire) try ensureOwnershipCapacity(self, value.id);
-            try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len);
+            try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len + scheduled.len);
             try store(self).putTask(successor, previous);
-            try self.namespace.commit(transition);
+            try transition.finish(self.namespace);
             if (ownership == .acquire) claim(self, value.id);
-            for (wake.items) |subject| subjectAddAssumeCapacity(self, subject);
+            if (successor.schedule == .parked and
+                (successor.blocker != null or successor.terminal()))
+                Scheduling.removeRoot(self, successor.id);
+            for (wake.items) |item| Scheduling.wakeWait(self, item);
+            for (scheduled) |subject|
+                Scheduling.admitPublished(self, subject, successor.current_occurrence);
         }
         pub fn snapshotRecord(
             self: *Self,

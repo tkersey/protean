@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {spawn} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {once} from 'node:events';
+import {syncBuiltinESMExports} from 'node:module';
+import {DatabaseSync} from 'node:sqlite';
 import {createInterface} from 'node:readline';
-import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import fs, {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {retained} from './runtime_placement_fixture.mjs';
 import {RecurrenceDelivery, RecurrenceTrace, RecurrenceDriver, prepareRecurrence, validateRecurrencePlan,
   recurrenceCost, recurrenceExpenditure, physicalProviderAttempt, presentedValues, adjudicateRecurrence, armViolations, inferenceArguments} from '../../tools/evaluation/workspace.mjs';
 
@@ -19,6 +23,61 @@ const plan = {questions: {'Please send the next request.': {kind: 'wait'},
   queued_reminder: 'Consume queued inputs.'};
 const question = {question_id: 'q1', question_revision: '3', request_digest: 'digest',
   answer_schema_id: 'adaptive-agent.answer.v2', prompt: {prompt: 'Please send the next request.'}};
+
+test('retained observations discard a checkpoint and WAL reuse between file copies', async t => {
+  const state = await mkdtemp(join(tmpdir(), 'protean-wal-reuse-'));
+  const writer = new DatabaseSync(join(state, 'state.sqlite'));
+  const seal = Buffer.alloc(131072), copy = fs.copyFile;
+  let copies = 0, barriers = 0, reads = 0;
+  const owner = {async call(method) { assert.equal(method, 'ping'); barriers++; }};
+  const publish = async (generation, sql) => {
+    const slot = seal.subarray((generation % 2) * 65536);
+    slot.write('AGNHD002');
+    slot.writeBigUInt64LE(BigInt(generation), 8);
+    slot.fill(generation - 1, 16, 48);
+    slot.fill(generation, 48, 80);
+    createHash('sha256').update(slot.subarray(0, 80)).digest().copy(slot, 80);
+    writer.exec('BEGIN IMMEDIATE;' + sql);
+    writer.prepare('INSERT OR REPLACE INTO meta VALUES(1,?,?,?)')
+      .run(generation, slot.subarray(16, 48), slot.subarray(48, 80));
+    writer.exec('COMMIT');
+    await writeFile(join(state, 'seal'), seal);
+  };
+  try {
+    writer.exec('PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL;' +
+      'CREATE TABLE a(x); CREATE TABLE b(y); CREATE TABLE unsealed_dispatches(attempt BLOB PRIMARY KEY);' +
+      'CREATE TABLE meta(singleton INTEGER PRIMARY KEY,generation INTEGER,parent BLOB,head BLOB)');
+    await publish(1, 'INSERT INTO a VALUES(0); INSERT INTO b VALUES(0)');
+    writer.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    await publish(2, 'UPDATE a SET x=1');
+    t.mock.method(fs, 'copyFile', async (from, to) => {
+      await copy(from, to);
+      if (from !== join(state, 'state.sqlite-wal')) return;
+      if (++copies === 1) {
+        await publish(3, 'UPDATE a SET x=2; UPDATE b SET y=2');
+        writer.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+        await publish(4, 'UPDATE a SET x=3; UPDATE b SET y=3');
+      } else if (copies === 2) {
+        writer.exec('PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO unsealed_dispatches VALUES(zeroblob(32))');
+      }
+    });
+    syncBuiltinESMExports();
+    const observe = db => {
+      reads++;
+      return Object.values(db.prepare('SELECT x,y,(SELECT count(*) FROM unsealed_dispatches) FROM a,b').get());
+    };
+    assert.deepEqual(await retained(state, owner, observe, performance.now() + 5000), [3, 3, 1]);
+    assert.equal(copies, 3);
+    assert.equal(barriers, 6);
+    await assert.rejects(retained(state, owner, observe, performance.now()), /No consistent retained/);
+    assert.equal(reads, 1);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    writer.close();
+    await rm(state, {recursive: true, force: true});
+  }
+});
 
 test('driver termination owns helpers and closes inherited pipes', {timeout: 15000}, async () => {
   const signals = ['SIGINT', 'SIGTERM', 'exit'];
@@ -569,7 +628,7 @@ test('provider accounting distinguishes not-sent, rearmed, cancelled, and unknow
   const states = [
     [{tag: 0, value: null}, false],
     [{tag: 6, value: [id]}, false],
-    ...[1, 2, 3, 4, 7].flatMap(tag => [[{tag, value: [id]}, true], [{tag, value: [other]}, false]]),
+    ...[1, 2, 3, 4, 7, 8].flatMap(tag => [[{tag, value: [id]}, true], [{tag, value: [other]}, false]]),
     [{tag: 5, value: {tag: 1, value: null}}, false],
     [{tag: 5, value: {tag: 0, value: [id]}}, true],
     [{tag: 5, value: {tag: 0, value: [other]}}, false],
@@ -580,6 +639,7 @@ test('provider accounting distinguishes not-sent, rearmed, cancelled, and unknow
     assert.equal(physicalProviderAttempt(id, 1, state), false);
     assert.equal(physicalProviderAttempt(id, 0, state), true);
     assert.equal(physicalProviderAttempt(id, 2, state), true);
+    assert.equal(physicalProviderAttempt(id, 3, state), true);
     const trace = new RecurrenceTrace({packets: []}, {});
     trace.dispatched({step: 'dispatched', attempt: id, capability: 'agent.model.invoke.v13', epoch: 1}, 10);
     trace.observeAttempt({attempt: {id, capability: 'agent.model.invoke.v13'}, occurrence: {state},

@@ -37,6 +37,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Context = @import("controller_context.zig").Operations(Types, Self);
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
+        const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const messages_ops = @import("messages.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
@@ -47,9 +48,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
-        pub fn archiveAccess(self: *Self) !void {
+        pub fn archiveAccess(self: *Self, task_id: ?state.TaskId) !void {
             try allowed(self);
-            if (self.work != null) return error.UnsettledOccurrence;
+            if (self.namespace.services.busy(task_id)) return error.UnsettledOccurrence;
         }
         pub fn requireArchiveRecord(
             records: []const state.ArchiveRecord,
@@ -187,17 +188,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     bytes: []const u8,
                     receipt_value: state.Receipt,
                 ) !void {
-                    const primary = try operationKey(
+                    const primary = try Records.receiptKey(
                         admission.service,
                         temporary,
-                        receipt_value.client_operation_id.bytes,
+                        row.key.bytes,
+                        receipt_value,
                     );
                     const original = (try store(admission.service).savedReceipt(
                         temporary,
-                        &primary,
+                        primary.bytes(),
                     )) orelse return error.InvalidArchive;
-                    if (!same(bytes, original) or (!same(row.key.bytes, &primary) and
-                        receipt_value.method != .respond)) return error.InvalidArchive;
+                    if (!same(bytes, original)) return error.InvalidArchive;
+                    if (!same(row.key.bytes, primary.bytes()) and
+                        (receipt_value.method != .respond or row.key.bytes.len != 64))
+                        return error.InvalidArchive;
                     const expected: state.Disposition = switch (receipt_value.method) {
                         .submit => .accepted,
                         .message => .queued,
@@ -221,11 +225,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     const id = receipt_value.reconciliation orelse return error.InvalidArchive;
                     try requireArchiveRecord(admission.index.records.items, .reconciliation, id);
-                    var recovery = try Records.record(
+                    var recovery = try Records.read(
                         admission.service,
-                        state.Reconciliation,
                         temporary,
-                        "reconciliation",
+                        .reconciliation,
                         id,
                         admission.value.id,
                     );
@@ -305,11 +308,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .occurrence,
                         occurrence_id,
                     );
-                    var saved = try Records.record(
+                    var saved = try Records.read(
                         admission.service,
-                        occurrence.Occurrence,
                         temporary,
-                        "occurrence",
+                        .occurrence,
                         occurrence_id,
                         admission.value.id,
                     );
@@ -423,9 +425,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const acquired: ?occurrence.Acquired = switch (validation.pending.state) {
                         .ready => null,
                         .settled_reply => |reply| reply,
-                        .admitted => |admitted| if (admitted ==
-                            .reply) admitted.reply else if (admitted.cancelled ==
-                            null) null else return error.InvalidArchive,
+                        .admitted => |admitted| switch (admitted) {
+                            .reply => |reply| reply,
+                            .cancelled => |waiting| if (waiting == null)
+                                null
+                            else
+                                return error.InvalidArchive,
+                            .disposed, .cancelled_unknown => return error.InvalidArchive,
+                        },
                         else => return error.InvalidArchive,
                     };
                     if (acquired) |reply| try validation.validateReply(port, work.value, reply);
@@ -598,12 +605,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .images = .init(a),
                 .preparation_rejections = .init(a),
                 .rejection_attempts = .init(a),
+                .dispatches = .init(a),
             };
             defer proof.residual_occurrences.deinit();
             defer proof.images.deinit();
             defer proof.preparation_rejections.deinit();
             defer proof.rejection_attempts.deinit();
-            try proof.rejectedPreparations();
+            defer proof.dispatches.deinit();
+            try proof.acquisitionEvents();
             try proof.residuals();
             for (records) |row| try proof.occurrenceRow(row);
             if (proof.preparation_rejections.count() != 0) return error.InvalidArchive;
@@ -612,6 +621,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const RejectedPreparation = struct {
             sequence: u64,
             value: state.PreparationRejection,
+        };
+        const ResidualDispatch = struct {
+            residual: state.Digest,
+            pending: state.Digest,
+            sequence: u64,
         };
         const OccurrenceProof = occurrenceProofType();
         fn occurrenceProofType() type {
@@ -625,7 +639,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 images: std.AutoHashMap(state.Reference, state.Digest),
                 preparation_rejections: std.AutoHashMap(state.Digest, RejectedPreparation),
                 rejection_attempts: std.AutoHashMap(state.Digest, void),
-                fn rejectedPreparations(proof: *@This()) !void {
+                dispatches: std.AutoHashMap(state.Digest, ResidualDispatch),
+                has_residual: bool = false,
+                fn acquisitionEvents(proof: *@This()) !void {
                     var events = try store(proof.service).database.prepare(
                         "SELECT e.seq,o.body FROM events e JOIN objects o ON o.digest=e.body " ++
                             "WHERE e.task=? ORDER BY e.seq",
@@ -642,6 +658,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             try events.bytes(1),
                         );
                         const event_item = event_value.value;
+                        try proof.residualDispatch(event_item);
                         if ((event_item.kind == .preparation_rejected) !=
                             (event_item.preparation_rejection != null)) return error.InvalidArchive;
                         const frozen = event_item.preparation_rejection orelse continue;
@@ -649,7 +666,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         try proof.rejectedPreparation(temporary, event_item, sequence, frozen);
                     }
-                    for (proof.records) |row| try proof.rejectProviderEvidence(row);
+                    for (proof.records) |row| try proof.providerEvidence(row);
+                }
+                fn residualDispatch(proof: *@This(), event_item: state.Event) !void {
+                    for (event_item.subject_publications.items) |subject| {
+                        const item = subject.residualOf() orelse continue;
+                        proof.has_residual = true;
+                        const pending = item.occurrence orelse continue;
+                        if (pending.state != .dispatching or pending.residual == null) continue;
+                        const id = pending.state.dispatching.id;
+                        const row = try proof.dispatches.getOrPut(id);
+                        row.value_ptr.* = .{
+                            .residual = item.value.id,
+                            .pending = pending.id,
+                            .sequence = if (row.found_existing) 0 else event_item.seq,
+                        };
+                    }
                 }
                 fn rejectedPreparation(
                     proof: *@This(),
@@ -678,8 +710,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         saved.state.settled_reply.attempt,
                     )).found_existing) return error.InvalidArchive;
                 }
-                fn rejectProviderEvidence(proof: *@This(), row: state.ArchiveRecord) !void {
-                    if (proof.preparation_rejections.count() == 0) return;
+                fn providerEvidence(proof: *@This(), row: state.ArchiveRecord) !void {
+                    if (proof.preparation_rejections.count() == 0 and
+                        (!proof.has_residual or row.kind != .attempt)) return;
                     inline for (.{
                         .{ .attempt, state.Attempt },
                         .{ .capture, state.Capture },
@@ -690,25 +723,58 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             var saved = try Records.record(
                                 proof.service,
                                 kind[1],
-                                proof.a,
+                                proof.service.allocator,
                                 @tagName(kind[0]),
                                 row.id,
                                 proof.value.id,
                             );
                             defer saved.deinit();
+                            if (kind[0] == .attempt and proof.has_residual)
+                                try proof.residualAttempt(saved.value, row.id);
                             if (kind[0] == .capture and
+                                saved.value.disposition != .definitely_not_sent and
                                 proof.preparation_rejections.contains(saved.value.occurrence))
                                 return error.InvalidArchive;
                         }
                     }
                 }
+                fn residualAttempt(
+                    proof: *@This(),
+                    attempt: state.Attempt,
+                    id: state.Digest,
+                ) !void {
+                    if (!attempt.inference and attempt.controller_context == null) return;
+                    const self = proof.service;
+                    var arena = std.heap.ArenaAllocator.init(self.allocator);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    const parent = proof.value;
+                    var saved =
+                        try Records.read(self, a, .occurrence, attempt.occurrence, parent.id);
+                    defer saved.deinit();
+                    const residual = saved.value.residual orelse return;
+                    const issued = proof.dispatches.get(id) orelse return error.InvalidArchive;
+                    if (!attempt.inference or !contracts.eql(attempt.id, id) or
+                        !contracts.eql(attempt.task, parent.id) or
+                        !contracts.eql(issued.residual, residual) or
+                        !contracts.eql(issued.pending, attempt.occurrence) or
+                        !contracts.eql(attempt.request, saved.value.request_object) or
+                        issued.sequence < 2) return error.InvalidArchive;
+                    if (attempt.preparation_cut) |cut| {
+                        if (issued.sequence - 2 != cut) return error.InvalidArchive;
+                    }
+                    const owed = try Obligation.lookup(self, a, parent, saved.value) orelse
+                        return error.InvalidArchive;
+                    if (owed != .model or
+                        !contracts.eql(attempt.controller_context, owed.context()))
+                        return error.InvalidArchive;
+                }
                 fn residuals(proof: *@This()) !void {
                     for (proof.records) |row| if (row.kind == .controller_residual) {
-                        var residual = try Records.record(
+                        var residual = try Records.read(
                             proof.service,
-                            state.ControllerResidual,
                             proof.a,
-                            "controller_residual",
+                            .controller_residual,
                             row.id,
                             proof.value.id,
                         );
@@ -726,22 +792,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var arena = std.heap.ArenaAllocator.init(proof.service.allocator);
                     defer arena.deinit();
                     const temporary = arena.allocator();
-                    var decoded = try Records.record(
+                    var decoded = try Records.read(
                         proof.service,
-                        occurrence.Occurrence,
                         temporary,
-                        "occurrence",
+                        .occurrence,
                         row.id,
                         proof.value.id,
                     );
                     defer decoded.deinit();
                     const saved = decoded.value;
                     try requireArchiveRecord(proof.records, .execution_route, saved.id);
-                    var route = try Records.record(
+                    var route = try Records.read(
                         proof.service,
-                        workspace.ExecutionRoute,
                         temporary,
-                        "execution_route",
+                        .execution_route,
                         saved.id,
                         proof.value.id,
                     );
@@ -753,7 +817,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try data.invocation.decode(data.invocation.Request, temporary, encoded);
                     defer request.deinit();
                     try proof.requestIdentity(
-                        temporary,
                         saved,
                         route.value,
                         expected_image,
@@ -817,11 +880,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var current_id = initial;
                     if (saved.residual) |id| {
                         try requireArchiveRecord(proof.records, .controller_residual, id);
-                        var residual = try Records.record(
+                        var residual = try Records.read(
                             proof.service,
-                            state.ControllerResidual,
                             temporary,
-                            "controller_residual",
+                            .controller_residual,
                             id,
                             proof.value.id,
                         );
@@ -830,11 +892,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         current_id = residual.value.current_occurrence;
                     } else if (proof.residual_occurrences.get(saved.id)) |id| {
-                        var residual = try Records.record(
+                        var residual = try Records.read(
                             proof.service,
-                            state.ControllerResidual,
                             temporary,
-                            "controller_residual",
+                            .controller_residual,
                             id,
                             proof.value.id,
                         );
@@ -848,17 +909,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn requestIdentity(
                     proof: *@This(),
-                    temporary: std.mem.Allocator,
                     saved: occurrence.Occurrence,
                     route: workspace.ExecutionRoute,
                     expected_image: state.Reference,
                     request: data.invocation.Request,
                 ) !void {
                     const identity = proof.images.get(expected_image) orelse identity: {
-                        var image = try data.program_image.decode(
-                            temporary,
-                            try store(proof.service).object(temporary, expected_image, null),
-                        );
+                        const a = proof.service.allocator;
+                        const bytes = try store(proof.service).object(a, expected_image, null);
+                        defer a.free(bytes);
+                        var image = try data.program_image.decode(a, bytes);
                         defer image.deinit();
                         try proof.images.put(expected_image, image.identity);
                         break :identity image.identity;
@@ -886,11 +946,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .occurrence,
                             question.value.occurrence,
                         );
-                        var saved = try Records.record(
+                        var saved = try Records.read(
                             proof.service,
-                            occurrence.Occurrence,
                             proof.a,
-                            "occurrence",
+                            .occurrence,
                             question.value.occurrence,
                             proof.value.id,
                         );
@@ -909,6 +968,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     pending.question
                                 else
                                     null,
+                                .disposed, .cancelled_unknown => null,
                             },
                             else => null,
                         };
@@ -942,6 +1002,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return;
                     }
                     try evidence.delegation();
+                    if (evidence.saved.state == .admitted and
+                        evidence.saved.state.admitted == .cancelled_unknown)
+                        try evidence.unknownCancellation(
+                            evidence.saved.state.admitted.cancelled_unknown,
+                        );
                     // Cancellation can retire READY before a handler is available.
                     // Neither that state nor READY claims any acquisition.
                     if (evidence.saved.state == .ready or
@@ -956,13 +1021,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         evidence.request,
                         evidence.route.program_identity,
                     );
-                    if (evidence.saved.residual != null and (entry.declaration.inference or
-                        (entry.declaration.kind != .leaf and entry.declaration.kind != .workspace)))
-                        return error.InvalidArchive;
+                    if (evidence.saved.residual != null) try evidence.residualEntry(entry);
                     const acquired: ?occurrence.Acquired = switch (evidence.saved.state) {
                         .settled_reply => |reply| reply,
                         .admitted => |admitted| if (admitted == .reply) admitted.reply else null,
-                        .awaiting, .not_sent, .unknown, .captured => null,
+                        .awaiting, .not_sent, .unknown, .captured, .refused => null,
                         else => return error.UnsettledOccurrence,
                     };
                     const reply_value = try evidence.replyValue(entry, acquired);
@@ -975,6 +1038,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .inbox => try evidence.inbox(acquired, reply_value),
                         .question => try evidence.questionEvidence(entry, acquired, reply_value),
                     }
+                }
+                fn residualEntry(evidence: *@This(), entry: registry.Entry) !void {
+                    if (entry.declaration.kind != .leaf and entry.declaration.kind != .workspace)
+                        return error.InvalidArchive;
+                    if (!entry.declaration.inference and !entry.controller_envelope) return;
+                    if (!Worker.isControllerInference(entry)) return error.InvalidArchive;
+                    const proof = try Obligation.lookup(
+                        evidence.proof.service,
+                        evidence.temporary,
+                        evidence.proof.value,
+                        evidence.saved,
+                    ) orelse return error.InvalidArchive;
+                    if (proof != .model)
+                        return error.InvalidArchive;
                 }
                 fn preparationRejected(
                     evidence: *@This(),
@@ -1026,25 +1103,63 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     const adapter = entry.declaration.capture orelse return error.InvalidArchive;
                     const payload = try entry.payload(a, evidence.request.binding.payload);
-                    const prepared = store(self).project([]u8, a, self.handlers, binding, struct {
-                        adapter: registry.CaptureAdapter,
-                        payload: []const u8,
-                        pub fn run(this: @This(), context: registry.ProjectionContext) ![]u8 {
-                            return this.adapter.prepare(context, this.payload);
-                        }
-                    }{ .adapter = adapter, .payload = payload }) catch |err| {
-                        return try Worker.projectionRejection(
-                            self,
-                            a,
-                            binding,
-                            adapter,
-                            payload,
-                            err,
-                        ) orelse error.InvalidArchive;
+                    const result = try Worker.prepareAt(self, a, binding, adapter, payload);
+                    const failure = switch (result) {
+                        .prepared => |bytes| {
+                            a.free(bytes);
+                            return error.InvalidArchive;
+                        },
+                        .adapter_failure => |err| err,
                     };
-                    a.free(prepared);
-                    return error.InvalidArchive;
+                    return try Worker.projectionRejection(
+                        self,
+                        a,
+                        binding,
+                        adapter,
+                        payload,
+                        failure,
+                    ) orelse error.InvalidArchive;
                 }
+                fn unknownCancellation(
+                    evidence: *@This(),
+                    disposition: occurrence.UnknownCancellation,
+                ) !void {
+                    const saved = evidence.saved;
+                    const work = saved.work orelse return error.InvalidArchive;
+                    const owner = store(evidence.proof.service);
+                    var query = try owner.database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                            "WHERE e.task=? AND e.seq=?",
+                        &.{ .{ .blob = &saved.task }, .{
+                            .integer = std.math.cast(i64, disposition.publication) orelse
+                                return error.InvalidArchive,
+                        } },
+                    );
+                    defer query.deinit();
+                    if (try query.step() != .row) return error.InvalidArchive;
+                    const a = evidence.temporary;
+                    var event = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                    defer event.deinit();
+                    const value = event.value;
+                    if (value.kind != .workspace or value.workspace_publications.items.len != 1 or
+                        !contracts.eql(value.workspace_publications.items[0].work, work))
+                        return error.InvalidArchive;
+                    const ref = value.workspace_command orelse return error.InvalidArchive;
+                    var command = try contracts.decodeOwned(
+                        workspace.PublicationCommand,
+                        a,
+                        try owner.object(a, ref, null),
+                    );
+                    defer command.deinit();
+                    if (command.value != .control or
+                        command.value.control.command != .cancel_unknown)
+                        return error.InvalidArchive;
+                    const selected = command.value.control.command.cancel_unknown;
+                    if (!contracts.eql(selected.occurrence, saved.id) or
+                        !contracts.eql(selected.attempt, disposition.id))
+                        return error.InvalidArchive;
+                }
+
                 fn delegation(evidence: *@This()) !void {
                     if (evidence.saved.work) |id| {
                         var work = try workspaceWork(
@@ -1128,7 +1243,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return false;
                 }
                 fn internal(evidence: *@This()) !void {
-                    if (evidence.saved.residual != null) return error.InvalidArchive;
                     const acquired = switch (evidence.saved.state) {
                         .settled_reply => |reply| reply,
                         .admitted => |admitted| if (admitted ==
@@ -1147,6 +1261,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         bytes,
                     );
                     defer reply.deinit();
+                    if (evidence.saved.residual != null) {
+                        const expected = try Obligation.reply(
+                            evidence.proof.service,
+                            evidence.temporary,
+                            evidence.proof.value,
+                            evidence.saved,
+                        );
+                        if (!contracts.eql(reply.value, expected)) return error.InvalidArchive;
+                        return;
+                    }
                     if (!std.meta.eql(reply.value.request_identity, evidence.saved.request) or
                         !same(
                             reply.value.value,
@@ -1195,20 +1319,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     entry: registry.Entry,
                     acquired: ?occurrence.Acquired,
                 ) !void {
+                    const captured = occurrence.uninterpretedCapture(evidence.saved.state);
                     const attempt_id =
                         if (acquired) |reply|
                             reply.attempt
+                        else if (captured) |attempt|
+                            attempt
                         else switch (evidence.saved.state) {
-                            .not_sent, .unknown, .captured => |attempt| attempt.id,
+                            .not_sent => |attempt| attempt.id,
+                            .unknown => |unknown| unknown.id,
+                            .admitted => |done| if (done == .cancelled_unknown)
+                                done.cancelled_unknown.id
+                            else
+                                return error.InvalidArchive,
                             else => return error.InvalidArchive,
                         };
                     if (acquired) |reply| if (reply.answer != null) return error.InvalidArchive;
                     try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
-                    var attempt = try Records.record(
+                    var attempt = try Records.read(
                         evidence.proof.service,
-                        state.Attempt,
                         evidence.temporary,
-                        "attempt",
+                        .attempt,
                         attempt_id,
                         evidence.proof.value.id,
                     );
@@ -1217,17 +1348,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         attempt.value.request,
                         evidence.saved.request_object,
                     )) return error.InvalidArchive;
-                    if (evidence.saved.state == .captured and entry.declaration.capture == null)
+                    if (captured != null and entry.declaration.capture == null)
                         return error.InvalidArchive;
                     if ((acquired != null and entry.declaration.capture != null) or
-                        evidence.saved.state == .captured)
+                        captured != null)
                     {
                         try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
-                        var raw_capture = try Records.record(
+                        var raw_capture = try Records.read(
                             evidence.proof.service,
-                            state.Capture,
                             evidence.temporary,
-                            "capture",
+                            .capture,
                             attempt_id,
                             evidence.proof.value.id,
                         );
@@ -1243,16 +1373,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     reply_value: ?[]const u8,
                 ) !void {
                     if (acquired == null) {
-                        const attempt_id = switch (evidence.saved.state) {
-                            .captured, .unknown, .not_sent => |attempt| attempt.id,
+                        const captured = occurrence.uninterpretedCapture(evidence.saved.state);
+                        const attempt_id = captured orelse switch (evidence.saved.state) {
+                            .unknown, .not_sent => |attempt| attempt.id,
                             else => return error.InvalidArchive,
                         };
                         try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
-                        var attempt = try Records.record(
+                        var attempt = try Records.read(
                             evidence.proof.service,
-                            state.Attempt,
                             evidence.temporary,
-                            "attempt",
+                            .attempt,
                             attempt_id,
                             evidence.proof.value.id,
                         );
@@ -1261,7 +1391,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             attempt.value.request,
                             evidence.saved.request_object,
                         )) return error.InvalidArchive;
-                        if (evidence.saved.state == .captured)
+                        if (captured != null)
                             try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
                         return;
                     }
@@ -1306,11 +1436,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else {
                         try requireArchiveRecord(evidence.proof.records, .attempt, reply.attempt);
                         try requireArchiveRecord(evidence.proof.records, .capture, reply.attempt);
-                        var attempt = try Records.record(
+                        var attempt = try Records.read(
                             evidence.proof.service,
-                            state.Attempt,
                             evidence.temporary,
-                            "attempt",
+                            .attempt,
                             reply.attempt,
                             evidence.proof.value.id,
                         );

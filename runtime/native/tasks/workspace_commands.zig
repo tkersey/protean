@@ -1,10 +1,12 @@
 const std = @import("std");
+const RefusalScope = @import("kosmos").Scope;
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const json = @import("../json.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
 const build_job = @import("../workspace_build.zig");
@@ -45,7 +47,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspacePayloadBytesPage = Observations.workspacePayloadBytesPage;
         const workspacePayloadPage = Observations.workspacePayloadPage;
         const workspaceProgramObservation = Observations.workspaceProgramObservation;
-        const workspaceRuntime = Programs.workspaceRuntime;
         const workspaceRuntimeObservation = Programs.workspaceRuntimeObservation;
         const workspaceScopeAt = Access.workspaceScopeAt;
         const workspaceSemanticCommand = Builds.workspaceSemanticCommand;
@@ -117,9 +118,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer parent.deinit();
             var observers = Observers.CurrentObservers.init(a, task_id, parent.value.event_high);
             defer observers.deinit();
-            return workspaceCommandFromIn(self, a, operation_id, task_id, admitted, basis, .{
-                .current = &observers,
-            });
+            const scope: Observers.ObserverScope = .{ .current = &observers };
+            const reply =
+                try workspaceCommandFromIn(self, a, operation_id, task_id, admitted, basis, scope);
+            return reply.checked();
         }
         pub fn workspaceCommandFromIn(
             self: *Self,
@@ -142,19 +144,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             try compatible(self, parent.value);
-            if (command == .placement) return placementModel(
+            var refusal: RefusalScope = .{};
+            if (command == .placement) return refusal.run(placementModel, .{
                 self,
                 a,
                 operation_id,
                 task_id,
                 command.placement,
-            ) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable)
-                    return err;
-                return workspaceRejection(a, err);
+            }) catch |err| {
+                if (propagated(self, err)) return err;
+                return workspaceFailure(self, a, refusal, err);
             };
-            const executed = workspaceExecute(
+            const executed = refusal.run(workspaceExecute, .{
                 self,
                 a,
                 operation_id,
@@ -162,11 +163,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admitted,
                 basis,
                 observers,
-            ) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable)
-                    return err;
-                return workspaceRejection(a, err);
+            }) catch |err| {
+                if (propagated(self, err)) return err;
+                return workspaceFailure(self, a, refusal, err);
             };
             // Admission is durable. Projection failures must never rewrite it
             // as a rejected operation; callers can retry its retained receipt.
@@ -177,9 +176,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     task_id,
                     accepted,
+                    .command,
                 ),
             };
             return workspaceObservedReply(a, command, observation);
+        }
+        fn propagated(self: *Self, err: anyerror) bool {
+            return store(self).fenced or err == error.OutOfMemory or
+                err == error.StorageUnavailable or err == error.PreparationPending or
+                err == error.WorkRetryPending;
         }
         fn workspaceObservedReply(
             a: std.mem.Allocator,
@@ -217,9 +222,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .evidence = evidence,
             };
         }
-        pub fn workspaceRejection(a: std.mem.Allocator, err: anyerror) !wc.Reply {
+        fn workspaceFailure(
+            self: *Self,
+            a: std.mem.Allocator,
+            refusal: RefusalScope,
+            err: anyerror,
+        ) !wc.Reply {
+            const failure = refusal.caught(err);
+            const recorded = turn_verdict.recordedRefusal(&self.scheduling, err) orelse
+                return workspaceRejection(a, failure.name(), failure.reason);
+            return workspaceRefusalRejection(
+                a,
+                failure.name(),
+                turn_verdict.refusalOfRecord(recorded),
+            );
+        }
+        pub fn workspaceRefusalRejection(
+            a: std.mem.Allocator,
+            code: []const u8,
+            refusal: workspace.ReplyEvidence.CutRefusal,
+        ) !wc.Reply {
+            var rejected = json.object();
+            try json.put(a, &rejected, "error", json.string(code));
+            try json.put(a, &rejected, "refusal", try turn_verdict.cutRefusalJson(a, refusal));
+            return .{ .disposition = .rejected, .observation_json = .{
+                .bytes = try json.canonical(a, rejected),
+            } };
+        }
+        pub fn workspaceRejection(
+            a: std.mem.Allocator,
+            code: []const u8,
+            reason: ?[]const u8,
+        ) !wc.Reply {
             var failure = json.object();
-            try json.put(a, &failure, "error", json.string(@errorName(err)));
+            try json.put(a, &failure, "error", json.string(code));
+            if (reason) |detail| try json.put(a, &failure, "reason", json.string(detail));
             return .{ .disposition = .rejected, .observation_json = .{
                 .bytes = try json.canonical(a, failure),
             } };
@@ -373,7 +410,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .projection => try describeProjection(a),
                 .retention_query => try construction.runtimeQuery(a, true),
                 .divergence_query => try construction.runtimeQuery(a, false),
-                .hypothetical_reply => try construction.hypotheticalReply(a),
+                .hypothetical_reply => try construction.exampleGuestAnalysis(a),
                 .controller_contract => try describeControllerContract(self, a),
                 .current_controller => try describeCurrentController(self, a, task_id, basis),
                 .components => try describeComponents(self, a, task_id, authorized),
@@ -483,7 +520,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (ref.kind == .runtime) {
                 var selected =
-                    try workspaceRuntime(self, a, task_id, try wp.identity(ref, .runtime), null);
+                    try Programs.workspaceRuntimeMetadata(
+                        self,
+                        a,
+                        task_id,
+                        try wp.identity(ref, .runtime),
+                        null,
+                    );
                 defer selected.deinit();
                 const text = try json.canonical(
                     a,
@@ -587,9 +630,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     task_id,
                     .{ .unguard = request },
                 ) },
-                .request_cut => |request| return .{
-                    .admitted = try self.workspaceRequestCut(a, op_id, task_id, request),
-                },
+                .request_cut => |request| return executeWorkRequestCut(
+                    self,
+                    a,
+                    op_id,
+                    task_id,
+                    request,
+                ),
                 .advance, .park, .delegate, .cancel => return executeWorkControl(
                     self,
                     a,
@@ -603,6 +650,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .inspect, .collect, .wait => unreachable,
             }
+        }
+        fn executeWorkRequestCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            op_id: []const u8,
+            task_id: state.TaskId,
+            request: @FieldType(wc.Work, "request_cut"),
+        ) !WorkspaceExecution {
+            const epoch = self.scheduling.recorded_epoch;
+            return .{
+                .admitted = self.workspaceRequestCut(a, op_id, task_id, request) catch |err|
+                    return turn_verdict.commandRefusal(
+                        &self.scheduling,
+                        store(self).fenced,
+                        epoch,
+                        err,
+                    ),
+            };
         }
         fn executeWorkStart(
             self: *Self,
@@ -643,17 +708,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
             defer a.free(input);
-            const selected: ?state.Reference = if (request.runtime == .selected) blk: {
-                var selected = try workspaceRuntime(
+            const selected: ?state.Reference = if (request.runtime == .selected)
+                try Programs.runtimeReference(
                     self,
                     a,
                     task_id,
                     try wp.identity(request.runtime.selected, .runtime),
                     program_id,
-                );
-                defer selected.deinit();
-                break :blk selected.record.value.artifact;
-            } else null;
+                )
+            else
+                null;
             return .{
                 .admitted = try workspaceStartAdmitted(
                     self,
@@ -1152,7 +1216,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             diagnostic: construction.Diagnostic,
         ) !WorkspaceExecution {
             var failure = json.object();
-            try json.put(a, &failure, "error", json.string(@errorName(err)));
+            const report = RefusalScope.report(err);
+            try json.put(a, &failure, "error", json.string(report.name()));
+            if (report.reason) |reason| try json.put(a, &failure, "reason", json.string(reason));
             try json.put(a, &failure, "phase", json.string(@tagName(diagnostic.phase)));
             try json.put(
                 a,
@@ -1225,7 +1291,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try wp.identity(expected.work, .residual),
                     expected.execution_revision,
                     expected.control_revision,
-                    control,
+                    try workspace.ResidualCommand.from(control),
                 ),
             };
             const admitted = try self.workspaceControl(
@@ -1336,14 +1402,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(text);
             return .{ .observation = try wp.page(a, text, request.page) };
         }
-        fn workspaceAdmissionObservation(
+        fn returnedWorkObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            admitted: Admission,
+        ) !?json.Value {
+            if (!admitted.replayed or self.workspace_replay != null or
+                admitted.receipt.workspace_kind != .work) return null;
+            const key = try Records.issuedKey(self, a, admitted.receipt.client_operation_id.bytes);
+            const saved = try store(self).returnedObservation(a, key.bytes()) orelse return null;
+            defer a.free(saved);
+            return try json.parseInto(a, saved, .{
+                .bytes = saved.len,
+                .depth = saved.len,
+                .tokens = saved.len,
+                .members = saved.len,
+            });
+        }
+
+        pub fn workspaceAdmissionObservation(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
             admitted: Admission,
+            origin: enum { command, departure },
         ) !json.Value {
             const receipt_value = admitted.receipt;
-            if (!std.meta.eql(receipt_value.task, task_id)) return error.Denied;
+            if (!contracts.eql(receipt_value.task, task_id)) return error.Denied;
+            if (origin == .command) {
+                if (try returnedWorkObservation(self, a, admitted)) |reply| return reply;
+            }
             const bytes = try store(self).object(
                 a,
                 receipt_value.workspace_observation orelse return error.CorruptState,
@@ -1448,7 +1536,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var selected = try contracts.decodeOwned(workspace.Runtime, a, bytes);
             defer selected.deinit();
             if (!std.meta.eql(selected.value.task, task_id) or !std.meta.eql(
-                selected.value.artifact.digest,
+                (try workspace.runtimeSelection(a, selected.value)).digest,
                 receipt_value.workspace.?,
             )) return error.CorruptState;
             return try workspaceRuntimeObservation(self, a, selected.value);

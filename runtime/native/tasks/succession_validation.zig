@@ -4,13 +4,14 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
+const turn_verdict = @import("turn_verdict.zig");
 const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
@@ -56,7 +57,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const operation_value = saved.value;
             if (!std.meta.eql(operation_value.id, id) or
                 !std.meta.eql(operation_value.task, parent.id)) return error.InvalidArchive;
+            try validateSuccessionCut(operation_value.cut);
             try validateSuccessionRecord(self, a, parent, operation_value, records, checked);
+        }
+        fn validateSuccessionCut(cut: ?state.CutRecord) !void {
+            const stored = cut orelse return;
+            try stored.validateNames();
+            const class = stored.class orelse {
+                if (stored.refusals != 0 or stored.reopens != 0) return error.InvalidArchive;
+                return;
+            };
+            if (stored.refusals == 0) return error.InvalidArchive;
+            const limited = stored.reopens >= turn_verdict.limit;
+            switch (class) {
+                .transient => if (limited) return error.InvalidArchive,
+                .unclassified => if (!limited or
+                    !same(try stored.@"error".text(), "ReopenLimit")) return error.InvalidArchive,
+                .deterministic => {},
+            }
         }
         fn validateSuccessionAdmissionEvent(
             self: *Self,
@@ -109,11 +127,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.request_object,
             )) return error.InvalidArchive;
             if (admission.occurrence.state == .not_sent) {
-                var attempt = try record(
+                var attempt = try Records.read(
                     self,
-                    state.Attempt,
                     a,
-                    "attempt",
+                    .attempt,
                     admission.occurrence.state.not_sent.id,
                     parent.id,
                 );
@@ -276,18 +293,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const initial = try std.mem.concat(a, u8, &.{ anchor, converted });
                 const image =
                     try store(self).objectContent(a, successor.description.image, null);
-                var runtime = try self.program.retainRuntime();
-                defer runtime.deinit();
+                const host = self.recordingHost();
+                const reference = try Controller.successionRuntime(self, a, operation_value);
+                const runtime = try Controller.controllerRuntime(
+                    self,
+                    a,
+                    parent.id,
+                    successor.description.image,
+                    reference,
+                );
+                defer @import("types.zig").releaseRuntime(host, runtime);
                 const driver = try evaluator.Driver.openSelected(
                     self.allocator,
+                    host.package(),
                     image,
                     .{ .initial_args = initial },
-                    &runtime,
+                    runtime,
+                    .reference,
                 );
-                defer {
-                    driver.retire() catch store(self).fence();
-                    driver.destroy() catch store(self).fence();
-                }
+                defer evaluator.endOrReap(driver, .discard, self.roots.reaper()) catch
+                    self.namespace.fence();
                 const actual = try driver.drive(a, .none, 256);
                 if (!std.meta.eql(boot.checkpoint, state.Reference{
                     .digest = storage.digest(actual.checkpoint),
@@ -373,7 +398,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const successor_id = operation_value.successor orelse return error.InvalidArchive;
             const converter_id = operation_value.converter orelse return error.InvalidArchive;
-            if (!std.meta.eql(successor_id, try wp.identity(selected.successor, .program)) or
+            const binding = try Controller.successorBinding(
+                self,
+                a,
+                parent.id,
+                selected.successor,
+            ) orelse return error.CorruptState;
+            if (!contracts.eql(successor_id, binding.program) or
                 !std.meta.eql(converter_id, try wp.identity(selected.converter, .program)) or
                 selected.expected_controller_epoch != try controllerEpochAt(
                     self,
@@ -423,14 +454,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             records: []const state.ArchiveRecord,
             checked: *Snapshots.SnapshotValidation,
         ) !void {
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                operation_value.handoff,
-                parent.id,
-            );
+            var route =
+                try Records.read(self, a, .execution_route, operation_value.handoff, parent.id);
             defer route.deinit();
             var interaction = try record(
                 self,
@@ -474,14 +499,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const predecessor =
                 try controllerBinding(self, a, parent, operation_value.predecessor);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                operation_value.handoff,
-                parent.id,
-            );
+            var pending =
+                try Records.read(self, a, .occurrence, operation_value.handoff, parent.id);
             defer pending.deinit();
             var request = try data.invocation.decode(
                 data.invocation.Request,

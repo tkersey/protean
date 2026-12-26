@@ -64,26 +64,19 @@ fn emitSpecializedPolicy(
     else
         return error.InvalidKind;
     defer built.deinit();
-    var packaged = try kosmos.Prepared.init(compiler_allocator, built.image);
-    defer packaged.deinit();
-    const guest = try horos.data.program_image.Admitted.decode(compiler_allocator, built.image);
-    defer guest.deinit();
-    const bytes = try kosmos.RuntimeCompiler.compile(compiler_allocator, .{
-        .guest = guest,
-        .horos_package = packaged.runtime.content.value.manifest.compiler.horos_package,
+    const host = try peerHost(compiler_allocator);
+    defer destroyHost(host);
+    const bytes = try kosmos.Compiler.compile(compiler_allocator, built.image, .{
         .hooks = .{ .control = false, .storage = false },
     });
     defer compiler_allocator.free(bytes);
-    var selected = try kosmos.RuntimeArtifact.init(
-        compiler_allocator,
-        bytes,
-        kosmos.RuntimeCapsule.reference(bytes).digest,
-    );
-    defer selected.deinit();
-    try kosmos.RuntimeCompiler.validate(compiler_allocator, &selected);
+    const identity = native.evaluator.referenceOf(bytes).digest;
+    const selected = try host.admitRuntime(compiler_allocator, bytes, identity);
+    try host.validateRuntime(selected, compiler_allocator, .{});
+    const root = try host.approvedRootIdentity(selected);
     try output.print("{{\"roots\":[\"{s}\"],\"checkers\":[\"{s}\"],\"guard\":false}}", .{
-        std.fmt.bytesToHex(kosmos.RuntimeCompiler.approvedRootIdentity(&selected), .lower),
-        kosmos.RuntimeCompiler.checker_identity,
+        std.fmt.bytesToHex(root, .lower),
+        kosmos.Compiler.checker_identity,
     });
 }
 
@@ -140,9 +133,7 @@ fn emitCapsuleArtifact(
 ) !void {
     const capsule_path = args.next() orelse return error.MissingCapsule;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(init.io, capsule_path, a, .unlimited);
-    var envelope = try kosmos.RuntimeCapsule.read(a, bytes);
-    defer envelope.deinit();
-    const artifact = envelope.value.record.artifact;
+    const artifact = (try kosmos.Capsule.read(a, bytes)).record.artifact;
     try output.print("{{\"digest\":\"{s}\",\"bytes\":{d}}}", .{
         std.fmt.bytesToHex(artifact.digest, .lower),
         artifact.bytes,
@@ -170,54 +161,100 @@ pub fn capsulePhase(
 ) !void {
     const runtime_bytes = try std.Io.Dir.cwd().readFileAlloc(io, runtime_path, a, .unlimited);
     const capsule_bytes = try std.Io.Dir.cwd().readFileAlloc(io, capsule_path, a, .unlimited);
-    var selected = try kosmos.RuntimeArtifact.init(
-        a,
-        runtime_bytes,
-        kosmos.RuntimeCapsule.reference(runtime_bytes).digest,
-    );
-    defer selected.deinit();
-    var envelope = try kosmos.RuntimeCapsule.read(a, capsule_bytes);
-    defer envelope.deinit();
-    if (envelope.value.record.kind != .outer_execution or envelope.value.record.operation == null or
+    var runtime = try Runtime.init(a, runtime_bytes);
+    defer runtime.deinit();
+    const envelope = try kosmos.Capsule.read(a, capsule_bytes);
+    if (envelope.record.kind != .outer_execution or envelope.record.operation == null or
         !std.meta.eql(
-            envelope.value.record.artifact,
-            kosmos.RuntimeCapsule.reference(runtime_bytes),
+            envelope.record.artifact,
+            native.evaluator.referenceOf(runtime_bytes),
         )) return error.InvalidPhase;
-    var state = try horos.data.state_image.decodeGraph(a, envelope.value.checkpoint);
-    defer state.deinit();
-    try horos.data.state_admission.validateAdmitted(a, selected.program, state.state);
-    var clone_frames: usize = 0;
-    var clone_bindings: usize = 0;
-    var active_clone_frames: usize = 0;
-    for (state.state.nodes) |node| {
-        const block = switch (node.record) {
-            .control => |control| control.block,
-            .continuation => |continuation| continuation.source_block,
-            else => continue,
-        };
-        const function = selected.program.program().blocks[@intCast(block)].function;
-        for (selected.content.value.recovery.anchors) |anchor| {
-            const cloning = anchor.role == .clone_rebase or anchor.role == .clone_context;
-            if (!cloning or anchor.function != function) continue;
-            active_clone_frames += 1;
-            const frame = node.activation orelse return error.MissingActivation;
-            // Lowering can retire entry parameters after their last use.
-            // The live continuation locals carry the updated cursor/map.
-            // Require execution beyond entry and actual retained locals;
-            // a matching declaration alone is not a mid-operation witness.
-            if (frame.position == 0 or frame.bindings.len == 0) continue;
-            clone_frames += 1;
-            clone_bindings += frame.bindings.len;
-        }
-    }
+    const counted = try runtime.clones(a, envelope.checkpoint);
     try output.print(
         "{{\"clone_frames\":{d},\"clone_bindings\":{d}," ++
             "\"active_clone_frames\":{d},\"outer_revision\":\"{d}\"}}",
         .{
-            clone_frames,
-            clone_bindings,
-            active_clone_frames,
-            envelope.value.record.outer_revision,
+            counted.frames,
+            counted.bindings,
+            counted.active,
+            envelope.record.outer_revision,
         },
     );
+}
+
+pub const Clones = struct { frames: usize = 0, bindings: usize = 0, active: usize = 0 };
+
+pub const Runtime = struct {
+    program: *horos.data.program_image.Admitted,
+    anchors: @FieldType(kosmos.Compiler.Lowering, "anchors"),
+
+    pub fn init(a: std.mem.Allocator, bytes: []const u8) !Runtime {
+        const identity = native.evaluator.referenceOf(bytes).digest;
+        const host = try peerHost(a);
+        defer destroyHost(host);
+        const image = try host.runtimeImage(try host.admitRuntime(a, bytes, identity), a);
+        const source = (try kosmos.Compiler.exportSource(a, bytes, identity, .{})).source.lowering;
+        return .{
+            .program = try horos.data.program_image.Admitted.decode(a, image),
+            .anchors = source.anchors,
+        };
+    }
+    pub fn deinit(self: *Runtime) void {
+        self.program.deinit();
+        self.* = undefined;
+    }
+    pub fn clones(self: *const Runtime, a: std.mem.Allocator, checkpoint: []const u8) !Clones {
+        var state = try horos.data.state_image.decodeGraph(a, checkpoint);
+        defer state.deinit();
+        try horos.data.state_admission.validateAdmitted(a, self.program, state.state);
+        var counted: Clones = .{};
+        for (state.state.nodes) |node| {
+            const block = switch (node.record) {
+                .control => |control| control.block,
+                .continuation => |continuation| continuation.source_block,
+                else => continue,
+            };
+            const function = self.program.program().blocks[@intCast(block)].function;
+            for (self.anchors) |anchor| {
+                const cloning = anchor.role == .clone_rebase or anchor.role == .clone_context;
+                if (!cloning or anchor.function != function) continue;
+                counted.active += 1;
+                const frame = node.activation orelse return error.MissingActivation;
+                // Lowering can retire entry parameters after their last use.
+                // The live continuation locals carry the updated cursor/map.
+                // Require execution beyond entry and actual retained locals;
+                // a matching declaration alone is not a mid-operation witness.
+                if (frame.position == 0 or frame.bindings.len == 0) continue;
+                counted.frames += 1;
+                counted.bindings += frame.bindings.len;
+            }
+        }
+        return counted;
+    }
+    pub fn rebasing(self: *const Runtime, a: std.mem.Allocator, checkpoint: []const u8) !bool {
+        var state = try horos.data.state_image.decodeGraph(a, checkpoint);
+        defer state.deinit();
+        const current = state.state.roots.current orelse return false;
+        const node = state.state.nodes[@intCast(current.id)];
+        const frame = node.activation orelse return false;
+        if (frame.position == 0) return false;
+        const block = switch (node.record) {
+            .control => |control| control.block,
+            .continuation => |continuation| continuation.source_block,
+            else => return false,
+        };
+        const function = self.program.program().blocks[@intCast(block)].function;
+        for (self.anchors) |anchor| {
+            if (anchor.role == .clone_rebase and anchor.function == function) return true;
+        }
+        return false;
+    }
+};
+
+fn peerHost(a: std.mem.Allocator) !*kosmos.Host {
+    return kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 2 });
+}
+
+fn destroyHost(host: *kosmos.Host) void {
+    host.destroy() catch |err| std.debug.panic("peer host destroy: {s}", .{@errorName(err)});
 }

@@ -341,7 +341,7 @@ fn installInteractions(
     inline for (entries, 0..) |Entry, index| result[index] = try Entry.declare(c);
     for (result, 0..) |entry, index| {
         const canonical = try interaction_library.define(c.builder, entry.contract);
-        if (!std.meta.eql(canonical, entry)) return error.InvalidInteractionDeclaration;
+        if (!contracts.eql(canonical, entry)) return error.InvalidInteractionDeclaration;
         for (result[0..index]) |earlier| {
             if (std.mem.eql(u8, earlier.contract.name, entry.contract.name))
                 return error.DuplicateInteractionName;
