@@ -36,8 +36,11 @@ async function* frames(stream) {
   assert.equal(pending.length, 0, 'truncated Zig test message');
 }
 
-function client() {
-  const child = spawn(executable, ['--listen=-'], {stdio: ['pipe', 'pipe', 'pipe']});
+function client(explicit = false) {
+  const env = {...process.env};
+  if (explicit) env.PROTEAN_REQUIRE_EXPLICIT_ROOTS = '1';
+  else delete env.PROTEAN_REQUIRE_EXPLICIT_ROOTS;
+  const child = spawn(executable, ['--listen=-'], {env, stdio: ['pipe', 'pipe', 'pipe']});
   const messages = frames(child.stdout)[Symbol.asyncIterator]();
   child.stderr.pipe(process.stderr, {end: false});
   let writeError;
@@ -111,9 +114,11 @@ try {
   const partitions = partition(names, groups);
   if (lane === 'workspace-general') assert.deepEqual(names.toSorted(),
     declaredTests('test/protean/workspace_programs.zig').toSorted(), 'compiled workspace inventory');
-  const assigned = lane && lane !== 'workspace-general' && linuxOwnerSelection(names,
-    declaredTests('test/protean/native_owner_tests.zig'),
-    JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8')), lane);
+  const owner = lane && lane !== 'workspace-general' &&
+    JSON.parse(readFileSync('tools/native/qualification_groups.json', 'utf8'));
+  const assigned = owner && linuxOwnerSelection(names, declaredTests('test/protean/native_owner_tests.zig'), owner, lane);
+  if (lane === 'owner-tasks' && owner.fixed_core.length)
+    assert.deepEqual(groups, owner.owner, 'owner group order must match fixed-core assignments');
   const planned = selectedGroups.flatMap(group => partitions[group]).filter(index => !assigned || assigned.has(names[index]));
   const isolated = index => independent.some(filter => names[index].includes(filter));
   let selected = new Set(planned);
@@ -122,7 +127,7 @@ try {
     assert(match, 'invalid qualification shard');
     const part = Number(match[1]), count = Number(match[2]);
     assert(part <= count && count <= planned.length, 'qualification shard outside the suite');
-    if (lane === 'workspace-general') planned.sort((a, b) => Number(isolated(b)) - Number(isolated(a)));
+    planned.sort((a, b) => Number(isolated(b)) - Number(isolated(a)));
     selected = new Set(planned.filter((_, ordinal) => ordinal % count === part - 1));
     console.log(`Qualification shard ${shard}: ${selected.size} of ${planned.length} assigned tests`);
   }
@@ -137,8 +142,14 @@ try {
     }
     if (regular.length) batches.push({group, indices: regular});
   }
-  for (let index = 1; index < batches.length; index++) clients.push(client());
-  await Promise.all(clients.slice(1).map(async runner => assert.deepEqual(await runner.metadata(), names)));
+  const explicit = ({group}) => lane === 'owner-tasks' && owner.fixed_core.includes(group);
+  if (explicit(batches[0])) {
+    await clients[0].run([], names);
+    clients.pop();
+  }
+  const first = clients.length;
+  for (const batch of batches.slice(first)) clients.push(client(explicit(batch)));
+  await Promise.all(clients.slice(first).map(async runner => assert.deepEqual(await runner.metadata(), names)));
   const queue = batches.entries();
   const results = new Array(batches.length);
   const width = process.platform === 'darwin' && process.env.PROTEAN_QUALIFICATION_COMMIT ? 4 : clients.length;

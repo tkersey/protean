@@ -2,6 +2,7 @@ const std = @import("std");
 const QualificationGroups = struct {
     owner: []const []const []const u8,
     realization_owner: []const usize,
+    fixed_core: []const usize,
     concurrency: []const usize,
     laws: []const []const []const u8,
     adaptive: []const []const []const u8,
@@ -214,6 +215,7 @@ const BuildGraph = struct {
         s.nativeSetup();
         s.hostEnvironment();
         s.nativeTargetModules();
+        s.configureAheadGenerator();
         s.nativeEnvironmentSetup();
         s.replayCompilers();
         s.workspaceGeneral();
@@ -329,6 +331,25 @@ const BuildGraph = struct {
         });
         s.isolateHorosSnapshot(dep);
         return dep;
+    }
+
+    fn configureAheadGenerator(s: *BuildGraph) void {
+        const direct = s.b.option(
+            bool,
+            "direct-ahead-generator",
+            "Use x86-64 direct code generation for the Linux host table generator",
+        ) orelse false;
+        if (!direct) return;
+        if (!linuxX86(s.b.graph.host) or s.ahead == null or s.optimize != .safe)
+            @panic("direct-ahead-generator needs a Linux x86-64 host and safe ahead build");
+        const registry = s.native_kosmos.import_table.get("ahead_registry").?;
+        for (registry.import_table.values()) |entry| {
+            const index = entry.root_source_file.?.generated.index;
+            const producer = s.b.graph.generated_files.items[@backingInt(index)];
+            const generator = producer.cast(std.Build.Step.Run).?.producer.?;
+            std.debug.assert(std.mem.eql(u8, generator.name, "ahead-generate"));
+            generator.use_llvm = false;
+        }
     }
 
     fn isolateHorosSnapshot(s: *BuildGraph, dep: *std.Build.Dependency) void {
@@ -1855,8 +1876,13 @@ const BuildGraph = struct {
         // Zig does not collect test declarations from named dependency modules.
         // Run the runtime's own root explicitly; the integration root above
         // independently exercises its public task owner with authored programs.
+        const units = s.b.step(
+            "check-native-units",
+            "Run the native runtime unit tests, including storage and recovery",
+        );
         const native_unit_tests = s.nativeTestRoot(s.checked_environment);
-        _ = s.native_graph.testModule(s.native_owner_support, native_unit_tests);
+        _ = s.native_graph.testModule(units, native_unit_tests);
+        s.native_owner_support.dependOn(units);
         const evaluator_unit_tests = s.nativeTestRoot(s.checked_launch);
         _ = s.native_graph.testModule(s.native_owner_support, evaluator_unit_tests);
         const crash_module = s.native_graph.module("test/protean/native_recovery_crash.zig");
@@ -1953,6 +1979,7 @@ const BuildGraph = struct {
             "test/protean/qualification_tests.test.mjs",
             "test/protean/qualification_process.test.mjs",
             "test/protean/qualification_plan.test.mjs",
+            "test/protean/verify_product.test.mjs",
         });
         s.check.dependOn(&pure.step);
         const inventory = nativeCheckCommand(s.b);

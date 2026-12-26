@@ -13579,10 +13579,7 @@ fn s6cGuardRefusal(cell: fair.S6cCell) !void {
     try service.validateWorkspace(a, started.task);
 }
 
-test "native_certification. L6 no refusal escapes the pump: guarded reference calls" {
-    const sites = [_]evaluator.RefusalSite{
-        .advance, .pump, .retain, .copy, .publish, .observe, .runtime,
-    };
+fn s6cGuardRefusals(sites: []const evaluator.RefusalSite) !void {
     var failed: u32 = 0;
     for (fair.s6c_faults) |fault| for (sites) |site| {
         const cell: fair.S6cCell = .{ .site = site, .fault = fault };
@@ -13592,6 +13589,18 @@ test "native_certification. L6 no refusal escapes the pump: guarded reference ca
         };
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: execution" {
+    try s6cGuardRefusals(&.{ .advance, .pump });
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: quantum 1" {
+    try s6cGuardRefusals(&.{ .retain, .copy, .runtime });
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: publication" {
+    try s6cGuardRefusals(&.{ .publish, .observe });
 }
 
 var s6c_adaptive: struct {
@@ -15414,7 +15423,7 @@ fn closeAfterSelection(supplied: bool, retain_job: bool, failure: CloseFailure) 
     try std.testing.expectEqual(failure != .none, namespace.store.fenced);
 }
 
-test "native_certification. close retries after surrender fails before or during settlement" {
+test "native_selected. close retries after surrender fails before or during settlement" {
     try closeAfterSelection(true, false, .none);
     try closeAfterSelection(false, true, .reserve);
     try closeAfterSelection(true, true, .settlement);

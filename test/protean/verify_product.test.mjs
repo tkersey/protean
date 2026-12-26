@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import {execFileSync, spawnSync} from 'node:child_process';
+import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import test from 'node:test';
+
+const source = resolve(import.meta.dirname, '../..');
+const runtime = `#!/usr/bin/env node
+if (process.argv[2] !== 'describe-build') process.exit(64);
+const bytes = process.getBuiltinModule('fs').readFileSync(process.argv[1]);
+console.log(JSON.stringify({artifact_sha256: process.getBuiltinModule('crypto').hash('sha256', bytes),
+  artifact_bytes: String(bytes.length), program: 'fixture'}));
+`;
+
+function fixture(t) {
+  const scratch = mkdtempSync(join(tmpdir(), 'protean release ü '));
+  t.after(() => rmSync(scratch, {recursive: true, force: true}));
+  const root = join(scratch, 'linked');
+  mkdirSync(join(scratch, 'actual'));
+  symlinkSync('actual', root, 'dir');
+  const product = join(root, 'product'), stage = join(root, 'stage'), destination = join(root, 'installed');
+  const archive = join(root, 'release.tar.gz'), binary = join(product, 'bin/protean');
+  mkdirSync(join(product, 'bin'), {recursive: true});
+  mkdirSync(join(product, 'protean/adaptive'), {recursive: true});
+  mkdirSync(join(stage, 'adaptive-example'), {recursive: true});
+  writeFileSync(binary, runtime, {mode: 0o755});
+  writeFileSync(join(product, 'protean/adaptive/application.json'), '{}');
+  writeFileSync(join(product, 'protean/adaptive/program.bpi3'), 'ABL_BPI3');
+  copyFileSync(binary, join(stage, 'protean'));
+  writeFileSync(join(stage, 'protean.build.json'), execFileSync(binary, ['describe-build'], {timeout: 10000}));
+  cpSync(join(product, 'protean/adaptive'), join(stage, 'adaptive-program'), {recursive: true});
+  copyFileSync(join(source, 'tools/native/install.mjs'), join(stage, 'install.mjs'));
+  copyFileSync(join(source, 'docs/native-single-binary.md'), join(stage, 'RUNBOOK.md'));
+  copyFileSync(join(source, 'examples/adaptive/README.md'), join(stage, 'ADAPTIVE.md'));
+  for (const name of ['adaptive.example.json', 'skills'])
+    cpSync(join(source, 'examples/adaptive', name), join(stage, 'adaptive-example', name), {recursive: true});
+  function pack() {
+    execFileSync('tar', ['-czf', archive, '-C', stage, ...readdirSync(stage)], {timeout: 10000});
+  }
+  function verify() {
+    const result = spawnSync(process.execPath, [join(source, 'tools/native/verify_product.mjs'), archive, product, destination],
+      {cwd: root, timeout: 15000, encoding: 'utf8'});
+    assert.ifError(result.error);
+    return result;
+  }
+  return {archive, product, stage, destination, pack, verify};
+}
+
+test('release checks use the installed runtime and extracted adaptive files and preserve the archive', t => {
+  const {archive, product, stage, destination, pack, verify} = fixture(t);
+  pack();
+  const bytes = readFileSync(archive);
+  const result = verify();
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(readFileSync(archive), bytes);
+  rmSync(product, {recursive: true});
+  rmSync(stage, {recursive: true});
+  const installed = join(destination, 'bin/protean');
+  const manifest = JSON.parse(execFileSync(installed, ['describe-build'], {timeout: 10000}));
+  assert.equal(realpathSync(installed), join(realpathSync(destination), 'lib/protean/runtimes', manifest.artifact_sha256, 'protean'));
+  assert.equal(readFileSync(join(destination, 'protean/adaptive/application.json'), 'utf8'), '{}');
+  assert.equal(readFileSync(join(destination, 'protean/adaptive/program.bpi3'), 'utf8'), 'ABL_BPI3');
+});
+
+for (const file of ['protean', 'install.mjs', 'adaptive-program/application.json', 'adaptive-program/program.bpi3',
+  'adaptive-example/skills/tool-construction/SKILL.md']) {
+  test('refuses changed archive member ' + file, t => {
+    const {stage, pack, verify} = fixture(t);
+    writeFileSync(join(stage, file), 'changed');
+    pack();
+    const result = verify();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Command failed: cmp/);
+    assert(result.stderr.includes(file));
+  });
+}
+
+test('an installer pointing outside the archive fails even with matching contents', t => {
+  const {stage, pack, verify} = fixture(t);
+  const installer = join(stage, 'install.mjs');
+  rmSync(installer);
+  symlinkSync(join(source, 'tools/native/install.mjs'), installer);
+  pack();
+  const result = verify();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /expected an independent regular file at install\.mjs/);
+});
+
+test('checks the whole build manifest even when executable hash and length match', t => {
+  const {stage, pack, verify} = fixture(t);
+  const path = join(stage, 'protean.build.json'), manifest = JSON.parse(readFileSync(path));
+  writeFileSync(path, JSON.stringify({...manifest, program: 'different'}) + '\n');
+  pack();
+  const result = verify();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /installed runtime differs from packaged manifest/);
+});
+
+test('refuses unexpected release payloads', t => {
+  const {stage, pack, verify} = fixture(t);
+  writeFileSync(join(stage, 'extra'), '');
+  pack();
+  const result = verify();
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /unexpected release archive inventory/);
+});

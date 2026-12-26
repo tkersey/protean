@@ -21746,13 +21746,12 @@ fn runReconstruction(
         } }, .source_kind = .source_records, .exposures = .{ .items = &.{} } } },
     } else null;
     var stage: []const u8 = "setup";
-    errdefer std.debug.print("reconstruction {s} failure at {s}\n", .{ @tagName(scenario), stage });
     const a = std.testing.allocator;
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    try reconstructionRegistryOwner(.{
+    reconstructionRegistryOwner(.{
         .residual_stop = stop,
         .residual_order = order,
         .operator_failure = &operator_failure,
@@ -21767,7 +21766,12 @@ fn runReconstruction(
         .scratch = &scratch,
         .process = &process,
         .scenario = &scenario,
-    });
+    }) catch |err| {
+        std.debug.print("reconstruction {s} failure at {s}: {s}\n", .{
+            @tagName(scenario), stage, @errorName(err),
+        });
+        return err;
+    };
 }
 
 test "WORK-C09 operator disposes the refused cleanup attempt and resumes its owner" {
@@ -23274,6 +23278,11 @@ fn reconstructionPump(
     frame: std.mem.Allocator,
     current: anytype,
 ) !@typeInfo(@TypeOf(fixture.service.pump(frame))).error_union.payload {
+    if (residual_move != null and current.value.controller_epoch == 1) {
+        fixture.stage.* = "select first retired controller before further adoption";
+        try std.testing.expectEqual(null, current.value.controller_succession);
+        try selectPlacementResidual(fixture, frame);
+    }
     const step = s6cPump(fixture, frame, current.value) catch |err| {
         std.debug.print("reconstruction pump {s} epoch={d} revision={d} outcome={s} calls=" ++
             "{d} cleanup={d}\n", .{
@@ -28927,21 +28936,29 @@ fn parkProgressedResidual(
     row: native.testing.state.ControllerResidual,
 ) !void {
     const service = fixture.service;
+    fixture.stage.* = "reference progressed residual";
     var expected: contracts.workspace.Expected = .{
         .work = try workspaceRef(frame, .residual, row.id),
         .execution_revision = row.execution_revision,
         .control_revision = row.control_revision,
     };
     const task = fixture.task;
+    fixture.stage.* = "park progressed residual";
     const parked = try service.workspaceCommand(frame, "pause-progress", task, .{
         .work = .{ .park = expected },
     });
+    fixture.stage.* = "check residual park disposition";
     try std.testing.expect(parked.disposition != .rejected);
     const Residual = native.testing.state.ControllerResidual;
+    fixture.stage.* = "read parked residual";
     const held = try reconstructionRecord(Residual, fixture, frame, "controller_residual", row.id);
+    fixture.stage.* = "check parked residual schedule";
     try std.testing.expectEqual(.parked, held.schedule);
+    fixture.stage.* = "check parked residual revision";
     try std.testing.expectEqual(row.control_revision + 1, held.control_revision);
+    fixture.stage.* = "check parked residual cut";
     try std.testing.expect(contracts.eql(row.cut, held.cut));
+    fixture.stage.* = "validate parked residual";
     try service.validateWorkspace(frame, task);
     if (publication_case) |plan| {
         if (plan.subject == .parked_execution and plan.inject) {
@@ -28959,9 +28976,11 @@ fn parkProgressedResidual(
         }
     }
     expected.control_revision = held.control_revision;
+    fixture.stage.* = "advance parked residual";
     const resumed = try service.workspaceCommand(frame, "continue-progress", task, .{
         .work = .{ .advance = expected },
     });
+    fixture.stage.* = "check parked residual advance disposition";
     try std.testing.expect(resumed.disposition != .rejected);
 }
 
@@ -32406,6 +32425,56 @@ test "workspace commands replay controller cuts by record kind and id" {
 const ResidualMove = struct { build: u8, inspect: bool };
 var residual_move: ?ResidualMove = null;
 
+fn selectPlacementResidual(fixture: anytype, a: std.mem.Allocator) !void {
+    const first = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const queue = fixture.service.runnable;
+    const index = queue.find(.{ .task = fixture.task, .residual = first.residual.? }, 0) orelse
+        return error.MissingRunnable;
+    if (index >= queue.len) return error.SubjectSuspended;
+    const until = @max(queue.items(.until)[index], queue.items(.comparison_after)[index]);
+    if (until > std.Io.Clock.awake.now(fixture.io).nanoseconds) {
+        const ready: std.Io.Clock.Timestamp = .{
+            .clock = .awake,
+            .raw = .{ .nanoseconds = until },
+        };
+        try ready.wait(fixture.io);
+    }
+    queue.cursor = index;
+}
+
+fn offerProgressedResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    peer: []const u8,
+    bundle: []const u8,
+) !native.placement.Signed(native.placement.Offer) {
+    const sender = fixture.service;
+    fixture.stage.* = "cut residual for placement";
+    const cut = try sender.placementCut(a, subject);
+    fixture.stage.* = "check settled controller before residual placement";
+    const parent = (try sender.task(a, subject.task)).value;
+    try std.testing.expectEqual(1, parent.controller_epoch);
+    try std.testing.expectEqual(null, parent.controller_succession);
+    fixture.stage.* = "freeze residual for placement";
+    _ = try sender.placementFreeze(a, subject, peer, cut, @splat(85));
+    fixture.stage.* = "offer residual placement";
+    const offer = try sender.placementOffer(a, subject, peer, bundle);
+    fixture.stage.* = "close residual sender";
+    try sender.close(fixture.a);
+    fixture.service_open.* = false;
+    fixture.stage.* = "close residual source namespace";
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    return offer;
+}
+
 fn moveProgressedResidual(
     fixture: anytype,
     a: std.mem.Allocator,
@@ -32417,16 +32486,11 @@ fn moveProgressedResidual(
     const path = try std.fmt.allocPrint(a, "{s}/model-destination", .{root});
     const bundle = try std.fmt.allocPrint(a, "{s}/residual.par", .{root});
     const sender = fixture.service;
+    fixture.stage.* = "prepare residual destination peer";
     const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(82));
     var disclosure: u8 = 0;
-    var remote = try reconstructionDestinationPeer(
-        sender,
-        a,
-        row.task,
-        fixture.destination_identity.?,
-        key,
-        &disclosure,
-    );
+    const identity = fixture.destination_identity.?;
+    var remote = try reconstructionDestinationPeer(sender, a, row.task, identity, key, &disclosure);
     var local = remote;
     local.name = "source";
     local.site = .{
@@ -32434,6 +32498,8 @@ fn moveProgressedResidual(
         .namespace = sender.namespace.identity,
     };
     remote.native_build = @splat(route.build);
+    try std.testing.expectEqual(sender.profile.runtime_identity, row.cut.?.executable);
+    try std.testing.expect(!contracts.eql(remote.native_build, row.cut.?.executable));
     var sending = fixture.placement.*;
     sending.peers = &.{remote};
     const prior = sender.profile.placement;
@@ -32442,19 +32508,15 @@ fn moveProgressedResidual(
     };
     sender.profile.placement = &sending;
     const subject: p.Subject = .{ .task = row.task };
-    const cut = try sender.placementCut(a, subject);
-    _ = try sender.placementFreeze(a, subject, remote.name, cut, @splat(85));
-    const offer = try sender.placementOffer(a, subject, remote.name, bundle);
-    try sender.close(fixture.a);
-    fixture.service_open.* = false;
-    try fixture.namespace.close();
-    fixture.namespace_open.* = false;
+    const offer = try offerProgressedResidual(fixture, a, subject, remote.name, bundle);
+    fixture.stage.* = "open residual destination namespace";
     var namespace = try native.Namespace.open(fixture.a, fixture.io, path);
     defer support.expectCleanup(namespace.close());
     const receiving: p.Configuration = .{ .signing_key = key, .peers = &.{local} };
     var profile = fixture.profile;
     profile.placement = &receiving;
     profile.runtime_identity = remote.native_build;
+    fixture.stage.* = "start residual destination";
     var destination = try native.tasks.Service(Reconstruction.Types).init(
         fixture.a,
         fixture.io,
@@ -32465,12 +32527,21 @@ fn moveProgressedResidual(
         profile,
     );
     defer support.expectCleanup(destination.close(fixture.a));
+    errdefer std.debug.print("destination fenced={}\n", .{namespace.store.fenced});
+    fixture.stage.* = "accept residual placement";
     const arrived = try destination.placementAccept(a, "move", local.name, offer, bundle);
+    fixture.stage.* = "check residual placement verdict";
     try std.testing.expectEqual(.accepted, arrived.value.verdict);
+    fixture.stage.* = "validate accepted residual";
     if (route.inspect) try destination.validateWorkspace(a, row.task);
-    const receiver = .{ .service = &destination, .namespace = &namespace, .task = row.task };
-    try parkProgressedResidual(receiver, a, row);
+    try parkProgressedResidual(.{
+        .service = &destination,
+        .namespace = &namespace,
+        .task = row.task,
+        .stage = fixture.stage,
+    }, a, row);
     const archive = try std.fmt.allocPrint(a, "{s}/after-progress.par", .{root});
+    fixture.stage.* = "export destination after residual advance";
     _ = try destination.exportCheckpoint(a, row.task, archive);
 }
 
