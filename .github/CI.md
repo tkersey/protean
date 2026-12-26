@@ -1,14 +1,16 @@
 # CI feedback and qualification
 
-Hosted qualification runs in two stages, each with its own budget, and every
-product and test executable is built once:
+Hosted qualification measures elapsed time from the attempt start, including queue
+time. The terminal `native` job compares the current attempt with its complete
+job list. Each run job also has its own timeout.
 
 - **Build stage, 900 seconds,** from the start of the run attempt to the
-  completion of its last `Build /` job. Each build job compiles its lane's
-  product or test executables and uploads them.
+  completion of its last ordinary build. Authoring, storage and downstream
+  checks finish in their build jobs. Other lanes upload their compiled outputs.
 - **Run stage, 600 seconds,** from the last build's completion to the
-  completion of the last `Run /` job. Each run job downloads its lane's builds
-  and runs their checks; nothing in the run stage compiles Protean.
+  completion of the last `Run /` job, floored at zero. This clock starts
+  at the later of the ordinary builds and the product build. Each run job
+  can start as soon as its own build finishes.
 - **Product build, 1,500 seconds,** from the start of the run attempt to the
   completion of `Build / native`, which compiles the LLVM product.
 - **Promotion proof, 5,400 and 600 seconds,** from the start of the run attempt
@@ -71,7 +73,7 @@ lanes. It checks every tracked Zig file at the exact committed PR head, main
 push head, or manual-run head, including unchanged code. It runs the pinned
 auditor's tests and launcher integration probes, tests the added-lines check,
 runs `tools/check_added_lines.sh` against the base and head, then runs
-`tools/check-python-types.sh`.
+`tools/check-python-types.sh` and the storage model unit tests.
 
 Each build job runs `zig build qualify` with its lane's groups in a private
 checkout of the commit. Run jobs invoke the Node qualification runner directly
@@ -95,7 +97,10 @@ Ubuntu archive after it, and gives each mirror 20 seconds, so a stalled or
 unreachable mirror falls through to the next. Each test's start
 and finish is appended to the file `PROTEAN_QUALIFICATION_PROGRESS` names,
 which the job prints as it grows, so a job stopped by its time limit still shows
-which tests ran and for how long.
+which tests ran and for how long. Storage qualification runs the complete
+native unit executable in order and reports each recovery phase from before
+process launch through both reopens. Its standalone crash probe runs the same
+fixture without compiling the optional recurrence evaluator.
 
 Build jobs restore the dependency archives `setup` authenticates (the Kosmos
 and Horos packages and the source archives). Their cache key carries the host
@@ -105,18 +110,25 @@ target. Qualification seeds a restored archive only when its SHA-256 matches the
 lock, so a fallback only saves downloads. Only `authoring` saves the archives,
 and only on a main push, so a pull request restores main's archives and never
 saves its own: no pull request's dependency cache can evict main's. `authoring`
-fetches both packages, so the saved set is complete. No compiler cache or
+checks all three archive digests and the presence of both pinned Zig package
+archives. It stages only those five files under the restore step's primary
+key, so older pins from a fallback do not accumulate. An unseeded key
+can stay cold across a whole PR. No compiler cache or
 `zig-pkg` directory is saved: every build job compiles from source, and in an
 attempt the gate accepts every run job uses the builds of that attempt.
 `--prebuilt` also refuses outputs that `--build-only` did not finish for the
 same commit.
 The Node runner checks the commit and enforces the same test selection and
-time budget without downloading Zig packages.
+time budget. Hosted execution jobs use private scratch directories without
+installing Zig. The tool-free path admits only the prebuilt test, archive,
+smoke, placement and recovery commands. The test runner still checks every
+executable's Zig protocol version against 0.17.1.
 
 | Lane | Build job | Run job | Checks |
 | --- | --- | --- | --- |
 | `authoring` | `authoring-https` | | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. It builds and runs in one job, as before the split. |
-| `native` | `product` | `native-smoke`, `native-placement`, `realization-placement` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive. The run job verifies the downloaded product's manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
+| `storage` | `storage` | | Run the native runtime unit tests, including namespace, SQLite and store recovery, and the default-core crash/reopen probe. macOS-specific tests skip on Linux. |
+| `native` | `product` | `verify-product`, `native-smoke`, `native-placement`, `realization-placement` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive. The run job installs the archived runtime and verifies its manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
 | `concurrency` | `concurrency-tests` | `concurrency` | The build job compiles the plan and runtime-switch tests and the job-provider tests (owner groups listed under `concurrency`) with LLVM: compiled by the self-hosted backend each takes one to five minutes on a hosted runner, which put the realization runs past their limit. The job-provider tests check that every preparation, realization and verification job starts through the job provider and runs on a thread of its own; that does not depend on the test realization, so they run once, here. The run job runs these tests in four parallel groups. |
 | `owner-tasks` | `owner-tasks-tests` | `owner-tasks` | The run job executes every default-core owner test outside the required laws and concurrency lanes, including the root, admission and adaptive L6/L9 cells. |
 | `workspace-general` | `workspace-general-tests` | `workspace-general` | The run job executes every general workspace test, including the work, residual, boot, controller-root and guard cells. |
@@ -124,7 +136,7 @@ time budget without downloading Zig packages.
 | `promotion` | `promotion-tests` | `promotion` | The proof jobs `Proof build / promotion` and `Proof run / promotion`, described below, with their own budget. Only this lane compiles a promoted entry. |
 | `direct` | `direct-product` | `direct-smoke` | The build job compiles the product with direct Zig x86-64 code generation and Zig’s bundled Clang for SQLite and the POSIX shim and checks direct SHA-256 dispatch against the software oracle. That product is stripped: with the self-hosted backend's debug information it is 343 MB, over the 256 MiB the product reads to identify itself, while the LLVM release product keeps its debug information at 219 MB. The run job runs the same deployment smoke on the downloaded product. |
 | `laws` | `laws-tests` | `laws` | The build job compiles the root-execution law tests of the owner task suite and runs `check-realization-blind`, whose controls are compile-time rejections; the run job runs the laws, described below, from the downloaded test executable. |
-| `realization-direct` | `realization-direct-tests` | `realization-direct-recovery`, `realization-direct` | The build job compiles, with `-Dtest-realization=direct`, the test executable of the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json` (the executor transcript law, the generated root workloads and the certification tests, which run on core roots under every test realization) and the recovery probe. The run job executes the kill/reopen recovery fixture and the tests that exercise the selected realization. The default-core owner suite runs the fixed-core fixtures. |
+| `realization-direct` | `realization-direct-tests` | `realization-direct-recovery`, `realization-direct` | The build job compiles, with `-Dtest-realization=direct`, the test executable of the native task owner groups listed under `realization_owner` in `tools/native/qualification_groups.json` (including the executor transcript law, generated root workloads and certification fixtures) and the recovery probe. The run job executes the kill/reopen recovery fixture and the tests that exercise the selected realization. The default-core owner suite runs the fixed-core fixtures. |
 | `realization-lockstep` | `realization-lockstep-tests` | `realization-lockstep-recovery`, `realization-lockstep` | The same with `-Dtest-realization=lockstep`, so every unpinned root turn is a core-versus-direct differential. |
 | `downstream` | `downstream` | | Independently acquire, authenticate, package, build, install and execute the public `addNativeSystem` consumer on the compiled tier; its identity does not depend on `-Dahead`, so it still equals the release product's; reject altered Horos and Kosmos inputs. It builds and runs in one job: the consumer build is the check. The harness allows the consumer build the lane's budget less two minutes and itself the budget less one, 780 and 840 seconds in the build stage. |
 
@@ -152,6 +164,12 @@ checks use Zig's self-hosted backend. The unfiltered ReleaseSafe workspace
 suite uses LLVM, as do the native promotion proof and the products of
 `native` and `downstream`.
 
+Hosted `product` and `ahead-tests` use `-Ddirect-ahead-generator=true` for
+Kosmos's Linux x86-64 host tool that proves and emits the packaged core table.
+Only that generator uses the direct Zig backend. The final product and ahead
+tests still use LLVM for compiled guest tail calls. The promotion proof and
+macOS builds keep their existing generator backend.
+
 The `realization_owner` and `concurrency` lists in
 `tools/native/qualification_groups.json` select groups from `owner`. Those
 lanes compile only their selected tests. The hosted `owner-tasks` and
@@ -167,7 +185,10 @@ LLVM. `zig build check-native-owner-tasks` runs the entire owner executable.
 The hosted owner and workspace jobs each distribute one compiled executable
 across parallel run jobs. Each job validates the entire test inventory, then
 takes its share by rotating through the workers in group and executable order.
-The workspace suite assigns isolated matrix tests first. The work fence
+Both suites assign isolated tests first. Four owner jobs share the work.
+The guarded reference matrix covers all five faults at seven sites, split
+into execution, single-quantum and publication processes. The long work trace
+refusal runs separately as well. Seven jobs share the workspace suite. The work fence
 tests for record and teardown failures run on separate workers. A third
 worker runs the residual and boot fence cases.
 `PROTEAN_QUALIFICATION_SHARD` identifies the part and total for one prebuilt
@@ -175,13 +196,13 @@ Linux suite. Each selected L6 and L9 matrix still gets its own process.
 The terminal gate checks every expected partition name and its conclusion on
 the current attempt.
 
-The certification and transfer fixtures explicitly launch core roots. The
-promotion and outside-output tests use those fixtures or host facilities.
-The Linux runner verifies that the default-core owner suite owns every such
-test it removes from the two realization runs. Each realization still runs
-the executor transcripts, generated root workloads, guest primitives and
-kill/reopen probes. An explicit local run of either realization retains its
-whole group selection.
+The `fixed_core` indices identify whole groups that the two Linux realization
+jobs compile but leave to the default owner run. Their owner processes require
+explicit root selection. Both an unpinned launch and opening default roots
+abort such a process, including isolated matrix processes. The close-retry
+fixture uses both supplied and service-owned roots. Its `native_selected`
+group runs on core, direct and lockstep alongside the existing mode-sensitive
+checks. Explicit local realization runs retain their whole group selection.
 
 `zig build check` derives both inventories from `native_owner_tests.zig` and
 `workspace_programs.zig` under `test/protean` and the Zig files they import.
@@ -194,13 +215,16 @@ program, application-assets, dependency, compiler, target and backend
 identities to match the product. Full local qualification makes the same
 comparison within one run.
 
-The `native` run job retains, for 14 days, the Linux x86-64 product it
-qualified: the build job packs, with `PROTEAN_PRODUCT_ARCHIVE`, the executable
-it built, its `describe-build` manifest, the adaptive program, the installer,
-the runbook and the adaptive example, and hands the archive over with the
-product; the run job uploads it only after its checks of that product pass.
-Releases attach this archive as the Linux platform asset. Local qualification
-packages the macOS product the same way.
+The one-day build handoff contains the product and release archive.
+`Run / native` checks a private copy against the downloaded archive's SHA-256.
+It checks the inventory and file contents on that copy, runs its installer,
+compares the installed runtime's complete manifest and retained executable,
+then runs smoke and both placement checks using the installed runtime and
+extracted adaptive program. It records the unchanged archive's SHA-256.
+Only after every stage, job and downstream identity comparison succeeds does
+the terminal job recheck those bytes and retain the Linux archive for 14 days.
+For release use the successful terminal job's commit, attempt and digest.
+Local qualification packages the macOS product using the same contents.
 
 ## Self-hosted fallback
 
@@ -212,9 +236,9 @@ runs from other repositories. `workflow_run` uses the workflow from the default
 branch. Dispatch the macOS workflow manually to cover a hosted queue that never
 starts.
 
-The macOS workflow runs five lanes on the self-hosted runner, one job each and
+The macOS workflow runs six lanes on the self-hosted runner, one job each and
 one at a time (`max-parallel: 1`), then a terminal `macOS fallback` job that
-requires all five. The native, downstream and realization jobs must finish
+requires all six. The native, storage, downstream and realization jobs must finish
 within 600 seconds of each lane's start under the 2026-11-26 budget. The
 `promotion` lane builds the one-entry AOT promotion proof. The 2026-12-05
 budget for that job and its qualification deadline are both 5,400 seconds.
@@ -223,12 +247,13 @@ after 20 minutes. The budget step measures elapsed time. A job that times
 out before qualification finishes has an incomplete result. A lane job also spends time on the runner before its first
 step, which a 10-minute timeout left too short for a lane that finished close to
 its budget. The stage budgets apply to the hosted workflow. The `lanes` list in
-`tools/native/qualification_groups.json` records the five fallback selections
+`tools/native/qualification_groups.json` records the six fallback selections
 and the Linux lanes of local full qualification.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
 | `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement`, `concurrency`, `ahead` | TigerStyle and its launcher fixtures; authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; one build of the LLVM product with the packaged core compiled ahead of time; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`; the plan, runtime-switch and job-provider tests; the ahead-of-time certification checks. |
+| `storage` | `storage` | Native runtime units, including Apple-specific durability tests, core process-death recovery and the default power-cut workloads. Requires uv and the system C compiler. |
 | `promotion` | `promotion` | The one-entry AOT promotion proof. |
 | `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
 | `realization-direct` | `realization-direct` | The hosted lane's build and run in one job: the owner-realization test executable and the recovery probe built with `-Dtest-realization=direct`, then the kill/reopen recovery fixture and the owner groups. |
@@ -236,7 +261,7 @@ and the Linux lanes of local full qualification.
 
 The macOS fallback runs the full realization group selections, including the
 certification fixtures, as well as the owner laws, crash recovery and placement
-checks. Full local qualification on macOS runs the same five lanes in this order with their fallback deadlines.
+checks. Full local qualification on macOS runs the same six lanes in this order with their fallback deadlines.
 The first lane's deadline counts from `zig build` start. The native lane runs two
 Zig build commands with up to four jobs each. After setup and ahead-root
 preparation, one branch starts the packaged-core product and ahead tests. The
@@ -789,6 +814,14 @@ at quantum 256 change their cut at 128, and all 5 at quantum 0 change theirs at
 256. The `laws` group runs it on the core; the direct and lockstep owner
 groups run it on theirs.
 
+An ARM64 Darwin cross-build on Linux can check compilation and linking.
+The native tests select host modules when the target OS or architecture
+differs from the host. A Darwin target flag on the Linux owner job would
+therefore still exercise Linux. The macOS lane runs the executable to read
+its own identity, verifies the Mach-O signature and linkage, exercises
+placement under the sandbox, and tests Apple-specific SQLite and full-sync
+behavior on the native host.
+
 The fallback is a separate workflow and check, so it never replaces or hides a
 hosted result. Only Linux x86-64 defines the `owner-tasks` and `workspace-general`
 qualification groups. The macOS fallback omits those full suites and the direct
@@ -900,8 +933,9 @@ builds, as on macOS, keep 4,096. Measured as above, the two laws took 114 s and
 88 s instead of 740 s and 685 s.
 
 The hosted core lanes run the complete native task-owner and general workspace
-suites. The adaptive and projection owner suites, owner support and
-crash recovery on core, source-oracle correspondence, and the recurrence
+suites. Storage qualification also takes the native runtime units and core
+crash probe from owner support. The remaining owner support checks, adaptive
+and projection suites, source-oracle correspondence and the recurrence
 driver's capture/SIGKILL/reopen witnesses remain local diagnostics. Their build
 steps include `check-native-owner-adaptive`, `check-native-owner-support`,
 `check-workspace-semantics` and `check-recurrence-driver`.
@@ -973,7 +1007,8 @@ two builds exercised the same transitions.
 
 ### Native storage recovery
 
-On macOS arm64, `zig build check-storage-power -Dnative=true` exercises effect
+Both hosts run `zig build qualify -- --lane storage`. The macOS arm64 lane
+includes `zig build check-storage-power -Dnative=true`, which exercises effect
 dispatch and capture, fresh namespace creation, interrupted sealing, and a
 second power cut while SQLite replays a hot rollback journal. For a failed
 ready-marker or submission-seal sync it keeps the bytes readable in the same
@@ -1032,8 +1067,9 @@ jobs do. Each group receives its lane's budget in
 the product build (1,500) and the promotion build; `tools/native/qualification_budget.mjs` holds these bounds
 for `qualify` and the downstream witness. Full qualification runs the lanes that
 `tools/native/qualification_groups.json` records for the host, in order: on
-macOS the five fallback lanes, on Linux `native`, `owner-tasks`, `workspace-general`,
-`laws`, `direct`, `downstream`, `realization-direct` and `realization-lockstep`. `--lane NAME` runs
+macOS the six fallback lanes, on Linux `native`, `storage`, `owner-tasks`,
+`workspace-general`, `laws`, `direct`, `downstream`, `realization-direct`
+and `realization-lockstep`. `--lane NAME` runs
 one of them. Each group of a host's inventory is either run by one of its lanes,
 directly or as a prerequisite, or listed under `omitted` for that host, and
 `zig build qualify` refuses a table that breaks this for either host. macOS

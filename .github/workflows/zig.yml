@@ -15,7 +15,7 @@ defaults:
   run:
     shell: bash
 env:
-  PROTEAN_INPUTS: protean-inputs-v2-linux-x86_64-
+  PROTEAN_INPUTS: protean-inputs-v3-linux-x86_64-
 jobs:
   tiger-style:
     name: TigerStyle
@@ -59,6 +59,8 @@ jobs:
         run: command -v uv >/dev/null || pipx install uv==0.13.11
       - name: Type-check every Python file with ty
         run: bash tools/check-python-types.sh
+      - name: Check simulated storage cuts and recovery expectations
+        run: uv run --no-project python -B test/protean/storage/test_power_loss.py
   build-authoring:
     name: Build / authoring / linux-x86_64
     runs-on: ubuntu-22.04
@@ -86,11 +88,15 @@ jobs:
         id: inputs
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: |
-            .zig-cache/p
-            .protean-native/inputs
+          path: .protean-native/archives
           key: ${{ env.PROTEAN_INPUTS }}${{ hashFiles('build.zig.zon', 'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json') }}
           restore-keys: ${{ env.PROTEAN_INPUTS }}
+      - name: Seed the Zig package and source archives
+        if: steps.inputs.outputs.cache-matched-key
+        run: |
+          mkdir -p "$ZIG_GLOBAL_CACHE_DIR/p"
+          mv .protean-native/archives .protean-native/inputs
+          mv .protean-native/inputs/packages/*.tar.gz "$ZIG_GLOBAL_CACHE_DIR/p/"
       - name: Install native isolation tools
         if: env.LANE_TOOLS
         run: &install-tools |
@@ -135,17 +141,30 @@ jobs:
         if: env.LANE_KEEPS_INPUTS && github.event_name == 'push' && steps.inputs.outputs.cache-hit != 'true'
         run: |
           shopt -s nullglob
-          mkdir -p .protean-native/inputs
-          archives=(.zig-cache/protean-qualification/*/checkout-*/source/.protean-native/inputs/*.{tar.gz,zip})
-          if [ "${#archives[@]}" -gt 0 ]; then cp "${archives[@]}" .protean-native/inputs/; fi
+          sources=("$ZIG_GLOBAL_CACHE_DIR"/protean-qualification/*/checkout-*/source/.protean-native/inputs)
+          test "${#sources[@]}" -eq 1
+          rm -rf -- .protean-native/archives
+          mkdir -p .protean-native/archives/packages
+          cd .protean-native/archives
+          lock=../../conformance/protean/dependencies.lock.json
+          checksums="$RUNNER_TEMP/sources.sha256"
+          jq -er '"\(.boundary.archive.sha256)  horos-\(.boundary.commit).tar.gz",
+                  "\(.world.archive.sha256)  kosmos-\(.world.commit).tar.gz"' "$lock" > "$checksums"
+          jq -er '.sqlite.archive | "\(.sha256)  \(.root).zip"' \
+            ../../conformance/protean/native-dependencies.lock.json >> "$checksums"
+          while read -r _ file; do cp "${sources[0]}/$file" .; done < "$checksums"
+          sha256sum --check --strict "$checksums"
+          for dep in boundary world; do
+            package=$(jq -er --arg dep "$dep" '.[$dep].package.zigHash' "$lock")
+            test -s "$ZIG_GLOBAL_CACHE_DIR/p/$package.tar.gz"
+            cp "$ZIG_GLOBAL_CACHE_DIR/p/$package.tar.gz" packages/
+          done
       - name: Keep main's authenticated dependency archives
         if: env.LANE_KEEPS_INPUTS && github.event_name == 'push' && steps.inputs.outputs.cache-hit != 'true'
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         with:
-          path: |
-            .zig-cache/p
-            .protean-native/inputs
-          key: ${{ env.PROTEAN_INPUTS }}${{ hashFiles('build.zig.zon', 'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json') }}
+          path: .protean-native/archives
+          key: ${{ steps.inputs.outputs.cache-primary-key }}
       - name: Retain the build identity for comparison
         if: env.LANE_IDENTITY
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -167,6 +186,14 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 1
+  build-storage:
+    name: Build / storage / linux-x86_64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      LANE: storage
+      LANE_GROUPS: storage
+    steps: *build-steps
   build-native:
     name: Build / native / linux-x86_64
     runs-on: ubuntu-22.04
@@ -193,7 +220,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     outputs:
-      shards: '["1/3","2/3","3/3"]'
+      shards: '["1/4","2/4","3/4","4/4"]'
     env:
       LANE: owner-tasks
       LANE_GROUPS: owner-tasks
@@ -274,7 +301,9 @@ jobs:
       LANE: native
       LANE_GROUPS: native-smoke,native-placement,realization-placement
       LANE_TOOLS: bubblewrap strace
-      LANE_RETAINS_PRODUCT: 'true'
+      LANE_VERIFY_PRODUCT: 'true'
+    outputs:
+      archive: ${{ steps.execute.outputs.archive }}
     steps: &run-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -283,12 +312,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '26.9.0'
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: '0.17.1'
-          mirror: https://zigmirror.com
-          use-tool-cache: true
-          use-cache: false
       - name: Install native isolation tools
         if: env.LANE_TOOLS
         run: *install-tools
@@ -299,8 +322,9 @@ jobs:
       - name: Unpack the ${{ env.LANE }} builds
         run: mkdir "$RUNNER_TEMP/artifacts" && tar -C "$RUNNER_TEMP/artifacts" -xf "$RUNNER_TEMP/$LANE.tar"
       - name: Run ${{ env.LANE_GROUPS }}
+        id: execute
         env:
-          ZIG_DEBUG_CMD: '1'
+          CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           echo "$(grep -m 1 '^model name' /proc/cpuinfo) $(grep -m 1 -o -w -E 'sha_ni|avx2' /proc/cpuinfo | tr '\n' ' ')"
           export PROTEAN_QUALIFICATION_PROGRESS="$RUNNER_TEMP/qualification-progress.log"
@@ -308,19 +332,17 @@ jobs:
           tail -n +1 -f "$PROTEAN_QUALIFICATION_PROGRESS" &
           progress=$!
           trap 'kill "$progress"' EXIT
-          export PROTEAN_ZIG_EXE="$(command -v zig)"
-          node tools/native/qualify.mjs "$ZIG_LOCAL_CACHE_DIR" "$ZIG_GLOBAL_CACHE_DIR" '' \
+          if [ -n "${LANE_VERIFY_PRODUCT:-}" ]; then
+            export PROTEAN_PRODUCT_ARCHIVE="$RUNNER_TEMP/artifacts/protean-x86_64-linux-musl-$CANDIDATE.tar.gz"
+            checksum=$(sha256sum "$PROTEAN_PRODUCT_ARCHIVE")
+            export PROTEAN_PRODUCT_SHA256="${checksum%% *}"
+          fi
+          node tools/native/qualify.mjs "$RUNNER_TEMP/local" "$RUNNER_TEMP/global" '' \
             --budget-seconds 600 --prebuilt "$RUNNER_TEMP/artifacts" --group "$LANE_GROUPS"
-      - name: Retain the qualified native product
-        if: env.LANE_RETAINS_PRODUCT
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: protean-x86_64-linux-musl-${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
-          path: ${{ runner.temp }}/artifacts/protean-x86_64-linux-musl-${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
-          archive: false
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 14
+          if [ -n "${LANE_VERIFY_PRODUCT:-}" ]; then
+            sha256sum --check --strict <<<"$checksum"
+            echo "archive=$PROTEAN_PRODUCT_SHA256" >> "$GITHUB_OUTPUT"
+          fi
   run-concurrency:
     name: Run / concurrency / linux-x86_64
     needs: build-concurrency
@@ -425,7 +447,7 @@ jobs:
     steps: *run-steps
   native:
     name: native
-    needs: [tiger-style, build-authoring, build-native, build-concurrency, build-ahead, build-downstream, build-direct,
+    needs: [tiger-style, build-authoring, build-storage, build-native, build-concurrency, build-ahead, build-downstream, build-direct,
       build-owner-tasks, build-workspace-general, build-laws, build-realization-direct, build-realization-lockstep,
       run-native, run-concurrency, run-ahead, run-owner-tasks, run-workspace-general, run-direct, run-laws,
       run-realization-direct, run-realization-lockstep, proof-build, proof-run]
@@ -508,3 +530,29 @@ jobs:
           test "$proved" -le 5400
           test "$ran" -le 600
           test "$checked" -le 600
+      - name: Retrieve the tested archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: builds-native
+          path: ${{ runner.temp }}
+      - name: Match the archive installed by the native checks
+        env:
+          CANDIDATE: ${{ github.event.pull_request.head.sha || github.sha }}
+          DIGEST: ${{ needs.run-native.outputs.archive }}
+        run: |
+          asset="protean-x86_64-linux-musl-$CANDIDATE.tar.gz"
+          mkdir "$RUNNER_TEMP/artifacts"
+          cd "$RUNNER_TEMP/artifacts"
+          tar -xf "$RUNNER_TEMP/native.tar" "./$asset"
+          [[ $DIGEST =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  $asset" | sha256sum --check --strict
+          echo "Qualified $asset SHA-256 $DIGEST on attempt $GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the qualified native product
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: protean-x86_64-linux-musl-${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
+          path: ${{ runner.temp }}/artifacts/protean-x86_64-linux-musl-${{ github.event.pull_request.head.sha || github.sha }}.tar.gz
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14

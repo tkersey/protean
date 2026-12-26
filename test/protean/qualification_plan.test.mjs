@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 
 const root = new URL('../..', import.meta.url).pathname;
-const essential = ['tigerstyle', 'tigerstyle-integration', 'setup', 'product', 'native-smoke', 'native-placement',
+const essential = ['storage', 'tigerstyle', 'tigerstyle-integration', 'setup', 'product', 'native-smoke', 'native-placement',
   'realization-placement', 'concurrency', 'ahead', 'downstream-identity', 'realization-direct-tests',
   'realization-direct-recovery', 'realization-direct', 'realization-lockstep-tests',
   'realization-lockstep-recovery', 'realization-lockstep'];
@@ -187,6 +187,14 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
     writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
     mkdirSync(join(repo, 'test/protean'), {recursive: true});
+    writeFileSync(join(repo, 'tools/native/verify_product.mjs'), `import {mkdirSync, writeFileSync} from 'node:fs';
+mkdirSync(process.argv[4] + '/bin', {recursive: true});
+writeFileSync(process.argv[4] + '/bin/protean', 'installed');
+console.log('verify archive', process.argv[2]);
+`);
+    writeFileSync(join(repo, 'test/protean/installations.mjs'), `import {readFileSync} from 'node:fs';
+console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
+`);
     for (const file of ['native_placement', 'native_adaptive'])
       writeFileSync(join(repo, 'test/protean', file + '.mjs'), "console.log('product probe', process.argv.slice(1));\n");
     writeFileSync(join(repo, 'test/protean/native_recovery_crash.mjs'), "console.log('recovery probe', process.argv[2]);\n");
@@ -220,13 +228,13 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
       const output = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(linux),
         'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '',
         ...(prebuilt ? ['--prebuilt', artifacts] : []), '--group', assignments.join(',')],
-      {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true', GITHUB_ACTIONS: actions}});
+      {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: prebuilt ? undefined : '/usr/bin/true', GITHUB_ACTIONS: actions}});
       assert.deepEqual([...output.matchAll(/^owner assignment (.+)$/gm)].map(row => row[1]), assignments);
     }
     const qualifyShard = (lane, prebuilt) => execFileSync(process.execPath, ['--import',
       'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
       join(scratch, 'local'), join(scratch, 'global'), '', ...(prebuilt ? ['--prebuilt', artifacts] : []),
-      '--group', lane], {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: '/usr/bin/true',
+      '--group', lane], {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: prebuilt ? undefined : '/usr/bin/true',
         PROTEAN_QUALIFICATION_SHARD: '2/3'}});
     for (const lane of ['owner-tasks', 'workspace-general']) {
       assert(qualifyShard(lane, true).includes('partition ' + lane + ' 2/3'));
@@ -244,6 +252,27 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
         assert(output.includes('owner assignment ' + (prebuilt ? lane : 'undefined')));
       }
     }
+    mkdirSync(join(artifacts, 'product/bin'), {recursive: true});
+    writeFileSync(join(artifacts, 'product/bin/protean'), 'raw');
+    const runPrebuilt = (group, overrides, flag = '--group') => execFileSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), '', '--prebuilt', artifacts, flag, group],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: undefined,
+      PROTEAN_PRODUCT_ARCHIVE: join(artifacts, 'release.tar.gz'), ...overrides}});
+    const release = runPrebuilt('native-smoke,native-placement,realization-placement');
+    assert.match(release, /verify archive .*release.tar.gz/);
+    assert.equal([...release.matchAll(/installed\/bin\/protean/g)].length, 3);
+    assert.throws(() => runPrebuilt('storage'), /not a prebuilt executable check/);
+    assert.throws(() => runPrebuilt('downstream-identity'), /not a prebuilt executable check/);
+    const compiler = {PROTEAN_ZIG_EXE: '/usr/bin/true'};
+    for (const output of [runPrebuilt('downstream', compiler, '--lane'),
+      runPrebuilt('downstream-identity,native-smoke', compiler)]) {
+      assert.equal([...output.matchAll(/^verify archive /gm)].length, 1);
+      assert.match(output, /downstream reference installed/);
+    }
+    const raw = runPrebuilt('downstream-identity', {...compiler, PROTEAN_PRODUCT_ARCHIVE: undefined});
+    assert.doesNotMatch(raw, /verify archive/);
+    assert.match(raw, /downstream reference raw/);
     const fakeZig = join(scratch, 'zig.mjs');
     writeFileSync(fakeZig, `#!${process.execPath}
 import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
@@ -275,9 +304,25 @@ if (args[0] === 'build') {
       encodeURIComponent(darwin), 'tools/native/qualify.mjs', join(scratch, 'local'), join(scratch, 'global'), '', ...options],
     {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: fakeZig, ...opts}});
     const calls = output => [...output.matchAll(/^zig args (.+)$/gm)].map(row => JSON.parse(row[1]));
+    const linuxBuilds = group => calls(execFileSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), '', '--group', group],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: fakeZig}}));
+    const generator = '-Ddirect-ahead-generator=true';
+    const packaged = linuxBuilds('product,ahead-tests');
+    assert.equal(packaged.length, 2);
+    assert(packaged.every(args => args.includes(generator) && !args.includes('-Dnative-direct=true')));
+    const storage = linuxBuilds('storage')[0];
+    assert(storage.includes('check-native-units') && storage.includes('check-native-recovery-crash'));
+    assert(!storage.includes('check-storage-power') && !storage.includes(generator));
+    const macStorage = calls(mac(['--lane', 'storage']))[0];
+    assert([storage, macStorage].every(args => args.includes('-Dqualify-storage=true')));
+    assert(macStorage.includes('check-storage-power') && macStorage.includes('check-native-units') &&
+      macStorage.includes('check-native-recovery-crash'));
     const output = mac(['--lane', 'native'], {PAIR: scratch});
     const builds = calls(output);
     assert.equal(builds.length, 2);
+    assert(builds.every(args => !args.includes(generator)));
     const core = builds.find(args => args.includes('check-realization-blind'));
     const ahead = builds.find(args => args.includes('protean'));
     assert.deepEqual(core.slice(1, core.indexOf('-Doptimize=safe')), ['check-protean', 'check-native-hash',

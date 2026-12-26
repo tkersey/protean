@@ -93,11 +93,13 @@ The command checks out that commit in a private directory before running its che
 Both hosts run TigerStyle and its launcher fixtures, setup,
 authoring and the bundled-Clang witness, SHA-256 for the baseline CPU against
 the software oracle, the realization laws, the native product with its smoke and
-placement checks, the owner laws and crash recovery on the `direct` and
+placement checks, native runtime units, core crash recovery, the owner laws
+and crash recovery on the `direct` and
 `lockstep` realizations, and an independent downstream consumer whose build
 identity must match the product. Linux also runs the complete core task-owner
 suite across `owner-tasks`, `laws` and `concurrency`, and the general workspace
-suite in `workspace-general`. macOS runs the AOT promotion proof.
+suite in `workspace-general`. macOS runs the AOT promotion proof and the native
+power-loss model. Its storage lane needs uv and the system C compiler.
 On Linux the baseline x86-64 check exercises runtime CPU dispatch; the Apple
 silicon baseline always has SHA-2, so macOS selects the accelerated path at
 compile time. On Linux it also builds and smokes the direct x86-64 product and
@@ -121,7 +123,7 @@ counts from the start of `zig build`. Each later lane gets its own clock.
 On a translated x86-64 Linux guest on Apple silicon, export `ZIG_DEBUG_CMD=1`
 before invoking Zig.
 
-The adaptive and projection owner suites, owner support, core crash recovery,
+The adaptive and projection owner suites, remaining owner support checks,
 source-oracle correspondence and recurrence witnesses remain local diagnostics.
 Run them directly with their build steps, for example
 `zig build check-native-owner-adaptive -Doptimize=safe`.
@@ -142,7 +144,7 @@ build. Two compiles have budgets of their own, the owner's decisions of
 2026-12-05, and run in jobs of their own beside the others: the product build,
 1,500 seconds, and the one-entry AOT promotion proof, 5,400 seconds to build and
 600 to run. GitHub-hosted runners run it by default. When none of their jobs start, CI runs full macOS qualification on
-the Mac's self-hosted runner as a separate `macOS fallback` check, in five serial
+the Mac's self-hosted runner as a separate `macOS fallback` check, in six serial
 lanes that each must finish within their own 600 seconds, except the promotion
 lane, which builds the proof and has 5,400. See
 [CI](.github/CI.md). Exact-head results belong to

@@ -1138,10 +1138,12 @@ default executable:
 node tools/native/install.mjs zig-out/bin/protean "$HOME/.local"
 ```
 
-CI does not publish product archives; install an executable you built from a
-checkout of the qualified commit. Use the `-Dahead` recipe above for the CI
-product's core selection. A build from the same commit can use a different
-tier and have a different executable identity.
+The successful terminal `native` job retains the Linux x86-64 archive for
+14 days. Match its commit, attempt and SHA-256 with the job summary. From
+the unpacked archive, run `node install.mjs ./protean "$HOME/.local"`.
+For a local build, use the `-Dahead` recipe above for the CI product's
+core selection. A build from the same commit can use a different tier
+and have a different executable identity.
 
 Its JSON output names `previous` and `current` executable paths. Keep the previous
 path with the corresponding state-directory location, and use it for the old
@@ -1215,9 +1217,10 @@ crash recovery. The placement check also launches the product on direct.
 CI builds each product and test executable once in its build stage and runs
 the downloaded builds in its run stage. See [CI](../.github/CI.md).
 
-On core, the adaptive, projection and support owner suites and crash recovery
-remain local diagnostics, as do `check-workspace-semantics` and
-`check-recurrence-driver`.
+The storage lane runs native runtime units and core crash recovery. The
+remaining owner support checks, adaptive and projection suites,
+`check-workspace-semantics` and `check-recurrence-driver` remain local
+diagnostics.
 
 `check-native-recovery-crash`, included in `check-native`, kills the owner process
 at the [crash points](../test/protean/native_recovery_crash.mjs) for original

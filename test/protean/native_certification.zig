@@ -11012,6 +11012,54 @@ const AdaptiveTurns = struct {
     retained: bool = false,
 };
 
+fn adaptiveCursor(run: *SliceRun, purpose: enum { retain, inject }) !usize {
+    const owner = run.held.service.certifier.?;
+    const a = run.held.fixture.arena.allocator();
+    for (0..funded_waits + 1) |_| {
+        const before = try onlyJob(owner);
+        var expected = try owner.slice(before);
+        switch (purpose) {
+            .retain => try run.issue(),
+            .inject => try std.testing.expectEqual(.progressed, try run.session.advance(a)),
+        }
+        owner.verifier.join();
+        const stalled = if (owner.verifier.completed()) |index| stalled: {
+            const worker = owner.verifier.active()[index].?;
+            switch (worker.result.finished.output) {
+                .cursor => return index,
+                .verdict => return error.ExpectedAdaptiveCursor,
+                .retry => |reason| switch (reason) {
+                    .hung => break :stalled true,
+                    .exhausted => break :stalled false,
+                    .operational, .restricted => return error.UnexpectedAdaptiveRetry,
+                },
+            }
+        } else false;
+        try std.testing.expect(!try run.settled());
+        const after = try onlyJob(owner);
+        const next = try owner.slice(after);
+        expected.number += 1;
+        expected.worker_epoch = next.worker_epoch;
+        if (stalled) expected.stalls += 1 else expected.nanoseconds *= 2;
+        try std.testing.expectEqual(expected, next);
+        try std.testing.expectEqual(before.key, after.key);
+        try std.testing.expectEqual(expected.number, after.runs);
+        try std.testing.expectEqual(.pending, after.phase);
+        try std.testing.expectEqual(0, after.charged);
+        const paid = try owner.ledger(after.task);
+        try std.testing.expectEqual(0, paid.lost);
+        try std.testing.expectEqual(after.spent, paid.consumed());
+        const needed = paid.consumed() + paid.reserved + 3 * next.nanoseconds;
+        owner.frozen = owner.now() + 10 * (needed -| paid.earned);
+    }
+    return error.AdaptiveCursorNeverReached;
+}
+
+fn retainAdaptiveCursor(run: *SliceRun) !void {
+    _ = try adaptiveCursor(run, .retain);
+    try std.testing.expect(!try run.settled());
+}
+
 fn adaptiveTurns(turns: AdaptiveTurns) !void {
     var run: SliceRun = undefined;
     try run.init("adaptive-turns");
@@ -11019,16 +11067,11 @@ fn adaptiveTurns(turns: AdaptiveTurns) !void {
     const service = &run.held.service;
     const owner = service.certifier.?;
     const a = run.held.fixture.arena.allocator();
-    if (turns.retained) {
-        try run.issue();
-        try std.testing.expect(!try run.settled());
-    }
+    if (turns.retained) try retainAdaptiveCursor(&run);
     try std.testing.expect(try fundSlice(owner));
     owner.frozen = owner.now() + 100 * std.time.ns_per_s;
     for ([_][]const u8{ "peer-one", "peer-two" }) |name| {
-        try std.testing.expectEqual(.progressed, try run.session.advance(a));
-        owner.verifier.join();
-        const index = owner.verifier.completed() orelse return error.MissingResult;
+        const index = try adaptiveCursor(&run, .inject);
         const worker = owner.verifier.active()[index].?;
         const issued = try onlyJob(owner);
         const right = try owner.slice(issued);
@@ -11088,10 +11131,7 @@ fn refusedAdaptiveTurns(foreground: bool, due: bool, retained: bool) !void {
     const service = &run.held.service;
     const owner = service.certifier.?;
     const a = run.held.fixture.arena.allocator();
-    if (retained) {
-        try run.issue();
-        try std.testing.expect(!try run.settled());
-    }
+    if (retained) try retainAdaptiveCursor(&run);
     const right = try owner.slice(try onlyJob(owner));
     try std.testing.expectEqual(retained, right.cursor_bytes != 0);
     owner.probe.child_cpu = null;
@@ -13579,10 +13619,7 @@ fn s6cGuardRefusal(cell: fair.S6cCell) !void {
     try service.validateWorkspace(a, started.task);
 }
 
-test "native_certification. L6 no refusal escapes the pump: guarded reference calls" {
-    const sites = [_]evaluator.RefusalSite{
-        .advance, .pump, .retain, .copy, .publish, .observe, .runtime,
-    };
+fn s6cGuardRefusals(sites: []const evaluator.RefusalSite) !void {
     var failed: u32 = 0;
     for (fair.s6c_faults) |fault| for (sites) |site| {
         const cell: fair.S6cCell = .{ .site = site, .fault = fault };
@@ -13592,6 +13629,18 @@ test "native_certification. L6 no refusal escapes the pump: guarded reference ca
         };
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: execution" {
+    try s6cGuardRefusals(&.{ .advance, .pump });
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: quantum 1" {
+    try s6cGuardRefusals(&.{ .retain, .copy, .runtime });
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: publication" {
+    try s6cGuardRefusals(&.{ .publish, .observe });
 }
 
 var s6c_adaptive: struct {
@@ -15414,7 +15463,7 @@ fn closeAfterSelection(supplied: bool, retain_job: bool, failure: CloseFailure) 
     try std.testing.expectEqual(failure != .none, namespace.store.fenced);
 }
 
-test "native_certification. close retries after surrender fails before or during settlement" {
+test "native_selected. close retries after surrender fails before or during settlement" {
     try closeAfterSelection(true, false, .none);
     try closeAfterSelection(false, true, .reserve);
     try closeAfterSelection(true, true, .settlement);

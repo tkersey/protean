@@ -20,14 +20,6 @@ export function ownerConcurrencyGroups(groups) {
   return [...groups.concurrency.map(index => groups.owner[index]), ['native_owner_tests.test_']];
 }
 
-const fixedCoreFamilies = [
-  'native_certification.test.native_certification. ',
-  'native_certification_transfer.test.native_certification. ',
-  'native_promotion.test.native_promotion. ',
-  'native_outside_outputs.test.outside outputs. ',
-];
-const fixedCoreFence = 'native_certification.test.a fence committed by import, then the fenced pair is armed or reopened';
-
 export function linuxOwnerSelection(names, declared, groups, lane) {
   const match = filters => name => filters.some(filter => name.includes(filter));
   const law = match(groups.laws.flat());
@@ -39,8 +31,12 @@ export function linuxOwnerSelection(names, declared, groups, lane) {
     assert.deepEqual(names.toSorted(), expected.toSorted(), lane + ' compiled owner inventory');
     partition(declared, groups.owner);
     partition(names, realized);
+    const fixed = match(groups.fixed_core.flatMap(index => {
+      assert(groups.realization_owner.includes(index), 'fixed-core group missing from realization compilation');
+      return groups.owner[index];
+    }));
     const selected = names.filter(name => {
-      if (name !== fixedCoreFence && !fixedCoreFamilies.some(prefix => name.startsWith(prefix))) return true;
+      if (!fixed(name)) return true;
       assert(defaultOwner(name), 'fixed-core test must run in the default owner lane: ' + name);
       return false;
     });

@@ -17,11 +17,12 @@ const zig = process.env.PROTEAN_ZIG_EXE;
 const mac = process.platform === 'darwin' && process.arch === 'arm64';
 const linux = process.platform === 'linux' && process.arch === 'x64';
 assert(mac || linux, 'qualification requires an arm64 macOS or x86-64 Linux host');
-assert(zig && cacheArg && globalArg && (systemPackages === '' || isAbsolute(systemPackages)), 'invoke zig build qualify');
+assert(cacheArg && globalArg && (systemPackages === '' || isAbsolute(systemPackages)), 'invoke zig build qualify');
 const localCache = resolve(cacheArg), globalCache = resolve(globalArg);
 const env = gitEnvironment({...process.env, ZIG_GLOBAL_CACHE_DIR: globalCache});
 delete env.ZIG_PROGRESS;
 delete env.ZIG_LOCAL_PKG_DIR;
+delete env.TAR_OPTIONS;
 const usage = 'usage: zig build qualify [-- [--list] [--budget-seconds SECONDS] ' +
   '[--build-only DIRECTORY | --prebuilt DIRECTORY] [--group NAME[,NAME...] | --lane NAME]]';
 const listing = options[0] === '--list';
@@ -36,6 +37,7 @@ for (let index = 0; index < flagged.length; index += 2) {
 const selection = flags.get('--group')?.split(',') ?? null;
 const laneName = flags.get('--lane') ?? null;
 const mode = flags.has('--build-only') ? 'build' : flags.has('--prebuilt') ? 'run' : 'full';
+assert(zig || mode === 'run', 'invoke zig build qualify');
 const artifacts = mode === 'full' ? null : resolve(flags.get('--build-only') ?? flags.get('--prebuilt'));
 const explicitBudget = flags.has('--budget-seconds') ? Number(flags.get('--budget-seconds')) : null;
 const budgetSeconds = explicitBudget ?? laneSeconds;
@@ -73,7 +75,7 @@ function buildStart() {
   }
   return started - age;
 }
-const origin = buildStart();
+const origin = zig ? buildStart() : started;
 let activeDeadline;
 const identityKeys = ['program_sha256', 'application_assets_sha256', 'dependencies', 'compiler', 'target',
   'artifact_zig_backend'];
@@ -153,7 +155,7 @@ async function deliverProduct(work, prefix, stage, deadline) {
     join(stage, 'adaptive-example/adaptive.example.json'));
   cpSync(join(work, 'examples/adaptive/skills'), join(stage, 'adaptive-example/skills'), {recursive: true});
   await runQualificationCommand('tar', ['-czf', resolve(archive), '-C', stage, 'protean', 'protean.build.json',
-    'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], options);
+    'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], {...options, env});
 }
 
 function singleRoot(directory) {
@@ -168,7 +170,9 @@ function inventory(work, prefix, host = measuredHost) {
     (!laneName || laneName === 'native') && budgetSeconds <= laneSeconds;
   const shared = batchNative ? new Map([['concurrency-tests', 'native-checks'], ['ahead-tests', 'product']]) : new Map();
   const home = name => join(artifacts ?? prefix, shared.get(name) ?? name);
-  const product = home('product');
+  const archive = mode === 'run' && process.env.PROTEAN_PRODUCT_ARCHIVE;
+  const [product, productReady] = archive ?
+    [join(prefix, 'installed'), ['verify-product']] : [home('product'), ['product']];
   const groups = JSON.parse(readFileSync(join(work, 'tools/native/qualification_groups.json')));
   const direct = ['-Dtarget=x86_64-linux-musl', '-Dnative-direct=true'];
   const offline = systemPackages ? ['--system', systemPackages] : [];
@@ -190,17 +194,24 @@ function inventory(work, prefix, host = measuredHost) {
   const add = (name, command, needs = [], output = null) => commands.set(name, {name, command, needs, output});
   const built = (name, command) => add(name, command, ['setup'], home(name));
   const aheadRoots = join(prefix, 'ahead-roots');
-  const ahead = (name, command) => add(name, [...command, '-Dahead=' + aheadRoots], ['ahead-roots'], home(name));
+  const generator = host === supportedHosts[1] ? ['-Ddirect-ahead-generator=true'] : [];
+  const ahead = (name, command) => add(name, [...command, ...generator, '-Dahead=' + aheadRoots],
+    ['ahead-roots'], home(name));
   add('tigerstyle', ['bash', 'tools/tiger-style.sh', '--all', 'HEAD']);
   add('tigerstyle-integration', ['bash', 'tools/test-tiger-style.sh',
     ...(selection?.includes('tigerstyle-integration') ? [] : ['--if-changed', localCache])]);
   add('setup', [zig, 'run', 'tools/native/dependencies.zig', '--cache-dir', localCache, '--', 'setup',
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
     inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
+  add('storage', build('check-native-units', 'check-native-recovery-crash',
+    ...(host === supportedHosts[0] ? ['check-storage-power'] : []),
+    '-Dqualify-storage=true'), ['setup']);
   add('authoring-https', build('check-protean', 'check-native-hash', 'check-native-https'), ['setup']);
   add('ahead-roots', [process.execPath, 'tools/native/ahead_roots.mjs', join(inputs, 'kosmos'), aheadRoots],
     ['setup']);
-  ahead('product', buildIn(product, 'protean'));
+  ahead('product', buildIn(home('product'), 'protean'));
+  if (archive) add('verify-product', [process.execPath, 'tools/native/verify_product.mjs',
+    resolve(archive), home('product'), product], ['product']);
   ahead('ahead-tests', buildIn(home('ahead-tests'), 'build-native-ahead-check'));
   add('ahead', grouped('ahead-tests', 'native-ahead', [['ahead_certification.', 'native_ahead_tests.']]), ['ahead-tests']);
   const fixture = join(prefix, 'promotion-fixture');
@@ -238,15 +249,17 @@ function inventory(work, prefix, host = measuredHost) {
     ]) {
       const tests = name + '-tests';
       built(tests, buildIn(home(tests), 'build-' + executable + '-check'));
-      add(name, grouped(tests, executable, filters, matrices, name), [tests]);
+      const independent = name === 'owner-tasks' ?
+        [...matrices, 'native_certification. runtime receipts and pages describe a work trace refusal'] : matrices;
+      add(name, grouped(tests, executable, filters, independent, name), [tests]);
     }
     built('direct-product', buildIn(home('direct-product'), 'protean', 'check-native-direct-hash', ...direct));
     add('direct-smoke', smoke(home('direct-product'), 'stage2_x86_64'), ['direct-product']);
   }
-  add('native-smoke', smoke(product, 'stage2_llvm'), ['product']);
-  add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean')], ['product']);
+  add('native-smoke', smoke(product, 'stage2_llvm'), productReady);
+  add('native-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean')], productReady);
   add('realization-placement', [process.execPath, 'test/protean/native_placement.mjs', join(product, 'bin/protean'),
-    'direct'], ['product']);
+    'direct'], productReady);
   const owner = groups.realization_owner.map(index => groups.owner[index]);
   for (const realization of ['direct', 'lockstep']) {
     const name = 'realization-' + realization, tests = name + '-tests';
@@ -263,7 +276,7 @@ function inventory(work, prefix, host = measuredHost) {
   built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-' + ownerCheck + '-check'));
   add('concurrency', grouped('concurrency-tests', ownerCheck, concurrency, [], 'concurrency'), ['concurrency-tests']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
-    ['product']);
+    productReady);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   function combinedBuild(...groups) {
     const targets = [];
@@ -323,6 +336,13 @@ function plan(commands, full) {
   const proof = new Set(selected(commands, ['promotion'], 'full'));
   return lanes.map(lane => {
     const groups = selected(commands, lane.groups);
+    if (!zig) for (const name of groups) {
+      const command = commands.get(name).command;
+      assert(command[0] === process.execPath && ['tools/native/qualification_tests.mjs',
+        'tools/native/verify_product.mjs', 'test/protean/native_adaptive.mjs',
+        'test/protean/native_placement.mjs', 'test/protean/native_recovery_crash.mjs'].includes(command[1]),
+      name + ' is not a prebuilt executable check');
+    }
     return {name: lane.name, groups, limit: laneBudget(groups, explicitBudget, proof)};
   });
 }

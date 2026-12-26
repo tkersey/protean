@@ -25,11 +25,13 @@
     ["held realization lets", "realized switch stores", "switch queued before", "raced by a policy"],
     ["realization stopped before", "committed switch reopens", "raced by a cancel",
       "realization running at park", "failed allocation after the switch commit"],
-    ["generated root workloads", "native_certification_transfer.test.", "native_promotion.", "native_owner_tests.",
-      "native_outside_outputs."],
-    ["native_jobs."]
+    ["generated root workloads", "native_owner_tests.", "native_certification.test.native_selected.",
+      "native_certification_transfer.test.native_certification_transfer."],
+    ["native_jobs."],
+    ["native_certification_transfer.test.native_certification.", "native_promotion.", "native_outside_outputs."]
   ],
-  "realization_owner": [3, 4, 10],
+  "realization_owner": [3, 4, 10, 12],
+  "fixed_core": [4, 12],
   "concurrency": [7, 8, 9, 11],
   "laws": [
     ["legacy outer operations finish"],
@@ -63,12 +65,14 @@
   "lanes": [
     {"name": "native", "host": "macOS arm64", "groups": ["ahead-roots", "tigerstyle", "tigerstyle-integration",
       "native-build-and-tests", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead"]},
+    {"name": "storage", "host": "macOS arm64", "groups": ["storage"]},
     {"name": "promotion", "host": "macOS arm64", "groups": ["promotion"]},
     {"name": "downstream", "host": "macOS arm64", "groups": ["downstream-identity"]},
     {"name": "realization-direct", "host": "macOS arm64", "groups": ["realization-direct"]},
     {"name": "realization-lockstep", "host": "macOS arm64", "groups": ["realization-lockstep"]},
     {"name": "native", "host": "Linux x86-64", "groups": ["tigerstyle", "tigerstyle-integration",
       "authoring-https", "native-smoke", "native-placement", "realization-placement", "concurrency", "ahead"]},
+    {"name": "storage", "host": "Linux x86-64", "groups": ["storage"]},
     {"name": "owner-tasks", "host": "Linux x86-64", "groups": ["owner-tasks"]},
     {"name": "workspace-general", "host": "Linux x86-64", "groups": ["workspace-general"]},
     {"name": "laws", "host": "Linux x86-64", "groups": ["laws"]},

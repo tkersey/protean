@@ -42,29 +42,29 @@ test('Linux owner lanes cover every declaration with their compiled tests', () =
   }
 });
 
-test('Linux realization lanes retire only fixed-core fixture families owned by the full partition', () => {
-  const fence = 'native_certification.test.a fence committed by import, then the fenced pair is armed or reopened';
-  const fixed = ['native_certification.test.native_certification. L6 guarded references',
-    'native_certification_transfer.test.native_certification. moved work',
-    'native_promotion.test.native_promotion. generation', 'native_outside_outputs.test.outside outputs. sync', fence];
-  const retained = ['native_owner_tests.test_0', 'guest_primitives.test.native_owner_tests. guest line feeds',
-    'new_module.test.native_certification. future', 'native_certification.test.new fixture',
-    'nested.native_promotion.test.native_promotion. future', fence + ' under the selected realization'];
-  const compiled = [...fixed, ...retained], declared = [...compiled, 'jobs.test.job'];
-  const groups = {owner: [compiled, ['jobs.test.job']], realization_owner: [0],
-    laws: [['native_owner_tests.test_0']], concurrency: [1]};
+test('Linux realization lanes defer only groups guarded against implicit root selection', () => {
+  const declared = declaredTests('test/protean/native_owner_tests.zig');
+  const parts = partition(declared, groups.owner);
+  const assigned = indices => indices.flatMap(index => parts[index].map(test => declared[test]));
+  const compiled = assigned(groups.realization_owner);
+  const fixed = assigned(groups.fixed_core);
+  const mixed = compiled.filter(name => name.includes('close retries after surrender'));
+  assert.equal(mixed.length, 1);
+  const transfers = declared.filter(name => name.startsWith('native_certification_transfer.test.native_certification_transfer.'));
+  assert(transfers.length >= 3);
   const defaultOwner = linuxOwnerSelection(declared, declared, groups, 'owner-tasks');
+  assert([...mixed, ...fixed].every(name => defaultOwner.has(name)));
   for (const lane of ['realization-direct', 'realization-lockstep']) {
     const assign = (names, config = groups) => linuxOwnerSelection(names, declared, config, lane);
-    assert.deepEqual(assign(compiled.toReversed()), new Set(retained));
-    assert(fixed.every(name => defaultOwner.has(name)));
+    const selected = assign(compiled.toReversed());
+    assert([...mixed, ...transfers].every(name => selected.has(name)));
+    assert.deepEqual(selected, new Set(compiled.filter(name => !fixed.includes(name))));
     assert.throws(() => assign(compiled.slice(1)), /compiled owner inventory/);
     assert.throws(() => assign([...compiled, 'extra.test.name']), /compiled owner inventory/);
     assert.throws(() => assign(compiled, {...groups, laws: [[fixed[0]]]}), /must run in the default owner lane/);
     assert.throws(() => assign(compiled, {...groups, owner: [...groups.owner, [fixed[0]]]}), /exactly one group/);
-    assert.throws(() => linuxOwnerSelection(fixed, [...fixed, 'jobs.test.job'], {
-      ...groups, owner: [fixed, ['jobs.test.job']],
-    }, lane), /no independent owner tests/);
+    assert.throws(() => assign(compiled, {...groups, fixed_core: [0]}), /missing from realization compilation/);
+    assert.throws(() => assign(fixed, {...groups, realization_owner: groups.fixed_core}), /no independent owner tests/);
   }
 });
 
@@ -108,7 +108,9 @@ test('the declared inventory equals the compiled inventory', () => {
   execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig', ['test', root, '--test-no-exec', `-femit-bin=${binary}`],
     {timeout: 300_000});
   const run = selection => spawnSync(process.execPath,
-    ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)], {encoding: 'utf8', timeout: 60_000});
+    ['tools/native/qualification_tests.mjs', binary, JSON.stringify(selection)], {
+      encoding: 'utf8', timeout: 60_000, env: {...process.env, PROTEAN_QUALIFICATION_PROGRESS: undefined},
+    });
   const exact = run(names.map(name => [name]));
   assert.equal(exact.status, 0, exact.stderr);
   assert.match(exact.stdout, /^5\/5 tests passed/);

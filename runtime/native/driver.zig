@@ -2551,7 +2551,12 @@ const RootsStorage = struct {
 const Pace = if (watching) u64 else void;
 const default_pace: Pace = if (watching) root_base_quantum else {};
 
-const default_selection = if (builtin.is_test) test_selection else product_selection;
+fn defaultSelection() Realization {
+    if (!builtin.is_test) return product_selection;
+    if (std.c.getenv("PROTEAN_REQUIRE_EXPLICIT_ROOTS") != null)
+        @panic("fixed-core qualification requested the build-selected realization");
+    return test_selection;
+}
 
 pub const Launched = struct {
     roots: *Roots,
@@ -2569,7 +2574,7 @@ pub fn launch(
     image: Content,
     selection: ?Realization,
 ) !Launched {
-    const roots = try Roots.open(a, image, selection orelse default_selection);
+    const roots = try Roots.open(a, image, selection orelse defaultSelection());
     errdefer roots.close() catch |err| {
         std.debug.panic("unwitnessed roots close failed: {s}", .{@errorName(err)});
     };
@@ -2634,7 +2639,7 @@ pub const Roots = opaque {
         return @ptrCast(owner);
     }
     pub fn openDefault(a: std.mem.Allocator, image: Content) !*Roots {
-        return open(a, image, default_selection);
+        return open(a, image, defaultSelection());
     }
     pub fn close(self: *Roots) !void {
         const owner = self.storage();
