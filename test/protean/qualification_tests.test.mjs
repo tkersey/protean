@@ -76,6 +76,39 @@ test('native unit progress identifies the interrupted test without marking it fi
   for (const mode of ['fail', 'skip', 'log', 'leak']) assert.notEqual(run('--native-units', mode).status, 0);
 });
 
+test('only macOS durability cases may skip in Linux native units', () => {
+  const unitSource = join(directory, 'namespace.zig'), units = join(directory, 'units');
+  writeFileSync(unitSource, `
+const std = @import("std");
+test "a known full-sync device with two refusals stops before the ready write" {
+    if (std.testing.environ.getPosix("LOG_ERROR") != null) std.log.err("logged", .{});
+    return error.SkipZigTest;
+}
+test "namespace excludes a second owner and recovers the SQLite commit to seal gap" {
+    if (std.testing.environ.getPosix("SKIP_RECOVERY") != null) return error.SkipZigTest;
+}
+`);
+  execFileSync(process.env.PROTEAN_ZIG_EXE ?? 'zig',
+    ['test', unitSource, '-Osafe', '--test-no-exec', `-femit-bin=${units}`], {timeout: 300_000});
+  function check(platform, env) {
+    const host = `Object.defineProperty(process, 'platform', {value: '${platform}'})`;
+    const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(host),
+      runner, units, '--native-units'], {encoding: 'utf8', timeout: 10_000,
+      env: {...process.env, LOG_ERROR: undefined, SKIP_RECOVERY: undefined, ...env}});
+    assert.ifError(result.error);
+    assert.equal(result.signal, null);
+    return result;
+  }
+  const linux = check('linux');
+  assert.equal(linux.status, 0, linux.stderr);
+  assert.match(linux.stdout, /Native unit tests skipped: 1\./);
+  const recovery = check('linux', {SKIP_RECOVERY: '1'});
+  assert.notEqual(recovery.status, 0);
+  assert.match(recovery.stderr, /Failed Zig test namespace\.test\.namespace excludes a second owner/);
+  assert.notEqual(check('linux', {LOG_ERROR: '1'}).status, 0);
+  assert.notEqual(check('darwin').status, 0);
+});
+
 test('isolated cases execute once beside their siblings and respect group selection', () => {
   for (const selection of [undefined, [0]]) {
     const result = run([['first', 'second'], ['third']], '', selection, ['second', 'third']);

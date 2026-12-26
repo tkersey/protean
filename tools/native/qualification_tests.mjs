@@ -9,6 +9,13 @@ function report(line) {
   process.stderr.write(line);
   if (progress) appendFileSync(progress, line);
 }
+const macOnlyUnits = new Set([
+  'namespace.test.the ready write and creation unlink follow the seal entry and ready syncs',
+  'namespace.test.a known full-sync device with two refusals stops before the ready write',
+  'namespace.test.a degraded namespace drains a refused SQLite sync before writing the seal',
+  'namespace.test.a refused full sync fails the WAL commit before its seal can lead its head',
+  'namespace.test.directory refusal drains on the same device through the namespace lock',
+]);
 const nativeUnits = encodedGroups === '--native-units';
 if (nativeUnits) assert.equal(process.argv.length, 4, 'native units run the full executable');
 const groups = nativeUnits ? [['.test']] : JSON.parse(encodedGroups);
@@ -96,11 +103,10 @@ function client(explicit = false) {
       report(`Finished Zig test ${names[index]}: ${Math.round(performance.now() - started)} ms, flags=${flags}\n`);
       if ((flags & ~4n) === 0n) passed += 1;
       else if (nativeUnits && process.platform === 'linux' && (flags & ~4n) === 2n &&
-          names[index].startsWith('namespace.test.')) {
+          macOnlyUnits.has(names[index])) {
         skipped++;
         report(`Skipped Zig test ${names[index]}\n`);
-      }
-      else report(`Failed Zig test ${names[index]} (group ${group + 1}): flags=${flags}\n`);
+      } else report(`Failed Zig test ${names[index]} (group ${group + 1}): flags=${flags}\n`);
     }
     await send(0);
     const exit = await closed;
@@ -173,7 +179,7 @@ try {
   const passed = results.reduce((sum, result) => sum + (result.status === 'fulfilled' ? result.value : 0), 0);
   const inventory = selectAll && selectedCount === names.length ? '' : ` (${names.length} tests in complete inventory)`;
   process.stdout.write(`${passed}/${selectedCount} tests passed across ${batches.length} independent groups${inventory}.\n`);
-  if (skipped) process.stdout.write(`${skipped} native unit tests skipped.\n`);
+  if (skipped) process.stdout.write(`Native unit tests skipped: ${skipped}.\n`);
   assert(results.every(result => result.status === 'fulfilled') && passed + skipped === selectedCount, 'incomplete Zig test qualification');
 } finally {
   stop();
