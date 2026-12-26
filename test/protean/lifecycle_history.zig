@@ -69,6 +69,99 @@ pub const Family = enum {
     held_cancel,
     restart_cancel,
     shutdown_cancel,
+    guest,
+};
+
+pub const Guest = enum {
+    waiting,
+    granted,
+    resumed,
+    unsent,
+    uncertain,
+    refusing,
+    captured,
+    disposed,
+    delivered,
+
+    pub const Action = enum {
+        grant,
+        advance,
+        cancel,
+        park,
+        reopen,
+        replay,
+        unsent,
+        unknown,
+        refuse,
+        answer,
+        confirm_unsent,
+        recover,
+        dispose,
+        deliver,
+    };
+
+    const Edge = struct {
+        action: Guest.Action,
+        next: Guest,
+        acknowledges_cancel: bool = false,
+    };
+    const grant = Edge{ .action = .grant, .next = .granted };
+    const advance = Edge{ .action = .advance, .next = .waiting };
+    const cancel = Edge{ .action = .cancel, .next = .waiting };
+    const deliver = Edge{ .action = .deliver, .next = .delivered };
+
+    fn edges(self: Guest) []const Edge {
+        return switch (self) {
+            .waiting => &.{
+                grant, advance, cancel, .{ .action = .park, .next = .waiting },
+            },
+            .unsent => &.{ grant, advance, cancel, .{ .action = .park, .next = .unsent } },
+            .granted, .resumed => &.{
+                .{ .action = .answer, .next = .captured },
+                .{ .action = .unsent, .next = .unsent },
+                .{ .action = .unknown, .next = .uncertain },
+                .{ .action = .refuse, .next = .refusing },
+                advance,
+                cancel,
+                .{ .action = .park, .next = .waiting },
+            },
+            .uncertain => &.{
+                .{ .action = .recover, .next = .captured },
+                .{ .action = .confirm_unsent, .next = .unsent },
+            },
+            .refusing => &.{.{ .action = .dispose, .next = .disposed }},
+            .captured, .disposed => &.{deliver},
+            .delivered => &.{},
+        };
+    }
+
+    pub fn step(self: Guest, tape: ?*Tape, has_receipt: bool) !Edge {
+        const choices = self.edges();
+        if (choices.len == 0) return error.AlreadyDelivered;
+        const input = tape orelse return choices[0];
+        const i = try input.choose(choices.len + 1 + @as(usize, @intFromBool(has_receipt)));
+        if (i < choices.len) {
+            const edge = choices[i];
+            if (self == .resumed and (edge.action == .advance or edge.action == .unsent))
+                return .{ .action = edge.action, .next = .waiting, .acknowledges_cancel = true };
+            return edge;
+        }
+        if (i == choices.len) return .{
+            .action = .reopen,
+            .next = if (self == .granted) .resumed else self,
+        };
+        return .{ .action = .replay, .next = self };
+    }
+
+    comptime {
+        for (std.enums.values(Guest)) |start| {
+            var state = start;
+            for (std.enums.values(Guest)) |_| {
+                if (state == .delivered) break;
+                state = state.edges()[0].next;
+            } else @compileError("guest cannot finish under continued service");
+        }
+    }
 };
 
 pub fn reopen(service: anytype, a: std.mem.Allocator, task: [16]u8, count: usize) !void {

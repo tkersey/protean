@@ -22067,7 +22067,7 @@ pub fn reconstructionContinuity(
     process: ?ReconstructionProcess,
     scenario: ReconstructionCase,
 ) !void {
-    try runReconstruction(process, scenario, null, null);
+    try runReconstruction(process, scenario, null, null, null);
 }
 
 fn runReconstruction(
@@ -22075,6 +22075,7 @@ fn runReconstruction(
     scenario: ReconstructionCase,
     stop: ?*ResidualStop,
     order: ?*ResidualOrder,
+    guest: ?*GuestHistory,
 ) !void {
     const operator_failure = scenario == .operator_failure or scenario == .operator_failure_plain;
     const operator_unrearmed = scenario == .operator_unrearmed or
@@ -22108,6 +22109,7 @@ fn runReconstruction(
     reconstructionRegistryOwner(.{
         .residual_stop = stop,
         .residual_order = order,
+        .guest = guest,
         .operator_failure = &operator_failure,
         .operator_unrearmed = &operator_unrearmed,
         .operator = &operator,
@@ -22152,7 +22154,11 @@ const RefusingCleanup = struct {
     }
 };
 
-fn reconstructionRegistry(a: std.mem.Allocator, scenario: ReconstructionCase) !native.Registry {
+fn reconstructionRegistry(
+    a: std.mem.Allocator,
+    scenario: ReconstructionCase,
+    recover: bool,
+) !native.Registry {
     var cleanup_declaration = native.registry.controllerImport(
         .snapshot,
         native.leaf(
@@ -22181,8 +22187,10 @@ fn reconstructionRegistry(a: std.mem.Allocator, scenario: ReconstructionCase) !n
             .verify = ReconstructionModel.verifyCleanup,
         },
     };
+    var model = ReconstructionModel.declaration(scenario == .plain_unknown_trial);
+    if (recover and scenario == .adopt_body) model.recovery = guestRecovery();
     const handlers = try native.Registry.init(a, &.{
-        ReconstructionModel.declaration(scenario == .plain_unknown_trial),
+        model,
         cleanup_declaration,
         native.inbox.declaration(Reconstruction.Types.Message),
         native.registry.controllerImport(.workspace, .{
@@ -22473,6 +22481,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     try std.testing.expect(replay.get("replayed").?.bool);
     try std.testing.expectEqualStrings("accepted", replay.get("disposition").?.string);
     if (scenario == .adopt_denied_offer) return RetiredCleanup.deniedOffer(fixture, after, op);
+    if (environment.guest) |walk| return walk.run(fixture, open, owner, op, programs);
     if (scenario == .adopt_body)
         try RetiredCleanup.run(fixture, open, owner, after, op, command);
 }
@@ -22498,7 +22507,8 @@ fn adoptCleanupHandoff(
     const model = try trialOccurrence(service, a, task, first.occurrence);
     try std.testing.expect(model.state == .admitted and model.state.admitted == .reply);
     try std.testing.expectEqualDeep(first.attempt, model.state.admitted.reply.attempt);
-    if (scenario == .adopt_handoff_reopen)
+    const walk = owner.source_owner.*.registry.*.environment.guest;
+    if (scenario == .adopt_handoff_reopen or (walk != null and try walk.?.interrupt()))
         try reopenReadyHandoff(fixture, open, owner, pending.controller_succession.?);
     const op = try finishControllerPreparation(fixture, a);
     const after = (try service.task(a, task)).value;
@@ -22520,6 +22530,13 @@ fn adoptCleanupHandoff(
         try std.testing.expectEqual(1, after.controller_epoch);
     }
     try exportGuestWorkspace(service, a, task);
+    if (walk != null and try walk.?.interrupt()) {
+        try reopenAdoption(fixture, open, owner);
+        try std.testing.expect(try service.pump(a) == .idle);
+        const restored = (try service.task(a, task)).value;
+        try std.testing.expectEqualDeep(after, restored);
+        _ = try service.resumeTask(a, "resume-after-preparation", task, restored.revision);
+    }
     try completeCleanupHandoff(fixture, op, after, model, response);
     try std.testing.expectEqualDeep(model, try trialOccurrence(service, a, task, model.id));
     try exportGuestWorkspace(service, a, task);
@@ -22630,7 +22647,7 @@ fn completeCleanupHandoff(
         const published = settled orelse return error.MissingSettledHandoff;
         try std.testing.expectEqualDeep(published, done.state.admitted.reply);
     }
-    try expectCleanupReply(fixture, op, done, response);
+    try expectCleanupReply(fixture, op, done, response, null);
 }
 
 fn rejectHandoffInference(
@@ -22692,6 +22709,7 @@ fn expectCleanupReply(
     op: native.testing.state.ControllerSuccession,
     done: native.testing.occurrence.Occurrence,
     response: Reconstruction.Response,
+    second: ?native.testing.state.ControllerSuccession,
 ) !void {
     const a = fixture.scratch;
     const db = &fixture.namespace.store;
@@ -22712,7 +22730,20 @@ fn expectCleanupReply(
     );
     defer query.deinit();
     try std.testing.expect(try query.step() == .row);
-    try std.testing.expectEqualSlices(u8, &op.id, try query.bytes(0));
+    const first = std.mem.eql(u8, &op.id, try query.bytes(0));
+    if (second) |later| {
+        if (!first) try std.testing.expectEqualSlices(u8, &later.id, try query.bytes(0));
+        try std.testing.expect(try query.step() == .row);
+        const other = if (first) later.id else op.id;
+        try std.testing.expectEqualSlices(u8, &other, try query.bytes(0));
+        try std.testing.expectEqualDeep(later, try reconstructionRecord(
+            native.testing.state.ControllerSuccession,
+            fixture,
+            a,
+            "controller_succession",
+            later.id,
+        ));
+    } else try std.testing.expectEqualSlices(u8, &op.id, try query.bytes(0));
     try std.testing.expect(try query.step() == .done);
     try std.testing.expectEqualDeep(op, try reconstructionRecord(
         native.testing.state.ControllerSuccession,
@@ -22776,7 +22807,7 @@ const RetiredCleanup = struct {
         const response: Reconstruction.Response = .{ .adopt = command };
         const bytes = try contracts.encodeOwned(Reconstruction.Response, a, response);
         try service.acquire(a, second, bytes);
-        try finish(f, after, op, model, second.attempt, response);
+        try finish(f, after, op, model, second.attempt, response, null);
         try exportGuestWorkspace(service, a, f.task);
     }
 
@@ -22843,6 +22874,7 @@ const RetiredCleanup = struct {
                 const req = try request(f, pending);
                 const identity = req.binding.semantic_identity;
                 if (std.mem.eql(u8, identity, contracts.controller.offer_identity)) {
+                    try std.testing.expect(row.blocker != .denied);
                     offer = pending.id;
                 } else {
                     try std.testing.expectEqualStrings(
@@ -22939,6 +22971,7 @@ const RetiredCleanup = struct {
         model: Occ,
         attempt: Digest,
         response: Reconstruction.Response,
+        second: ?Succession,
     ) !void {
         const service = f.service;
         const a = f.scratch;
@@ -22956,7 +22989,9 @@ const RetiredCleanup = struct {
                 break;
             }
             if (residual.current_occurrence) |id| {
-                if (!contracts.eql(model.id, id)) ack = id;
+                if (ack) |known| {
+                    try std.testing.expectEqualDeep(known, id);
+                } else if (!contracts.eql(model.id, id)) ack = id;
             }
             try std.testing.expect(try service.pump(a) != .work);
         } else return error.UnfinishedRetiredCleanup;
@@ -22971,9 +23006,534 @@ const RetiredCleanup = struct {
             contracts.controller.handoff_identity,
             handoff.binding.semantic_identity,
         );
-        try expectCleanupReply(f, op, done, response);
+        try expectCleanupReply(f, op, done, response, second);
     }
 };
+
+test "WORK-C09 guest histories preserve one request across successions" {
+    try History.check(guestHistory, .guest, 12, &.{ 8, 11, 3, 1, 6, 0, 76, 57, 72, 86 });
+}
+
+fn guestHistory(tape: *History.Tape, steps: u8) !void {
+    const setup = try tape.choose(4);
+    var walk: GuestHistory = .{
+        .tape = tape,
+        .steps = steps,
+        .repeat = setup == 1,
+    };
+    const scenario: ReconstructionCase = switch (setup) {
+        0 => .adopt_handoff,
+        1, 2 => .adopt_body,
+        3 => .adopt_handoff_again,
+        else => unreachable,
+    };
+    try runReconstruction(null, scenario, null, null, &walk);
+}
+
+const GuestHistory = struct {
+    const Self = @This();
+    const Guest = History.Guest;
+    const Occ = native.testing.occurrence.Occurrence;
+    const Succession = native.testing.state.ControllerSuccession;
+    const Residual = native.testing.state.ControllerResidual;
+    const Grant = struct {
+        operation: []const u8,
+        row: Residual,
+        receipt: native.testing.state.Receipt,
+    };
+
+    tape: *History.Tape,
+    steps: u8,
+    repeat: bool,
+    permission: ?Grant = null,
+    attempts: std.ArrayList([32]u8) = .empty,
+
+    fn interrupt(self: *Self) !bool {
+        if (self.steps == 0) return false;
+        self.steps -= 1;
+        return try self.tape.choose(2) == 1;
+    }
+
+    fn run(
+        self: *Self,
+        f: anytype,
+        open: *bool,
+        owner: anytype,
+        first: Succession,
+        programs: [3]contracts.workspace.Ref,
+    ) !void {
+        const a = f.scratch;
+        const before = (try f.service.task(a, f.task)).value;
+        const second = if (self.repeat) try guestSecondSuccession(f, first, programs) else null;
+        const row = if (second) |op|
+            try completeSuccessor(f, op, first.residual.?)
+        else
+            try RetiredCleanup.waitForModel(f, before, first);
+        const model = try trialOccurrence(f.service, a, f.task, row.current_occurrence.?);
+        try std.testing.expect(model.state == .ready);
+        try std.testing.expectEqualDeep(first.residual, model.residual);
+        try std.testing.expect(!contracts.eql(first.handoff, model.id));
+        const active = (try f.service.task(a, f.task)).value;
+        try std.testing.expectEqual(if (self.repeat) @as(u64, 2) else 1, active.controller_epoch);
+        const prior = try trialOccurrence(f.service, a, f.task, first.handoff);
+        try std.testing.expect(prior.state == .admitted and prior.state.admitted == .cancelled);
+        var state: Guest = .waiting;
+        try self.observe(f, active, model, state);
+        for (0..@as(usize, self.steps) + std.enums.values(Guest).len) |i| {
+            const tape = if (i < self.steps) self.tape else null;
+            const edge = try state.step(tape, self.permission != null);
+            errdefer std.debug.print("guest repeat={} step={d} {s} -> {s}\n", .{
+                self.repeat, i, @tagName(state), @tagName(edge.action),
+            });
+            const key = try std.fmt.allocPrint(a, "guest-{d}", .{i});
+            switch (edge.action) {
+                .reopen => try reopen(f, open, owner, key, state),
+                .deliver => try RetiredCleanup.finish(
+                    f,
+                    active,
+                    first,
+                    model,
+                    self.attempts.getLast(),
+                    .{ .next = {} },
+                    second,
+                ),
+                else => try self.execute(f, model, key, edge.action),
+            }
+            if (edge.acknowledges_cancel) try self.acknowledgeCancel(f, model, edge.action);
+            try self.observe(f, active, model, edge.next);
+            state = edge.next;
+            if (state == .delivered) break;
+        } else return error.GuestDidNotFinish;
+        try self.replay(f, model);
+        try reopenAdoption(f, open, owner);
+        try self.observe(f, active, model, .delivered);
+        try self.replay(f, model);
+        try exportGuestWorkspace(f.service, a, f.task);
+    }
+
+    fn reopen(f: anytype, open: *bool, owner: anytype, key: []const u8, state: Guest) !void {
+        const a = f.scratch;
+        try reopenAdoption(f, open, owner);
+        try std.testing.expect(try f.service.pump(a) == .idle);
+        switch (state) {
+            .granted, .resumed, .refusing, .captured, .disposed => {
+                const admitted = try f.service.requestCancel(a, key, f.task, "resume cleanup");
+                try std.testing.expect(!admitted.replayed);
+                try std.testing.expectEqual(.cancellation_requested, admitted.receipt.disposition);
+            },
+            .uncertain, .waiting, .unsent => {},
+            .delivered => unreachable,
+        }
+    }
+
+    fn acknowledgeCancel(self: *Self, f: anytype, model: Occ, action: Guest.Action) !void {
+        const a = f.scratch;
+        const before = try RetiredCleanup.read(f, model.residual.?);
+        var pending = model;
+        if (action == .unsent)
+            pending.state = .{ .not_sent = .{ .id = self.attempts.getLast() } };
+        const actual = try trialOccurrence(f.service, a, f.task, model.id);
+        try std.testing.expectEqualDeep(pending, actual);
+        for (0..128) |_| {
+            const step = try f.service.pump(a);
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        } else return error.CleanupDidNotPark;
+        const after = try RetiredCleanup.read(f, before.id);
+        try std.testing.expectEqual(before.control_revision + 1, after.control_revision);
+        try std.testing.expectEqual(.denied, after.blocker.?);
+    }
+
+    fn completeSuccessor(f: anytype, second: Succession, held: [32]u8) !Residual {
+        const a = f.scratch;
+        const next = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+        const original = try RetiredCleanup.read(f, held);
+        for (0..256) |_| {
+            const task = (try f.service.task(a, f.task)).value;
+            const prior = try RetiredCleanup.read(f, second.residual.?);
+            try std.testing.expectEqual(2, task.controller_epoch);
+            try std.testing.expectEqualDeep(original, try RetiredCleanup.read(f, held));
+            if (task.terminal() and prior.outcome_kind == .cancelled) {
+                try std.testing.expectEqual(.completed, task.outcome_kind);
+                return original;
+            }
+            const step = try f.service.pump(a);
+            if (step != .work) continue;
+            const work = step.work;
+            try std.testing.expect(work.subject_residual == null);
+            if (work.entry.declaration.inference)
+                try expectActiveInference(f, task, second.operator_admission.?.occurrence, work);
+            try f.service.acquire(a, work, if (work.entry.declaration.inference) next else &.{});
+        }
+        return error.SuccessorDidNotFinish;
+    }
+
+    fn observe(
+        self: *Self,
+        f: anytype,
+        active: native.testing.state.Task,
+        model: Occ,
+        state: Guest,
+    ) !void {
+        const a = f.scratch;
+        const task = (try f.service.task(a, f.task)).value;
+        try std.testing.expectEqualDeep(active.controller, task.controller);
+        try std.testing.expectEqual(active.controller_epoch, task.controller_epoch);
+        try std.testing.expect(task.controller_succession == null and task.terminal());
+        const complete = try f.service.taskCleanupComplete(a, task);
+        try std.testing.expectEqual(state == .delivered, complete);
+        const row = try RetiredCleanup.read(f, model.residual.?);
+        const actual = try trialOccurrence(f.service, a, f.task, model.id);
+        var expected = model;
+        if (state == .delivered) {
+            try std.testing.expect(row.current_occurrence == null);
+            try std.testing.expect(actual.state == .admitted and actual.state.admitted == .reply);
+            const admitted = actual.state.admitted.reply;
+            try std.testing.expectEqualDeep(self.attempts.getLast(), admitted.attempt);
+            const reply = try f.namespace.store.acquiredObject(a, admitted.reply, null);
+            const value = (try data.invocation.decode(data.invocation.Result, a, reply)).value;
+            try std.testing.expectEqualDeep(model.request, value.request_identity);
+            const next = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+            try std.testing.expectEqualSlices(u8, next, value.value);
+        } else {
+            try std.testing.expectEqualDeep(model.id, row.current_occurrence.?);
+            switch (state) {
+                .waiting, .granted, .resumed => try std.testing.expect(actual.state == .ready),
+                .unsent => expected.state = .{ .not_sent = .{ .id = self.attempts.getLast() } },
+                .uncertain => expected.state = .{ .unknown = .{ .id = self.attempts.getLast() } },
+                .refusing, .captured => expected.state = .{
+                    .captured = .{ .id = self.attempts.getLast() },
+                },
+                .disposed => {
+                    try std.testing.expect(actual.state == .settled_reply);
+                    try std.testing.expectEqualDeep(
+                        self.attempts.getLast(),
+                        actual.state.settled_reply.attempt,
+                    );
+                },
+                .delivered => unreachable,
+            }
+        }
+        if (state == .disposed or state == .delivered) expected.state = actual.state;
+        try std.testing.expectEqualDeep(expected, actual);
+        if (state == .waiting or state == .unsent or state == .delivered) {
+            try std.testing.expect(try f.service.pump(a) == .idle);
+        }
+    }
+
+    fn execute(
+        self: *Self,
+        f: anytype,
+        model: Occ,
+        key: []const u8,
+        action: Guest.Action,
+    ) !void {
+        const row = try RetiredCleanup.read(f, model.residual.?);
+        switch (action) {
+            .grant => {
+                const admitted = try RetiredCleanup.authorize(f, row, key);
+                try std.testing.expect(!admitted.replayed);
+                try std.testing.expectEqual(.accepted, admitted.receipt.disposition);
+                self.permission = .{ .operation = key, .row = row, .receipt = admitted.receipt };
+            },
+            .replay => try self.replay(f, model),
+            .advance, .park, .cancel => try control(f, row, action, key),
+            .unknown, .unsent, .answer, .refuse => {
+                const work = try RetiredCleanup.dispatch(f, model);
+                for (self.attempts.items) |prior|
+                    try std.testing.expect(!contracts.eql(prior, work.attempt));
+                try self.attempts.append(f.scratch, work.attempt);
+                switch (action) {
+                    .unknown => try f.service.unknown(f.scratch, work),
+                    .unsent => try f.service.notSent(f.scratch, work),
+                    .refuse => try f.service.acquire(f.scratch, work, "refuse"),
+                    .answer => try f.service.acquire(f.scratch, work, try contracts.encodeOwned(
+                        Reconstruction.Response,
+                        f.scratch,
+                        .{ .next = {} },
+                    )),
+                    else => unreachable,
+                }
+            },
+            .confirm_unsent, .recover => {
+                try std.testing.expectError(
+                    error.UnsettledOccurrence,
+                    RetiredCleanup.authorize(f, row, "unknown-grant"),
+                );
+                try guestReconcile(f, model, self.attempts.getLast(), key, action == .recover);
+            },
+            .dispose => try guestDispose(f, model, self.attempts.getLast(), key),
+            .deliver, .reopen => unreachable,
+        }
+    }
+
+    fn replay(self: *Self, f: anytype, model: Occ) !void {
+        const grant = self.permission.?;
+        const a = f.scratch;
+        const row = try RetiredCleanup.read(f, model.residual.?);
+        const before = try trialOccurrence(f.service, a, f.task, model.id);
+        const receipt = try RetiredCleanup.authorize(f, grant.row, grant.operation);
+        try std.testing.expect(receipt.replayed);
+        try std.testing.expectEqualDeep(grant.receipt, receipt.receipt);
+        try std.testing.expectEqualDeep(row, try RetiredCleanup.read(f, row.id));
+        const after = try trialOccurrence(f.service, a, f.task, model.id);
+        try std.testing.expectEqualDeep(before, after);
+    }
+
+    fn control(f: anytype, row: Residual, action: Guest.Action, key: []const u8) !void {
+        const a = f.scratch;
+        const expected: contracts.workspace.Expected = .{
+            .work = try workspaceRef(a, .residual, row.id),
+            .execution_revision = row.execution_revision,
+            .control_revision = row.control_revision,
+        };
+        const command: contracts.workspace.Command = .{ .work = switch (action) {
+            .park => .{ .park = expected },
+            .advance => .{ .advance = expected },
+            .cancel => .{ .cancel = .{ .expected = expected, .reason = .{ .bytes = "stop" } } },
+            else => unreachable,
+        } };
+        const result = try f.service.workspaceCommand(a, key, f.task, command);
+        try std.testing.expectEqual(.observed, result.disposition);
+        for (0..128) |_| {
+            const current = try RetiredCleanup.read(f, row.id);
+            if (current.schedule == .parked) {
+                try std.testing.expectEqual(row.control_revision + 1, current.control_revision);
+                try std.testing.expectEqualDeep(row.current_occurrence, current.current_occurrence);
+                if (action != .park) try std.testing.expectEqual(.denied, current.blocker.?);
+                return;
+            }
+            try std.testing.expect(try f.service.pump(a) != .work);
+        }
+        return error.MissingGrantBoundary;
+    }
+};
+
+fn guestSecondSuccession(
+    f: anytype,
+    first: native.testing.state.ControllerSuccession,
+    programs: [3]contracts.workspace.Ref,
+) !native.testing.state.ControllerSuccession {
+    const service = f.service;
+    const a = f.scratch;
+    const before = (try service.task(a, f.task)).value;
+    try std.testing.expectEqual(1, before.controller_epoch);
+    const work = try adoptionHandoff(service, a, f.task, false);
+    try std.testing.expect(work.subject_residual == null and work.subject_work == null);
+    try expectActiveInference(f, before, first.operator_admission.?.occurrence, work);
+    try service.notSent(a, work);
+    const held = for (0..256) |_| {
+        const row = try RetiredCleanup.read(f, first.residual.?);
+        if (row.schedule == .parked) break row;
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.MissingRetiredModel;
+    try std.testing.expect(held.cancellation_applied and held.blocker == .denied);
+    const model = try trialOccurrence(service, a, f.task, held.current_occurrence.?);
+    try std.testing.expect(model.state == .ready);
+    try std.testing.expectEqualDeep(held.id, model.residual.?);
+    const request = try RetiredCleanup.request(f, model);
+    try std.testing.expectEqualStrings(
+        contracts.controller.effect_prefix ++ "deliberate",
+        request.binding.semantic_identity,
+    );
+    const original = try reconstructionRecord(
+        native.testing.state.ControllerBinding,
+        f,
+        a,
+        "controller_binding",
+        first.predecessor,
+    );
+    const current = (try service.task(a, f.task)).value;
+    try std.testing.expectEqualDeep(work.occurrence, current.current_occurrence.?);
+    const handoff = std.fmt.bytesToHex(current.controller_interaction.?, .lower);
+    const admission = try service.adoptController(a, "adopt-again", f.task, current.revision, .{
+        .successor = try workspaceRef(a, .program, original.program),
+        .converter = programs[2],
+        .expected_controller_epoch = current.controller_epoch,
+        .expected_handoff_identity = .{ .bytes = &handoff },
+        .reason = .{ .bytes = "Revisit while cleanup awaits its own answer" },
+    });
+    try std.testing.expect(!admission.replayed and admission.receipt.disposition == .accepted);
+    const second = try finishControllerPreparation(f, a);
+    try std.testing.expectEqual(.activated, second.phase);
+    try std.testing.expectEqual(2, second.activated_epoch.?);
+    try std.testing.expectEqualDeep(before.controller.?, second.predecessor);
+    try std.testing.expectEqualDeep(original.program, second.successor.?);
+    try std.testing.expectEqualDeep(work.occurrence, second.handoff);
+    try std.testing.expect(!contracts.eql(first.residual.?, second.residual.?));
+    const after = (try service.task(a, f.task)).value;
+    try std.testing.expectEqual(2, after.controller_epoch);
+    try std.testing.expect(after.controller_succession == null);
+    try std.testing.expect(!contracts.eql(after.controller.?, first.predecessor));
+    try std.testing.expect(!contracts.eql(after.controller.?, second.predecessor));
+    try std.testing.expectEqualDeep(first, try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        f,
+        a,
+        "controller_succession",
+        first.id,
+    ));
+    try std.testing.expectEqualDeep(held, try RetiredCleanup.read(f, held.id));
+    try std.testing.expectEqualDeep(model, try trialOccurrence(service, a, f.task, model.id));
+    return second;
+}
+
+const GuestLookup = struct {
+    task: [16]u8,
+    occurrence: [32]u8,
+    attempt: [32]u8,
+    request: [32]u8,
+    response: ?Reconstruction.Response,
+
+    fn acquire(
+        _: native.Context,
+        _: native.registry.RecoveryInput,
+        _: []const u8,
+        _: ?[]const u8,
+    ) ![]u8 {
+        return error.UnexpectedAcquisition;
+    }
+
+    fn verify(
+        ctx: native.registry.ProjectionContext,
+        input: native.registry.RecoveryInput,
+        bytes: []const u8,
+    ) !native.registry.RecoveryFinding {
+        var decoded = contracts.decodeBorrowed(GuestLookup, ctx.allocator, bytes) catch |err|
+            switch (err) {
+                error.OutOfMemory, error.Capacity => return err,
+                else => return .rejected,
+            };
+        defer decoded.deinit();
+        const proof = decoded.value;
+        if (!input.inference or !contracts.eql(proof.task, input.task) or
+            !contracts.eql(proof.occurrence, input.occurrence) or
+            !contracts.eql(proof.attempt, input.attempt) or
+            !contracts.eql(proof.request, input.request_identity)) return .rejected;
+        const response = proof.response orelse return .not_sent;
+        if (response != .next) return .rejected;
+        return .{ .capture = try contracts.encodeOwned(
+            Reconstruction.Response,
+            ctx.allocator,
+            response,
+        ) };
+    }
+};
+
+fn guestRecovery() native.registry.RecoveryAdapter {
+    return .{
+        .identity = "fixture.model.lookup",
+        .version = 1,
+        .lookup = .{ .acquire = GuestLookup.acquire, .verify = GuestLookup.verify },
+    };
+}
+
+fn guestReconcile(
+    f: anytype,
+    model: native.testing.occurrence.Occurrence,
+    attempt: [32]u8,
+    operation: []const u8,
+    captured: bool,
+) !void {
+    const a = f.scratch;
+    const service = f.service;
+    const id = model.residual orelse return error.MissingResidual;
+    var expected = model;
+    expected.state = .{ .unknown = .{ .id = attempt } };
+    try std.testing.expectEqualDeep(expected, try trialOccurrence(service, a, f.task, model.id));
+    const available = try service.subjectRecoveryAvailability(a, f.task, id) orelse
+        return error.MissingRecovery;
+    try std.testing.expectEqualDeep(model.id, available.occurrence);
+    try std.testing.expectEqualDeep(attempt, available.attempt);
+    try std.testing.expect(available.mechanisms.len == 1 and available.mechanisms[0] == .lookup);
+    const rev = (try service.task(a, f.task)).value.revision;
+    const admitted = try service.reconcile(a, operation, f.task, rev, model.id, attempt, .lookup);
+    try std.testing.expect(!admitted.replayed);
+    try std.testing.expectEqual(.reconciled, admitted.receipt.disposition);
+    try std.testing.expectEqualDeep(f.task, admitted.receipt.task);
+    try std.testing.expectEqualStrings(operation, admitted.receipt.client_operation_id.bytes);
+    const recovery = admitted.receipt.reconciliation orelse return error.MissingReconciliation;
+    const lookup = for (0..128) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.MissingRecoveryWork;
+    try std.testing.expect(lookup.cleanup and lookup.recovery != null);
+    try std.testing.expectEqualDeep(f.task, lookup.task);
+    try std.testing.expectEqualDeep(recovery, lookup.recovery.?.id);
+    try std.testing.expectEqualDeep(model.residual, lookup.subject_residual);
+    try std.testing.expectEqualDeep(model.id, lookup.occurrence);
+    try std.testing.expectEqualDeep(attempt, lookup.attempt);
+    const proof = try contracts.encodeOwned(GuestLookup, a, .{
+        .task = f.task,
+        .occurrence = model.id,
+        .attempt = attempt,
+        .request = model.request,
+        .response = if (captured) .{ .next = {} } else null,
+    });
+    try service.acquire(a, lookup, proof);
+    const saved = (try service.reconciliation(a, f.task, recovery)).value;
+    try std.testing.expectEqualDeep(model.id, saved.occurrence);
+    try std.testing.expectEqualDeep(attempt, saved.attempt);
+    const evidence = try f.namespace.store.object(a, saved.evidence.?, null);
+    try std.testing.expectEqualSlices(u8, proof, evidence);
+    if (captured) {
+        try std.testing.expect(saved.outcome == .capture_admitted);
+        try std.testing.expectEqual(.authentic, saved.provenance);
+        expected.state = .{ .captured = .{ .id = attempt } };
+    } else {
+        try std.testing.expect(saved.outcome == .not_sent and saved.provenance == .authoritative);
+        expected.state = .{ .not_sent = .{ .id = attempt } };
+    }
+    try std.testing.expectEqualDeep(expected, try trialOccurrence(service, a, f.task, model.id));
+    const replay = try service.reconcile(a, operation, f.task, rev, model.id, attempt, .lookup);
+    try std.testing.expect(replay.replayed);
+    try std.testing.expectEqualDeep(admitted.receipt, replay.receipt);
+    try std.testing.expectEqualDeep(expected, try trialOccurrence(service, a, f.task, model.id));
+}
+
+fn guestDispose(
+    f: anytype,
+    model: native.testing.occurrence.Occurrence,
+    attempt: [32]u8,
+    operation: []const u8,
+) !void {
+    const a = f.scratch;
+    const service = f.service;
+    const id = model.residual orelse return error.MissingResidual;
+    const row = for (0..128) |_| {
+        const current = try RetiredCleanup.read(f, id);
+        if (current.schedule == .parked) break current;
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.CleanupDidNotPark;
+    try std.testing.expectEqualDeep(model.id, row.current_occurrence.?);
+    var expected = model;
+    expected.state = .{ .refused = .{ .id = attempt } };
+    try std.testing.expectEqualDeep(expected, try trialOccurrence(service, a, f.task, model.id));
+    const action = try service.subjectAction(a, .{ .task = f.task, .residual = id });
+    try std.testing.expect(action == .disposition);
+    try std.testing.expectEqualDeep(model.id, action.disposition.occurrence);
+    try std.testing.expectEqualDeep(attempt, action.disposition.attempt);
+    try std.testing.expectEqual(row.execution_revision, action.disposition.execution_revision);
+    try std.testing.expectEqual(row.control_revision, action.disposition.control_revision);
+    const bytes = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+    const receipt = try service.disposeCapture(
+        a,
+        operation,
+        f.task,
+        id,
+        row.execution_revision,
+        row.control_revision,
+        .{ .occurrence = model.id, .attempt = attempt, .value = .{ .bytes = bytes } },
+    );
+    try std.testing.expect(!receipt.replayed);
+    try std.testing.expectEqual(.accepted, receipt.receipt.disposition);
+    try std.testing.expectEqualDeep(id, receipt.receipt.workspace.?);
+    const settled = try trialOccurrence(service, a, f.task, model.id);
+    try std.testing.expect(settled.state == .settled_reply);
+    try std.testing.expectEqualDeep(attempt, settled.state.settled_reply.attempt);
+    try std.testing.expectEqualDeep(model.residual, settled.residual);
+    try std.testing.expectEqualDeep(model.request, settled.request);
+}
 
 fn finishControllerPreparation(
     fixture: anytype,
@@ -24924,7 +25484,7 @@ const ResidualStop = struct {
 
     fn run(plan: ResidualStop) !void {
         var stop = plan;
-        try runReconstruction(null, .residual_retry_cancel, &stop, null);
+        try runReconstruction(null, .residual_retry_cancel, &stop, null, null);
         try std.testing.expect(stop.reached);
     }
 };
@@ -27108,7 +27668,11 @@ fn reconstructionHistoryReopen(fixture: anytype) !void {
 }
 
 fn reconstructionRegistryOwner(environment: anytype) !void {
-    var handlers = try reconstructionRegistry(environment.a.*, environment.scenario.*);
+    var handlers = try reconstructionRegistry(
+        environment.a.*,
+        environment.scenario.*,
+        environment.guest != null,
+    );
     defer handlers.deinit();
     var imports: [3]contracts.controller.Signature = undefined;
     const contract = try reconstructionContract(environment.scratch.*, &imports);
@@ -34453,7 +35017,7 @@ const ResidualOrder = struct {
 
     fn run(plan: ResidualOrder) !void {
         var order = plan;
-        try runReconstruction(null, .residual_history, null, &order);
+        try runReconstruction(null, .residual_history, null, &order, null);
         try std.testing.expect(order.reached);
     }
 

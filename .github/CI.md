@@ -958,11 +958,12 @@ extended diagnostics still include them.
 
 The native tests run fixed histories on every invocation. To add a local
 history, set `PROTEAN_HISTORY` to `family,steps,plan` for the suite containing
-that family. These runs add a peer schedule and a cleanup walk.
+that family. These examples add a peer schedule and two cleanup walks.
 
 ```sh
 PROTEAN_HISTORY=queue,4,x000400 zig build check-native-owner-tasks -Dnative=true
 PROTEAN_HISTORY=workspace,12,1270 zig build check-workspace-general -Dnative=true
+PROTEAN_HISTORY=guest,12,8 zig build check-workspace-general -Dnative=true -Dworkspace-group=execution
 ```
 
 The owner suite covers `owner` (admission and deferred work), `accounting`
@@ -978,8 +979,18 @@ operation is pending counts as one reopen. For `shutdown_cancel`, depth
 bounds the number of pumps between shutdown requests to less than the
 depth, with zero pumps at depth zero.
 
-The workspace suite covers `workspace` (sibling cleanup). Leave
-the variable unset for qualification.
+The workspace suite covers `workspace` (sibling cleanup) and `guest`
+(controller succession). Leave the variable unset for qualification.
+
+The guest walk starts with one of four setups. A handoff can commit or
+stay with its predecessor when another identical request follows. For
+these two cases, steps choose whether to restart before and after the
+decision. The other two cases leave a model request with a retiring
+controller across one or two successions. Steps choose controls, delivery
+outcomes, recovery, receipt replay and restarts from the expected state
+of that request. The walk then completes service and checks the answer
+and cleanup status again after reopening. Seed 8 exercises a consumed
+permission, a fresh attempt and recovery of an uncertain delivery.
 
 Steps count generated operations or transfer legs, up to 255. Each walk also
 has setup and a completion check under restored resources and continued
