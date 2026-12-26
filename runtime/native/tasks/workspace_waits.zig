@@ -3,7 +3,6 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
-const storage = @import("../store.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
@@ -13,6 +12,12 @@ const Ownership = task_types.Ownership;
 const Step = task_types.Step;
 const Work = task_types.Work;
 
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const compatible = Controller.compatible;
@@ -20,7 +25,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const effectSchedule = Root.effectSchedule;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const persistOccurrence = Root.persistOccurrence;
-        const record = Records.record;
         const residualProgressEvent = Residuals.residualProgressEvent;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
@@ -109,14 +113,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ids = try controllerResidualIds(self, a, parent.id);
             defer a.free(ids);
             for (ids) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, id, parent.id);
                 defer residual.deinit();
                 if (residual.value.schedule != .parked or
                     residual.value.blocker != .waiting_workspace or
@@ -147,8 +144,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var waiting = try contracts.decodeOwned(workspace.Wait, a, bytes);
             defer waiting.deinit();
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            var pending = try Records.read(self, a, .occurrence, id, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready) return false;
             return workspaceWaitReady(self, a, parent, waiting.value.selection);
@@ -179,43 +175,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dispatching => |dispatching| dispatching.id,
                 else => return error.UnsettledOccurrence,
             };
-            const binding: occurrence.Binding = .{
-                .id = pending.id,
-                .task = initial.id,
-                .work = pending.work,
-                .residual = pending.residual,
-                .request = pending.request,
-            };
-            const acquired =
-                try occurrence.acquired(pending, binding, attempt, storage.digest(bound));
             parent.revision = try std.math.add(u64, parent.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
-            try storeWorkspaceReply(self, initial, pending, attempt, evidence, acquired, bound);
-            try publishWorkspaceRead(self, a, &parent, fresh.value, pending, evidence);
-            try effectSchedule(self, a, &parent, pending, .queued, null);
-            try persistOccurrence(
-                self,
-                a,
-                parent,
-                fresh.value.revision,
-                .{ .durable = "workspace.reply" },
-                pending,
-                true,
-            );
-            return .progressed;
-        }
-        fn storeWorkspaceReply(
-            self: *Self,
-            initial: state.Task,
-            pending: occurrence.Occurrence,
-            attempt: @FieldType(state.Attempt, "id"),
-            evidence: workspace.ReplyEvidence,
-            acquired: occurrence.Occurrence,
-            bound: []const u8,
-        ) !void {
-            _ = try store(self).putObject(bound);
-            try store(self).createRecord(
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            const saved = try db.putObject(bound);
+            try db.createRecord(
                 workspace.ReplyObservation,
                 "workspace_reply",
                 pending.id,
@@ -228,13 +193,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .evidence = evidence,
                 },
             );
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                initial.id,
+            const acquired = try db.settle(Publish, pending.binding(initial.id), .immediate, .{
+                .attempt = attempt,
+                .reply = saved.digest,
+                .cut = pending.workspace_cut,
+            });
+            try publishWorkspaceRead(self, a, &parent, fresh.value, acquired, evidence);
+            try effectSchedule(self, a, &parent, acquired, .queued, null);
+            try persistOccurrence(
+                self,
+                a,
+                parent,
+                fresh.value.revision,
+                .{ .durable = "workspace.reply" },
                 acquired,
+                true,
             );
+            return .progressed;
         }
         fn publishWorkspaceRead(
             self: *Self,

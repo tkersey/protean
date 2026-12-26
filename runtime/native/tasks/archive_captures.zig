@@ -20,7 +20,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const interpretProjection = Worker.interpretProjection;
         const occurrenceImage = Root.occurrenceImage;
         const projectionBindingAt = Worker.projectionBindingAt;
-        const record = Records.record;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
         const retainedSemanticObservation = Builds.retainedSemanticObservation;
         const store = Lifecycle.store;
@@ -84,21 +83,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const temporary = arena.allocator();
-            var attempt =
-                try record(self, state.Attempt, temporary, "attempt", row.id, value.id);
+            var attempt = try Records.read(self, temporary, .attempt, row.id, value.id);
             defer attempt.deinit();
             if (!std.meta.eql(attempt.value.id, row.id) or
                 !std.meta.eql(attempt.value.task, value.id)) return error.InvalidArchive;
             try validatePreparationAttempt(self, temporary, value, attempt.value);
             try requireArchiveRecord(records, .occurrence, attempt.value.occurrence);
-            var saved = try record(
-                self,
-                occurrence.Occurrence,
-                temporary,
-                "occurrence",
-                attempt.value.occurrence,
-                value.id,
-            );
+            var saved =
+                try Records.read(self, temporary, .occurrence, attempt.value.occurrence, value.id);
             defer saved.deinit();
             const encoded =
                 try store(self).object(temporary, attempt.value.request, null);
@@ -393,25 +385,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const temporary = arena.allocator();
-            var raw =
-                try record(self, state.Capture, temporary, "capture", row.id, value.id);
+            var raw = try Records.read(self, temporary, .capture, row.id, value.id);
             defer raw.deinit();
             const capture_value = raw.value;
             if (!same(&capture_value.attempt, &row.id) or
                 capture_value.disposition.hasResponse() != (capture_value.response != null))
                 return error.CorruptState;
             try requireArchiveRecord(records, .attempt, row.id);
-            var attempt =
-                try record(self, state.Attempt, temporary, "attempt", row.id, value.id);
+            var attempt = try Records.read(self, temporary, .attempt, row.id, value.id);
             defer attempt.deinit();
-            var saved = try record(
-                self,
-                occurrence.Occurrence,
-                temporary,
-                "occurrence",
-                capture_value.occurrence,
-                value.id,
-            );
+            var saved =
+                try Records.read(self, temporary, .occurrence, capture_value.occurrence, value.id);
             defer saved.deinit();
             var validation: CaptureProjectionValidation = .{
                 .service = self,

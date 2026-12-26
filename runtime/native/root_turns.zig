@@ -235,16 +235,10 @@ fn dueControl(
         .settled_reply => |acquired| .{
             .reply = try store.acquiredObject(a, acquired.reply, null),
         },
-        .ready, .awaiting, .not_sent => if (cancelling) cancel else null,
-        .refused => {
-            if (!cancelling) return null;
-            const image = try store.object(a, value.checkpoint, null);
-            defer a.free(image);
-            var checkpoint = try data.state_image.decodeGraphBorrowed(a, image, .{});
-            defer checkpoint.deinit();
-            if (checkpoint.state.roots.exit != null) return null;
-            return cancel;
-        },
+        .ready, .awaiting, .not_sent, .refused => if (try storage.Cleanup.preempts(store, value))
+            cancel
+        else
+            null,
         .captured, .dispatching, .unknown, .admitted => null,
     };
 }

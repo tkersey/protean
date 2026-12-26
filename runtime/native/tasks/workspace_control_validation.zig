@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const state = @import("../state.zig");
@@ -807,7 +808,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.schedule =
                             guardSchedule(ctx.item.guard.?, ctx.expected.policy);
                     } else if (before.outer_operation == null and
-                        trialControlReady(before.control))
+                        try trialControlReady(
+                            ctx.self,
+                            ctx.initial.?.work,
+                            before.control.delivery,
+                        ))
                     {
                         if (ctx.item.outer_operation != null or ctx.actual.delivery != .ready)
                             return error.InvalidArchive;
@@ -1182,7 +1187,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.schedule =
                             guardSchedule(ctx.item.guard.?, ctx.expected.policy);
                     } else if (!advanced and before.outer_operation == null and
-                        trialControlReady(before.control))
+                        try trialControlReady(
+                            ctx.self,
+                            ctx.initial.?.work,
+                            before.control.delivery,
+                        ))
                     {
                         if (ctx.item.control_revision -| before.control_revision != 1 or
                             ctx.item.outer_operation != null or ctx.actual.delivery != .ready)
@@ -1253,6 +1262,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             } else if (try observationBlockedAt(before, ctx.prefix)) {
                                 try ctx.deferCancellation(before);
                             } else {
+                                if (try ctx.continueCleanup()) return;
                                 if (ctx.actual.delivery != before.control.delivery)
                                     return error.InvalidArchive;
                                 ctx.expected.schedule = try ctx.pendingCancelSchedule();
@@ -1299,7 +1309,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx.expected.blocker = .observation_blocked;
                 }
                 fn pendingCleanup(ctx: *@This()) !bool {
-                    return Execution.pendingCleanup(ctx.self, ctx.a, ctx.initial.?.work);
+                    const p = ctx.initial.?.occurrence orelse return error.InvalidArchive;
+                    return Cleanup.protectedAt(store(ctx.self), ctx.initial.?.work, p);
+                }
+                fn continueCleanup(ctx: *@This()) !bool {
+                    if (ctx.item.outer_operation != null) return false;
+                    const initial = ctx.initial.?;
+                    const prior = initial.occurrence orelse return false;
+                    const next = try Execution.continueCleanup(ctx.self, initial.work, prior) orelse
+                        return false;
+                    var pending = prior;
+                    if (next.rearm) {
+                        pending.state = .ready;
+                        ctx.expected.delivery = .ready;
+                    }
+                    if (!contracts.eql(ctx.observed.occurrence, pending))
+                        return error.InvalidArchive;
+                    ctx.expected.schedule = next.schedule;
+                    if (next.schedule == .queued) ctx.expected.blocker = null;
+                    return true;
                 }
                 fn pendingCancelSchedule(ctx: *@This()) !state.Schedule {
                     if (ctx.item.outer_operation != null) return .queued;
@@ -1333,11 +1361,76 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx.expected.blocker = null;
                     return .queued;
                 }
+                fn unsentWait(ctx: *@This(), before: state.WorkPublication) !void {
+                    const prior = ctx.initial orelse return error.InvalidArchive;
+                    const pending = prior.occurrence orelse return error.InvalidArchive;
+                    if (before.control.schedule != .queued or
+                        (before.control.blocker != .observation_blocked and
+                            before.control.blocker != null) or
+                        before.control.cancellation == null or before.outer_operation != null or
+                        pending.state != .not_sent or
+                        !contracts.eql(pending.work, prior.work.id) or
+                        !contracts.eql(ctx.observed.work.current_occurrence, pending.id) or
+                        !contracts.eql(prior.occurrence, ctx.observed.occurrence) or
+                        !try ctx.pendingCleanup()) return error.InvalidArchive;
+                    ctx.expected.schedule = .parked;
+                    ctx.expected.blocker = Execution.deliveryBlocker(pending) orelse
+                        return error.InvalidArchive;
+                }
+
+                fn unsuccessfulDelivery(ctx: *@This(), before: state.WorkPublication) !void {
+                    const prior = ctx.initial orelse return error.InvalidArchive;
+                    const pending = prior.occurrence orelse return error.InvalidArchive;
+                    const next = ctx.observed.occurrence orelse return error.InvalidArchive;
+                    const binding = pending.binding(ctx.parent.id);
+                    const transition = @import("../occurrence.zig");
+                    const expected = switch (next.state) {
+                        .not_sent => |attempt| transition.notSent(pending, binding, attempt.id),
+                        .refused => |attempt| transition.refused(pending, binding, attempt.id),
+                        else => return error.InvalidArchive,
+                    } catch return error.InvalidArchive;
+                    if (!contracts.eql(expected, next) or
+                        !contracts.eql(pending.work, prior.work.id) or
+                        !contracts.eql(prior.work.current_occurrence, pending.id) or
+                        !contracts.eql(ctx.observed.work.current_occurrence, pending.id))
+                        return error.InvalidArchive;
+
+                    const pending_cancel = before.control.cancellation != null and
+                        !before.control.cancellation_applied;
+                    if (ctx.actual.blocker == null) {
+                        if (!pending_cancel) return error.InvalidArchive;
+                        ctx.expected.schedule =
+                            if (before.control.schedule == .parked) .parked else .queued;
+                        ctx.expected.blocker = null;
+                        return;
+                    }
+                    if (try Cleanup.preempts(store(ctx.self), prior.work))
+                        return error.InvalidArchive;
+                    ctx.expected.schedule = .parked;
+                    if (next.state == .refused) {
+                        ctx.expected.blocker = Execution.deliveryBlocker(next);
+                        return;
+                    }
+                    ctx.expected.blocker = switch (ctx.actual.blocker.?) {
+                        .unavailable_environment,
+                        .helper_unavailable,
+                        .credential_unavailable,
+                        .credential_binding_mismatch,
+                        .model_unavailable,
+                        .unsupported_inference_capability,
+                        .chatgpt_sign_in_required,
+                        .chatgpt_plan_usage_disabled,
+                        => ctx.actual.blocker,
+                        else => return error.InvalidArchive,
+                    };
+                }
                 fn deliveryProgress(ctx: *@This(), before: state.WorkPublication) !void {
                     if (ctx.item.execution_revision != before.execution_revision or
                         ctx.item.control_revision != before.control_revision or
                         ctx.actual.delivery == null)
                         return error.InvalidArchive;
+                    if (ctx.actual.delivery == .not_sent and before.control.delivery == .not_sent)
+                        return ctx.unsentWait(before);
                     if (ctx.actual.delivery == .settled_reply and
                         before.control.delivery == .settled_reply and
                         before.control.trial and
@@ -1360,17 +1453,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.schedule = .active;
                             ctx.expected.blocker = null;
                         },
-                        .refused => {
-                            if (before.control.delivery != .captured) return error.InvalidArchive;
-                            const cancel = ctx.actual.cancellation != null and
-                                !ctx.actual.cancellation_applied;
-                            ctx.expected.schedule =
-                                if (cancel and before.control.schedule != .parked)
-                                    .queued
-                                else
-                                    .parked;
-                            ctx.expected.blocker = if (cancel) null else .unavailable_environment;
-                        },
+                        .not_sent, .refused => try ctx.unsuccessfulDelivery(before),
                         .captured, .settled_reply => {
                             ctx.expected.schedule =
                                 if (before.control.schedule == .parked) .parked else .queued;
@@ -1379,26 +1462,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .unknown => {
                             ctx.expected.schedule = .parked;
                             ctx.expected.blocker = .unavailable_environment;
-                        },
-                        .not_sent => {
-                            const cancelling = ctx.actual.cancellation != null and
-                                !ctx.actual.cancellation_applied;
-                            ctx.expected.schedule = if (cancelling and
-                                before.control.schedule != .parked) .queued else .parked;
-                            if (!cancelling) switch (ctx.actual.blocker orelse
-                                return error.InvalidArchive) {
-                                .unavailable_environment,
-                                .helper_unavailable,
-                                .credential_unavailable,
-                                .credential_binding_mismatch,
-                                .model_unavailable,
-                                .unsupported_inference_capability,
-                                .chatgpt_sign_in_required,
-                                .chatgpt_plan_usage_disabled,
-                                => {},
-                                else => return error.InvalidArchive,
-                            };
-                            ctx.expected.blocker = if (cancelling) null else ctx.actual.blocker;
                         },
                         else => return error.InvalidArchive,
                     }

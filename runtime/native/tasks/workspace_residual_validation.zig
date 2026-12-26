@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -231,14 +232,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.before,
                             ctx.binding,
                             attempt.id,
-                            false,
-                            true,
+                            .preserve,
                         ) catch return error.InvalidArchive,
                         .awaiting => |waiting| occurrence.awaiting(
                             ctx.before,
                             ctx.binding,
                             waiting,
-                            false,
+                            .preserve,
                         ) catch return error.InvalidArchive,
                         .unknown => |attempt| occurrence.unknown(
                             ctx.before,
@@ -313,7 +313,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         answer.pending_digest,
                         answer.digest,
                         reply.reply,
-                        false,
+                        .preserve,
                     ) catch return error.InvalidArchive;
                     var dispatched = ctx.before;
                     if (ctx.before.state == .ready) {
@@ -332,8 +332,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.before,
                             ctx.binding,
                             reply.attempt,
-                            false,
-                            true,
+                            .preserve,
                         ) catch return error.InvalidArchive;
                     } else if (ctx.before.state == .unknown and !try residualRecoveredAt(
                         ctx.self,
@@ -440,11 +439,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 pending.residual,
                                 ctx.value.id,
                             ))) return error.InvalidArchive;
-                        var current = try record(
+                        var current = try Records.read(
                             ctx.self,
-                            occurrence.Occurrence,
                             ctx.a,
-                            "occurrence",
+                            .occurrence,
                             pending.id,
                             ctx.parent.id,
                         );
@@ -453,19 +451,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             pending.request_object,
                             current.value.request_object,
                         )) return error.InvalidArchive;
-                        const acquired: ?occurrence.Acquired = switch (pending.state) {
-                            .settled_reply => |reply| reply,
-                            .admitted => |settled| if (settled == .reply) settled.reply else null,
-                            else => null,
-                        };
-                        if (acquired) |acquired_expected| {
-                            const actual = switch (current.value.state) {
-                                .settled_reply => |reply| reply,
-                                .admitted => |settled| if (settled ==
-                                    .reply) settled.reply else return error.InvalidArchive,
-                                else => return error.InvalidArchive,
-                            };
-                            if (!std.meta.eql(acquired_expected, actual))
+                        if (occurrence.settled(pending.state)) |reply| {
+                            if (!contracts.eql(occurrence.settled(current.value.state), reply))
                                 return error.InvalidArchive;
                         }
                     } else if (ctx.value.current_occurrence != null) return error.InvalidArchive;
@@ -611,10 +598,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             1,
                         ) catch return error.InvalidArchive;
                     }
-                    const refused = if (before.occurrence) |old|
-                        old.state == .refused and command != .dispose
-                    else
-                        false;
+                    const refused = command != .dispose and before.occurrence != null and
+                        before.occurrence.?.state == .refused and
+                        try Cleanup.protectedAt(store(ctx.self), before.value, before.occurrence.?);
                     ctx.expected.schedule = if (command == .park or refused) .parked else .queued;
                     ctx.expected.blocker =
                         Residuals.controlledBlocker(before.value.blocker, command, refused);
@@ -742,6 +728,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return true;
                 }
 
+                fn validateAdvance(ctx: *@This(), before: state.ResidualPublication) !void {
+                    if (before.occurrence) |prior| {
+                        const db = store(ctx.self);
+                        if (!before.value.cancellation_applied and
+                            try Cleanup.protectedAt(db, before.value, prior))
+                        {
+                            const next = ctx.item.occurrence orelse return error.InvalidArchive;
+                            const origin = ctx.value.initial_checkpoint;
+                            if (prior.residual != null or contracts.eql(prior.id, next.id) or
+                                !contracts.eql(before.value.checkpoint, origin))
+                                return error.InvalidArchive;
+                            try Cleanup.replayCancellation(db, prior);
+                            return Residuals.validateResidualHistory(
+                                ctx.self,
+                                ctx.a,
+                                ctx.value,
+                                .rebound,
+                            );
+                        }
+                        try Cleanup.replayAdvance(
+                            db,
+                            before.value,
+                            prior,
+                            if (occurrence.settled(prior.state)) |reply|
+                                .{ .reply = reply.reply }
+                            else
+                                .cancel,
+                            true,
+                        );
+                    }
+                    try validateResidualObservation(ctx.self, ctx.a, ctx.value);
+                }
+
                 fn progress(ctx: *@This(), before: state.ResidualPublication) !void {
                     if (ctx.event_value.kind != .workspace_progress) return error.InvalidArchive;
                     if (ctx.value.execution_revision != before.value.execution_revision) {
@@ -763,7 +782,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
                         if (ctx.item.occurrence) |pending| if (pending.state != .ready)
                             return error.InvalidArchive;
-                        try validateResidualObservation(ctx.self, ctx.a, ctx.value);
+                        try ctx.validateAdvance(before);
                     } else if (state.Blocker.held(ctx.value.blocker)) {
                         if (ctx.value.blocker == .publication_refused) {
                             if (!try ctx.cutChanged(before)) return error.InvalidArchive;
@@ -807,8 +826,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer captured_reads.deinit(a);
             for (records) |row| {
                 if (row.kind != .attempt) continue;
-                var attempt =
-                    try record(self, state.Attempt, self.allocator, "attempt", row.id, task_id);
+                var attempt = try Records.read(self, self.allocator, .attempt, row.id, task_id);
                 defer attempt.deinit();
                 if (!std.meta.eql(attempt.value.task, task_id) or
                     !std.meta.eql(attempt.value.id, row.id)) return error.InvalidArchive;
@@ -881,11 +899,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 data.invocation.stateDigest(checkpoint_bytes),
                 request.value.binding.pending_state_digest,
             )) return error.InvalidArchive;
-            var route = try record(
+            var route = try Records.read(
                 self,
-                workspace.ExecutionRoute,
                 self.allocator,
-                "execution_route",
+                .execution_route,
                 attempt.occurrence,
                 task_id,
             );

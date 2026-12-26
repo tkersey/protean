@@ -2,7 +2,6 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
-const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const registry = @import("../registry.zig");
 const json = @import("../json.zig");
@@ -13,6 +12,12 @@ const answerDigest = task_types.answerDigest;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -26,7 +31,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const persist = Records.persist;
         const persistScheduled = Records.persistScheduled;
         const receipt = Records.receipt;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const retire = Lifecycle.retire;
@@ -214,39 +218,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const task_id = value.id;
             if (question.retired or
                 value.terminal() or
-                (value.cancellation != null and !value.cancellation_applied) or
                 value.current_occurrence == null or
-                !same(&value.current_occurrence.?, &question.occurrence))
+                !same(&value.current_occurrence.?, &question.occurrence) or
+                try storage.Cleanup.preempts(store(self), value))
                 return error.StaleInteraction;
             try admitQuestionRequest(self, a, value, question);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                question.occurrence,
-                task_id,
-            );
-            defer pending.deinit();
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = question.request_digest,
                 .value = answer,
             });
             defer a.free(bound);
-            const binding: occurrence.Binding = .{
-                .id = pending.value.id,
-                .task = task_id,
-                .request = pending.value.request,
-            };
-            const acquired = try occurrence.answered(
-                pending.value,
-                binding,
-                question_id,
-                question.pending_digest,
-                storage.digest(answer),
-                storage.digest(bound),
-                false,
-            );
             try ensureOwnershipCapacity(self, task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             return publishAnswer(
@@ -259,7 +240,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 question_id,
                 answer,
                 bound,
-                acquired,
             );
         }
         fn admitQuestionRequest(
@@ -294,7 +274,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             question_id: state.Digest,
             answer: []const u8,
             bound: []const u8,
-            acquired: occurrence.Occurrence,
         ) !Admission {
             var value = initial;
             var question = original_question;
@@ -305,14 +284,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             question.answer = try store(self).putObject(answer);
-            _ = try store(self).putObject(bound);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                acquired.id,
-                task_id,
-                acquired,
-            );
+            const reply = try store(self).putObject(bound);
+            _ = try store(self).settle(Publish, .{
+                .id = question.occurrence,
+                .task = task_id,
+                .request = question.request_digest,
+            }, .answered, .{
+                .question = question_id,
+                .pending_digest = question.pending_digest,
+                .digest = question.answer.?.digest,
+                .reply = reply.digest,
+            });
             try event(self, &value, .input_accepted, "{}");
             const admitted = try receipt(
                 self,

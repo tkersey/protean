@@ -20,6 +20,11 @@ const operation = task_types.operation;
 const same = task_types.same;
 const OwnerFailure = @import("../sqlite.zig").Error ||
     error{ MissingArtifact, IncompatibleProfile, InvalidState };
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 fn captureFault(err: anyerror) anyerror!void {
     inline for (comptime @typeInfo(OwnerFailure).error_set.error_names.?) |owned|
@@ -42,7 +47,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Decoded = contracts.Decoded;
         const InboxReply = contracts.InboxReply;
-        const awaiting = occurrence.awaiting;
         const blockedOccurrence = Root.blockedOccurrence;
         const canonical = json.canonical;
         const controllerAt = Controller.controllerAt;
@@ -83,6 +87,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             pending: Occurrence,
         ) !Step {
+            const owner = storage.Cleanup;
+            try owner.requireReady(store(self), pending);
             const request_bytes = try store(self).object(a, pending.request_object, null);
             defer a.free(request_bytes);
             var request = try data.invocation.decode(data.invocation.Request, a, request_bytes);
@@ -94,7 +100,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             )) return blockedOccurrence(self, a, initial, pending, .denied);
             if (controllerInternal(
                 request.value.binding.semantic_identity,
-            )) return dispatchController(self, a, initial, pending, request.value, subject);
+            )) return dispatchController(self, a, initial, pending, request.value);
             const entry = self.handlers.admit(
                 request.value,
                 self.profile.authority,
@@ -137,7 +143,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             value: *state.Task,
             pending: Occurrence,
-            binding: occurrence.Binding,
             attempt: state.Digest,
             entry: registry.Entry,
             request: data.invocation.Request,
@@ -160,16 +165,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(prompt);
             var question_id: state.Digest = undefined;
             try self.io.randomSecure(&question_id);
-            const waiting = try awaiting(
-                pending,
-                binding,
-                .{
-                    .attempt = attempt,
-                    .question = question_id,
-                    .pending_digest = request.binding.pending_state_digest,
-                },
-                initial.cancellation != null and !initial.cancellation_applied,
-            );
             return publishQuestion(
                 self,
                 a,
@@ -181,7 +176,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request_bytes,
                 prompt,
                 question_id,
-                waiting,
+                attempt,
             );
         }
         fn publishQuestion(
@@ -195,7 +190,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request_bytes: []const u8,
             prompt: []const u8,
             question_id: state.Digest,
-            waiting: Occurrence,
+            attempt: state.Digest,
         ) !Step {
             try store(self).begin();
             defer store(self).rollback();
@@ -221,13 +216,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 question,
             );
-            try store(self).putRecord(
-                Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                waiting,
-            );
+            _ = try store(self).settle(Publish, pending.binding(value.id), .awaiting, .{
+                .attempt = attempt,
+                .question = question_id,
+                .pending_digest = question.pending_digest,
+            });
             const event_data = try state.questionData(a, question, prompt);
             const event_bytes = try canonical(a, event_data);
             defer a.free(event_bytes);
@@ -243,9 +236,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             value: state.Task,
             pending: Occurrence,
-            binding: occurrence.Binding,
             attempt: state.Digest,
-            dispatched: Occurrence,
         ) !Step {
             var message_decoded: ?Decoded(state.Message) = null;
             defer if (message_decoded) |*item| item.deinit();
@@ -282,9 +273,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial,
                 value,
                 pending,
-                binding,
                 attempt,
-                dispatched,
                 input,
                 message_decoded,
             );
@@ -295,9 +284,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             value: state.Task,
             pending: Occurrence,
-            binding: occurrence.Binding,
             attempt: state.Digest,
-            dispatched: Occurrence,
             input: InboxReply(Types.Message),
             message_decoded: ?Decoded(state.Message),
         ) !Step {
@@ -309,11 +296,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = payload,
             });
             defer a.free(bound);
-            const acquired =
-                try occurrence.acquired(dispatched, binding, attempt, digest(bound));
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(bound);
+            const reply = try store(self).putObject(bound);
             if (message_decoded) |saved| try store(self).putRecord(
                 state.Message,
                 "message",
@@ -321,13 +306,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 saved.value,
             );
-            try store(self).putRecord(
-                Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                acquired,
-            );
+            _ = try store(self).settle(Publish, pending.binding(value.id), .immediate, .{
+                .attempt = attempt,
+                .reply = reply.digest,
+            });
             try persist(self, a, value, initial.revision, "inbox.acquire", .preserve);
             return .progressed;
         }
@@ -374,7 +356,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var schema = try data.schema.decode(arena, entry.resume_schema);
                 defer schema.deinit();
                 try data.schema.validateValue(arena, schema.descriptor, reply);
-                return publishPreparationRejection(self, a, initial, dispatched, reply);
+                return publishPreparationRejection(
+                    self,
+                    a,
+                    initial,
+                    pending.binding(initial.id),
+                    dispatched.state.dispatching.id,
+                    reply,
+                );
             } else null;
             return dispatchAcquisition(
                 self,
@@ -423,32 +412,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            dispatched: Occurrence,
+            binding: occurrence.Binding,
+            attempt: state.Digest,
             payload: []const u8,
         ) !Step {
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
-                .request_identity = dispatched.request,
+                .request_identity = binding.request,
                 .value = payload,
             });
             defer a.free(bound);
-            const acquired = try occurrence.acquired(dispatched, .{
-                .id = dispatched.id,
-                .task = dispatched.task,
-                .work = dispatched.work,
-                .residual = dispatched.residual,
-                .request = dispatched.request,
-            }, dispatched.state.dispatching.id, storage.digest(bound));
+            var value = initial;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            const reply = try store(self).putObject(bound);
+            const acquired = try store(self).settle(Publish, binding, .immediate, .{
+                .attempt = attempt,
+                .reply = reply.digest,
+            });
             const frozen: state.PreparationRejection = .{
                 .occurrence = acquired,
                 .controller_context = try currentControllerContext(self, a, initial, acquired),
             };
-            var value = initial;
-            value.revision = try std.math.add(u64, value.revision, 1);
             if (acquired.work == null and acquired.residual == null) value.schedule = .active;
-            try store(self).begin();
-            defer store(self).rollback();
-            _ = try store(self).putObject(bound);
-            try store(self).putRecord(Occurrence, "occurrence", acquired.id, value.id, acquired);
             try preparationRejectionEvent(self, a, &value, frozen);
             try effectSchedule(self, a, &value, acquired, .queued, null);
             try persistOccurrence(
@@ -494,19 +480,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             var attempt: state.Digest = undefined;
             try self.io.randomSecure(&attempt);
-            const bound: occurrence.Binding = .{
-                .id = pending.id,
-                .task = pending.task,
-                .work = pending.work,
-                .residual = pending.residual,
-                .request = pending.request,
-            };
             const next = try occurrence.dispatch(
                 pending,
-                bound,
+                pending.binding(root.id),
                 attempt,
-                subject.cancelling,
-                subject.cleanup,
+                subject.cancellation,
             );
             var value = root;
             value.revision = try std.math.add(u64, value.revision, 1);
@@ -526,13 +504,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     root,
                     &value,
                     pending,
-                    bound,
                     attempt,
                     entry,
                     request,
                     request_bytes,
                 ),
-                .inbox => return dispatchInbox(self, a, root, value, pending, bound, attempt, next),
+                .inbox => return dispatchInbox(self, a, root, value, pending, attempt),
                 .leaf => return dispatchLeaf(
                     self,
                     a,
@@ -562,8 +539,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (operation_kind != .workspace_build and
                 !try acquisitionPermitted(self, a, pending, entry)) return .idle;
             const subject = try occurrenceSubject(self, a, initial, pending);
-            // Consume the already-authorized transition. Preparation and
-            // settlement cannot reconstruct a different cancellation policy.
             const attempt = switch (pending.state) {
                 .dispatching => |dispatching| dispatching.id,
                 else => return error.UnsettledOccurrence,
@@ -594,14 +569,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 initial,
                 &value,
-                pending,
-                entry,
-                request_bytes,
-                prepared,
-                operation_kind,
+                pending.request,
+                pending.workspace_cut,
                 controller_read,
                 controller_context,
-                attempt,
                 work,
             );
         }
@@ -679,7 +650,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pending,
                     controller_context.*,
                 )).controller,
-                .cleanup = subject.cleanup,
+                .cleanup = subject.cancellation == .preserve,
             };
         }
         fn acquisitionReadEvent(
@@ -723,23 +694,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             initial: state.Task,
             value: *state.Task,
-            pending: Occurrence,
-            entry: registry.Entry,
-            request_bytes: []const u8,
-            prepared: ?[]const u8,
-            operation_kind: state.AttemptOperation,
+            request: state.Digest,
+            cut: ?u64,
             controller_read: ?state.ControllerReadCut,
             controller_context: ?state.ControllerContext,
-            attempt: state.Digest,
             work: Work,
         ) !Step {
             var compiler_input: ?Decoded(build_job.Input) = null;
             defer if (compiler_input) |*input| input.deinit();
-            if (operation_kind == .workspace_build)
+            if (work.operation == .workspace_build)
                 compiler_input = try decodeOwned(
                     build_job.Input,
                     a,
-                    prepared orelse return error.CorruptState,
+                    work.prepared orelse return error.CorruptState,
                 );
             const reads_mutable = if (compiler_input) |input|
                 input.value == .derive and input.value.derive.basis != .immutable
@@ -748,25 +715,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             const local_attempt: state.Attempt = .{
-                .id = attempt,
+                .id = work.attempt,
                 .task = value.id,
-                .occurrence = pending.id,
-                .request = try store(self).putObject(request_bytes),
+                .occurrence = work.occurrence,
+                .request = try store(self).putObject(work.request),
                 .profile = value.profile,
-                .capability = try name(entry.declaration.identity),
-                .operation = operation_kind,
-                .inference = entry.declaration.inference,
-                .prepared = if (prepared) |body| try store(self).putObject(body) else null,
+                .capability = try name(work.entry.declaration.identity),
+                .operation = work.operation,
+                .inference = work.entry.declaration.inference,
+                .prepared = if (work.prepared) |body| try store(self).putObject(body) else null,
                 .controller_context = controller_context,
                 .controller_read = controller_read,
                 .dispatch_checkpoint = if (reads_mutable) initial.checkpoint else null,
-                .preparation_cut = if (operation_kind != .workspace_build and prepared != null)
+                .preparation_cut = if (work.operation != .workspace_build and work.prepared != null)
                     initial.event_high
                 else
                     null,
             };
             try publishPreparation(self, a, value, local_attempt);
-            try store(self).putRecord(Occurrence, "occurrence", pending.id, value.id, pending);
+            const pending = try store(self).change(workBinding(work, request), .{
+                .dispatch = .{ .attempt = work.attempt, .cut = cut },
+            });
             if (reads_mutable) try acquisitionReadEvent(
                 self,
                 a,
@@ -774,7 +743,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value,
                 pending,
                 controller_read,
-                attempt,
+                work.attempt,
                 compiler_input.?,
             );
             try effectSchedule(self, a, value, pending, .active, null);
@@ -782,7 +751,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer self.attempts.discard(work);
             const journal = store(self);
             std.debug.assert(journal.dispatching == null);
-            journal.dispatching = .{ .id = attempt, .sealed_at = &issued.sealed_at };
+            journal.dispatching = .{ .id = work.attempt, .sealed_at = &issued.sealed_at };
             defer journal.dispatching = null;
             try persist(self, a, value.*, initial.revision, "effect.dispatch", .preserve);
             subjectRemove(self, work.subject());
@@ -841,7 +810,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     occurrence.uninterpretedCapture(pending.state),
             };
             if (attempt_id) |id| {
-                var attempt = try record(self, state.Attempt, a, "attempt", id, value.id);
+                var attempt = try Records.read(self, a, .attempt, id, value.id);
                 defer attempt.deinit();
                 if (!std.meta.eql(attempt.value.occurrence, pending.id)) return error.CorruptState;
                 const binding = try projectionBindingAt(
@@ -901,14 +870,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !?state.ControllerContext {
             if (pending.work != null or pending.residual != null) return null;
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                pending.id,
-                value.id,
-            );
+            var route = try Records.read(self, a, .execution_route, pending.id, value.id);
             defer route.deinit();
             const id = route.value.interaction orelse return null;
             var interaction = try record(
@@ -956,14 +918,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return binding;
             }
             if (pending.residual != null) return binding;
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                pending.id,
-                value.id,
-            );
+            var route = try Records.read(self, a, .execution_route, pending.id, value.id);
             defer route.deinit();
             if (route.value.interaction) |id| {
                 binding.controller = try controllerProjectionAt(
@@ -1117,6 +1072,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             );
         }
+        fn workBinding(work: Work, request: state.Digest) occurrence.Binding {
+            return .{
+                .id = work.occurrence,
+                .task = work.task,
+                .work = work.subject_work,
+                .residual = work.subject_residual,
+                .request = request,
+            };
+        }
         fn capture(
             self: *Self,
             a: std.mem.Allocator,
@@ -1131,20 +1095,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
-            var saved =
-                try record(self, Occurrence, a, "occurrence", work.occurrence, work.task);
+            var saved = try Records.read(self, a, .occurrence, work.occurrence, work.task);
             defer saved.deinit();
-            const next = try occurrence.captured(
-                saved.value,
-                .{
-                    .id = work.occurrence,
-                    .task = work.task,
-                    .work = work.subject_work,
-                    .residual = work.subject_residual,
-                    .request = saved.value.request,
-                },
-                work.attempt,
-            );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
@@ -1158,13 +1110,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .response = try store(self).putObject(raw),
                 .disposition = .complete,
             });
-            try store(self).putRecord(
-                Occurrence,
-                "occurrence",
-                work.occurrence,
-                work.task,
-                next,
-            );
+            _ = try store(self).change(workBinding(work, saved.value.request), .{
+                .captured = work.attempt,
+            });
             try effectSchedule(self, a, &value, saved.value, .queued, null);
             try persistOccurrence(self, a, value, previous, .capture, saved.value, true);
             if (work.operation == .workspace_build and work.recovery == null and
@@ -1230,15 +1178,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
         ) !Interpretation {
             const id = pending.state.captured.id;
-            const attempt = (try record(
-                self,
-                state.Attempt,
-                arena,
-                "attempt",
-                id,
-                initial.id,
-            )).value;
-            const raw = (try record(self, state.Capture, arena, "capture", id, initial.id)).value;
+            const attempt = (try Records.read(self, arena, .attempt, id, initial.id)).value;
+            const raw = (try Records.read(self, arena, .capture, id, initial.id)).value;
             try validateCapturedAttempt(initial, pending, attempt, raw);
             const encoded = try store(self).object(arena, attempt.request, null);
             const request = (try data.invocation.decode(
@@ -1302,19 +1243,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: Occurrence,
             subject: OccurrenceSubject,
         ) !Step {
-            const next = try occurrence.refused(pending, .{
-                .id = pending.id,
-                .task = initial.id,
-                .work = pending.work,
-                .residual = pending.residual,
-                .request = pending.request,
-            }, pending.state.captured.id);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
-            const cancel = subject.cancelling and !subject.cleanup;
             try store(self).begin();
             defer store(self).rollback();
-            try store(self).putRecord(Occurrence, "occurrence", pending.id, value.id, next);
+            const owner = storage.Cleanup;
+            const b = pending.binding(value.id);
+            try owner.refused(store(self), Publish, b, pending.state.captured.id);
+            const cancel = subject.cancellation == .preempt;
             const root = pending.work == null and pending.residual == null;
             if (!cancel and root) {
                 value.blocker = .unavailable_environment;
@@ -1389,8 +1325,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reply: state.Reference,
             id: state.Digest,
         ) !void {
-            var prior =
-                try record(self, state.Reconciliation, a, "reconciliation", id, initial.id);
+            var prior = try Records.read(self, a, .reconciliation, id, initial.id);
             defer prior.deinit();
             var recovery = prior.value;
             if (recovery.outcome != .capture_admitted or !same(
@@ -1421,6 +1356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
+            pending: Occurrence,
             attempt_id: state.Digest,
             raw: state.Capture,
             adapter: registry.CaptureAdapter,
@@ -1440,7 +1376,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .objects = .{ .items = objects },
                 .output_tokens = result.output_tokens,
             };
-            try store(self).putRecord(state.Capture, "capture", attempt_id, initial.id, projected);
+            const b = pending.binding(initial.id);
+            _ = try storage.Cleanup.admitCapture(store(self), Publish, b, attempt_id, projected);
             return reply;
         }
         fn publishInterpretedCapture(
@@ -1459,7 +1396,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = result.reply,
             });
             defer a.free(bound);
-            const next = try capturedOccurrence(initial, pending, attempt_id, bound);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             if (entry.declaration.inference) if (result.output_tokens) |tokens| {
@@ -1475,19 +1411,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self,
                 a,
                 initial,
+                pending,
                 attempt_id,
                 raw,
                 adapter,
                 result,
                 bound,
             ) catch |err| return parkedRetention(self, a, initial, pending, err);
-            try store(self).putRecord(
-                Occurrence,
-                "occurrence",
-                pending.id,
-                initial.id,
-                next,
-            );
             if (raw.reconciliation) |id| try settleCaptureReconciliation(
                 self,
                 a,
@@ -1509,25 +1439,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 true,
             );
             return .progressed;
-        }
-        fn capturedOccurrence(
-            initial: state.Task,
-            pending: Occurrence,
-            attempt_id: state.Digest,
-            bound: []const u8,
-        ) !Occurrence {
-            return try occurrence.acquired(
-                pending,
-                .{
-                    .id = pending.id,
-                    .task = initial.id,
-                    .work = pending.work,
-                    .residual = pending.residual,
-                    .request = pending.request,
-                },
-                attempt_id,
-                digest(bound),
-            );
         }
         fn currentWork(self: *Self, work: Work) !*Work {
             if (!same(&self.owner_epoch, &work.owner_epoch)) return error.StaleOccurrence;
@@ -1590,23 +1501,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer self.namespace.fence();
             var value = try task(self, a, work.task);
             defer value.deinit();
-            var pending = try record(
-                self,
-                Occurrence,
-                a,
-                "occurrence",
-                work.occurrence,
-                work.task,
-            );
+            var pending = try Records.read(self, a, .occurrence, work.occurrence, work.task);
             defer pending.deinit();
-            var item = try record(
-                self,
-                state.Reconciliation,
-                a,
-                "reconciliation",
-                work.recovery.?.id,
-                work.task,
-            );
+            var item = try Records.read(self, a, .reconciliation, work.recovery.?.id, work.task);
             defer item.deinit();
             if (item.value.owner_epoch == null or !same(
                 &item.value.owner_epoch.?,
@@ -1615,14 +1512,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 &item.value.occurrence,
                 &work.occurrence,
             )) return error.StaleOccurrence;
-            try reconciliation_ops.finishRecovery(
+            try reconciliation_ops.completeRecovery(
                 self,
                 a,
+                Publish,
                 value.value,
                 pending.value,
                 item.value,
                 completion,
-                .unavailable,
             );
         }
         pub fn acquire(self: *Self, a: std.mem.Allocator, work: Work, reply: []const u8) !void {
@@ -1643,35 +1540,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
-            var saved =
-                try record(self, Occurrence, a, "occurrence", work.occurrence, work.task);
+            var saved = try Records.read(self, a, .occurrence, work.occurrence, work.task);
             defer saved.deinit();
-            const binding: occurrence.Binding = .{
-                .id = work.occurrence,
-                .task = work.task,
-                .work = work.subject_work,
-                .residual = work.subject_residual,
-                .request = saved.value.request,
-            };
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = saved.value.request,
                 .value = reply,
             });
             defer a.free(bound);
-            const acquired =
-                try occurrence.acquired(saved.value, binding, work.attempt, digest(bound));
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(bound);
-            try store(self).putRecord(
-                Occurrence,
-                "occurrence",
-                work.occurrence,
-                work.task,
-                acquired,
+            const result = try store(self).putObject(bound);
+            _ = try store(self).settle(
+                Publish,
+                workBinding(work, saved.value.request),
+                .acquired,
+                .{ .attempt = work.attempt, .reply = result.digest },
             );
             try effectSchedule(self, a, &value, saved.value, .queued, null);
             try persistOccurrence(
@@ -1693,17 +1579,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
-            var saved =
-                try record(self, Occurrence, a, "occurrence", work.occurrence, work.task);
+            var saved = try Records.read(self, a, .occurrence, work.occurrence, work.task);
             defer saved.deinit();
-            const binding: occurrence.Binding = .{
-                .id = work.occurrence,
-                .task = work.task,
-                .work = work.subject_work,
-                .residual = work.subject_residual,
-                .request = saved.value.request,
-            };
-            const lost = try occurrence.unknown(saved.value, binding, work.attempt);
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
             if (work.subject_work == null and work.subject_residual == null) {
@@ -1712,13 +1589,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             try store(self).begin();
             defer store(self).rollback();
-            try store(self).putRecord(
-                Occurrence,
-                "occurrence",
-                work.occurrence,
-                work.task,
-                lost,
-            );
+            _ = try store(self).change(workBinding(work, saved.value.request), .{
+                .unknown = work.attempt,
+            });
             if (work.subject_work == null and work.subject_residual == null) try event(
                 self,
                 &value,
@@ -1764,24 +1637,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, work.task);
             defer decoded.deinit();
             var value = decoded.value;
-            var saved =
-                try record(self, Occurrence, a, "occurrence", work.occurrence, work.task);
+            var saved = try Records.read(self, a, .occurrence, work.occurrence, work.task);
             defer saved.deinit();
-            const next = try occurrence.notSent(
-                saved.value,
-                .{
-                    .id = work.occurrence,
-                    .task = work.task,
-                    .work = work.subject_work,
-                    .residual = work.subject_residual,
-                    .request = saved.value.request,
-                },
-                work.attempt,
-            );
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
             const subject = try occurrenceSubject(self, a, value, saved.value);
-            const cancelling = subject.cancelling and !subject.cleanup;
+            const cancelling = subject.cancellation == .preempt;
             if (cancelling) try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             if (work.subject_work == null and work.subject_residual == null) {
                 value.blocker = if (cancelling) null else blocker;
@@ -1790,7 +1651,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try retainNonTransmission(self, work);
-            try store(self).putRecord(Occurrence, "occurrence", work.occurrence, work.task, next);
+            const b = workBinding(work, saved.value.request);
+            _ = try store(self).markNotSent(Publish, b, work.attempt);
             try notSentEvent(self, a, &value, work, blocker);
             try effectSchedule(
                 self,

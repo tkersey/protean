@@ -127,11 +127,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.request_object,
             )) return error.InvalidArchive;
             if (admission.occurrence.state == .not_sent) {
-                var attempt = try record(
+                var attempt = try Records.read(
                     self,
-                    state.Attempt,
                     a,
-                    "attempt",
+                    .attempt,
                     admission.occurrence.state.not_sent.id,
                     parent.id,
                 );
@@ -455,14 +454,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             records: []const state.ArchiveRecord,
             checked: *Snapshots.SnapshotValidation,
         ) !void {
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                operation_value.handoff,
-                parent.id,
-            );
+            var route =
+                try Records.read(self, a, .execution_route, operation_value.handoff, parent.id);
             defer route.deinit();
             var interaction = try record(
                 self,
@@ -506,14 +499,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const predecessor =
                 try controllerBinding(self, a, parent, operation_value.predecessor);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                operation_value.handoff,
-                parent.id,
-            );
+            var pending =
+                try Records.read(self, a, .occurrence, operation_value.handoff, parent.id);
             defer pending.deinit();
             var request = try data.invocation.decode(
                 data.invocation.Request,

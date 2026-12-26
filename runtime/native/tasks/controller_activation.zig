@@ -9,6 +9,12 @@ const Step = task_types.Step;
 const operation = task_types.operation;
 const same = task_types.same;
 
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const controllerBinding = Controller.controllerBinding;
@@ -247,18 +253,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: data.invocation.Request,
             request_bytes: []const u8,
         ) !void {
-            try store(self).createRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                occurrence_id,
-                value.id,
-                .{
-                    .id = occurrence_id,
-                    .task = value.id,
-                    .request = request.request_identity,
-                    .request_object = try store(self).putObject(request_bytes),
-                },
-            );
+            _ = try store(self).issue(Publish, .{
+                .id = occurrence_id,
+                .task = value.id,
+                .request = request.request_identity,
+            }, request_bytes);
             try store(self).createRecord(
                 workspace.ExecutionRoute,
                 "execution_route",

@@ -16,6 +16,12 @@ const PlacementImport = task_types.PlacementImport;
 const operation = task_types.operation;
 const same = task_types.same;
 
+const Import = struct {};
+
+pub fn requireImport(comptime T: type) void {
+    if (T != Import) @compileError("checkpoint importer required");
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const acceptsMessages = Controller.acceptsMessages;
@@ -279,7 +285,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             // Restore only inside the unpublished transaction, then admit the
             // original operation identities and all related input history.
-            try store(self).restoreArchiveIndex(a, manifest, value);
+            try store(self).restoreArchiveIndex(Import, a, manifest, value);
             try validateArchiveAdmissions(self, a, value, manifest);
             const owner = self.certifier orelse return error.InvalidState;
             var view: @import("../certification_archive.zig").ReplayFences = .{
@@ -570,40 +576,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const db = store(self);
             try retainDepartedReceipts(self, prior, incoming);
             const cert = @import("../certification.zig");
-            try db.writing();
-            try db.request_holds.retireTask(db.allocator, task);
-            db.invalidateArchiveIndex();
-            try db.database.run(
-                "DELETE FROM unsealed_dispatches WHERE attempt IN " ++
-                    "(SELECT id FROM records WHERE task=? AND kind='attempt')",
-                &.{.{ .blob = &task }},
-            );
-            inline for (.{ "records", "events", "operations", "temp.rejected_attempts" }) |table|
-                try db.database.run("DELETE FROM " ++ table ++ " WHERE task=?", &.{.{
-                    .blob = &task,
-                }});
-            try db.database.run("DELETE FROM tasks WHERE id=?", &.{.{ .blob = &task }});
-            std.debug.assert(try db.database.changes() == 1);
-            try db.database.exec(
-                \\WITH RECURSIVE retained(digest) AS (
-                \\ SELECT receipt FROM returned_receipts UNION
-                \\ SELECT d.child FROM dependencies d JOIN retained r ON d.parent=r.digest
-                \\) DELETE FROM dependencies WHERE parent NOT IN (SELECT digest FROM retained)
-            );
-            try db.database.run(
-                "DELETE FROM objects WHERE digest NOT IN (" ++
-                    "SELECT receipt FROM returned_receipts UNION " ++
-                    "SELECT observation FROM returned_receipts UNION " ++
-                    "SELECT child FROM dependencies UNION " ++
-                    "SELECT substr(body,?,32) FROM certification WHERE kind=? UNION " ++
-                    "SELECT substr(body,?,32) FROM certification WHERE kind=?)",
-                &.{
-                    .{ .integer = @offsetOf(cert.Origin, "image") + 1 },
-                    .{ .integer = @backingInt(cert.Kind.origin) },
-                    .{ .integer = @offsetOf(cert.Origin, "runtime") + 1 },
-                    .{ .integer = @backingInt(cert.Kind.origin) },
-                },
-            );
+            try db.depart(Import, task);
             const scoped = [_]cert.Kind{
                 .exposure,
                 .suspect,

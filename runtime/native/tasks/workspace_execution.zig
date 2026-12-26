@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -21,6 +22,12 @@ const Work = task_types.Work;
 const operation = task_types.operation;
 const same = task_types.same;
 const turn_verdict = @import("turn_verdict.zig");
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -174,14 +181,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             var id: state.Digest = undefined;
             try self.io.randomSecure(&id);
-            const next: occurrence.Occurrence = .{
+            const next = try store(self).issue(Publish, .{
                 .id = id,
                 .task = value.task,
                 .work = value.id,
                 .request = request.request_identity,
-                .request_object = try store(self).putObject(pending.request),
-            };
-            try store(self).createRecord(occurrence.Occurrence, "occurrence", id, value.task, next);
+            }, pending.request);
             value.current_occurrence = id;
             if (value.delegation != null) {
                 if (value.instrument_occurrence != null) return error.CorruptState;
@@ -222,7 +227,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             turn_verdict.endOuter(value, null);
             value.runtime_dependencies = .{ .items = &.{} };
             const outcome = released.outcome();
-            value.checkpoint = try store(self).putObject(publication.checkpoint);
             if (publication.trace) |trace| {
                 const published =
                     try workspaceTracePublication(self, a, value.*, trace, released.outer);
@@ -232,7 +236,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             }
             errdefer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);
-            value.outcome = try store(self).putObject(publication.outcome);
             value.schedule = .parked;
             switch (outcome) {
                 .progressed => value.outcome_kind = .progressed,
@@ -506,22 +509,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             port: workspace.Port,
             answer: []const u8,
         ) !state.Reference {
-            var pending = try record(
+            var pending = try Records.read(
                 self,
-                occurrence.Occurrence,
                 a,
-                "occurrence",
+                .occurrence,
                 child.instrument_occurrence orelse return error.CorruptState,
                 parent.id,
             );
             defer pending.deinit();
             if (pending.value.state != .admitted or pending.value.state.admitted != .reply)
                 return error.CorruptState;
-            var capture_value = try record(
+            var capture_value = try Records.read(
                 self,
-                state.Capture,
                 a,
-                "capture",
+                .capture,
                 pending.value.state.admitted.reply.attempt,
                 parent.id,
             );
@@ -819,21 +820,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .work = work.id,
                 .request = pending.request,
             };
-            const dispatched = try occurrence.dispatch(pending, binding, pending.id, false, false);
-            const acquired =
-                try occurrence.acquired(dispatched, binding, pending.id, storage.digest(reply));
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             try store(self).begin();
             defer store(self).rollback();
-            _ = try store(self).putObject(reply);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                parent.id,
-                acquired,
-            );
+            const result = try store(self).putObject(reply);
+            const acquired = try store(self).settle(Publish, binding, .immediate, .{
+                .attempt = pending.id,
+                .reply = result.digest,
+            });
             try effectSchedule(self, a, &value, acquired, .queued, null);
             try persist(self, a, value, parent.revision, "controller.trial-reply", .preserve);
             return .progressed;
@@ -881,6 +876,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return .progressed;
         }
+        pub fn deliveryBlocker(pending: occurrence.Occurrence) ?state.Blocker {
+            return switch (pending.state) {
+                .refused, .unknown, .not_sent => .unavailable_environment,
+                else => null,
+            };
+        }
         fn pumpWorkspaceDelivery(
             self: *Self,
             a: std.mem.Allocator,
@@ -889,13 +890,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
         ) !?Step {
             if (pending.state == .captured) return try interpretCapture(self, a, parent, pending);
-            if (pending.state == .refused) return try blockedOccurrence(
-                self,
-                a,
-                parent,
-                pending,
-                .unavailable_environment,
-            );
+            if (deliveryBlocker(pending)) |reason|
+                return try blockedOccurrence(self, a, parent, pending, reason);
             if (pending.state == .ready and value.trial != null)
                 return try settleControllerTrial(self, a, parent, value, pending);
             if (pending.state == .ready and value.delegation != null) {
@@ -903,8 +899,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return try blockedOccurrence(self, a, parent, pending, .denied);
                 return try dispatch(self, a, parent, pending);
             }
-            if (pending.state == .unknown or pending.state == .not_sent)
-                return try blockedOccurrence(self, a, parent, pending, .unavailable_environment);
             return null;
         }
         fn pumpWorkspaceOccurrence(
@@ -914,8 +908,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value: workspace.Work,
             id: state.Digest,
         ) !Step {
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
+            var pending = try Records.read(self, a, .occurrence, id, value.task);
             defer pending.deinit();
             if (try cancelDelivery(self, a, value, pending.value, null))
                 return workspaceCancel(self, a, parent, value);
@@ -1141,11 +1134,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .pump = command },
             ) orelse error.InvalidState;
         }
-        pub fn trialControlReady(value: workspace.ControlObservation) bool {
-            return value.trial and
-                !value.port and
-                (value.cancellation == null or value.cancellation_applied) and
-                (value.delivery == .ready or value.delivery == .not_sent);
+        pub fn trialControlReady(
+            self: *Self,
+            work: workspace.Work,
+            delivery: ?turn_verdict.Delivery,
+        ) !bool {
+            return work.trial != null and work.current_port == null and
+                (delivery == .ready or delivery == .not_sent) and
+                !try Cleanup.preempts(store(self), work);
         }
         pub fn queueControllerTrial(
             self: *Self,
@@ -1158,13 +1154,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Admission {
             if (initial.trial == null or initial.outer_operation != null) return null;
             const id = initial.current_occurrence orelse return null;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            var pending = try Records.read(self, a, .occurrence, id, parent.id);
             defer pending.deinit();
-            if (!trialControlReady(workspace.ControlObservation.from(.{
-                .work = initial,
-                .occurrence = pending.value,
-            }))) return null;
+            const delivery = std.meta.activeTag(pending.value.state);
+            if (!try trialControlReady(self, initial, delivery)) return null;
             try requireCustody(self, a, parent.id, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var value = initial;
@@ -1174,18 +1167,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.blocker = null;
             try store(self).begin();
             defer store(self).rollback();
-            if (pending.value.state == .not_sent) try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                id,
-                parent.id,
-                try occurrence.rearm(pending.value, .{
-                    .id = id,
-                    .task = parent.id,
-                    .work = value.id,
-                    .request = pending.value.request,
-                }),
-            );
+            if (pending.value.state == .not_sent)
+                _ = try store(self).change(pending.value.binding(parent.id), .rearm);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1203,6 +1186,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn pendingCleanup(self: *Self, a: std.mem.Allocator, work: workspace.Work) !bool {
             return turn_verdict.pendingCleanup(store(self), a, work);
         }
+        pub const Continuation = struct { schedule: state.Schedule, rearm: bool = false };
+
+        pub fn continueCleanup(
+            self: *Self,
+            work: workspace.Work,
+            pending: occurrence.Occurrence,
+        ) !?Continuation {
+            switch (pending.state) {
+                .ready, .not_sent, .awaiting, .refused => {},
+                else => return null,
+            }
+            if (!try Cleanup.protectedAt(store(self), work, pending)) return null;
+            const rearm = pending.state == .not_sent and work.cancellation != null;
+            const runnable = (pending.state == .ready or rearm) and work.current_port == null;
+            return .{ .schedule = if (runnable) .queued else .parked, .rearm = rearm };
+        }
+
         pub fn cancelDelivery(
             self: *Self,
             a: std.mem.Allocator,
@@ -1213,8 +1213,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.cancellation == null or !contracts.eql(work.current_occurrence, pending.id) or
                 !contracts.eql(work.task, pending.task) or !contracts.eql(pending.work, work.id))
                 return false;
-            if ((pending.state == .unknown or pending.state == .refused) and
-                try pendingCleanup(self, a, work)) return false;
+            if (try Cleanup.protectedAt(store(self), work, pending)) return false;
             if (pending.state != .unknown) return !work.cancellation_applied and
                 turn_verdict.deliveryCanCancel(std.meta.activeTag(pending.state));
             _ = unknownCancellationEvent(
@@ -1237,7 +1236,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reply: *?[]u8,
         ) !data.invocation.Control {
             const id = work.current_occurrence orelse return workspaceContinuation(work);
-            var pending = try record(self, occurrence.Occurrence, a, "occurrence", id, work.task);
+            var pending = try Records.read(self, a, .occurrence, id, work.task);
             defer pending.deinit();
             if (pending.value.state == .settled_reply) {
                 const ref = pending.value.state.settled_reply.reply;
@@ -1376,6 +1375,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(publication.outcome);
                 publication.guest_work = progress.cut.guest_work;
                 return workspaceFinish(
+                    Publish,
                     self,
                     a,
                     parent,
@@ -1383,9 +1383,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     publication,
                     elapsed,
-                    issued.operation_id,
-                    issued.request,
-                    issued.command,
+                    issued,
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
@@ -1746,46 +1744,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             control: data.invocation.Control,
             command: ?workspace.PublicationCommand,
-        ) !?occurrence.Occurrence {
+        ) !?occurrence.Control {
             if (control == .cancel or control == .reply) if (work.current_occurrence) |id| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, work.task);
+                var pending = try Records.read(self, a, .occurrence, id, work.task);
                 defer pending.deinit();
-                return try occurrence.consumed(
-                    pending.value,
-                    .{
-                        .id = id,
-                        .task = work.task,
-                        .work = work.id,
-                        .request = pending.value.request,
-                    },
-                    if (control == .cancel) blk: {
-                        if (pending.value.state == .unknown and !unknownIssued(command))
-                            break :blk .{ .cancel_unknown = .{
-                                .id = pending.value.state.unknown.id,
-                                .publication = try unknownCancellationEvent(
-                                    self,
-                                    a,
-                                    work,
-                                    id,
-                                    pending.value.state.unknown.id,
-                                    null,
-                                ),
-                            } };
-                        const issued = command orelse break :blk .cancel;
-                        if (issued != .control or issued.control.command != .cancel_unknown)
-                            break :blk .cancel;
-                        const selected = issued.control.command.cancel_unknown;
-                        if (!contracts.eql(id, selected.occurrence)) return error.StaleOccurrence;
+                const choice: occurrence.Control = if (control == .cancel) blk: {
+                    if (pending.value.state == .unknown and !unknownIssued(command))
                         break :blk .{ .cancel_unknown = .{
-                            .id = selected.attempt,
-                            .publication = try std.math.add(u64, parent.event_high, 1),
+                            .id = pending.value.state.unknown.id,
+                            .publication = try unknownCancellationEvent(
+                                self,
+                                a,
+                                work,
+                                id,
+                                pending.value.state.unknown.id,
+                                null,
+                            ),
                         } };
-                    } else .{
-                        .reply = storage.digest(control.reply),
-                    },
+                    const issued = command orelse break :blk .cancel;
+                    if (issued != .control or issued.control.command != .cancel_unknown)
+                        break :blk .cancel;
+                    const selected = issued.control.command.cancel_unknown;
+                    if (!contracts.eql(id, selected.occurrence)) return error.StaleOccurrence;
+                    break :blk .{ .cancel_unknown = .{
+                        .id = selected.attempt,
+                        .publication = try std.math.add(u64, parent.event_high, 1),
+                    } };
+                } else .{
+                    .reply = storage.digest(control.reply),
+                };
+                _ = try Cleanup.consumeAt(
+                    store(self),
+                    work,
+                    pending.value,
+                    pending.value.binding(work.task),
+                    choice,
                     work.cancellation != null,
                 );
+                return choice;
             };
             return null;
         }
@@ -1948,6 +1944,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer fallback.failed();
             const elapsed = task_types.elapsedSince(self.io, native_started);
             return workspaceFinish(
+                Publish,
                 self,
                 a,
                 parent,
@@ -1955,9 +1952,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 publication,
                 elapsed,
-                operation_value.operation_id,
-                operation_value.request,
-                operation_value.command,
+                operation_value,
             );
         }
 
@@ -2110,6 +2105,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         pub fn workspaceFinish(
+            comptime T: type,
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
@@ -2117,10 +2113,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             publication: evaluator.Driver.Publication,
             elapsed: u64,
-            operation_id: ?[]const u8,
-            request: state.Digest,
-            command: ?workspace.PublicationCommand,
+            issued: GuardOperation,
         ) !Stepped {
+            if (comptime !publishes(T) and !@import("workspace_guards.zig").publishes(T))
+                @compileError("workspace cut required");
             var decision = try cuts.begin(Types, self, a, .{
                 .task = initial.task,
                 .child = .{ .role = .work, .work = initial.id },
@@ -2134,9 +2130,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial,
                 control,
                 if (decision == .hold) decision.hold else .certification_deferred,
-                operation_id,
-                request,
-                command,
+                issued.operation_id,
+                issued.request,
+                issued.command,
             );
             if (decision == .refused) {
                 var refused = decision.refused;
@@ -2144,11 +2140,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const driver = self.residents.active.?.driver.work;
                     refused.settlement = driver.rejected(publication.certified);
                 }
-                return refuseWork(self, a, initial, refused, control, .{
-                    .operation_id = operation_id,
-                    .request = request,
-                    .command = command,
-                });
+                return refuseWork(self, a, initial, refused, control, issued);
             }
             if (decision == .restart) return restartWorkspaceFinish(
                 self,
@@ -2156,9 +2148,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 initial,
                 control,
-                operation_id,
-                request,
-                command,
+                issued.operation_id,
+                issued.request,
+                issued.command,
             );
             return try commitWorkspaceCut(
                 self,
@@ -2168,9 +2160,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 decision.release,
                 elapsed,
-                operation_id,
-                request,
-                command,
+                issued.operation_id,
+                issued.request,
+                issued.command,
             );
         }
         fn restartWorkspaceFinish(
@@ -2244,18 +2236,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            if (consumed) |prior| try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                prior.id,
-                value.task,
-                prior,
+            const advance = try store(self).advance(
+                Publish,
+                .{ .task = value.task, .work = value.id },
+                initial.checkpoint,
+                control,
+                consumed,
+                released.publication,
             );
             const issued: GuardOperation = .{
                 .operation_id = operation_id,
                 .request = request,
                 .command = command,
             };
+            value.checkpoint = advance.checkpoint;
+            value.outcome = advance.outcome;
             if (try workspacePublication(self, a, &value, released)) |why|
                 return refuseCutPublication(self, a, initial, control, released, why, issued);
             defer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);

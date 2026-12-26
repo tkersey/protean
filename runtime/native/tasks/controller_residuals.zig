@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -18,6 +19,12 @@ const Admission = task_types.Admission;
 const Step = task_types.Step;
 const operation = task_types.operation;
 const same = task_types.same;
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -70,8 +77,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            var saved =
-                try record(self, state.ControllerResidual, a, "controller_residual", id, parent.id);
+            var saved = try Records.read(self, a, .controller_residual, id, parent.id);
             defer saved.deinit();
             try requireArchiveRecord(records, .controller_succession, saved.value.succession);
             if (saved.value.current_occurrence) |current| try requireArchiveRecord(
@@ -79,14 +85,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .occurrence,
                 current,
             );
-            return validateControllerResidualValue(self, allocator, parent, saved.value, false);
+            return validateControllerResidualValue(self, allocator, parent, saved.value, .current);
         }
+        const ResidualCheck = enum { current, historical, rebound };
+
         fn validateControllerResidualValue(
             self: *Self,
             allocator: std.mem.Allocator,
             parent: state.Task,
             residual: state.ControllerResidual,
-            historical: bool,
+            check: ResidualCheck,
         ) !void {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
@@ -121,7 +129,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 residual,
                 operation_value.value,
-                historical,
+                check,
             );
         }
         fn validateResidualWait(
@@ -147,7 +155,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             residual: state.ControllerResidual,
             operation_value: state.ControllerSuccession,
-            historical: bool,
+            check: ResidualCheck,
         ) !void {
             const binding =
                 try controllerBinding(self, a, parent, residual.controller);
@@ -158,18 +166,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try controllerRuntime(self, a, parent.id, binding.image, residual.runtime);
             defer task_types.releaseRuntime(host, producing);
             const checkpoint = try store(self).object(a, residual.checkpoint, null);
+            const origin = if (check == .rebound)
+                try store(self).object(a, residual.initial_checkpoint, null)
+            else
+                checkpoint;
             const candidate = try host.restore(
                 executable.prepared,
                 self.allocator,
-                checkpoint,
+                origin,
                 (try host.approval(producing, a)).producer,
             );
             defer host.discardResident(candidate) catch @panic("invalid validation candidate");
             const published = try host.publish(
                 candidate,
                 .{ .encoded = a },
-                .none,
-                .{ .quantum = 0, .checkpoint = .receipt },
+                if (check == .rebound) superseded else .none,
+                .{ .quantum = if (check == .rebound) 256 else 0, .checkpoint = .receipt },
             );
             defer a.free(published.outcome.encoded);
             const receipt = published.checkpoint.?;
@@ -187,7 +199,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 residual,
                 operation_value,
-                historical,
+                check != .current,
                 checkpoint,
                 actual,
             );
@@ -229,14 +241,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (actual.outcome.record == .requested) {
                 const occurrence_id = residual.current_occurrence orelse
                     return error.InvalidArchive;
-                var pending = try record(
-                    self,
-                    occurrence.Occurrence,
-                    a,
-                    "occurrence",
-                    occurrence_id,
-                    parent.id,
-                );
+                var pending = try Records.read(self, a, .occurrence, occurrence_id, parent.id);
                 defer pending.deinit();
                 const bytes = actual.outcome.record.requested.request;
                 if (!std.meta.eql(pending.value.request_object, state.Reference{
@@ -261,14 +266,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             observed: state.ControllerResidualObservation,
         ) !void {
-            var current = try record(
-                self,
-                state.ControllerResidual,
-                a,
-                "controller_residual",
-                observed.id,
-                observed.task,
-            );
+            return validateResidualHistory(self, a, observed, .historical);
+        }
+        pub fn validateResidualHistory(
+            self: *Self,
+            a: std.mem.Allocator,
+            observed: state.ControllerResidualObservation,
+            check: ResidualCheck,
+        ) !void {
+            var current =
+                try Records.read(self, a, .controller_residual, observed.id, observed.task);
             defer current.deinit();
             inline for (.{
                 "controller",
@@ -298,7 +305,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.allocator,
                 parent.value,
                 observed.retained(),
-                true,
+                check,
             );
         }
         pub fn controllerResidualObservation(
@@ -323,8 +330,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.ResidualPublication {
             var pending: ?occurrence.Occurrence = null;
             if (value.current_occurrence) |id| {
-                var saved =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
+                var saved = try Records.read(self, a, .occurrence, id, value.task);
                 defer saved.deinit();
                 pending = saved.value;
             }
@@ -427,8 +433,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 (!value.cancellation_applied or value.current_occurrence == null))
                 return error.InvalidControl;
             if (value.current_occurrence) |current| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
+                var pending = try Records.read(self, a, .occurrence, current, task_id);
                 defer pending.deinit();
                 if (command == .dispose) return try disposedCleanup(
                     self,
@@ -440,16 +445,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (pending.value.state == .refused) return pending.value;
                 if (pending.value.state == .unknown or pending.value.state == .dispatching)
                     return error.UnsettledOccurrence;
-                if (command != .park and
-                    pending.value.state == .not_sent) rearmed = try occurrence.rearm(
-                    pending.value,
-                    .{
-                        .id = current,
-                        .task = task_id,
-                        .residual = pending.value.residual,
-                        .request = pending.value.request,
-                    },
-                );
+                if (command != .park and pending.value.state == .not_sent)
+                    rearmed = pending.value;
             }
 
             return rearmed;
@@ -468,6 +465,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !contracts.eql(pending.task, residual.task) or pending.work != null or
                 !contracts.eql(pending.id, disposition.occurrence)) return error.StaleOccurrence;
             if (pending.state != .refused or
+                !try Cleanup.protectedAt(store(self), residual, pending) or
                 !contracts.eql(pending.state.refused.id, disposition.attempt))
                 return error.UnsettledOccurrence;
             const encoded = try store(self).object(a, pending.request_object, null);
@@ -500,49 +498,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = disposition.value.bytes,
             });
             defer a.free(bound);
-            var next = pending;
-            next.state = .{ .settled_reply = .{
-                .attempt = disposition.attempt,
-                .reply = storage.digest(bound),
-            } };
-            return next;
-        }
-
-        fn retainDisposition(
-            self: *Self,
-            a: std.mem.Allocator,
-            next: occurrence.Occurrence,
-            disposition: workspace.ResidualDisposition,
-        ) !void {
-            const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
-                .request_identity = next.request,
-                .value = disposition.value.bytes,
-            });
-            defer a.free(bound);
-            const reply = try store(self).putObject(bound);
-            if (!contracts.eql(next.state.settled_reply.reply, reply.digest))
-                return error.CorruptState;
-            var saved = try record(
-                self,
-                state.Capture,
-                a,
-                "capture",
-                disposition.attempt,
-                next.task,
-            );
-            defer saved.deinit();
-            var capture = saved.value;
-            if (capture.disposition != .complete or capture.projection != null or
-                capture.response == null or !contracts.eql(capture.occurrence, next.id))
-                return error.CorruptState;
-            capture.disposition = .operator_disposed;
-            try store(self).putRecord(
-                state.Capture,
-                "capture",
-                disposition.attempt,
-                next.task,
-                capture,
-            );
+            return Cleanup.disposition(pending, disposition.attempt, storage.digest(bound));
         }
 
         fn commitResidualControl(
@@ -576,14 +532,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             if (value.execution_revision != execution) try Refusals.discardRequest(self, subject);
-            if (command == .dispose) try retainDisposition(self, a, rearmed.?, command.dispose);
-            if (rearmed) |pending| try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                task_id,
-                pending,
-            );
+            if (command == .dispose) {
+                const expected = rearmed.?.state.settled_reply.reply;
+                try Cleanup.answer(store(self), Publish, task_id, command.dispose, expected);
+            } else if (rearmed) |pending| {
+                if (!refused) try Cleanup.rearmResidual(
+                    store(self),
+                    Publish,
+                    id,
+                    pending.binding(task_id),
+                );
+            }
             try ControllerState.putResidual(self, value);
             const admitted = try workspaceCommit(
                 self,
@@ -625,11 +584,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             active: Active,
         ) !?evaluator.Driver.Refused {
             if (active.root_control == null or !active.driver.work.advancing()) return null;
-            var saved = try record(
+            var saved = try Records.read(
                 self,
-                state.ControllerResidual,
                 a,
-                "controller_residual",
+                .controller_residual,
                 active.subject.residual,
                 active.task,
             );
@@ -842,8 +800,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try compatible(self, parent.value);
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
             if (try Lifecycle.yieldController(self, a, subject)) return .progressed;
-            var saved =
-                try record(self, state.ControllerResidual, a, "controller_residual", id, task_id);
+            var saved = try Records.read(self, a, .controller_residual, id, task_id);
             defer saved.deinit();
             const residual = saved.value;
             if (residual.outcome_kind == .completed or residual.outcome_kind == .failed or
@@ -859,6 +816,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return pumpResidentResidual(self, a, parent.value, residual);
         }
+        const superseded: data.invocation.Control = .{
+            .cancel = .{ .text = "Controller superseded" },
+        };
+
         fn prepareResidualControl(
             self: *Self,
             a: std.mem.Allocator,
@@ -872,7 +833,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var reply_bytes: ?[]u8 = null;
             defer if (reply_bytes) |bytes| a.free(bytes);
             if (!residual.cancellation_applied) {
-                control = .{ .cancel = .{ .text = "Controller superseded" } };
+                control = superseded;
             } else if (current) |item| switch (item.value.state) {
                 .ready => return try dispatch(self, a, parent, item.value),
                 .captured => return try interpretCapture(self, a, parent, item.value),
@@ -914,21 +875,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
         fn consumeResidualOccurrence(
-            task_id: state.TaskId,
+            self: *Self,
+            residual: state.ControllerResidual,
             control: data.invocation.Control,
             current: ?contracts.Decoded(occurrence.Occurrence),
         ) !?occurrence.Occurrence {
             var consumed: ?occurrence.Occurrence = null;
             if (current) |item| {
-                if (control == .reply or control == .cancel) consumed = try occurrence.consumed(
+                if (control == .reply or control == .cancel) consumed = try Cleanup.consumeAt(
+                    store(self),
+                    residual,
                     item.value,
-                    .{
-                        .id = item.value.id,
-                        .task = task_id,
-                        .work = item.value.work,
-                        .residual = item.value.residual,
-                        .request = item.value.request,
-                    },
+                    item.value.binding(residual.task),
                     if (control == .cancel) .cancel else .{
                         .reply = storage.digest(control.reply),
                     },
@@ -949,14 +907,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = try residualResident(self, a, &latest, residual);
             var current: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (current) |*item| item.deinit();
-            if (residual.current_occurrence) |occurrence_id| current = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                occurrence_id,
-                task_id,
-            );
+            if (residual.current_occurrence) |occurrence_id| current =
+                try Records.read(self, a, .occurrence, occurrence_id, task_id);
+            if (!residual.cancellation_applied and current != null and
+                try Cleanup.protectedAt(store(self), residual, current.?.value))
+                return rejectResidual(self, a, latest, residual, .{ .hold = .denied });
             if (self.residents.active.?.root_control == null) {
                 if (try prepareResidualControl(
                     self,
@@ -970,8 +925,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try contracts.decodeOwned(data.invocation.Control, a, encoded);
             defer decoded.deinit();
             const control = decoded.value;
-            const consumed = try consumeResidualOccurrence(task_id, control, current);
-            return advanceResidualController(self, a, latest, residual, driver, control, consumed);
+            _ = try consumeResidualOccurrence(self, residual, control, current);
+            return advanceResidualController(self, a, latest, residual, driver, control);
         }
         fn storeResidualRequest(
             self: *Self,
@@ -991,19 +946,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidControllerBinding;
             var occurrence_id: state.Digest = undefined;
             try self.io.randomSecure(&occurrence_id);
-            try store(self).createRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                occurrence_id,
-                task_id,
-                .{
-                    .id = occurrence_id,
-                    .task = task_id,
-                    .residual = id,
-                    .request = request.value.request_identity,
-                    .request_object = try store(self).putObject(request_bytes),
-                },
-            );
+            _ = try store(self).issue(Publish, .{
+                .id = occurrence_id,
+                .task = task_id,
+                .residual = id,
+                .request = request.value.request_identity,
+            }, request_bytes);
             try store(self).createRecord(
                 workspace.ExecutionRoute,
                 "execution_route",
@@ -1053,7 +1001,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.ControllerResidual,
             driver: *evaluator.Driver,
             control: data.invocation.Control,
-            consumed: ?occurrence.Occurrence,
             released: cuts.Released,
             outcome: data.invocation.Outcome,
         ) !Step {
@@ -1069,15 +1016,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.schedule = .queued;
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
-            residual.checkpoint = try store(self).putObject(publication.checkpoint);
-            residual.outcome = try store(self).putObject(publication.outcome);
-            if (consumed) |item| try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                item.id,
-                task_id,
-                item,
+            const saved = try store(self).advance(
+                Publish,
+                .{ .task = task_id, .residual = id },
+                initial.checkpoint,
+                control,
+                occurrence.controlOf(control),
+                publication,
             );
+            residual.checkpoint = saved.checkpoint;
+            residual.outcome = saved.outcome;
             try storeResidualOutcome(self, a, value, &residual, outcome);
             if (self.certifier) |owner| try owner.settlePublication(
                 .of(.{ .task = task_id, .work = id }, .residual),
@@ -1167,7 +1115,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual: state.ControllerResidual,
             driver: *evaluator.Driver,
             control: data.invocation.Control,
-            consumed: ?occurrence.Occurrence,
         ) !Step {
             const subject: workspace.Subject = .{ .task = parent.id, .residual = residual.id };
             const quantum = self.residents.active.?.root_quantum;
@@ -1223,7 +1170,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 residual,
                 driver,
                 control,
-                consumed,
                 decision.release,
                 decision.release.outcome(),
             );

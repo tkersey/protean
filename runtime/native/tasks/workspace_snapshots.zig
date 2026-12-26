@@ -116,14 +116,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireArchiveRecord(records, .occurrence, value.parent_occurrence);
             try requireArchiveRecord(records, .workspace_work, value.instrument);
             try requireArchiveRecord(records, .workspace_work, value.work);
-            var original = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                value.parent_occurrence,
-                parent.id,
-            );
+            var original =
+                try Records.read(self, a, .occurrence, value.parent_occurrence, parent.id);
             defer original.deinit();
             if (original.value.work != null or !std.meta.eql(
                 original.value.request_object,
@@ -495,11 +489,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (child.answer_value != null) return error.InvalidArchive;
                 return;
             }
-            var pending = try record(
+            var pending = try Records.read(
                 self,
-                occurrence.Occurrence,
                 a,
-                "occurrence",
+                .occurrence,
                 child.instrument_occurrence orelse return error.InvalidArchive,
                 parent.id,
             );
@@ -767,7 +760,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .model => blk: {
                     var capture_value =
-                        try record(self, state.Capture, a, "capture", admitted.attempt, parent.id);
+                        try Records.read(self, a, .capture, admitted.attempt, parent.id);
                     defer capture_value.deinit();
                     break :blk .{
                         .kind = .judgment,
@@ -1148,21 +1141,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             switch (observed) {
                 .requested => |pending| {
                     const id = value.current_occurrence orelse return error.InvalidArchive;
-                    var occurrence_value =
-                        try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+                    var occurrence_value = try Records.read(self, a, .occurrence, id, parent.id);
                     defer occurrence_value.deinit();
                     if (!std.meta.eql(occurrence_value.value.request_object, state.Reference{
                         .digest = storage.digest(pending.request),
                         .bytes = pending.request.len,
                     })) return error.InvalidArchive;
-                    var route = try record(
-                        self,
-                        workspace.ExecutionRoute,
-                        a,
-                        "execution_route",
-                        id,
-                        parent.id,
-                    );
+                    var route = try Records.read(self, a, .execution_route, id, parent.id);
                     defer route.deinit();
                     if (!std.meta.eql(value.current_port, route.value.port))
                         return error.InvalidArchive;

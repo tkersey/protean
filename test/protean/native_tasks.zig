@@ -3664,14 +3664,121 @@ fn exerciseCleanupQuestion(
     try std.testing.expect(!try service.shutdownIncomplete(frame));
 }
 
-test "durable owner replays cancellation without reissuing refused cleanup" {
-    try RefusedRootCapture.run(.{ .renew = true });
-    try RefusedRootCapture.run(.{ .cancel_first = true, .reopen = true });
-    try RefusedRootCapture.run(.{ .ordinary = true, .reopen = true });
-    try RefusedRootCapture.run(.{ .ordinary = true, .cancel_first = true, .renew = true });
+test "applied cancellation awaits the same natural cleanup question across reopen" {
+    var f: FairSchedulingFixture = .{};
+    defer f.deinit();
+    try f.initAssetsWith(CleanupQuestionApplication);
+    try f.initHandlers();
+    try f.initOwner();
+    const a = f.frame;
+    const service = &f.service;
+    const id = (try service.submit(a, "asking", 11)).receipt.task;
+    try RootCleanup.drain(&f);
+    const ordinary = (try service.pendingQuestion(a, id)) orelse return error.MissingQuestion;
+    _ = try service.respond(
+        a,
+        "body",
+        id,
+        ordinary.value.id,
+        ordinary.value.revision,
+        ordinary.value.request_digest,
+        "fair.answer.v1",
+        .{ .number_string = "5" },
+    );
+    try RootCleanup.drain(&f);
+    const cleanup = (try service.pendingQuestion(a, id)) orelse return error.MissingQuestion;
+    try std.testing.expect(!contracts.eql(cleanup.value.occurrence, ordinary.value.occurrence));
+    _ = try service.requestCancel(a, "stop", id, "stop");
+    try RootCleanup.drain(&f);
+    try sessionPublicationReopen(&f);
+    const reopened = (try service.pendingQuestion(a, id)) orelse return error.MissingQuestion;
+    try std.testing.expectEqualDeep(cleanup.value, reopened.value);
+    const answer = try QuestionOrder.answer(&f, cleanup.value);
+    try std.testing.expect(!answer.replayed);
+    try RootCleanup.drain(&f);
+    const task = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.cancelled, task.outcome_kind);
+    try std.testing.expect(try service.taskCleanupComplete(a, task));
+    const saved = try fairOccurrenceRecord(&f, id, cleanup.value.occurrence);
+    try std.testing.expect(saved.state == .admitted and saved.state.admitted == .reply);
+    const admitted = saved.state.admitted.reply.answer orelse return error.MissingAnswer;
+    try std.testing.expectEqualDeep(cleanup.value.id, admitted.question);
+    try std.testing.expectEqualDeep(cleanup.value.pending_digest, admitted.pending_digest);
+    const replay = try QuestionOrder.answer(&f, cleanup.value);
+    try std.testing.expect(replay.replayed and contracts.eql(answer.receipt, replay.receipt));
 }
 
-const RefusedRootCapture = struct {
+test "receipt lookup retains unsent natural cleanup through cancellation until resume" {
+    var f: FairSchedulingFixture = .{};
+    defer f.deinit();
+    var lookup: LookupFixture = .{ .kind = .not_sent };
+    try RootCleanup.init(&f, null, &lookup);
+    const a = f.frame;
+    const service = &f.service;
+    const id = (try service.submit(a, "root", 11)).receipt.task;
+    _ = try RootCleanup.capture(&f, id, 1, false);
+    const work = try RootCleanup.dispatch(&f, id, 2);
+    try RootCleanup.proveUnsent(&f, work, &lookup);
+    try RootCleanup.drain(&f);
+    const held = try fairOccurrence(&f, id);
+    try std.testing.expectEqualDeep(work.occurrence, held.id);
+    try std.testing.expect(held.state == .not_sent);
+    try std.testing.expectEqualDeep(work.attempt, held.state.not_sent.id);
+    const paused = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.parked, paused.schedule);
+    try std.testing.expectEqual(.unavailable_environment, paused.blocker.?);
+    try std.testing.expectEqual(.blocked, try service.status(a, paused));
+    try std.testing.expectEqual(.idle, try service.pump(a));
+    try std.testing.expectEqualDeep(held, try fairOccurrence(&f, id));
+    _ = try service.resumeTask(a, "resume", id, paused.revision);
+    const resumed = try RootCleanup.capture(&f, id, 2, false);
+    try std.testing.expectEqualDeep(held.id, resumed.id);
+    try std.testing.expectEqualDeep(held.request, resumed.request);
+    try std.testing.expect(!contracts.eql(work.attempt, resumed.state.captured.id));
+    try RootCleanup.drain(&f);
+    const task = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.cancelled, task.outcome_kind);
+    try std.testing.expect(try service.taskCleanupComplete(a, task));
+    const saved = try fairOccurrenceRecord(&f, id, held.id);
+    try std.testing.expect(saved.state == .admitted and saved.state.admitted == .reply);
+    try std.testing.expectEqualDeep(resumed.state.captured.id, saved.state.admitted.reply.attempt);
+}
+
+test "receipt lookup retains cancellation priority over an unsent body request" {
+    var f: FairSchedulingFixture = .{};
+    defer f.deinit();
+    var lookup: LookupFixture = .{ .kind = .not_sent };
+    try RootCleanup.init(&f, null, &lookup);
+    const a = f.frame;
+    const service = &f.service;
+    const id = (try service.submit(a, "root", 11)).receipt.task;
+    const body = try RootCleanup.dispatch(&f, id, 1);
+    try RootCleanup.proveUnsent(&f, body, &lookup);
+    const ready = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.queued, ready.schedule);
+    try std.testing.expect(ready.blocker == null);
+    const cleanup = try RootCleanup.capture(&f, id, 2, false);
+    try std.testing.expect(!contracts.eql(body.occurrence, cleanup.id));
+    const cancelled = try fairOccurrenceRecord(&f, id, body.occurrence);
+    try std.testing.expect(cancelled.state == .admitted and cancelled.state.admitted == .cancelled);
+    try std.testing.expect(cancelled.state.admitted.cancelled == null);
+    try RootCleanup.drain(&f);
+    const final = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.cancelled, final.outcome_kind);
+    try std.testing.expect(try service.taskCleanupComplete(a, final));
+    const saved = try fairOccurrenceRecord(&f, id, cleanup.id);
+    try std.testing.expect(saved.state == .admitted and saved.state.admitted == .reply);
+    try std.testing.expectEqualDeep(cleanup.state.captured.id, saved.state.admitted.reply.attempt);
+}
+
+test "durable owner replays cancellation without reissuing refused cleanup" {
+    try RootCleanup.run(.{ .renew = true });
+    try RootCleanup.run(.{ .cancel_first = true, .reopen = true });
+    try RootCleanup.run(.{ .ordinary = true, .reopen = true });
+    try RootCleanup.run(.{ .ordinary = true, .cancel_first = true, .renew = true });
+}
+
+const RootCleanup = struct {
     const Occurrence = native.testing.occurrence.Occurrence;
     const capability = "fair.question.v1";
 
@@ -3680,7 +3787,11 @@ const RefusedRootCapture = struct {
     reopen: bool = false,
     renew: bool = false,
 
-    fn init(f: *FairSchedulingFixture, comptime rejection: ?[2]bool) !void {
+    fn init(
+        f: *FairSchedulingFixture,
+        comptime rejection: ?[2]bool,
+        lookup: ?*LookupFixture,
+    ) !void {
         try f.initAssetsWith(CleanupQuestionApplication);
         f.leaf = native.leaf(u32, u32, .{
             .identity = capability,
@@ -3699,12 +3810,18 @@ const RefusedRootCapture = struct {
             .dependencies = native.registry.opaqueProjection,
         };
         f.leaf.invoke = null;
+        if (lookup != null) f.leaf.recovery = .{
+            .identity = "signed-fixture-receipt.v1",
+            .version = 1,
+            .lookup = .{ .acquire = LookupFixture.lookup, .verify = LookupFixture.verify },
+        };
         f.handlers = try native.Registry.init(f.a, &.{f.leaf});
         f.handlers_ready = true;
         f.profile = .{
             .id = "offline",
             .runtime_identity = @splat(42),
             .bytes = "cleanup-capture-profile",
+            .environment = lookup,
             .authority = .{
                 .grants = f.grants[0..1],
                 .inference = rejection != null,
@@ -3731,7 +3848,7 @@ const RefusedRootCapture = struct {
         return FairCapture.interpret(ctx, payload, prepared, raw);
     }
 
-    fn capture(f: *FairSchedulingFixture, id: [16]u8, payload: u32, refuse: bool) !Occurrence {
+    fn dispatch(f: *FairSchedulingFixture, id: [16]u8, payload: u32) !native.tasks.Work {
         const a = f.frame;
         const work = for (0..64) |_| {
             const step = try f.service.pump(a);
@@ -3742,6 +3859,12 @@ const RefusedRootCapture = struct {
         try std.testing.expectEqualStrings(capability, work.entry.declaration.identity);
         const expected = try contracts.encodeOwned(u32, a, payload);
         try std.testing.expectEqualSlices(u8, expected, work.prepared.?);
+        return work;
+    }
+
+    fn capture(f: *FairSchedulingFixture, id: [16]u8, payload: u32, refuse: bool) !Occurrence {
+        const a = f.frame;
+        const work = try dispatch(f, id, payload);
         const raw: []const u8 = if (refuse) "refuse" else try contracts.encodeOwned(u32, a, 99);
         try f.service.acquire(a, work, raw);
         const saved = try fairOccurrence(f, id);
@@ -3751,10 +3874,39 @@ const RefusedRootCapture = struct {
         return saved;
     }
 
-    fn run(options: RefusedRootCapture) !void {
+    fn proveUnsent(
+        f: *FairSchedulingFixture,
+        work: native.tasks.Work,
+        lookup: *LookupFixture,
+    ) !void {
+        const a = f.frame;
+        const service = &f.service;
+        const id = work.task;
+        try service.unknown(a, work);
+        _ = try service.requestCancel(a, "stop", id, "stop");
+        const pending = (try service.task(a, id)).value;
+        try std.testing.expect(pending.cancellation != null and !pending.cancellation_applied);
+        const admission = try service.reconcile(
+            a,
+            "proof",
+            id,
+            pending.revision,
+            work.occurrence,
+            work.attempt,
+            .lookup,
+        );
+        try finishRecoveryWorker(f.a, f.io, a, service);
+        try std.testing.expectEqual(1, lookup.calls.load(.acquire));
+        const proof = (try service.reconciliation(a, id, admission.receipt.reconciliation.?)).value;
+        try std.testing.expect(proof.outcome == .not_sent and proof.provenance == .authoritative);
+        try std.testing.expectEqualDeep(work.occurrence, proof.occurrence);
+        try std.testing.expectEqualDeep(work.attempt, proof.attempt);
+    }
+
+    fn run(options: RootCleanup) !void {
         var f: FairSchedulingFixture = .{};
         defer f.deinit();
-        try init(&f, null);
+        try init(&f, null, null);
         const a = f.frame;
         const service = &f.service;
         const id = (try service.submit(a, "root", 11)).receipt.task;
@@ -3800,7 +3952,7 @@ const RefusedRootCapture = struct {
     fn drain(f: *FairSchedulingFixture) !void {
         for (0..32) |_| {
             const step = try f.service.pump(f.frame);
-            if (step == .work) return error.RefusedCleanupDispatchedTwice;
+            if (step == .work) return error.UnexpectedCleanupDispatch;
             if (step == .idle) return;
         }
         return error.CleanupDidNotQuiesce;
@@ -3902,7 +4054,7 @@ const AttemptIdentity = struct {
     fn run(comptime local: [2]bool, reopen: bool) !void {
         var f: FairSchedulingFixture = .{};
         defer f.deinit();
-        try RefusedRootCapture.init(&f, local);
+        try RootCleanup.init(&f, local, null);
         const id = (try f.service.submit(f.frame, "disjoint", 1)).receipt.task;
         const prior: [32]u8 = @splat(7);
         try issue(&f, try ready(&f, id), prior, local[0]);
@@ -3920,7 +4072,7 @@ const AttemptIdentity = struct {
         try std.testing.expectEqualDeep(before, try fairOccurrence(&f, id));
         try std.testing.expect(f.service.attempts.first() == null);
         try issue(&f, next, @splat(8), local[1]);
-        try RefusedRootCapture.drain(&f);
+        try RootCleanup.drain(&f);
         const result = (try f.service.task(f.frame, id)).value;
         try std.testing.expectEqual(.completed, result.outcome_kind);
         const total: u64 = @as(u64, @intFromBool(!local[0])) + @intFromBool(!local[1]);
@@ -5103,6 +5255,50 @@ fn launchRealizationLaw() !void {
     try std.testing.expectEqual(4, execution);
     const root = fixture.service.residents.active.?.driver.root;
     try std.testing.expectEqual(.core, try fixture.launch.witness().rootRealization(root));
+}
+
+const RepeatedRequest = struct {
+    pub fn emit(c: protean.Context) !horos.source.Module {
+        const b = c.builder;
+        const number = try b.scalar(u32);
+        const leaf = try horos_authoring.interop.operationId(
+            c.author,
+            try c.external("fair.leaf.v1", try c.schema(u32), try c.schema(u32), .read),
+        );
+        const entry = try b.declare(&.{number}, number, &.{leaf}, &.{});
+        const input = try b.reference(b.parameter(entry, 0));
+        try b.define(entry, try b.bind(
+            try b.variable(number),
+            try b.term(.{ .perform = .{ .effect = leaf, .payload = input } }),
+            try b.term(.{ .call = .{ .function = entry, .arguments = &.{input} } }),
+        ));
+        return b.module(entry, try b.scalar(void));
+    }
+};
+
+test "T-m6 root repeating a request at the same checkpoint consumes only the prior reply" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(RepeatedRequest);
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const id = try settledFairReply(&fixture, "repeat");
+    const prior = try fairOccurrence(&fixture, id);
+    const service = &fixture.service;
+    const a = fixture.frame;
+    var first = try service.task(a, id);
+    defer first.deinit();
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    var next = try service.task(a, id);
+    defer next.deinit();
+    try std.testing.expectEqualDeep(first.value.checkpoint, next.value.checkpoint);
+    try std.testing.expectEqual(first.value.execution_revision + 1, next.value.execution_revision);
+    try expectConsumedReply(&fixture, id, prior);
+    const pending = try fairOccurrence(&fixture, id);
+    try std.testing.expect(!contracts.eql(prior.id, pending.id));
+    try std.testing.expectEqualDeep(prior.request, pending.request);
+    try std.testing.expect(pending.state == .ready);
+    try service.validateWorkspace(a, id);
 }
 
 test "T-m6 root repeating a yield preserves a committed execution at the same checkpoint" {
@@ -8464,11 +8660,11 @@ fn recoverRetainedCapture(
         work.attempt,
         if (scenario == .pure_reply) .rederive else .lookup,
     );
-    if (scenario == .pure_reply) try finishRetainedPure(a, io, frame, service);
+    if (scenario == .pure_reply) try finishRecoveryWorker(a, io, frame, service);
     if (scenario == .verified_capture) try finishRetainedCapture(frame, service);
 }
 
-fn finishRetainedPure(
+fn finishRecoveryWorker(
     a: std.mem.Allocator,
     io: std.Io,
     frame: std.mem.Allocator,

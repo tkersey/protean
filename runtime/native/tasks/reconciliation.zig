@@ -16,6 +16,12 @@ const name = task_types.name;
 const reconcileDigest = task_types.reconcileDigest;
 const same = task_types.same;
 
+const Verified = opaque {};
+
+pub fn requireVerified(comptime T: type) void {
+    if (T != Verified) @compileError("recovery requires a verified finding");
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const claim = Scheduling.claim;
@@ -86,8 +92,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return selectedAction(self, a, value, residual.value);
             }
             const current = value.current_occurrence orelse return .none;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, task_id);
+            var pending = try Records.read(self, a, .occurrence, current, task_id);
             defer pending.deinit();
             return recoveryAction(self, a, value, pending.value);
         }
@@ -98,7 +103,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             row: anytype,
         ) !task_types.SubjectAction {
             const id = row.current_occurrence orelse return .none;
-            var saved = try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            var saved = try Records.read(self, a, .occurrence, id, parent.id);
             defer saved.deinit();
             const pending = saved.value;
             const child = @TypeOf(row) == workspace.Work;
@@ -207,12 +212,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const value = decoded.value;
             try compatible(self, value);
             if (value.revision != expected) return error.StaleRevision;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", occurrence_id, task_id);
+            var pending = try Records.read(self, a, .occurrence, occurrence_id, task_id);
             defer pending.deinit();
             try validateReconciliation(self, a, value, pending.value, occurrence_id, attempt_id);
-            var attempt =
-                try record(self, state.Attempt, a, "attempt", attempt_id, task_id);
+            var attempt = try Records.read(self, a, .attempt, attempt_id, task_id);
             defer attempt.deinit();
             var original_request = try recoveryRequest(self, a, attempt.value);
             defer original_request.deinit();
@@ -516,14 +519,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try rows.step() == .row) {
                 const bytes = try rows.bytes(0);
                 if (bytes.len != 32) return error.CorruptState;
-                var item = try record(
-                    self,
-                    state.Reconciliation,
-                    a,
-                    "reconciliation",
-                    bytes[0..32].*,
-                    task_id,
-                );
+                var item = try Records.read(self, a, .reconciliation, bytes[0..32].*, task_id);
                 defer item.deinit();
                 if (item.value.outcome != .pending) continue;
                 if (!same(&item.value.occurrence, &occurrence_id) or
@@ -568,7 +564,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: workspace.Subject =
                 .{ .task = value.id, .work = pending.work, .residual = pending.residual };
             if (!self.attempts.admits(subject)) return .idle;
-            var saved = try record(self, state.Reconciliation, a, "reconciliation", id, value.id);
+            var saved = try Records.read(self, a, .reconciliation, id, value.id);
             defer saved.deinit();
             const item = saved.value;
             if (!try ownsRecovery(self, item)) return .idle;
@@ -640,14 +636,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var request = try data.invocation.decode(data.invocation.Request, a, request_bytes);
             defer request.deinit();
             if (!same(&request.value.request_identity, &identity)) return error.InvalidRecovery;
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                original.occurrence,
-                initial.id,
-            );
+            var pending = try Records.read(self, a, .occurrence, original.occurrence, initial.id);
             defer pending.deinit();
             const entry = try self.handlers.resolve(
                 request.value,
@@ -711,7 +700,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
             };
         }
-        pub fn finishRecovery(
+        pub fn completeRecovery(
+            self: *Self,
+            a: std.mem.Allocator,
+            comptime T: type,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            original: state.Reconciliation,
+            completion: ?RecoveryCompletion,
+        ) !void {
+            if (comptime !@import("worker_execution.zig").publishes(T))
+                @compileError("recovery completion belongs to worker execution");
+            return finishRecovery(self, a, initial, pending, original, completion, .unavailable);
+        }
+        pub fn failRecovery(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            original: state.Reconciliation,
+            failure: @FieldType(@FieldType(state.Reconciliation, "outcome"), "unresolved"),
+        ) !void {
+            return finishRecovery(self, a, initial, pending, original, null, failure);
+        }
+        fn finishRecovery(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
@@ -721,7 +733,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             failure: @FieldType(@FieldType(state.Reconciliation, "outcome"), "unresolved"),
         ) !void {
             try validateRecoveryCompletion(self, a, initial, pending, original);
-            if (completion != null) _ = try occurrenceSubject(self, a, initial, pending);
+            const preempts = completion != null and
+                (try occurrenceSubject(self, a, initial, pending)).cancellation == .preempt;
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const verified: ?Recovered = if (completion) |result| try recoveryFinding(
@@ -732,28 +745,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.request,
                 result,
             ) else null;
-            const advancing = if (verified) |finding| finding == .capture or
-                finding == .reply or
-                (finding == .not_sent and pending.residual == null) else false;
+            const advancing = if (verified) |finding| switch (finding) {
+                .capture, .reply => true,
+                .not_sent => preempts,
+                .unsupported, .inconclusive, .unavailable, .rejected => false,
+            } else false;
             if (advancing) try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
-            value.schedule = .parked;
-            value.blocker = .unavailable_environment;
+            value.schedule = if (advancing) .queued else .parked;
+            value.blocker = if (advancing) null else .unavailable_environment;
             try store(self).begin();
             defer store(self).rollback();
             var result =
                 try recoveryCompletionRecord(self, a, value.id, original, completion, failure);
-            try applyRecoveryFinding(self, a, &value, pending, original, &result, verified);
+            try applyRecoveryFinding(self, a, pending, original, &result, verified);
+            try @import("../store.zig").Cleanup.recovered(store(self), Verified, result);
             if (pending.residual != null) {
-                try effectSchedule(
-                    self,
-                    a,
-                    &value,
-                    pending,
-                    if (advancing) .queued else .parked,
-                    if (advancing) null else .unavailable_environment,
-                );
+                try effectSchedule(self, a, &value, pending, value.schedule, value.blocker);
                 value.schedule = initial.schedule;
                 value.blocker = initial.blocker;
             }
@@ -771,7 +780,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial.revision,
                 .{ .durable = "recovery.complete" },
                 pending,
-                if (pending.residual != null) advancing else value.schedule == .queued,
+                advancing,
             );
             if (self.namespace.services.recoveryOwner(&original)) |owner|
                 _ = owner.recoveries.remove(original.id);
@@ -815,15 +824,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(pending.task, initial.id) or
                 !std.meta.eql(original.occurrence, pending.id) or pending.work != null)
                 return error.StaleOccurrence;
+            if (!contracts.eql(original.request, pending.request_object))
+                return error.CorruptState;
+            var saved = try Records.read(self, a, .reconciliation, original.id, initial.id);
+            defer saved.deinit();
+            if (!contracts.eql(saved.value, original)) return error.StaleOccurrence;
             if (pending.residual) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    initial.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, id, initial.id);
                 defer residual.deinit();
                 if (!residual.value.cancellation_applied or !std.meta.eql(
                     residual.value.current_occurrence,
@@ -835,14 +842,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn completeRecoveryCapture(
             self: *Self,
             a: std.mem.Allocator,
-            value: *state.Task,
             pending: occurrence.Occurrence,
             original: state.Reconciliation,
             result: *state.Reconciliation,
             raw: []const u8,
         ) !void {
+            const task_id = pending.task;
             const capture_value: state.Capture = .{
-                .task = value.id,
+                .task = task_id,
                 .occurrence = pending.id,
                 .attempt = original.attempt,
                 .request = original.prepared orelse return error.CorruptState,
@@ -850,52 +857,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .disposition = .complete,
                 .reconciliation = original.id,
             };
-            if (try store(self).recordBytes(a, "capture", original.attempt, value.id)) |prior| {
+            if (try store(self).recordBytes(a, "capture", original.attempt, task_id)) |prior| {
                 defer a.free(prior);
                 if (original.original_capture == null) return error.CorruptState;
-                try store(self).putRecord(
-                    state.Capture,
-                    "capture",
-                    original.attempt,
-                    value.id,
-                    capture_value,
-                );
+                const Cleanup = @import("../store.zig").Cleanup;
+                const att = original.attempt;
+                try Cleanup.recoveredCapture(store(self), Verified, att, task_id, capture_value);
             } else try store(self).createRecord(
                 state.Capture,
                 "capture",
                 original.attempt,
-                value.id,
+                task_id,
                 capture_value,
             );
             result.provenance =
                 if (original.selection == .rederive) .rederived else .authentic;
             result.outcome = .{ .capture_admitted = capture_value.response.? };
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                try occurrence.recoveredCapture(
-                    pending,
-                    .{
-                        .id = pending.id,
-                        .task = value.id,
-                        .work = pending.work,
-                        .residual = pending.residual,
-                        .request = pending.request,
-                    },
-                    original.attempt,
-                ),
-            );
-            value.schedule = .queued;
-            value.blocker = null;
         }
         fn completeRecoveryReply(
             self: *Self,
             a: std.mem.Allocator,
-            value: *state.Task,
             pending: occurrence.Occurrence,
-            original: state.Reconciliation,
             result: *state.Reconciliation,
             bytes: []const u8,
         ) !void {
@@ -907,63 +889,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ref = try store(self).putObject(bound);
             result.provenance = .rederived;
             result.outcome = .{ .reply_settled = ref };
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                try occurrence.acquired(
-                    pending,
-                    .{
-                        .id = pending.id,
-                        .task = value.id,
-                        .work = pending.work,
-                        .residual = pending.residual,
-                        .request = pending.request,
-                    },
-                    original.attempt,
-                    ref.digest,
-                ),
-            );
-            value.schedule = .queued;
-            value.blocker = null;
-        }
-        fn completeRecoveryNotSent(
-            self: *Self,
-            _: std.mem.Allocator,
-            value: *state.Task,
-            pending: occurrence.Occurrence,
-            original: state.Reconciliation,
-            result: *state.Reconciliation,
-        ) !void {
-            result.provenance = .authoritative;
-            result.outcome = .{ .not_sent = result.evidence.? };
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                try occurrence.recoveredNotSent(
-                    pending,
-                    .{
-                        .id = pending.id,
-                        .task = value.id,
-                        .work = pending.work,
-                        .residual = pending.residual,
-                        .request = pending.request,
-                    },
-                    original.attempt,
-                ),
-            );
-            if (value.cancellation != null) {
-                value.schedule = .queued;
-                value.blocker = null;
-            }
         }
         fn applyRecoveryFinding(
             self: *Self,
             a: std.mem.Allocator,
-            value: *state.Task,
             pending: occurrence.Occurrence,
             original: state.Reconciliation,
             result: *state.Reconciliation,
@@ -977,7 +906,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .capture => |raw| try completeRecoveryCapture(
                     self,
                     a,
-                    value,
                     pending,
                     original,
                     result,
@@ -986,13 +914,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .reply => |bytes| try completeRecoveryReply(
                     self,
                     a,
-                    value,
                     pending,
-                    original,
                     result,
                     bytes,
                 ),
-                .not_sent => try completeRecoveryNotSent(self, a, value, pending, original, result),
+                .not_sent => {
+                    result.provenance = .authoritative;
+                    result.outcome = .{ .not_sent = result.evidence.? };
+                },
             };
         }
         fn validateRederivation(
@@ -1008,15 +937,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             const value = decoded.value;
             try compatible(self, value);
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", occurrence_id, task_id);
+            var pending = try Records.read(self, a, .occurrence, occurrence_id, task_id);
             defer pending.deinit();
             if (pending.value.work != null) return error.StaleOccurrence;
             _ = try occurrenceSubject(self, a, value, pending.value);
             if (pending.value.state != .unknown) return error.UnsettledOccurrence;
             if (!same(&pending.value.state.unknown.id, &attempt_id)) return error.StaleOccurrence;
-            var attempt =
-                try record(self, state.Attempt, a, "attempt", attempt_id, task_id);
+            var attempt = try Records.read(self, a, .attempt, attempt_id, task_id);
             defer attempt.deinit();
             const original = attempt.value;
             if (!same(&original.id, &attempt_id) or

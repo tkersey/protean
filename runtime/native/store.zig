@@ -202,6 +202,422 @@ pub const HeldSends = struct {
     }
 };
 
+pub const Change = union(enum) {
+    authorization: u64,
+    dispatch: struct { attempt: Digest, cut: ?u64 = null },
+    captured: Digest,
+    unknown: Digest,
+    rearm,
+};
+
+pub const Cleanup = struct {
+    pub const Handle = @import("workspace_state.zig").Subject;
+    const Occurrence = occurrence.Occurrence;
+    const Row = struct {
+        current_occurrence: ?Digest,
+        current_port: ?state.Reference,
+        checkpoint: state.Reference,
+        outcome: state.Reference,
+        outcome_kind: state.Outcome,
+        cancellation_applied: bool,
+        cancelling: bool,
+        schedule: state.Schedule,
+
+        fn from(value: anytype) Row {
+            return .{
+                .current_occurrence = value.current_occurrence,
+                .current_port = port(value),
+                .checkpoint = value.checkpoint,
+                .outcome = value.outcome,
+                .outcome_kind = value.outcome_kind,
+                .cancellation_applied = value.cancellation_applied,
+                .cancelling = if (@hasField(@TypeOf(value), "cancellation"))
+                    value.cancellation != null
+                else
+                    true,
+                .schedule = value.schedule,
+            };
+        }
+
+        fn port(value: anytype) ?state.Reference {
+            return if (@hasField(@TypeOf(value), "current_port")) value.current_port else null;
+        }
+
+        fn sameState(self: Row, other: anytype) bool {
+            return contracts.eql(self.current_occurrence, other.current_occurrence) and
+                contracts.eql(self.current_port, port(other)) and
+                contracts.eql(self.checkpoint, other.checkpoint) and
+                contracts.eql(self.outcome, other.outcome) and
+                self.outcome_kind == other.outcome_kind and
+                self.cancellation_applied == other.cancellation_applied;
+        }
+    };
+
+    pub fn handle(p: Occurrence) Handle {
+        return .{ .task = p.task, .work = p.work, .residual = p.residual };
+    }
+
+    fn subject(db: *Store, h: Handle) !Row {
+        if (h.work != null and h.residual != null) return error.StaleOccurrence;
+        if (h.work) |id| {
+            var w = try read(db, "workspace_work", id, h.task);
+            defer w.deinit();
+            return .from(w.value);
+        }
+        if (h.residual) |id| {
+            var r = try read(db, "controller_residual", id, h.task);
+            defer r.deinit();
+            return .from(r.value);
+        }
+        var t = try db.decodedTask(db.allocator, h.task);
+        defer t.deinit();
+        return .from(t.value);
+    }
+
+    pub fn active(db: *Store, row: anytype) !bool {
+        if (row.cancellation_applied) return true;
+        const a = db.allocator;
+        const bytes = try db.object(a, row.checkpoint, null);
+        defer a.free(bytes);
+        var image = try @import("horos_data").state_image.decodeGraphBorrowed(a, bytes, .{});
+        defer image.deinit();
+        const roots = image.state.roots;
+        const pending = roots.pending orelse return false;
+        if (roots.exit != null) return true;
+        if (Row.port(row) == null) return false;
+        return @import("workspace_driver.zig").cleanupPort(image.state, pending);
+    }
+
+    fn onCancel(db: *Store, row: anytype) !occurrence.Cancellation {
+        return if (try active(db, row)) .preserve else .preempt;
+    }
+
+    pub fn cancellation(db: *Store, row: anytype) !occurrence.Cancellation {
+        const intent = if (@TypeOf(row) == Row) row.cancelling else row.cancellation != null;
+        return if (intent) try onCancel(db, row) else .none;
+    }
+
+    pub fn preempts(db: *Store, row: anytype) !bool {
+        return try cancellation(db, row) == .preempt;
+    }
+
+    pub fn protectedAt(db: *Store, row: anytype, p: Occurrence) !bool {
+        if (!contracts.eql(row.current_occurrence, p.id)) return error.StaleOccurrence;
+        return switch (p.state) {
+            .ready, .awaiting, .not_sent, .refused, .unknown => try active(db, row),
+            .captured, .dispatching, .settled_reply, .admitted => false,
+        };
+    }
+
+    pub fn requireReady(db: *Store, p: Occurrence) !void {
+        const current = try db.loadCurrent(p.binding(p.task));
+        if (current.occurrence.state != .ready) return error.UnsettledOccurrence;
+        if (try preempts(db, current.row)) return error.CancellationPending;
+    }
+
+    fn preserve(db: *Store, h: Handle, next: anytype) !void {
+        const old = try subject(db, h);
+        const id = old.current_occurrence orelse return;
+        if (old.sameState(next) and (!old.cancelling or Row.from(next).cancelling)) return;
+        var prior = try read(db, "occurrence", id, h.task);
+        defer prior.deinit();
+        if (prior.value.state == .admitted) return;
+        if (@TypeOf(next) == state.Task and next.controller != null and
+            next.controller_succession == null and !old.cancellation_applied and !old.cancelling and
+            (prior.value.state == .ready or prior.value.state == .not_sent) and
+            contracts.eql(prior.value.id, id) and !try active(db, old))
+        {
+            if (try successionTransferred(db, h.task, old)) return;
+        }
+        return error.UnsettledOccurrence;
+    }
+
+    fn successionTransferred(db: *Store, task_id: state.TaskId, old: Row) !bool {
+        var task = try db.decodedTask(db.allocator, task_id);
+        defer task.deinit();
+        const seq = task.value.controller_succession orelse return false;
+        var transfer = try read(db, "controller_succession", seq, task_id);
+        defer transfer.deinit();
+        const moved = transfer.value.residual orelse return false;
+        const residual = try subject(db, .{ .task = task_id, .residual = moved });
+        return transfer.value.phase == .activated and residual.schedule != .parked and
+            residual.outcome_kind != .completed and residual.outcome_kind != .failed and
+            residual.outcome_kind != .cancelled and old.sameState(residual);
+    }
+
+    pub fn reopened(db: *Store, row: anytype, p: Occurrence) !void {
+        if (p.state == .admitted) return error.StaleOccurrence;
+        _ = try protectedAt(db, row, p);
+    }
+
+    pub fn consumeAt(
+        db: *Store,
+        row: anytype,
+        p: Occurrence,
+        binding: occurrence.Binding,
+        control: occurrence.Control,
+        cancelling: bool,
+    ) !Occurrence {
+        if (!contracts.eql(row.current_occurrence, p.id)) return error.StaleOccurrence;
+        const effect = if (control != .reply and cancelling) try onCancel(db, row) else .none;
+        return occurrence.consumed(p, binding, control, effect);
+    }
+
+    pub fn replayCancellation(db: *Store, prior: Occurrence) !void {
+        if (prior.state != .ready and prior.state != .not_sent) return error.InvalidArchive;
+        const expected = occurrence.consumed(
+            prior,
+            prior.binding(prior.task),
+            .cancel,
+            .preempt,
+        ) catch return error.InvalidArchive;
+        var saved = try read(db, "occurrence", prior.id, prior.task);
+        defer saved.deinit();
+        if (!contracts.eql(expected, saved.value)) return error.InvalidArchive;
+    }
+
+    pub fn replayAdvance(
+        db: *Store,
+        row: anytype,
+        p: Occurrence,
+        control: occurrence.Control,
+        cancelling: bool,
+    ) !void {
+        var saved = try read(db, "occurrence", p.id, row.task);
+        defer saved.deinit();
+        const final = saved.value;
+        if (final.state != .admitted) return error.InvalidArchive;
+        const choice: occurrence.Control = if (control == .cancel and
+            final.state.admitted == .cancelled_unknown)
+            .{ .cancel_unknown = final.state.admitted.cancelled_unknown }
+        else
+            control;
+        const expected = consumeAt(db, row, p, p.binding(row.task), choice, cancelling) catch
+            return error.InvalidArchive;
+        if (!contracts.eql(expected.state, final.state)) return error.InvalidArchive;
+    }
+
+    fn cutAt(p: Occurrence, cut: ?u64) !Occurrence {
+        if (cut == null) return p;
+        if (p.state != .ready or (p.workspace_cut != null and
+            p.workspace_cut != cut)) return error.StaleOccurrence;
+        var next = p;
+        next.workspace_cut = cut;
+        return next;
+    }
+
+    fn requireCurrent(db: *Store, p: Occurrence) !Row {
+        const row = try subject(db, handle(p));
+        if (!contracts.eql(row.current_occurrence, p.id)) return error.StaleOccurrence;
+        return row;
+    }
+
+    fn currentAt(db: *Store, h: Handle, row: Row) !Occurrence {
+        const id = row.current_occurrence orelse return error.StaleOccurrence;
+        var saved = try read(db, "occurrence", id, h.task);
+        defer saved.deinit();
+        try occurrence.current(saved.value, .{
+            .id = id,
+            .task = h.task,
+            .work = h.work,
+            .residual = if (row.cancellation_applied) h.residual else null,
+            .request = saved.value.request,
+        });
+        return saved.value;
+    }
+
+    pub fn rearmResidual(
+        db: *Store,
+        comptime T: type,
+        residual: Digest,
+        binding: occurrence.Binding,
+    ) !void {
+        if (comptime !@import("tasks/controller_residuals.zig").publishes(T))
+            @compileError("residual control required");
+        try db.writing();
+        errdefer db.rollback();
+        const h: Handle = .{ .task = binding.task, .residual = residual };
+        const pending = try currentAt(db, h, try subject(db, h));
+        const next = try occurrence.rearm(pending, binding);
+        try db.replaceRecord(Occurrence, "occurrence", next.id, h.task, next);
+    }
+
+    fn requireBoundReply(db: *Store, request: Digest, reply: Digest) !void {
+        const bytes = try db.acquiredObject(db.allocator, reply, null);
+        defer db.allocator.free(bytes);
+        var decoded = try @import("horos_data").invocation.decode(
+            @import("horos_data").invocation.Result,
+            db.allocator,
+            bytes,
+        );
+        defer decoded.deinit();
+        if (!contracts.eql(decoded.value.request_identity, request)) return error.ReplyConflict;
+    }
+
+    fn requireQuestion(db: *Store, p: Occurrence, id: Digest, pending_digest: Digest) !void {
+        var saved = try read(db, "question", id, p.task);
+        defer saved.deinit();
+        if (!contracts.eql(saved.value.occurrence, p.id) or
+            !contracts.eql(saved.value.pending_digest, pending_digest) or
+            saved.value.answer != null) return error.QuestionMismatch;
+    }
+
+    fn requireRawCapture(
+        db: *Store,
+        task: state.TaskId,
+        id: Digest,
+        attempt: Digest,
+    ) !contracts.Decoded(state.Capture) {
+        var saved = try read(db, "capture", attempt, task);
+        errdefer saved.deinit();
+        const c = saved.value;
+        if (c.disposition != .complete or c.projection != null or c.response == null or
+            !contracts.eql(c.occurrence, id)) return error.UnsettledOccurrence;
+        return saved;
+    }
+
+    fn requireAttempt(db: *Store, p: Occurrence, attempt_id: Digest) !state.Attempt {
+        var saved = try read(db, "attempt", attempt_id, p.task);
+        defer saved.deinit();
+        if (!contracts.eql(saved.value.occurrence, p.id) or
+            !contracts.eql(saved.value.request, p.request_object)) return error.StaleOccurrence;
+        return saved.value;
+    }
+
+    pub fn disposition(p: Occurrence, attempt: Digest, reply: Digest) !Occurrence {
+        if (p.state != .refused or p.residual == null or
+            !contracts.eql(p.state.refused.id, attempt)) return error.UnsettledOccurrence;
+        var next = p;
+        next.state = .{ .settled_reply = .{ .attempt = attempt, .reply = reply } };
+        return next;
+    }
+
+    fn read(
+        db: *Store,
+        comptime kind: []const u8,
+        id: Digest,
+        task: state.TaskId,
+    ) !contracts.Decoded(Record(kind)) {
+        const bytes = try db.recordBytes(db.allocator, kind, id, task) orelse
+            return error.CorruptState;
+        defer db.allocator.free(bytes);
+        return contracts.decodeOwned(Record(kind), db.allocator, bytes);
+    }
+
+    pub fn recovered(db: *Store, comptime T: type, result: state.Reconciliation) !void {
+        comptime @import("tasks/reconciliation.zig").requireVerified(T);
+        if (result.outcome == .unresolved) return;
+        var current = try read(db, "occurrence", result.occurrence, result.task);
+        defer current.deinit();
+        const p = current.value;
+        _ = try requireCurrent(db, p);
+        const binding = p.binding(result.task);
+        if (p.state != .unknown) return error.UnsettledOccurrence;
+        const next = switch (result.outcome) {
+            .capture_admitted => try occurrence.recoveredCapture(p, binding, result.attempt),
+            .not_sent => try occurrence.recoveredNotSent(p, binding, result.attempt),
+            .reply_settled => |reply| blk: {
+                try requireBoundReply(db, p.request, reply.digest);
+                break :blk try occurrence.acquired(p, binding, result.attempt, reply.digest);
+            },
+            .pending, .unresolved => return error.UnsettledOccurrence,
+        };
+        try db.replaceRecord(Occurrence, "occurrence", p.id, result.task, next);
+    }
+
+    pub fn recoveredCapture(
+        db: *Store,
+        comptime T: type,
+        attempt: Digest,
+        task: state.TaskId,
+        capture: state.Capture,
+    ) !void {
+        comptime @import("tasks/reconciliation.zig").requireVerified(T);
+        var saved = try read(db, "capture", attempt, task);
+        defer saved.deinit();
+        if (capture.disposition != .complete or capture.projection != null or
+            capture.response == null or capture.reconciliation == null or
+            !contracts.eql(saved.value.occurrence, capture.occurrence))
+            return error.UnsettledOccurrence;
+        try db.replaceRecord(state.Capture, "capture", attempt, task, capture);
+    }
+
+    pub fn admitCapture(
+        db: *Store,
+        comptime T: type,
+        b: occurrence.Binding,
+        attempt: Digest,
+        projected: state.Capture,
+    ) !Occurrence {
+        if (comptime !Store.ownedBy(T, .{
+            @import("tasks/worker_execution.zig"),
+            @import("tasks/workspace_builds.zig"),
+        })) @compileError("capture projection belongs to interpretation");
+        try db.writing();
+        errdefer db.rollback();
+        const p = (try db.loadCurrent(b)).occurrence;
+        if (p.state != .captured or !contracts.eql(p.state.captured.id, attempt))
+            return error.UnsettledOccurrence;
+        var saved = try requireRawCapture(db, b.task, b.id, attempt);
+        defer saved.deinit();
+        var expected = saved.value;
+        expected.projection = projected.projection orelse return error.UnsettledOccurrence;
+        if (!contracts.eql(projected, expected)) return error.UnsettledOccurrence;
+        const reply = expected.projection.?.reply.digest;
+        try requireBoundReply(db, p.request, reply);
+        const next = try occurrence.acquired(p, b, attempt, reply);
+        try db.replaceRecord(state.Capture, "capture", attempt, b.task, projected);
+        try db.replaceRecord(Occurrence, "occurrence", b.id, b.task, next);
+        return next;
+    }
+
+    pub fn refused(db: *Store, comptime T: type, b: occurrence.Binding, attempt: Digest) !void {
+        if (comptime !@import("tasks/worker_execution.zig").publishes(T))
+            @compileError("capture refusal belongs to interpretation");
+        const p = (try db.loadCurrent(b)).occurrence;
+        var capture = try requireRawCapture(db, b.task, b.id, attempt);
+        defer capture.deinit();
+        const next = try occurrence.refused(p, b, attempt);
+        try db.replaceRecord(Occurrence, "occurrence", b.id, b.task, next);
+    }
+
+    pub fn answer(
+        db: *Store,
+        comptime T: type,
+        task: state.TaskId,
+        answer_event: @import("workspace_state.zig").ResidualDisposition,
+        expected: Digest,
+    ) !void {
+        try db.writing();
+        errdefer db.rollback();
+        if (comptime !@import("tasks/controller_residuals.zig").publishes(T))
+            @compileError("residual disposition required");
+        const id = answer_event.occurrence;
+        var pending = try read(db, "occurrence", id, task);
+        defer pending.deinit();
+        _ = try requireCurrent(db, pending.value);
+        const attempt = answer_event.attempt;
+        var saved = try requireRawCapture(db, task, id, attempt);
+        defer saved.deinit();
+        var capture = saved.value;
+        if (pending.value.residual == null or pending.value.state != .refused or
+            !contracts.eql(pending.value.state.refused.id, attempt))
+            return error.UnsettledOccurrence;
+        const invocation = @import("horos_data").invocation;
+        const bytes = try invocation.encodeOwned(invocation.Result, db.allocator, .{
+            .request_identity = pending.value.request,
+            .value = answer_event.value.bytes,
+        });
+        defer db.allocator.free(bytes);
+        const reply = try db.putObject(bytes);
+        if (!contracts.eql(reply.digest, expected)) return error.ReplyConflict;
+        capture.disposition = .operator_disposed;
+        try db.replaceRecord(state.Capture, "capture", attempt, task, capture);
+        const next = try disposition(pending.value, attempt, reply.digest);
+        try db.replaceRecord(Occurrence, "occurrence", id, task, next);
+    }
+};
+
 pub const Store = struct {
     send_gate: @import("registry.zig").SendGate = .{},
     held_sends: HeldSends = .{},
@@ -1442,9 +1858,12 @@ pub const Store = struct {
         try self.writing();
         errdefer self.rollback();
         if (ref.bytes > (try self.database.blobLimit())) return error.Capacity;
-        try self.database.run("INSERT OR IGNORE INTO objects VALUES(?,zeroblob(?))", &.{ .{
-            .blob = &ref.digest,
-        }, .{ .integer = @intCast(ref.bytes) } });
+        try self.database.run(
+            "INSERT OR IGNORE INTO objects VALUES(?,zeroblob(?))",
+            &.{ .{
+                .blob = &ref.digest,
+            }, .{ .integer = @intCast(ref.bytes) } },
+        );
         const inserted = try self.database.changes() == 1;
         const location = try self.objectLocation(ref.digest, (try self.database.blobLimit()));
         if (location.bytes != ref.bytes) return error.CorruptState;
@@ -1761,6 +2180,7 @@ pub const Store = struct {
         try self.writing();
         errdefer self.rollback();
         if (task.revision > std.math.maxInt(i64)) return error.Capacity;
+        if (previous != null) try Cleanup.preserve(self, .{ .task = task.id }, task);
         const body = try contracts.encodeOwned(state.Task, self.allocator, task);
         defer self.allocator.free(body);
         const ref = try self.putObject(body);
@@ -1844,6 +2264,237 @@ pub const Store = struct {
         a.free(bytes);
         return decoded;
     }
+    pub fn issue(
+        self: *Store,
+        comptime T: type,
+        b: occurrence.Binding,
+        bytes: []const u8,
+    ) !occurrence.Occurrence {
+        if (comptime !@import("tasks/controller_activation.zig").publishes(T))
+            try requirePublication(T, .{ .task = b.task, .work = b.work, .residual = b.residual });
+        const next: occurrence.Occurrence = .{
+            .id = b.id,
+            .task = b.task,
+            .work = b.work,
+            .residual = b.residual,
+            .request = b.request,
+            .request_object = try self.putObject(bytes),
+        };
+        try self.insertRecord(occurrence.Occurrence, "occurrence", b.id, b.task, next);
+        return next;
+    }
+
+    pub fn change(self: *Store, b: occurrence.Binding, fact: Change) !occurrence.Occurrence {
+        try self.writing();
+        errdefer self.rollback();
+        const cur = try self.loadCurrent(b);
+        const p = cur.occurrence;
+        const next = switch (fact) {
+            .authorization => |cut| try Cleanup.cutAt(p, cut),
+            .rearm => try occurrence.rearm(p, b),
+            .dispatch => |start| blk: {
+                const sent = try occurrence.dispatch(
+                    try Cleanup.cutAt(p, start.cut),
+                    b,
+                    start.attempt,
+                    try Cleanup.cancellation(self, cur.row),
+                );
+                _ = try Cleanup.requireAttempt(self, p, start.attempt);
+                break :blk sent;
+            },
+            .unknown => |id| try occurrence.unknown(p, b, id),
+            .captured => |id| blk: {
+                const next = try occurrence.captured(p, b, id);
+                var saved = try Cleanup.requireRawCapture(self, b.task, p.id, id);
+                defer saved.deinit();
+                break :blk next;
+            },
+        };
+        try self.replaceRecord(occurrence.Occurrence, "occurrence", b.id, b.task, next);
+        return next;
+    }
+
+    fn ownedBy(comptime T: type, comptime owners: anytype) bool {
+        inline for (owners) |owner| if (owner.publishes(T)) return true;
+        return false;
+    }
+
+    fn requirePublication(comptime T: type, h: Cleanup.Handle) !void {
+        const root = comptime @import("tasks/root_execution.zig").publishes(T);
+        const work = comptime @import("tasks/workspace_execution.zig").publishes(T);
+        const residual = comptime @import("tasks/controller_residuals.zig").publishes(T);
+        if (!root and !work and !residual) @compileError("guest publication required");
+        if (work != (h.work != null) or residual != (h.residual != null))
+            return error.StaleOccurrence;
+    }
+
+    pub const Advance = struct {
+        checkpoint: state.Reference,
+        outcome: state.Reference,
+        consumed: ?occurrence.Occurrence = null,
+    };
+
+    pub const Settlement = enum { acquired, immediate, awaiting, answered, not_sent };
+
+    fn loadCurrent(
+        self: *Store,
+        b: occurrence.Binding,
+    ) !struct { occurrence: occurrence.Occurrence, row: Cleanup.Row } {
+        var saved = try Cleanup.read(self, "occurrence", b.id, b.task);
+        defer saved.deinit();
+        try occurrence.current(saved.value, b);
+        return .{ .occurrence = saved.value, .row = try Cleanup.requireCurrent(self, saved.value) };
+    }
+
+    fn authorizeSettlement(comptime T: type, comptime kind: Settlement) void {
+        comptime switch (kind) {
+            .acquired, .awaiting => if (!@import("tasks/worker_execution.zig").publishes(T))
+                @compileError("effect settlement belongs to execution"),
+            .immediate => if (!ownedBy(T, .{
+                @import("tasks/worker_execution.zig"),
+                @import("tasks/workspace_execution.zig"),
+                @import("tasks/workspace_waits.zig"),
+                @import("tasks/workspace_interaction.zig"),
+                @import("tasks/controller_succession.zig"),
+            })) @compileError("immediate settlement belongs to effect owners"),
+            .answered => if (!@import("tasks/messages.zig").publishes(T))
+                @compileError("question answers belong to message handling"),
+            .not_sent => if (!ownedBy(T, .{
+                @import("tasks/worker_execution.zig"),
+                @import("tasks/work_recovery.zig"),
+            })) @compileError("non-transmission transition belongs to execution or recovery"),
+        };
+    }
+
+    pub fn settle(
+        self: *Store,
+        comptime T: type,
+        b: occurrence.Binding,
+        comptime kind: Settlement,
+        arg: anytype,
+    ) !occurrence.Occurrence {
+        comptime authorizeSettlement(T, kind);
+        try self.writing();
+        errdefer self.rollback();
+        const cur = try self.loadCurrent(b);
+        const p = cur.occurrence;
+        const next = switch (kind) {
+            .acquired => blk: {
+                if (p.state != .dispatching) return error.UnsettledOccurrence;
+                _ = try Cleanup.requireAttempt(self, p, arg.attempt);
+                try Cleanup.requireBoundReply(self, p.request, arg.reply);
+                break :blk try occurrence.acquired(p, b, arg.attempt, arg.reply);
+            },
+            .immediate => blk: {
+                try Cleanup.requireBoundReply(self, p.request, arg.reply);
+                const cut: ?u64 = if (@hasField(@TypeOf(arg), "cut")) arg.cut else null;
+                const sent = try occurrence.dispatch(
+                    try Cleanup.cutAt(p, cut),
+                    b,
+                    arg.attempt,
+                    try Cleanup.cancellation(self, cur.row),
+                );
+                break :blk try occurrence.acquired(sent, b, arg.attempt, arg.reply);
+            },
+            .awaiting => blk: {
+                try Cleanup.requireQuestion(self, p, arg.question, arg.pending_digest);
+                break :blk try occurrence.awaiting(p, b, .{
+                    .attempt = arg.attempt,
+                    .question = arg.question,
+                    .pending_digest = arg.pending_digest,
+                }, try Cleanup.cancellation(self, cur.row));
+            },
+            .answered => blk: {
+                try Cleanup.requireQuestion(self, p, arg.question, arg.pending_digest);
+                try Cleanup.requireBoundReply(self, p.request, arg.reply);
+                break :blk try occurrence.answered(
+                    p,
+                    b,
+                    arg.question,
+                    arg.pending_digest,
+                    arg.digest,
+                    arg.reply,
+                    try Cleanup.cancellation(self, cur.row),
+                );
+            },
+            .not_sent => blk: {
+                const attempt = try Cleanup.requireAttempt(self, p, arg);
+                if (comptime @import("tasks/work_recovery.zig").publishes(T)) {
+                    if (!try self.dispatchWasUnsealed(arg) and
+                        attempt.operation != .workspace_build and
+                        attempt.operation != .frozen_capture) return error.UnsettledOccurrence;
+                }
+                break :blk try occurrence.notSent(p, b, arg);
+            },
+        };
+        try self.replaceRecord(occurrence.Occurrence, "occurrence", b.id, b.task, next);
+        return next;
+    }
+
+    pub fn markNotSent(
+        self: *Store,
+        comptime T: type,
+        b: occurrence.Binding,
+        attempt_id: Digest,
+    ) !occurrence.Occurrence {
+        return self.settle(T, b, .not_sent, attempt_id);
+    }
+
+    pub fn advance(
+        self: *Store,
+        comptime T: type,
+        h: Cleanup.Handle,
+        origin: state.Reference,
+        guest_control: @import("horos_data").invocation.Control,
+        consumed: ?occurrence.Control,
+        publication: anytype,
+    ) !Advance {
+        const evaluator = @import("protean_evaluator");
+        const P = @TypeOf(publication);
+        try requirePublication(T, h);
+        if (comptime P != evaluator.Turned and P != evaluator.Driver.Publication)
+            @compileError("guest publication required");
+        try self.writing();
+        errdefer self.rollback();
+        const expected = evaluator.recordDigest(
+            @import("horos_data").invocation.Control,
+            guest_control,
+        );
+        if (publication.applied_control == null or
+            !contracts.eql(publication.applied_control.?, expected)) return error.InvalidControl;
+        const published_origin = publication.origin_checkpoint orelse return error.StaleOccurrence;
+        if (!contracts.eql(published_origin.digest, origin.digest) or
+            published_origin.bytes != origin.bytes) return error.StaleOccurrence;
+        var cut: Advance = .{
+            .checkpoint = try self.putObject(publication.checkpoint),
+            .outcome = try self.putObject(publication.outcome),
+        };
+        const row = try Cleanup.subject(self, h);
+        if (!contracts.eql(row.checkpoint, origin)) return error.StaleOccurrence;
+        const id = row.current_occurrence orelse return cut;
+        const choice = consumed orelse return error.UnsettledOccurrence;
+        const ok = switch (guest_control) {
+            .reply => |r| choice == .reply and contracts.eql(choice.reply, digest(r)),
+            .cancel => choice == .cancel or (h.work != null and choice == .cancel_unknown),
+            .none, .resume_yield => false,
+        };
+        if (!ok) return error.InvalidControl;
+        const p = try Cleanup.currentAt(self, h, row);
+        if (h.residual != null and !row.cancellation_applied and choice != .cancel)
+            return error.InvalidControl;
+        const cancelling = row.cancelling or (h.work != null and choice != .reply);
+        const next = try Cleanup.consumeAt(self, row, p, p.binding(h.task), choice, cancelling);
+        try self.replaceRecord(occurrence.Occurrence, "occurrence", id, h.task, next);
+        cut.consumed = next;
+        return cut;
+    }
+
+    pub const testPutOccurrence = if (@import("builtin").is_test) struct {
+        fn put(db: *Store, id: Digest, task: state.TaskId, p: occurrence.Occurrence) !void {
+            return db.replaceRecord(occurrence.Occurrence, "occurrence", id, task, p);
+        }
+    }.put else {};
+
     pub fn putRecord(
         self: *Store,
         comptime T: type,
@@ -1853,6 +2504,10 @@ pub const Store = struct {
         value: T,
     ) !void {
         if (T != Record(kind)) @compileError("native record type/kind mismatch");
+        if (T == occurrence.Occurrence)
+            @compileError("occurrence transitions belong to the store");
+        if (T == state.Capture and !@import("builtin").is_test)
+            @compileError("capture transitions belong to the store");
         if (comptime std.mem.eql(
             u8,
             kind,
@@ -1936,10 +2591,22 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
+        if (T == Record("workspace_work") or T == state.ControllerResidual) {
+            if (!contracts.eql(value.id, id) or !contracts.eql(value.task, task))
+                return error.StaleOccurrence;
+            const h: Cleanup.Handle = if (T == state.ControllerResidual)
+                .{ .task = task, .residual = id }
+            else
+                .{ .task = task, .work = id };
+            try Cleanup.preserve(self, h, value);
+        }
         const ref = try self.retainRecord(T, value);
-        try self.database.run("UPDATE records SET body=? WHERE kind=? AND id=? AND task=?", &.{ .{
-            .blob = &ref.digest,
-        }, .{ .text = kind }, .{ .blob = &id }, .{ .blob = &task } });
+        try self.database.run(
+            "UPDATE records SET body=? WHERE kind=? AND id=? AND task=?",
+            &.{ .{
+                .blob = &ref.digest,
+            }, .{ .text = kind }, .{ .blob = &id }, .{ .blob = &task } },
+        );
         if (try self.database.changes() != 1) return error.CorruptState;
     }
     pub fn createRecord(
@@ -1951,6 +2618,18 @@ pub const Store = struct {
         value: T,
     ) !void {
         if (T != Record(kind)) @compileError("native record type/kind mismatch");
+        if (T == occurrence.Occurrence)
+            @compileError("occurrence transitions belong to the store");
+        return self.insertRecord(T, kind, id, task, value);
+    }
+    fn insertRecord(
+        self: *Store,
+        comptime T: type,
+        comptime kind: []const u8,
+        id: Digest,
+        task: state.TaskId,
+        value: T,
+    ) !void {
         try self.writing();
         errdefer self.rollback();
         if (comptime T == state.Attempt) try self.requireProviderAttempt(task, id);
@@ -2297,16 +2976,57 @@ pub const Store = struct {
             });
         }
     }
+    pub fn depart(db: *Store, comptime T: type, task: state.TaskId) !void {
+        comptime @import("tasks/checkpoint.zig").requireImport(T);
+        const cert = @import("certification.zig");
+        try db.writing();
+        try db.request_holds.retireTask(db.allocator, task);
+        db.invalidateArchiveIndex();
+        try db.database.run(
+            "DELETE FROM unsealed_dispatches WHERE attempt IN " ++
+                "(SELECT id FROM records WHERE task=? AND kind='attempt')",
+            &.{.{ .blob = &task }},
+        );
+        inline for (.{ "records", "events", "operations", "temp.rejected_attempts" }) |table|
+            try db.database.run("DELETE FROM " ++ table ++ " WHERE task=?", &.{.{
+                .blob = &task,
+            }});
+        try db.database.run("DELETE FROM tasks WHERE id=?", &.{.{ .blob = &task }});
+        std.debug.assert(try db.database.changes() == 1);
+        try db.database.exec(
+            \\WITH RECURSIVE retained(digest) AS (
+            \\ SELECT receipt FROM returned_receipts UNION
+            \\ SELECT d.child FROM dependencies d JOIN retained r ON d.parent=r.digest
+            \\) DELETE FROM dependencies WHERE parent NOT IN (SELECT digest FROM retained)
+        );
+        try db.database.run(
+            "DELETE FROM objects WHERE digest NOT IN (" ++
+                "SELECT receipt FROM returned_receipts UNION " ++
+                "SELECT observation FROM returned_receipts UNION " ++
+                "SELECT child FROM dependencies UNION " ++
+                "SELECT substr(body,?,32) FROM certification WHERE kind=? UNION " ++
+                "SELECT substr(body,?,32) FROM certification WHERE kind=?)",
+            &.{
+                .{ .integer = @offsetOf(cert.Origin, "image") + 1 },
+                .{ .integer = @backingInt(cert.Kind.origin) },
+                .{ .integer = @offsetOf(cert.Origin, "runtime") + 1 },
+                .{ .integer = @backingInt(cert.Kind.origin) },
+            },
+        );
+    }
+
     /// Import is confined to an empty task namespace transaction. It preserves the
     /// archived task ID and history; grants and resume remain caller-owned.
     pub fn restoreArchiveIndex(
         self: *Store,
+        comptime T: type,
         a: std.mem.Allocator,
         archive: state.Archive,
         task: state.Task,
     ) !void {
         try self.writing();
         errdefer self.rollback();
+        comptime @import("tasks/checkpoint.zig").requireImport(T);
         self.invalidateArchiveIndex();
         if (task.revision == 0 or
             task.revision > std.math.maxInt(i64) or
@@ -2967,7 +3687,7 @@ test "occurrence codec retains its digest-only acquired reply" {
     ), .task = task.id, .request = input.digest, .request_object = input, .state = .{
         .settled_reply = .{ .attempt = @splat(4), .reply = reply.digest },
     } };
-    try store.createRecord(occurrence.Occurrence, "occurrence", saved.id, task.id, saved);
+    try store.insertRecord(occurrence.Occurrence, "occurrence", saved.id, task.id, saved);
     _ = try store.commit("acquired-reply");
     try std.testing.expectEqual(@as(u64, 3), try store.scalar("SELECT count(*) FROM dependencies"));
     try std.testing.expectError(

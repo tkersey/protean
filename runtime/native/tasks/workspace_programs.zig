@@ -44,7 +44,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const compatible = Controller.compatible;
         const compilerFact = compiler_ops.compilerFact;
         const compilerReference = compiler_ops.compilerReference;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const retainCompilerFact = compiler_ops.retainCompilerFact;
@@ -834,8 +833,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work.value.control_revision != expected.control_revision)
                 return error.StaleRevision;
             if (work.value.current_occurrence) |id| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+                var pending = try Records.read(self, a, .occurrence, id, task_id);
                 defer pending.deinit();
                 if (pending.value.state == .dispatching) return error.UnresolvedDelivery;
                 if (pending.value.state == .unknown and (operation_kind != .pump or

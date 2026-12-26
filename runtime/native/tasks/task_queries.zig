@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -130,7 +131,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 const bytes = try query.bytes(0);
                 if (bytes.len != 32) return error.CorruptState;
-                var attempt = try record(self, state.Attempt, a, "attempt", bytes[0..32].*, id);
+                var attempt = try Records.read(self, a, .attempt, bytes[0..32].*, id);
                 defer attempt.deinit();
                 if (!same(attempt.value.capability.bytes, capability)) continue;
                 if (attempt.value.operation != .environment) return error.CorruptState;
@@ -259,14 +260,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try rows.step() == .row) {
                 const id = try rows.bytes(0);
                 if (id.len != 32) return error.CorruptState;
-                var saved = try record(
-                    self,
-                    state.Reconciliation,
-                    a,
-                    "reconciliation",
-                    id[0..32].*,
-                    attempt.task,
-                );
+                var saved = try Records.read(self, a, .reconciliation, id[0..32].*, attempt.task);
                 defer saved.deinit();
                 const item = saved.value;
                 if (!same(&item.attempt, &attempt.id) or item.outcome != .not_sent) continue;
@@ -298,8 +292,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const owners = try store(self).projectionOwners(a, task_id, id);
             defer a.free(owners);
             for (owners) |owner| {
-                var attempt =
-                    try record(self, state.Attempt, a, "attempt", owner.attempt, task_id);
+                var attempt = try Records.read(self, a, .attempt, owner.attempt, task_id);
                 defer attempt.deinit();
                 if (!std.meta.eql(attempt.value.profile, value.value.profile))
                     return error.CorruptState;
@@ -307,14 +300,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 var request = try data.invocation.decode(data.invocation.Request, a, bytes);
                 defer request.deinit();
-                var pending = try record(
-                    self,
-                    occurrence.Occurrence,
-                    a,
-                    "occurrence",
-                    attempt.value.occurrence,
-                    task_id,
-                );
+                var pending =
+                    try Records.read(self, a, .occurrence, attempt.value.occurrence, task_id);
                 defer pending.deinit();
                 const entry = try self.handlers.resolve(
                     request.value,
@@ -359,8 +346,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = try task(self, a, id);
             defer value.deinit();
             const current = value.value.current_occurrence orelse return null;
-            var saved =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, id);
+            var saved = try Records.read(self, a, .occurrence, current, id);
             defer saved.deinit();
             const question_id = switch (saved.value.state) {
                 .awaiting => |waiting| waiting.question,
@@ -380,13 +366,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => {},
             }
             if (value.current_occurrence) |id| {
-                var saved =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+                var saved = try Records.read(self, a, .occurrence, id, value.id);
                 defer saved.deinit();
                 if (saved.value.state == .unknown or (saved.value.state == .dispatching and
                     !occurrenceInFlight(self, value.id, id))) return .unknown;
                 if (saved.value.state == .awaiting and
-                    (value.cancellation == null or value.cancellation_applied))
+                    !try Cleanup.preempts(store(self), value))
                     return .waiting_input;
             }
             if (value.blocker != null) return .blocked;
@@ -400,7 +385,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .parked;
         }
         pub fn taskCleanupComplete(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
-            if (!value.terminal()) return false;
+            if (!value.terminal() or value.current_occurrence != null) return false;
             const bytes = try store(self).object(a, value.outcome, null);
             defer a.free(bytes);
             var outcome = try data.invocation.decode(data.invocation.Outcome, a, bytes);
@@ -489,6 +474,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (require_disposal and child.observer != null and !child.observer.?.stopped and
                 child.observer.?.successor == null) return false;
             if (child.terminal()) {
+                if (child.current_occurrence != null) return false;
                 const outcome_bytes = try store(self).object(a, child.outcome, null);
                 defer a.free(outcome_bytes);
                 var outcome = try data.invocation.decode(data.invocation.Outcome, a, outcome_bytes);
@@ -499,8 +485,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 child.schedule != .parked))
                 return false;
             if (child.current_occurrence) |current| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", current, child.task);
+                var pending = try Records.read(self, a, .occurrence, current, child.task);
                 defer pending.deinit();
                 switch (pending.value.state) {
                     .dispatching, .unknown, .captured, .refused, .settled_reply => return false,
@@ -529,6 +514,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try hasFrozenCustody(self, a, id, null);
                 if (controller) {
                     if (value.terminal()) {
+                        if (value.current_occurrence != null) return true;
                         const bytes = try store(self).object(a, value.outcome, null);
                         defer a.free(bytes);
                         var outcome = try data.invocation.decode(data.invocation.Outcome, a, bytes);

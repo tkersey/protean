@@ -26,7 +26,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const compilerReference = Compiler.compilerReference;
         const controllerBinding = Controller.controllerBinding;
         const freezeWorkspaceWork = Access.freezeWorkspaceWork;
-        const record = Records.record;
         const renderConsumer = Compiler.renderConsumer;
         const renderSemanticSource = Compiler.renderSemanticSource;
         const retainCompilerFact = Compiler.retainCompilerFact;
@@ -656,7 +655,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (pending) |*saved| saved.deinit();
             if (value.current_occurrence) |id| pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
+                try Records.read(self, a, .occurrence, id, value.task);
             return renderWorkspaceWorkObservationIn(
                 self,
                 a,
@@ -892,7 +891,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const observed = pending orelse return error.CorruptState;
                 if (!std.meta.eql(observed.id, port.value.occurrence)) return error.CorruptState;
                 try json.put(a, result, "port_accepts_command", .{
-                    .bool = observed.state == .ready and workspaceInteractionAllowed(
+                    .bool = observed.state == .ready and try workspaceInteractionAllowed(
+                        self,
                         try workspaceStoppedAt(self, a, value.task, observed_at),
                         value,
                     ),

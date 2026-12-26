@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -412,10 +413,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?occurrence.Occurrence {
             if (control != .reply and control != .cancel) return null;
             const id = value.current_occurrence orelse return null;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+            var pending = try Records.read(self, a, .occurrence, id, value.id);
             defer pending.deinit();
-            return try occurrence.consumed(
+            return try Cleanup.consumeAt(
+                store(self),
+                value,
                 pending.value,
                 .{ .id = id, .task = value.id, .request = pending.value.request },
                 if (control == .cancel) .cancel else .{ .reply = storage.digest(control.reply) },
@@ -503,7 +505,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             const row = saved.value;
             const delivering = if (value.current_occurrence) |id| reply: {
-                var item = try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+                var item = try Records.read(self, a, .occurrence, id, value.id);
                 defer item.deinit();
                 break :reply item.value.state == .settled_reply;
             } else false;
@@ -708,8 +710,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             )) return error.InvalidArchive;
             if (residual) |retired| {
                 if (value.current_occurrence) |id| {
-                    var current =
-                        try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+                    var current = try Records.read(self, a, .occurrence, id, value.id);
                     defer current.deinit();
                     if (current.value.work != null or (retired.cancellation_applied and
                         !std.meta.eql(current.value.residual, retired.id)))
@@ -717,7 +718,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (historical and current.value.state == .admitted) {
                         if (current.value.state.admitted != .cancelled)
                             return error.InvalidArchive;
-                    } else _ = try occurrence.consumed(
+                    } else _ = try Cleanup.consumeAt(
+                        store(self),
+                        retired,
                         current.value,
                         .{
                             .id = id,
@@ -748,14 +751,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
             var response = try data.invocation.decode(data.invocation.Result, a, reply);
             defer response.deinit();
-            var occurrence_value = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                value.current_occurrence.?,
-                value.id,
-            );
+            var occurrence_value =
+                try Records.read(self, a, .occurrence, value.current_occurrence.?, value.id);
             defer occurrence_value.deinit();
             const prior = occurrence_value.value;
             const acquired = switch (prior.state) {
@@ -770,7 +767,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (residual) |retired| {
                 if (!retired.cancellation_applied or !std.meta.eql(prior.residual, retired.id))
                     return error.InvalidArchive;
-                if (!historical or prior.state != .admitted) _ = try occurrence.consumed(
+                if (!historical or prior.state != .admitted) _ = try Cleanup.consumeAt(
+                    store(self),
+                    retired,
                     prior,
                     .{
                         .id = prior.id,

@@ -183,7 +183,7 @@ pub fn expectContextOutputBound(
             .value = payload,
         });
         pending.state.settled_reply.reply = (try store.putObject(bound)).digest;
-        try store.putRecord(native.testing.occurrence.Occurrence, "occurrence", id, task, pending);
+        try store.testPutOccurrence(id, task, pending);
     }
     // All substituted objects remain legitimate task-owned artifacts; receipt,
     // event and optional acquired reply have coherent content hashes.

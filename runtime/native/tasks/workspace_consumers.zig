@@ -139,7 +139,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(saved.value.id, id) or !std.meta.eql(saved.value.task, task_id) or
                 saved.value.evidence != .read or saved.value.evidence.read != .consumer)
                 return error.InvalidConsumer;
-            var pending = try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+            var pending = try Records.read(self, a, .occurrence, id, task_id);
             defer pending.deinit();
             const acquired = switch (pending.value.state) {
                 .settled_reply => |value| value,

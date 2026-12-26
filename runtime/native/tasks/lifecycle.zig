@@ -572,6 +572,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{
                         .control = control.value,
                         .origin = operation_value.origin,
+                        .origin_checkpoint = .{
+                            .digest = value.checkpoint.digest,
+                            .bytes = value.checkpoint.bytes,
+                        },
                         .quantum = operation_value.guest_quantum,
                         .cut_ready = cut_ready,
                         .omission = operation_value.resumeOmission(),

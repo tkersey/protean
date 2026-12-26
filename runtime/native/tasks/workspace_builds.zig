@@ -23,6 +23,11 @@ const WorkspaceAdmission = task_types.WorkspaceAdmission;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -32,7 +37,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const effectSchedule = Root.effectSchedule;
         const persist = Records.persist;
         const placementSite = Lifecycle.placementSite;
-        const record = Records.record;
         const rejectWorkspace = Replay.rejectWorkspace;
         const replay = Records.replay;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
@@ -109,7 +113,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 RefusalScope.report(err),
             );
             defer command.deinit();
-            if (capture) try retainAuthorization(self, pending);
+            if (capture) {
+                const db = store(self);
+                try db.begin();
+                defer db.rollback();
+                _ = try db.change(pending.binding(initial.id), .{
+                    .authorization = initial.event_high,
+                });
+                try self.namespace.stage("workspace.authorization");
+            }
             if (workspaceCompiles(command.value.command))
                 return dispatchWorkspaceBuild(self, a, initial, pending, entry, command.value);
             if (command.value.command == .work and command.value.command.work == .wait) {
@@ -122,15 +134,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 )) |step| return step;
             }
             return dispatchWorkspaceObservation(self, a, initial, pending, command.value);
-        }
-        fn retainAuthorization(self: *Self, pending: occurrence.Occurrence) !void {
-            var ready = pending;
-            ready.state = .ready;
-            const db = store(self);
-            try db.begin();
-            defer db.rollback();
-            try db.putRecord(occurrence.Occurrence, "occurrence", ready.id, ready.task, ready);
-            try self.namespace.stage("workspace.authorization");
         }
         fn dispatchWorkspaceBuild(
             self: *Self,
@@ -196,14 +199,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!ready) {
                 var parked = false;
                 if (pending.residual) |id| {
-                    var residual = try record(
-                        self,
-                        state.ControllerResidual,
-                        a,
-                        "controller_residual",
-                        id,
-                        initial.id,
-                    );
+                    var residual = try Records.read(self, a, .controller_residual, id, initial.id);
                     defer residual.deinit();
                     parked = residual.value.schedule == .parked and
                         residual.value.blocker == .waiting_workspace;
@@ -1313,31 +1309,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .of(output.compiled),
                 ) else null;
             const reply = try workspaceBuildReply(self, a, program, output, reason);
-            const payload = try reply.encodeOwned(a);
-            defer a.free(payload);
-            const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
-                .request_identity = pending.request,
-                .value = payload,
-            });
-            defer a.free(bound);
-            const next = try occurrence.acquired(
-                pending,
-                .{
-                    .id = pending.id,
-                    .task = initial.id,
-                    .request = pending.request,
-                },
-                attempt.id,
-                storage.digest(bound),
-            );
-            var projected = raw;
-            projected.projection = .{
-                .reply = try db.putObject(bound),
-                .objects = .{ .items = &.{} },
-                .output_tokens = null,
-            };
-            try db.putRecord(state.Capture, "capture", attempt.id, initial.id, projected);
-            try db.putRecord(occurrence.Occurrence, "occurrence", pending.id, initial.id, next);
+            try settleWorkspaceBuild(self, a, initial.id, pending, attempt.id, raw, reply);
             // The retained capture/reply owns the program observation. A
             // second journal projection has no independent publication fact.
             try persist(self, a, parent, initial.revision, "workspace.build", .preserve);
@@ -1365,6 +1337,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try beginSemanticPublication(self, a, initial.id, input, output, response);
             defer store(self).rollback();
             const reply = try workspaceSemanticReply(self, a, initial.id, observed);
+            try settleWorkspaceBuild(self, a, initial.id, pending, attempt.id, raw, reply);
+            try persist(self, a, parent, initial.revision, "workspace.semantic", .preserve);
+            return .progressed;
+        }
+        fn settleWorkspaceBuild(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            pending: occurrence.Occurrence,
+            attempt: state.Digest,
+            raw: state.Capture,
+            reply: wc.Reply,
+        ) !void {
             const payload = try reply.encodeOwned(a);
             defer a.free(payload);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
@@ -1372,27 +1357,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .value = payload,
             });
             defer a.free(bound);
-            const next = try occurrence.acquired(pending, .{
-                .id = pending.id,
-                .task = initial.id,
-                .request = pending.request,
-            }, attempt.id, storage.digest(bound));
+            const db = store(self);
+            const saved = try db.putObject(bound);
             var projected = raw;
             projected.projection = .{
-                .reply = try store(self).putObject(bound),
+                .reply = saved,
                 .objects = .{ .items = &.{} },
                 .output_tokens = null,
             };
-            try store(self).putRecord(state.Capture, "capture", attempt.id, initial.id, projected);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                initial.id,
-                next,
-            );
-            try persist(self, a, parent, initial.revision, "workspace.semantic", .preserve);
-            return .progressed;
+            const b = pending.binding(task_id);
+            _ = try storage.Cleanup.admitCapture(db, Publish, b, attempt, projected);
         }
         pub fn workspaceSemanticReply(
             self: *Self,

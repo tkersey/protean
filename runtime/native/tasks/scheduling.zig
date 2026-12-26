@@ -1,3 +1,4 @@
+const Cleanup = @import("../store.zig").Cleanup;
 const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
@@ -28,7 +29,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const pumpRecheck = GuestValidation.pumpRecheck;
         const pumpRoot = Root.pumpRoot;
         const pumpWorkspace = Execution.pumpWorkspace;
-        const record = Records.record;
         const recoveryWork = reconciliation_ops.recoveryWork;
         const requireCustody = Lifecycle.requireCustody;
         const requireRuntimePolicy = Observations.requireRuntimePolicy;
@@ -419,14 +419,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const ids = try controllerResidualIds(self, a, parent.id);
             defer a.free(ids);
             for (ids) |id| {
-                var saved = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                );
+                var saved = try Records.read(self, a, .controller_residual, id, parent.id);
                 defer saved.deinit();
                 const residual = saved.value;
                 if (residual.outcome_kind == .completed or residual.outcome_kind == .failed or
@@ -488,23 +481,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var recovery_id: state.Digest = undefined;
             if (text.len != 64) return error.CorruptState;
             _ = try std.fmt.hexToBytes(&recovery_id, text);
-            var recovery = try record(
-                self,
-                state.Reconciliation,
-                a,
-                "reconciliation",
-                recovery_id,
-                task_id,
-            );
+            var recovery = try Records.read(self, a, .reconciliation, recovery_id, task_id);
             defer recovery.deinit();
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                recovery.value.occurrence,
-                task_id,
-            );
+            var pending =
+                try Records.read(self, a, .occurrence, recovery.value.occurrence, task_id);
             defer pending.deinit();
             return pending.value.residual;
         }
@@ -555,10 +535,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn rootCleanupRunnable(self: *Self, a: std.mem.Allocator, value: state.Task) !bool {
             if (value.cancellation == null or value.terminal() or value.schedule == .parked)
                 return false;
-            if (!value.cancellation_applied) return true;
+            if (try Cleanup.preempts(store(self), value)) return true;
             const id = value.current_occurrence orelse return true;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, value.id);
+            var pending = try Records.read(self, a, .occurrence, id, value.id);
             defer pending.deinit();
             return pending.value.state != .awaiting and pending.value.state != .not_sent;
         }
@@ -614,7 +593,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var current: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (current) |*item| item.deinit();
             if (value.current_occurrence) |identity| current =
-                try record(self, occurrence.Occurrence, a, "occurrence", identity, id);
+                try Records.read(self, a, .occurrence, identity, id);
             var control: data.invocation.Control = .none;
             if (current) |item| {
                 return pumpPendingOccurrence(self, a, value, item.value);
@@ -623,7 +602,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (value.outcome_kind == .yielded) {
                 control = .resume_yield;
             }
-            return advance(self, a, value, control, null);
+            return advance(self, a, value, control);
         }
         fn pumpPendingOccurrence(
             self: *Self,
@@ -633,7 +612,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Step {
             const id = value.id;
             var control: data.invocation.Control = .none;
-            var consumed: ?occurrence.Occurrence = null;
             var reply: ?[]u8 = null;
             defer if (reply) |bytes| a.free(bytes);
 
@@ -662,7 +640,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .settled_reply => |acquired| {
                     reply = try store(self).acquiredObject(a, acquired.reply, null);
-                    consumed = try occurrence.consumed(
+                    _ = try Cleanup.consumeAt(
+                        store(self),
+                        value,
                         pending,
                         binding,
                         .{ .reply = acquired.reply },
@@ -671,12 +651,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control = .{ .reply = reply.? };
                 },
                 .ready, .awaiting, .not_sent, .refused => {
-                    const cancelling = value.cancellation != null and !value.cancellation_applied;
-                    if (pending.state == .refused and
-                        (!cancelling or try turn_verdict.pendingCleanup(store(self), a, value)))
+                    const cancelling = try Cleanup.preempts(store(self), value);
+                    if (pending.state == .refused and !cancelling)
                         return blocked(self, a, value, .unavailable_environment);
                     if (cancelling) {
-                        consumed = try occurrence.consumed(pending, binding, .cancel, true);
+                        _ = try Cleanup.consumeAt(
+                            store(self),
+                            value,
+                            pending,
+                            binding,
+                            .cancel,
+                            true,
+                        );
                         control = .{ .cancel = .{ .text = value.cancellation.?.bytes } };
                     } else if (pending.state == .awaiting or pending.state == .not_sent) {
                         runnableRemove(self, id);
@@ -686,7 +672,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 .admitted => return error.CorruptState,
             }
-            return advance(self, a, value, control, consumed);
+            return advance(self, a, value, control);
         }
         fn pumpUnknownOccurrence(
             self: *Self,
@@ -717,7 +703,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             initial: state.Task,
             control: data.invocation.Control,
-            consumed: ?occurrence.Occurrence,
         ) !Step {
             if (initial.cancellation == null) try requireRuntimePolicy(
                 self,
@@ -734,7 +719,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancelling = latest.cancellation != null and !latest.cancellation_applied;
             const applied = root_turns.request(control, cancelling);
             std.debug.assert(self.residents.active.?.driver.root == root);
-            _ = consumed;
             const encoded_control =
                 try contracts.encodeOwned(data.invocation.Control, self.allocator, applied.control);
             root.begin(applied) catch |err| {

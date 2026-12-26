@@ -3420,9 +3420,7 @@ fn checkContradictoryCapture(
     contradictory.state = .{ .unknown = .{ .id = work.attempt } };
     destination.store.invalidateIntegrity();
     try destination.store.begin();
-    try destination.store.putRecord(
-        native.testing.occurrence.Occurrence,
-        "occurrence",
+    try destination.store.testPutOccurrence(
         work.occurrence,
         task,
         contradictory,
@@ -3433,9 +3431,7 @@ fn checkContradictoryCapture(
         imported.exportCheckpoint(frame, task, second_archive),
     );
     try destination.store.begin();
-    try destination.store.putRecord(
-        native.testing.occurrence.Occurrence,
-        "occurrence",
+    try destination.store.testPutOccurrence(
         work.occurrence,
         task,
         occurrence_record.value,

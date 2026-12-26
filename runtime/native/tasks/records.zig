@@ -39,6 +39,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Waits = @import("workspace_waits.zig").Operations(Types, Self);
+        pub fn read(
+            self: *Self,
+            a: std.mem.Allocator,
+            comptime kind: storage.RecordKind,
+            id: state.Digest,
+            task_id: state.TaskId,
+        ) !contracts.Decoded(storage.Record(@tagName(kind))) {
+            const key = @tagName(kind);
+            return record(self, storage.Record(key), a, key, id, task_id);
+        }
         pub fn record(
             self: *Self,
             comptime T: type,

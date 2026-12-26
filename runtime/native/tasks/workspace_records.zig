@@ -262,8 +262,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const task_id = parent.id;
 
-            var saved =
-                try record(self, state.RootOperation, frame, "root_operation", row.id, task_id);
+            var saved = try Records.read(self, frame, .root_operation, row.id, task_id);
             defer saved.deinit();
             _ = try validateRootOperation(self, frame, parent, saved.value);
         }
@@ -425,14 +424,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, workspace.Port, frame, "workspace_port", row.id, task_id);
             defer port.deinit();
             try requireArchiveRecord(records, .occurrence, port.value.occurrence);
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                frame,
-                "execution_route",
-                port.value.occurrence,
-                task_id,
-            );
+            var route =
+                try Records.read(self, frame, .execution_route, port.value.occurrence, task_id);
             defer route.deinit();
             if (route.value.port == null or !std.meta.eql(route.value.port.?, row.body))
                 return error.InvalidArchive;
@@ -465,14 +458,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).object(frame, answer.value.port, null),
             );
             defer port.deinit();
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                frame,
-                "occurrence",
-                port.value.occurrence,
-                task_id,
-            );
+            var pending =
+                try Records.read(self, frame, .occurrence, port.value.occurrence, task_id);
             defer pending.deinit();
             const acquired = switch (pending.value.state) {
                 .settled_reply => |reply| reply,
@@ -495,8 +482,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const task_id = parent.id;
 
             try requireArchiveRecord(records, .occurrence, row.id);
-            var pending =
-                try record(self, occurrence.Occurrence, frame, "occurrence", row.id, task_id);
+            var pending = try Records.read(self, frame, .occurrence, row.id, task_id);
             defer pending.deinit();
             if (pending.value.work != null or !(pending.value.state == .settled_reply or
                 (pending.value.state == .admitted and pending.value.state.admitted == .reply)))
@@ -515,14 +501,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, workspace.Wait, frame, "workspace_wait", row.id, task_id);
             defer wait.deinit();
             try requireArchiveRecord(records, .occurrence, wait.value.id);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                frame,
-                "occurrence",
-                wait.value.id,
-                task_id,
-            );
+            var pending = try Records.read(self, frame, .occurrence, wait.value.id, task_id);
             defer pending.deinit();
             if (pending.value.work != null or !std.meta.eql(
                 wait.value.request,

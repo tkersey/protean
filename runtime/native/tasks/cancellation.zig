@@ -30,12 +30,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const decodeOwned = contracts.decodeOwned;
         const ensureOwnershipCapacity = Scheduling.ensureOwnershipCapacity;
         const event = Records.event;
-        const finishRecovery = reconciliation_ops.finishRecovery;
+        const failRecovery = reconciliation_ops.failRecovery;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const persistScheduled = Records.persistScheduled;
-        const rearm = occurrence.rearm;
         const receipt = Records.receipt;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
@@ -251,28 +249,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try pending_ids.append(a, item.value.id);
             }
             for (pending_ids.items) |id| {
-                var item = try record(self, state.Reconciliation, a, "reconciliation", id, task_id);
+                var item = try Records.read(self, a, .reconciliation, id, task_id);
                 defer item.deinit();
-                var pending = try record(
-                    self,
-                    occurrence.Occurrence,
-                    a,
-                    "occurrence",
-                    item.value.occurrence,
-                    task_id,
-                );
+                var pending =
+                    try Records.read(self, a, .occurrence, item.value.occurrence, task_id);
                 defer pending.deinit();
                 var parent = try task(self, a, task_id);
                 defer parent.deinit();
-                try finishRecovery(
-                    self,
-                    a,
-                    parent.value,
-                    pending.value,
-                    item.value,
-                    null,
-                    if (cause == .cancel) .unavailable else .interrupted,
-                );
+                const why: @FieldType(@FieldType(state.Reconciliation, "outcome"), "unresolved") =
+                    if (cause == .cancel) .unavailable else .interrupted;
+                try failRecovery(self, a, parent.value, pending.value, item.value, why);
             }
             return if (peer_root) .peer_root else .released;
         }
@@ -302,7 +288,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var reopened = try Refusals.reopenTask(self, a, &value);
             defer reopened.deinit(a);
             try ensureOwnershipCapacity(self, task_id);
-            const rearmed = try resumedOccurrence(self, a, value);
+            const rearm = try resumeBinding(self, a, value);
             const children = try workspaceIds(self, a, task_id);
             defer a.free(children);
             var ready: ArrayList(workspace.Subject) = .empty;
@@ -327,13 +313,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.blocker = null;
             try store(self).begin();
             defer store(self).rollback();
-            if (rearmed) |pending| try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                task_id,
-                pending,
-            );
+            if (rearm) |binding| _ = try store(self).change(binding, .rearm);
             try Refusals.reopenTurns(self, a, &value, &reopened, children[0..turns], &ready);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
@@ -345,31 +325,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             claim(self, task_id);
             return admitted;
         }
-        fn resumedOccurrence(
+        fn resumeBinding(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
-        ) !?occurrence.Occurrence {
-            var rearmed: ?occurrence.Occurrence = null;
-            if (value.current_occurrence) |current| {
-                var saved = try record(
-                    self,
-                    occurrence.Occurrence,
-                    a,
-                    "occurrence",
-                    current,
-                    value.id,
-                );
-                defer saved.deinit();
-                if (saved.value.state == .unknown or saved.value.state == .dispatching)
-                    return error.UnsettledOccurrence;
-                if (saved.value.state == .not_sent) rearmed = try rearm(saved.value, .{
-                    .id = current,
-                    .task = value.id,
-                    .request = saved.value.request,
-                });
-            }
-            return rearmed;
+        ) !?occurrence.Binding {
+            const current = value.current_occurrence orelse return null;
+            var saved = try Records.read(self, a, .occurrence, current, value.id);
+            defer saved.deinit();
+            if (saved.value.state == .unknown or saved.value.state == .dispatching)
+                return error.UnsettledOccurrence;
+            if (saved.value.state != .not_sent) return null;
+            return .{ .id = current, .task = value.id, .request = saved.value.request };
         }
     };
 }

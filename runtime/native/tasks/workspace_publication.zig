@@ -21,7 +21,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const persistScheduled = Records.persistScheduled;
         const publicationReadsController = Replay.publicationReadsController;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const residualPublication = Residuals.residualPublication;
@@ -176,14 +175,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidDelegation;
             const operation_name = std.fmt.bytesToHex(parent_occurrence, .lower);
             if (!same(operation_id, &operation_name)) return error.InvalidDelegation;
-            var original = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                parent_occurrence,
-                task_id,
-            );
+            var original = try Records.read(self, a, .occurrence, parent_occurrence, task_id);
             defer original.deinit();
             if (original.value.work != null or original.value.state != .ready)
                 return error.InvalidDelegation;
@@ -279,7 +271,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !state.Reference {
             var observed: workspace.WorkObservation = .{ .work = work, .occurrence = null };
             if (work.current_occurrence) |id| {
-                var pending = try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+                var pending = try Records.read(self, a, .occurrence, id, task_id);
                 defer pending.deinit();
                 observed.occurrence = pending.value;
             }
@@ -313,14 +305,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 publication.publication_count += 1;
             }
             if (kind == .residual) {
-                var saved_residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    identity,
-                    task_id,
-                );
+                var saved_residual =
+                    try Records.read(self, a, .controller_residual, identity, task_id);
                 defer saved_residual.deinit();
                 publication.residuals[0] =
                     .{ .residual = try residualPublication(self, a, saved_residual.value) };
@@ -369,14 +355,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     scheduled_count += 1;
                 } else stopped = subject;
             } else if (kind == .residual) {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    identity,
-                    parent.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, identity, parent.id);
                 defer residual.deinit();
                 const subject: workspace.Subject = .{ .task = parent.id, .residual = identity };
                 if (residual.value.schedule == .queued) {
@@ -421,8 +400,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(try wp.identity(selected_port, .port), port.id) or
                 generation != port.generation or port.interface.class == .observation)
                 return error.StaleOccurrence;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", port.occurrence, task_id);
+            var pending = try Records.read(self, a, .occurrence, port.occurrence, task_id);
             defer pending.deinit();
             if (pending.value.state != .ready) return error.UnsettledOccurrence;
         }

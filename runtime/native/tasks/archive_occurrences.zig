@@ -224,11 +224,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     const id = receipt_value.reconciliation orelse return error.InvalidArchive;
                     try requireArchiveRecord(admission.index.records.items, .reconciliation, id);
-                    var recovery = try Records.record(
+                    var recovery = try Records.read(
                         admission.service,
-                        state.Reconciliation,
                         temporary,
-                        "reconciliation",
+                        .reconciliation,
                         id,
                         admission.value.id,
                     );
@@ -308,11 +307,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .occurrence,
                         occurrence_id,
                     );
-                    var saved = try Records.record(
+                    var saved = try Records.read(
                         admission.service,
-                        occurrence.Occurrence,
                         temporary,
-                        "occurrence",
+                        .occurrence,
                         occurrence_id,
                         admission.value.id,
                     );
@@ -713,11 +711,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn residuals(proof: *@This()) !void {
                     for (proof.records) |row| if (row.kind == .controller_residual) {
-                        var residual = try Records.record(
+                        var residual = try Records.read(
                             proof.service,
-                            state.ControllerResidual,
                             proof.a,
-                            "controller_residual",
+                            .controller_residual,
                             row.id,
                             proof.value.id,
                         );
@@ -735,22 +732,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var arena = std.heap.ArenaAllocator.init(proof.service.allocator);
                     defer arena.deinit();
                     const temporary = arena.allocator();
-                    var decoded = try Records.record(
+                    var decoded = try Records.read(
                         proof.service,
-                        occurrence.Occurrence,
                         temporary,
-                        "occurrence",
+                        .occurrence,
                         row.id,
                         proof.value.id,
                     );
                     defer decoded.deinit();
                     const saved = decoded.value;
                     try requireArchiveRecord(proof.records, .execution_route, saved.id);
-                    var route = try Records.record(
+                    var route = try Records.read(
                         proof.service,
-                        workspace.ExecutionRoute,
                         temporary,
-                        "execution_route",
+                        .execution_route,
                         saved.id,
                         proof.value.id,
                     );
@@ -825,11 +820,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var current_id = initial;
                     if (saved.residual) |id| {
                         try requireArchiveRecord(proof.records, .controller_residual, id);
-                        var residual = try Records.record(
+                        var residual = try Records.read(
                             proof.service,
-                            state.ControllerResidual,
                             temporary,
-                            "controller_residual",
+                            .controller_residual,
                             id,
                             proof.value.id,
                         );
@@ -838,11 +832,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         current_id = residual.value.current_occurrence;
                     } else if (proof.residual_occurrences.get(saved.id)) |id| {
-                        var residual = try Records.record(
+                        var residual = try Records.read(
                             proof.service,
-                            state.ControllerResidual,
                             temporary,
-                            "controller_residual",
+                            .controller_residual,
                             id,
                             proof.value.id,
                         );
@@ -893,11 +886,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             .occurrence,
                             question.value.occurrence,
                         );
-                        var saved = try Records.record(
+                        var saved = try Records.read(
                             proof.service,
-                            occurrence.Occurrence,
                             proof.a,
-                            "occurrence",
+                            .occurrence,
                             question.value.occurrence,
                             proof.value.id,
                         );
@@ -1263,11 +1255,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         };
                     if (acquired) |reply| if (reply.answer != null) return error.InvalidArchive;
                     try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
-                    var attempt = try Records.record(
+                    var attempt = try Records.read(
                         evidence.proof.service,
-                        state.Attempt,
                         evidence.temporary,
-                        "attempt",
+                        .attempt,
                         attempt_id,
                         evidence.proof.value.id,
                     );
@@ -1282,11 +1273,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         captured != null)
                     {
                         try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
-                        var raw_capture = try Records.record(
+                        var raw_capture = try Records.read(
                             evidence.proof.service,
-                            state.Capture,
                             evidence.temporary,
-                            "capture",
+                            .capture,
                             attempt_id,
                             evidence.proof.value.id,
                         );
@@ -1308,11 +1298,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             else => return error.InvalidArchive,
                         };
                         try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
-                        var attempt = try Records.record(
+                        var attempt = try Records.read(
                             evidence.proof.service,
-                            state.Attempt,
                             evidence.temporary,
-                            "attempt",
+                            .attempt,
                             attempt_id,
                             evidence.proof.value.id,
                         );
@@ -1366,11 +1355,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else {
                         try requireArchiveRecord(evidence.proof.records, .attempt, reply.attempt);
                         try requireArchiveRecord(evidence.proof.records, .capture, reply.attempt);
-                        var attempt = try Records.record(
+                        var attempt = try Records.read(
                             evidence.proof.service,
-                            state.Attempt,
                             evidence.temporary,
-                            "attempt",
+                            .attempt,
                             reply.attempt,
                             evidence.proof.value.id,
                         );

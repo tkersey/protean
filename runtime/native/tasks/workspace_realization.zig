@@ -560,11 +560,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         },
                         .controller,
                     );
-                    var current = try record(
+                    var current = try Records.read(
                         self,
-                        occurrence.Occurrence,
                         a,
-                        "occurrence",
+                        .occurrence,
                         selected.occurrence orelse return error.InvalidArchive,
                         parent.id,
                     );
@@ -600,8 +599,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const id = parent.current_occurrence orelse return error.ControllerActionRequired;
             if (!same(operation_id, &std.fmt.bytesToHex(id, .lower)))
                 return error.ControllerActionRequired;
-            var current =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            var current = try Records.read(self, a, .occurrence, id, parent.id);
             defer current.deinit();
             if ((current.value.state != .ready and current.value.state != .dispatching) or
                 current.value.work != null or
@@ -1444,8 +1442,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: []const u8,
         ) !void {
             if (parent.current_occurrence) |id| {
-                var current =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+                var current = try Records.read(self, a, .occurrence, id, parent.id);
                 defer current.deinit();
                 if (current.value.state == .unknown) return error.UnresolvedDelivery;
                 if (current.value.state == .dispatching) {
@@ -1602,11 +1599,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     var response = try data.invocation.decode(data.invocation.Result, a, reply);
                     defer response.deinit();
-                    var occurrence_value = try record(
+                    var occurrence_value = try Records.read(
                         self,
-                        occurrence.Occurrence,
                         a,
-                        "occurrence",
+                        .occurrence,
                         work.current_occurrence orelse return error.InvalidArchive,
                         work.task,
                     );

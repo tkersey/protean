@@ -132,7 +132,50 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                     };
                     if (!advanced) return;
+                    if (ctx.initial) |before| if (before.occurrence) |request|
+                        try ctx.validateConsumption(before.work, request);
                     try ctx.validateExecution(encoded_control);
+                }
+
+                fn validateConsumption(
+                    ctx: *@This(),
+                    prior: workspace.Work,
+                    request: occurrence.Occurrence,
+                ) !void {
+                    const control = occurrence.controlOf(ctx.control) orelse
+                        return error.InvalidArchive;
+                    const cancelling = ctx.item.control.cancellation != null;
+                    if (control == .cancel and cancelling and
+                        (request.state == .ready or request.state == .not_sent) and
+                        try storage.Cleanup.protectedAt(store(ctx.self), prior, request))
+                        return ctx.historicalCancellation(prior, request);
+                    try storage.Cleanup.replayAdvance(
+                        store(ctx.self),
+                        prior,
+                        request,
+                        control,
+                        cancelling,
+                    );
+                }
+
+                fn historicalCancellation(
+                    ctx: *@This(),
+                    prior: workspace.Work,
+                    request: occurrence.Occurrence,
+                ) !void {
+                    const selected = if (ctx.command) |cmd|
+                        cmd == .control and cmd.control.command == .cancel
+                    else
+                        false;
+                    if (!selected and (prior.cancellation == null or prior.cancellation_applied))
+                        return error.InvalidArchive;
+                    if (!ctx.work.cancellation_applied or
+                        !contracts.eql(request.work, prior.id) or
+                        !contracts.eql(ctx.work.id, prior.id) or
+                        contracts.eql(ctx.work.current_occurrence, request.id))
+                        return error.InvalidArchive;
+                    if (!contracts.eql(request.task, ctx.task_id)) return error.InvalidArchive;
+                    try storage.Cleanup.replayCancellation(store(ctx.self), request);
                 }
 
                 fn identity(ctx: *@This()) !void {

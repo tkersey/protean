@@ -161,14 +161,8 @@ pub fn responseRefusal(
     return .ordinary;
 }
 
-pub fn pendingCleanup(store: *storage.Store, a: std.mem.Allocator, row: anytype) !bool {
-    if (row.cancellation_applied) return true;
-    const checkpoint = try store.object(a, row.checkpoint, null);
-    defer a.free(checkpoint);
-    var graph = try data.state_image.decodeGraphBorrowed(a, checkpoint, .{});
-    defer graph.deinit();
-    const roots = graph.state.roots;
-    return roots.pending != null and roots.exit != null;
+pub fn pendingCleanup(store: *storage.Store, _: std.mem.Allocator, row: anytype) !bool {
+    return storage.Cleanup.active(store, row);
 }
 
 pub fn deliveryCanCancel(delivery: ?Delivery) bool {

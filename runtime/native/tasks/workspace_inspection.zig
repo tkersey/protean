@@ -19,7 +19,6 @@ const releasePrepared = task_types.releasePrepared;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const record = Records.record;
         const store = Lifecycle.store;
         const validateWorkspacePublication = Snapshots.validateWorkspacePublication;
         const workspaceContentCustody = Programs.workspaceContentCustody;
@@ -326,22 +325,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             origin: workspace.Derivation,
         ) !void {
-            var pending = try record(
+            var pending = try Records.read(
                 self,
-                occurrence.Occurrence,
                 a,
-                "occurrence",
+                .occurrence,
                 work.instrument_occurrence orelse return error.InvalidArchive,
                 task_id,
             );
             defer pending.deinit();
             if (pending.value.state != .admitted or pending.value.state.admitted != .reply)
                 return error.InvalidArchive;
-            var capture_value = try record(
+            var capture_value = try Records.read(
                 self,
-                state.Capture,
                 a,
-                "capture",
+                .capture,
                 pending.value.state.admitted.reply.attempt,
                 task_id,
             );

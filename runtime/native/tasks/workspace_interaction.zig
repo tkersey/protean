@@ -3,7 +3,6 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
-const storage = @import("../store.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
@@ -16,10 +15,15 @@ const InteractionPublication = task_types.InteractionPublication;
 const Work = task_types.Work;
 const operation = task_types.operation;
 
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const compatible = Controller.compatible;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const snapshotRecord = Records.snapshotRecord;
@@ -65,8 +69,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.execution_revision != interaction.expected.execution_revision or
                 value.control_revision != interaction.expected.control_revision)
                 return error.StaleRevision;
-            if (!workspaceInteractionAllowed(workspaceParentStopped(self, parent.value), value))
-                return error.InvalidState;
+            const stopped = workspaceParentStopped(self, parent.value);
+            if (!try workspaceInteractionAllowed(self, stopped, value)) return error.InvalidState;
             var port = try workspaceInteractionPort(self, a, task_id, value, interaction);
             defer port.deinit();
             const binding = workspaceInteractionBinding(task_id, value.id, port.value);
@@ -124,8 +128,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             binding: occurrence.Binding,
         ) !contracts.Decoded(occurrence.Occurrence) {
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", binding.id, task_id);
+            var pending = try Records.read(self, a, .occurrence, binding.id, task_id);
             errdefer pending.deinit();
             try occurrence.current(pending.value, binding);
             if (pending.value.state != .ready) return error.PortAlreadyAnswered;
@@ -232,30 +235,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bound);
             var attempt: state.Digest = undefined;
             try self.io.randomSecure(&attempt);
-            const binding = workspaceInteractionBinding(
-                publication.parent.id,
-                publication.work.id,
-                publication.port,
-            );
-            const dispatched =
-                try occurrence.dispatch(publication.pending, binding, attempt, false, false);
-            const acquired =
-                try occurrence.acquired(dispatched, binding, attempt, storage.digest(bound));
-            return publishWorkspaceInteraction(self, a, publication, attempt, acquired, bound);
-        }
-        fn publishWorkspaceInteraction(
-            self: *Self,
-            a: std.mem.Allocator,
-            publication: InteractionPublication,
-            attempt: state.Digest,
-            acquired: occurrence.Occurrence,
-            bound: []const u8,
-        ) !Admission {
             var value = publication.work;
             const task_id = publication.parent.id;
+            const binding = workspaceInteractionBinding(task_id, value.id, publication.port);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try store(self).begin();
-            defer store(self).rollback();
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
             const origin = try retainWorkspaceInteractionInput(
                 self,
                 a,
@@ -264,7 +250,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 publication.port.interface.argument,
                 publication.encoded.input,
             );
-            try store(self).createRecord(
+            const reply = try db.putObject(bound);
+            try db.createRecord(
                 workspace.PortReply,
                 "workspace_port_reply",
                 attempt,
@@ -273,7 +260,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .id = attempt,
                     .task = task_id,
                     .port = publication.port_reference,
-                    .reply = try store(self).putObject(bound),
+                    .reply = reply,
                     .input = origin,
                     .command = if (publication.interaction.command == .finish)
                         .finish
@@ -281,13 +268,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .resume_value,
                 },
             );
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                publication.pending.id,
-                task_id,
-                acquired,
-            );
+            _ = try db.settle(Publish, binding, .immediate, .{
+                .attempt = attempt,
+                .reply = reply.digest,
+            });
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             value.event_watermark = try std.math.add(u64, publication.parent.event_high, 1);
             if (value.blocker != .publication_refused) value.schedule = .queued;

@@ -62,14 +62,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(port.value.task, task_id) or
                 !std.meta.eql(port.value.work, try wp.identity(interaction.expected.work, .work)) or
                 port.value.generation != interaction.generation) return error.InvalidArchive;
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                port.value.occurrence,
-                task_id,
-            );
+            var pending = try Records.read(self, a, .occurrence, port.value.occurrence, task_id);
             defer pending.deinit();
             const acquired = switch (pending.value.state) {
                 .settled_reply => |reply| reply,

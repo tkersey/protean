@@ -1000,7 +1000,7 @@ pub const RemoteWorkState = @import("../placement_journal.zig").RemoteWorkState;
 
 pub const Ownership = enum { preserve, acquire };
 
-pub const OccurrenceSubject = struct { image: state.Digest, cancelling: bool, cleanup: bool };
+pub const OccurrenceSubject = struct { image: state.Digest, cancellation: occurrence.Cancellation };
 
 pub const ControllerHandoff =
     union(enum) { ordinary, progressed, diagnostic: contracts.controller.Diagnostic };

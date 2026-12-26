@@ -598,6 +598,8 @@ const Storage = struct {
     capsule: ?kosmos.CapsuleReceipt,
     capsule_provenance: ?kosmos.Capsule.Provenance,
     segment_origin: ?SegmentOrigin,
+    origin_checkpoint: ?kosmos.Capsule.Reference = null,
+    handed_control: ?[32]u8 = null,
     continuation_only: bool = false,
     advance: union(enum) {
         ready: u64,
@@ -1290,13 +1292,16 @@ pub const Driver = opaque {
         guest_quantum: u64,
     ) void {
         const owner = self.storage();
+        const control_digest = recordDigest(data.invocation.Control, control);
+        owner.origin_checkpoint = input;
+        owner.handed_control = control_digest;
         owner.segment_origin = .{
             .input = input,
             .image = owner.program.storage().image,
             .runtime = owner.program.storage().runtime,
             .initial = false,
             .begun = .{
-                .control = recordDigest(data.invocation.Control, control),
+                .control = control_digest,
                 .quantum = guest_quantum,
             },
         };
@@ -1319,8 +1324,10 @@ pub const Driver = opaque {
         if (origin_revision < baseline) return error.Overflow;
         try self.clearReceipt();
         owner.advance = .{ .advancing = .{ .origin = origin_revision, .baseline = baseline } };
+        const control_digest = recordDigest(data.invocation.Control, control);
+        owner.handed_control = control_digest;
         if (owner.segment_origin) |*origin| origin.begun = .{
-            .control = recordDigest(data.invocation.Control, control),
+            .control = control_digest,
             .quantum = guest_quantum,
         };
         self.handoff(.{ .advance = .{ .control = control, .quantum = guest_quantum } });
@@ -1536,10 +1543,10 @@ pub const Driver = opaque {
     ) !*Driver {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
-        const input = switch (instance) {
+        const input = referenceOf(switch (instance) {
             .initial_args => |args| args,
             .state => |state| state,
-        };
+        });
         const host = program.storage().host;
         const producer = program.storage().approval.producer;
         owner.* = .{
@@ -1555,11 +1562,12 @@ pub const Driver = opaque {
             .capsule = null,
             .capsule_provenance = null,
             .segment_origin = .{
-                .input = referenceOf(input),
+                .input = input,
                 .image = program.storage().image,
                 .runtime = program.storage().runtime,
                 .initial = instance == .initial_args,
             },
+            .origin_checkpoint = if (instance == .state) input else null,
             .producer = producer,
             .owned = owned,
         };
@@ -1584,6 +1592,8 @@ pub const Driver = opaque {
         trace: ?kosmos.Instrumentation.Output = null,
         guest_work: u64 = 0,
         segment: ?Segment = null,
+        origin_checkpoint: ?kosmos.Capsule.Reference = null,
+        applied_control: ?[32]u8 = null,
         certified: ?Certified = null,
         owned: bool = true,
     };
@@ -1648,17 +1658,7 @@ pub const Driver = opaque {
     ) !Published {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        const segment: ?Segment = if (owner.segment_origin) |origin| .{
-            .input = origin.input,
-            .image = origin.image,
-            .runtime = origin.runtime,
-            .initial = origin.initial,
-            .control = if (origin.begun) |turn|
-                turn.control
-            else
-                recordDigest(data.invocation.Control, control),
-            .quantum = if (origin.begun) |turn| turn.quantum else quantum,
-        } else null;
+        const segment = self.nextSegment(control, quantum);
         if (try self.arm()) |refused| return .{ .refused = refused };
         if (owner.advance == .advancing and owner.advance.advancing.before_publish == null)
             owner.advance.advancing.before_publish = try self.outerRevision();
@@ -1680,12 +1680,16 @@ pub const Driver = opaque {
             try self.lose();
             return err;
         };
+        const published_ref = referenceOf(checkpoint.state);
         if (owner.segment_origin) |*origin| {
-            origin.input = referenceOf(checkpoint.state);
+            origin.input = published_ref;
             origin.initial = false;
             origin.begun = null;
         }
+        const origin_checkpoint = owner.origin_checkpoint;
+        const applied_control = self.takeAppliedControl(control);
         const closes = self.advancing();
+        owner.origin_checkpoint = published_ref;
         owner.advance = switch (owner.advance) {
             .ready => |floor| .{ .published = floor },
             .advancing => |begun| .{ .published_advance = begun },
@@ -1703,9 +1707,34 @@ pub const Driver = opaque {
             .trace = published.trace,
             .guest_work = published.guest_work,
             .segment = segment,
+            .origin_checkpoint = origin_checkpoint,
+            .applied_control = applied_control,
             .certified = settled,
             .owned = contracts.eql(published.producer, owner.producer),
         } };
+    }
+    fn nextSegment(self: *Driver, control: data.invocation.Control, quantum: u64) ?Segment {
+        const origin = self.storage().segment_origin orelse return null;
+        return .{
+            .input = origin.input,
+            .image = origin.image,
+            .runtime = origin.runtime,
+            .initial = origin.initial,
+            .control = if (origin.begun) |turn|
+                turn.control
+            else
+                recordDigest(data.invocation.Control, control),
+            .quantum = if (origin.begun) |turn| turn.quantum else quantum,
+        };
+    }
+    fn takeAppliedControl(self: *Driver, control: data.invocation.Control) ?[32]u8 {
+        const owner = self.storage();
+        const applied = if (owner.advance == .advancing)
+            owner.handed_control
+        else
+            recordDigest(data.invocation.Control, control);
+        owner.handed_control = null;
+        return applied;
     }
     fn Called(comptime f: anytype) type {
         return @typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?).error_union.payload;
@@ -2587,6 +2616,7 @@ pub const Origin = enum { program, selected };
 pub const Pending = struct {
     control: data.invocation.Control,
     origin: u64 = 1,
+    origin_checkpoint: ?kosmos.Capsule.Reference = null,
     quantum: u64,
     cut_ready: bool,
     attempt: ?Attempt = null,
@@ -2595,6 +2625,8 @@ pub const Pending = struct {
 pub const Turned = struct {
     outcome: []u8,
     checkpoint: []const u8,
+    origin_checkpoint: ?kosmos.Capsule.Reference = null,
+    applied_control: ?[32]u8 = null,
     certified: ?Certified = null,
     owned: bool = true,
 };
@@ -2800,6 +2832,8 @@ pub const Roots = opaque {
             pending.omission,
             execution,
         );
+        driver.storage().origin_checkpoint = pending.origin_checkpoint;
+        driver.storage().handed_control = recordDigest(data.invocation.Control, pending.control);
         const root = self.adopt(a, owner, driver, subject, derived, null, execution);
         owner.core_episode = true;
         owner.turn = .{
@@ -2991,6 +3025,8 @@ pub const Root = opaque {
         return .{
             .outcome = publication.outcome,
             .checkpoint = publication.checkpoint,
+            .origin_checkpoint = publication.origin_checkpoint,
+            .applied_control = publication.applied_control,
             .certified = publication.certified,
             .owned = publication.owned,
         };
@@ -3141,6 +3177,9 @@ pub const Root = opaque {
         }
         const previous = owner.driver;
         next.storage().fence = previous.storage().fence;
+        const prev = previous.storage();
+        if (prev.origin_checkpoint) |o| next.storage().origin_checkpoint = o;
+        if (prev.handed_control) |c| next.storage().handed_control = c;
         owner.driver = next;
         owner.core_episode = core_episode;
         try self.endSwap(previous, .retire);

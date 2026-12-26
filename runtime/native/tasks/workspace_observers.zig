@@ -458,7 +458,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending: ?contracts.Decoded(occurrence.Occurrence) = null;
             defer if (pending) |*value| value.deinit();
             if (source.current_occurrence) |id|
-                pending = try record(self, occurrence.Occurrence, a, "occurrence", id, source.task);
+                pending = try Records.read(self, a, .occurrence, id, source.task);
             const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, .{
                 .work = source,
                 .occurrence = if (pending) |value| value.value else null,

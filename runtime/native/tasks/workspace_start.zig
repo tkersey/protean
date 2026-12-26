@@ -422,6 +422,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             trial_ref: ?state.Digest,
             delegation_ref: ?state.Reference,
             native_ns: u64,
+            released: cuts.Released,
         ) !workspace.Work {
             return .{
                 .observer = start.observer,
@@ -433,8 +434,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .delegation = delegation_ref,
                 .origin_work = if (start.delegated) |bound| bound.record.work else null,
                 .input = try store(self).putObject(start.input),
-                .checkpoint = undefined,
-                .outcome = undefined,
+                .checkpoint = try store(self).putObject(released.publication.checkpoint),
+                .outcome = try store(self).putObject(released.publication.outcome),
                 .outcome_kind = .progressed,
                 .execution_revision = start_revision,
                 .native_publication_nanoseconds = native_ns,
@@ -448,7 +449,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             start: WorkspaceStartAdmission,
-            initial_parent: state.Task,
+            parent: state.Task,
             artifact: workspace.Program,
             predecessor: ?*workspace.Work,
             heads: ?[]state.Digest,
@@ -461,7 +462,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             native_ns: u64,
             request: state.Digest,
         ) !Admission {
-            const parent = initial_parent;
             const delegation_ref = try workspaceStartDelegation(self, a, start, parent);
             const trial_ref =
                 try workspaceStartTrial(self, start, parent, id, trial_view, responses);
@@ -473,6 +473,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 trial_ref,
                 delegation_ref,
                 native_ns,
+                released,
             );
             try workspaceStartTrialInputs(self, a, start.task_id, trial_ref, &saved);
             defer if (trial_ref != null) a.free(saved.inputs.items);

@@ -632,11 +632,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     event_value: state.Event,
                     id: state.Digest,
                 ) !void {
-                    var pending = try record(
+                    var pending = try Records.read(
                         validation.service,
-                        occurrence.Occurrence,
                         validation.a,
-                        "occurrence",
+                        .occurrence,
                         id,
                         validation.parent.id,
                     );
@@ -702,11 +701,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validation.workEvents(event_value, command, admission);
                 }
                 fn finalResidual(validation: *@This(), id: state.Digest) !void {
-                    var residual = try record(
+                    var residual = try Records.read(
                         validation.service,
-                        state.ControllerResidual,
                         validation.a,
-                        "controller_residual",
+                        .controller_residual,
                         id,
                         validation.parent.id,
                     );
@@ -754,11 +752,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 return error.InvalidArchive;
                         }
                         if (row.kind == .root_operation) {
-                            var root = try record(
+                            var root = try Records.read(
                                 validation.service,
-                                state.RootOperation,
                                 validation.a,
-                                "root_operation",
+                                .root_operation,
                                 row.id,
                                 validation.parent.id,
                             );
@@ -1071,8 +1068,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(work.current_occurrence, pending.id) or
                     !std.meta.eql(pending.task, work.task) or !std.meta.eql(pending.work, work.id))
                     return error.InvalidArchive;
-                var current =
-                    try record(self, occurrence.Occurrence, a, "occurrence", pending.id, work.task);
+                var current = try Records.read(self, a, .occurrence, pending.id, work.task);
                 defer current.deinit();
                 if (!std.meta.eql(current.value.request, pending.request) or !std.meta.eql(
                     current.value.request_object,
@@ -1080,18 +1076,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 )) return error.InvalidArchive;
                 // A settled observation must name the same acquired evidence;
                 // later admission may change only its enclosing state tag.
-                const acquired: ?occurrence.Acquired = switch (pending.state) {
-                    .settled_reply => |r| r,
-                    .admitted => |v| if (v == .reply) v.reply else null,
-                    else => null,
-                };
-                if (acquired) |expected| {
-                    const actual = switch (current.value.state) {
-                        .settled_reply => |r| r,
-                        .admitted => |v| if (v == .reply) v.reply else return error.InvalidArchive,
-                        else => return error.InvalidArchive,
-                    };
-                    if (!std.meta.eql(expected, actual)) return error.InvalidArchive;
+                if (occurrence.settled(pending.state)) |reply| {
+                    if (!contracts.eql(occurrence.settled(current.value.state), reply))
+                        return error.InvalidArchive;
                 }
             } else if (work.current_occurrence != null) return error.InvalidArchive;
         }
@@ -1273,14 +1260,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(all_residuals);
             var count: usize = 0;
             for (all_residuals) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, id, parent.id);
                 defer residual.deinit();
                 var operation_value = try record(
                     self,

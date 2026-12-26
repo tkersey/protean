@@ -30,6 +30,12 @@ fn freeSegment(a: std.mem.Allocator, segment: kosmos.ExperimentSegment) void {
     a.free(segment.observation);
 }
 
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const capsuleDependencies = Realization.capsuleDependencies;
@@ -904,6 +910,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             return workspaceFinish(
+                Publish,
                 self,
                 a,
                 parent,
@@ -911,9 +918,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 publication,
                 elapsed +| preparation_elapsed,
-                operation_value.operation_id,
-                operation_value.request,
-                operation_value.command,
+                operation_value,
             );
         }
         fn divergeGuard(

@@ -18,8 +18,13 @@ const task_types = @import("types.zig");
 const Admission = task_types.Admission;
 const ControllerAdoption = task_types.ControllerAdoption;
 const ControllerHandoff = task_types.ControllerHandoff;
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 const ControllerSuccessionAdmission = task_types.ControllerSuccessionAdmission;
-const OccurrenceSubject = task_types.OccurrenceSubject;
 const Step = task_types.Step;
 const Work = task_types.Work;
 const operation = task_types.operation;
@@ -241,7 +246,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     kosmos.Scope.report(err),
                 );
             if (operation_value.phase == .ready)
-                return activateController(self, a, parent, operation_value);
+                return advanceControllerBoot(self, a, parent, operation_value, .activate);
             if (operation_value.conversion_work == null) {
                 return startControllerConversion(self, a, parent, operation_value);
             }
@@ -329,16 +334,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     else
                         error.ControllerConversionFailed },
                 );
-            return prepareControllerBoot(self, a, parent, operation_value, conversion.value);
+            return advanceControllerBoot(self, a, parent, operation_value, .{
+                .prepare = conversion.value.result orelse return error.CorruptState,
+            });
         }
-        fn prepareControllerBoot(
+        fn advanceControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             operation_value: state.ControllerSuccession,
-            conversion: workspace.Work,
+            action: union(enum) { prepare: state.Reference, activate },
         ) !Step {
-            const private_ref = conversion.result orelse return error.CorruptState;
+            if (try storage.Cleanup.active(store(self), parent))
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    .{ .failure = error.ControllerCleanupPending },
+                );
+            const private_ref = switch (action) {
+                .prepare => |converted| converted,
+                .activate => return activateController(self, a, parent, operation_value),
+            };
             const private = try store(self).object(a, private_ref, null);
             defer a.free(private);
             var successor = try self.workspaceProgram(
@@ -858,20 +876,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.ControllerRecoveryUnavailable;
             const current = parent.current_occurrence orelse
                 return error.ControllerRecoveryUnavailable;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, parent.id);
+            var pending = try Records.read(self, a, .occurrence, current, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready and pending.value.state != .not_sent)
                 return error.UnsettledOccurrence;
             _ = try occurrenceSubject(self, a, parent, pending.value);
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                current,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, current, parent.id);
             defer route.deinit();
             const id = parent.controller_interaction orelse
                 return error.ControllerRecoveryUnavailable;
@@ -914,14 +924,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, task_id, null);
             if (parent.value.revision != expected_revision) return error.StaleRevision;
             const interaction = try controllerRecoveryCut(self, a, parent.value);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                parent.value.current_occurrence.?,
-                task_id,
-            );
+            var pending =
+                try Records.read(self, a, .occurrence, parent.value.current_occurrence.?, task_id);
             defer pending.deinit();
             const admitted =
                 try admitControllerSuccession(self, a, parent.value, interaction, command, true);
@@ -1024,7 +1028,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             pending: occurrence.Occurrence,
             request: data.invocation.Request,
-            subject: OccurrenceSubject,
         ) !Step {
             var payload = controllerReply(
                 self,
@@ -1060,7 +1063,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     },
                 }
             }
-            return publishControllerReply(self, a, initial, pending, request, subject, payload);
+            return publishControllerReply(self, a, initial, pending, request, payload);
         }
         fn publishControllerReply(
             self: *Self,
@@ -1068,7 +1071,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             pending: occurrence.Occurrence,
             request: data.invocation.Request,
-            subject: OccurrenceSubject,
             payload: []const u8,
         ) !Step {
             const reply = try data.invocation.encodeOwned(data.invocation.Result, a, .{
@@ -1078,34 +1080,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(reply);
             var attempt: state.Digest = undefined;
             try self.io.randomSecure(&attempt);
-            const binding: occurrence.Binding = .{
-                .id = pending.id,
-                .task = pending.task,
-                .request = pending.request,
-            };
-            const dispatched = try occurrence.dispatch(
-                pending,
-                binding,
-                attempt,
-                subject.cancelling,
-                subject.cleanup,
-            );
-            const acquired =
-                try occurrence.acquired(dispatched, binding, attempt, storage.digest(reply));
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.schedule = .active;
-            try store(self).begin();
-            defer store(self).rollback();
-            _ = try store(self).putObject(reply);
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            const saved = try db.putObject(reply);
             try storeControllerOffer(self, a, initial, pending, request, payload, &value);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                acquired,
-            );
+            _ = try db.settle(Publish, .{
+                .id = pending.id,
+                .task = value.id,
+                .request = pending.request,
+            }, .immediate, .{ .attempt = attempt, .reply = saved.digest });
             try persist(self, a, value, initial.revision, "controller.acquire", .preserve);
             return .progressed;
         }
@@ -1215,14 +1202,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
         ) !bool {
             if (pending.work != null or pending.residual != null) return false;
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                pending.id,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, pending.id, parent.id);
             defer route.deinit();
             const id = route.value.interaction orelse return false;
             var saved = try record(

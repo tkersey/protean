@@ -16,7 +16,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const delegatedControl = Access.delegatedControl;
         const observerAdvanceAllowed = Observers.observerAdvanceAllowed;
         const queueControllerTrial = Execution.queueControllerTrial;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const snapshotRecord = Records.snapshotRecord;
@@ -79,18 +78,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: workspace.Work,
             pending: occurrence.Occurrence,
+            continuation: ?Execution.Continuation,
             operation_id: []const u8,
             request: state.Digest,
             publication_command: workspace.PublicationCommand,
         ) !?Admission {
             var value = initial;
             if (pending.state == .dispatching or pending.state == .unknown or
-                pending.state == .captured or
-                (pending.state == .refused and try Execution.pendingCleanup(self, a, value)))
+                pending.state == .captured or continuation != null)
             {
                 if (pending.state == .captured and value.blocker == .publication_refused)
                     value.blocker = null;
-                value.schedule = switch (pending.state) {
+                value.schedule = if (continuation) |next|
+                    next.schedule
+                else switch (pending.state) {
                     .captured => .queued,
                     .dispatching => .active,
                     else => .parked,
@@ -105,6 +106,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try self.runnable.ensureUnusedCapacity(self.allocator, 2);
                 try store(self).begin();
                 defer store(self).rollback();
+                if (continuation) |next| {
+                    if (next.rearm) _ = try store(self).change(pending.binding(value.task), .rearm);
+                    if (next.schedule == .queued) value.blocker = null;
+                }
                 try writeWorkspaceWork(self, &value, .replace);
                 const admitted = try workspaceCommit(
                     self,
@@ -147,8 +152,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.cancellation == null) value.cancellation = reason;
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             if (value.current_occurrence) |id| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
+                var pending = try Records.read(self, a, .occurrence, id, value.task);
                 defer pending.deinit();
                 if (try workspaceCancelPending(
                     self,
@@ -156,6 +160,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     parent,
                     value,
                     pending.value,
+                    try Execution.continueCleanup(self, initial, pending.value),
                     operation_id,
                     request,
                     publication_command,
@@ -226,34 +231,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: *workspace.Work,
             policy: workspace.RunPolicy,
-        ) !?occurrence.Occurrence {
-            var rearmed: ?occurrence.Occurrence = null;
-            var before =
-                workspace.ControlObservation.from(.{
-                    .work = value.*,
-                    .occurrence = null,
-                });
+        ) !void {
+            var observed: workspace.WorkObservation = .{ .work = value.*, .occurrence = null };
             if (value.current_occurrence) |id| {
-                var pending =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
+                var pending = try Records.read(self, a, .occurrence, id, value.task);
                 defer pending.deinit();
-                before.delivery = std.meta.activeTag(pending.value.state);
-                const delegated =
-                    delegatedControl(before, value.outer_operation != null, value.guard, policy);
-                if (delegated.delivery != before.delivery) {
-                    rearmed = try occurrence.rearm(pending.value, .{
-                        .id = id,
-                        .task = value.task,
-                        .work = value.id,
-                        .request = pending.value.request,
-                    });
-                }
+                observed.occurrence = pending.value;
             }
+            const before = workspace.ControlObservation.from(observed);
             const delegated =
                 delegatedControl(before, value.outer_operation != null, value.guard, policy);
+            if (delegated.delivery != before.delivery) _ = try store(self).change(.{
+                .id = value.current_occurrence.?,
+                .task = value.task,
+                .work = value.id,
+                .request = observed.occurrence.?.request,
+            }, .rearm);
             value.policy = delegated.policy;
             value.schedule = delegated.schedule;
-            return rearmed;
         }
         fn workspaceScheduleControl(
             self: *Self,
@@ -269,25 +264,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            var rearmed: ?occurrence.Occurrence = null;
-            switch (command) {
-                .park => value.schedule = .parked,
-                .delegate => |policy| {
-                    rearmed = try workspaceDelegateControl(self, a, &value, policy);
-                },
-                .advance, .cancel, .cancel_unknown => unreachable,
-            }
             try store(self).begin();
             defer store(self).rollback();
-            if (rearmed) |pending| try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                value.task,
-                pending,
-            );
+            switch (command) {
+                .park => value.schedule = .parked,
+                .delegate => |policy| try workspaceDelegateControl(self, a, &value, policy),
+                .advance, .cancel, .cancel_unknown => unreachable,
+            }
             try writeWorkspaceWork(self, &value, .replace);
-            const admitted = try workspaceCommit(
+            return workspaceCommit(
                 self,
                 a,
                 parent,
@@ -298,7 +283,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
                 publication_command,
             );
-            return admitted;
         }
         fn cancelFirst(
             self: *Self,
@@ -413,14 +397,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
                 return error.InvalidParams;
             {
-                var pending = try record(
-                    self,
-                    occurrence.Occurrence,
-                    a,
-                    "occurrence",
-                    disposition.occurrence,
-                    initial.task,
-                );
+                var pending =
+                    try Records.read(self, a, .occurrence, disposition.occurrence, initial.task);
                 defer pending.deinit();
                 const prior: workspace.WorkObservation = .{
                     .work = initial,

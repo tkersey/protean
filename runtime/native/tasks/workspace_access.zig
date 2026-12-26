@@ -15,7 +15,6 @@ const same = task_types.same;
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const projectionBinding = Worker.projectionBinding;
-        const record = Records.record;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const store = Lifecycle.store;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -213,10 +212,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return parent.terminal() or parent.cancellation != null or
                 if (self.remote_stopped_parent) |id| std.meta.eql(id, parent.id) else false;
         }
-        pub fn workspaceInteractionAllowed(parent_stopped: bool, child: workspace.Work) bool {
-            return !child.terminal() and
-                (child.cancellation == null or child.cancellation_applied) and
-                (!parent_stopped or child.cancellation_applied);
+        pub fn workspaceInteractionAllowed(
+            self: *Self,
+            parent_stopped: bool,
+            child: workspace.Work,
+        ) !bool {
+            if (child.terminal()) return false;
+            if (child.cancellation == null) return !parent_stopped;
+            return !try storage.Cleanup.preempts(store(self), child);
         }
         pub fn workspaceStoppedAt(
             self: *Self,
@@ -314,8 +317,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             var pending: ?occurrence.Occurrence = null;
             if (work.current_occurrence) |id| {
-                var decoded =
-                    try record(self, occurrence.Occurrence, a, "occurrence", id, task_id);
+                var decoded = try Records.read(self, a, .occurrence, id, task_id);
                 defer decoded.deinit();
                 pending = decoded.value;
             }
