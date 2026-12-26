@@ -24,7 +24,8 @@ for (const name of readdirSync(skills, {recursive: true})) {
   if (lstatSync(path).isDirectory()) directories.push(entry);
   else files.set(entry, path);
 }
-const members = execFileSync('tar', ['-tzf', archive], {encoding: 'utf8'}).trimEnd().split('\n');
+const members = execFileSync('tar', ['-tzf', archive], {encoding: 'utf8'}).split('\n');
+assert.equal(members.pop(), '', 'unexpected release archive inventory');
 assert.deepEqual(members.sort(), [...files.keys(), ...directories.map(name => name + '/')].sort(),
   'unexpected release archive inventory');
 mkdirSync(stage);

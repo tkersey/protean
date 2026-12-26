@@ -143,6 +143,7 @@ jobs:
           shopt -s nullglob
           sources=("$ZIG_GLOBAL_CACHE_DIR"/protean-qualification/*/checkout-*/source/.protean-native/inputs)
           test "${#sources[@]}" -eq 1
+          rm -rf -- .protean-native/archives
           mkdir -p .protean-native/archives/packages
           cd .protean-native/archives
           lock=../../conformance/protean/dependencies.lock.json

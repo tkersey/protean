@@ -1063,8 +1063,9 @@ jobs do. Each group receives its lane's budget in
 the product build (1,500) and the promotion build; `tools/native/qualification_budget.mjs` holds these bounds
 for `qualify` and the downstream witness. Full qualification runs the lanes that
 `tools/native/qualification_groups.json` records for the host, in order: on
-macOS the five fallback lanes, on Linux `native`, `owner-tasks`, `workspace-general`,
-`laws`, `direct`, `downstream`, `realization-direct` and `realization-lockstep`. `--lane NAME` runs
+macOS the six fallback lanes, on Linux `native`, `storage`, `owner-tasks`,
+`workspace-general`, `laws`, `direct`, `downstream`, `realization-direct`
+and `realization-lockstep`. `--lane NAME` runs
 one of them. Each group of a host's inventory is either run by one of its lanes,
 directly or as a prerequisite, or listed under `omitted` for that host, and
 `zig build qualify` refuses a table that breaks this for either host. macOS

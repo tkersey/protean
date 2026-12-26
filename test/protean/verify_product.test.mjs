@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+import {copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
@@ -36,8 +36,8 @@ function fixture(t) {
   copyFileSync(join(source, 'examples/adaptive/README.md'), join(stage, 'ADAPTIVE.md'));
   for (const name of ['adaptive.example.json', 'skills'])
     cpSync(join(source, 'examples/adaptive', name), join(stage, 'adaptive-example', name), {recursive: true});
-  function pack() {
-    execFileSync('tar', ['-czf', archive, '-C', stage, ...readdirSync(stage)], {timeout: 10000});
+  function pack(members = readdirSync(stage)) {
+    execFileSync('tar', ['-czf', archive, '-C', stage, ...members], {timeout: 10000});
   }
   function verify() {
     const result = spawnSync(process.execPath, [join(source, 'tools/native/verify_product.mjs'), archive, product, destination],
@@ -98,11 +98,16 @@ test('checks the whole build manifest even when executable hash and length match
   assert.match(result.stderr, /installed runtime differs from packaged manifest/);
 });
 
-test('refuses unexpected release payloads', t => {
-  const {stage, pack, verify} = fixture(t);
-  writeFileSync(join(stage, 'extra'), '');
-  pack();
-  const result = verify();
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /unexpected release archive inventory/);
-});
+for (const name of ['extra', ' ']) {
+  test('refuses unexpected final archive member ' + JSON.stringify(name), t => {
+    const {stage, destination, pack, verify} = fixture(t);
+    const members = readdirSync(stage);
+    writeFileSync(join(stage, name), '');
+    pack([...members, name]);
+    const result = verify();
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /unexpected release archive inventory/);
+    assert(!existsSync(destination + '.archive'));
+    assert(!existsSync(destination));
+  });
+}
