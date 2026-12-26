@@ -37,11 +37,12 @@ function fixture(t) {
   for (const name of ['adaptive.example.json', 'skills'])
     cpSync(join(source, 'examples/adaptive', name), join(stage, 'adaptive-example', name), {recursive: true});
   function pack(members = readdirSync(stage)) {
-    execFileSync('tar', ['-czf', archive, '-C', stage, ...members], {timeout: 10000});
+    execFileSync('tar', ['-czf', archive, '-C', stage, ...members],
+      {timeout: 10000, env: {...process.env, TAR_OPTIONS: undefined}});
   }
-  function verify() {
+  function verify(options = {}) {
     const result = spawnSync(process.execPath, [join(source, 'tools/native/verify_product.mjs'), archive, product, destination],
-      {cwd: root, timeout: 15000, encoding: 'utf8'});
+      {cwd: root, timeout: 15000, encoding: 'utf8', env: {...process.env, ...options}});
     assert.ifError(result.error);
     return result;
   }
@@ -89,13 +90,48 @@ test('an installer pointing outside the archive fails even with matching content
 });
 
 test('checks the whole build manifest even when executable hash and length match', t => {
-  const {stage, pack, verify} = fixture(t);
-  const path = join(stage, 'protean.build.json'), manifest = JSON.parse(readFileSync(path));
+  const {stage, destination, pack, verify} = fixture(t);
+  const path = join(stage, 'protean.build.json'), original = readFileSync(path);
+  const manifest = JSON.parse(original);
   writeFileSync(path, JSON.stringify({...manifest, program: 'different'}) + '\n');
   pack();
   const result = verify();
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /installed runtime differs from packaged manifest/);
+  assert(!existsSync(destination));
+  writeFileSync(path, original);
+  pack();
+  const retry = verify();
+  assert.equal(retry.status, 0, retry.stderr);
+});
+
+test('archive verification ignores ambient tar exclusions', t => {
+  const {stage, destination, pack, verify} = fixture(t);
+  const options = {TAR_OPTIONS: '--exclude=*.bak'};
+  writeFileSync(join(stage, 'old.bak'), 'stale');
+  pack();
+  const result = verify(options);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /unexpected release archive inventory/);
+  assert(!existsSync(destination));
+  rmSync(join(stage, 'old.bak'));
+  pack();
+  const accepted = verify({TAR_OPTIONS: '--exclude=protean'});
+  assert.equal(accepted.status, 0, accepted.stderr);
+});
+
+test('verification leaves an existing destination and its siblings alone', t => {
+  const {destination, pack, verify} = fixture(t);
+  mkdirSync(destination);
+  writeFileSync(destination + '.archive', 'untouched');
+  pack();
+  assert.notEqual(verify().status, 0);
+  assert.deepEqual(readdirSync(destination), []);
+  assert.equal(readFileSync(destination + '.archive', 'utf8'), 'untouched');
+  rmSync(destination, {recursive: true});
+  const result = verify();
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(readFileSync(destination + '.archive', 'utf8'), 'untouched');
 });
 
 for (const name of ['extra', ' ']) {

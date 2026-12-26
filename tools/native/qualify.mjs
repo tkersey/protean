@@ -22,6 +22,7 @@ const localCache = resolve(cacheArg), globalCache = resolve(globalArg);
 const env = gitEnvironment({...process.env, ZIG_GLOBAL_CACHE_DIR: globalCache});
 delete env.ZIG_PROGRESS;
 delete env.ZIG_LOCAL_PKG_DIR;
+delete env.TAR_OPTIONS;
 const usage = 'usage: zig build qualify [-- [--list] [--budget-seconds SECONDS] ' +
   '[--build-only DIRECTORY | --prebuilt DIRECTORY] [--group NAME[,NAME...] | --lane NAME]]';
 const listing = options[0] === '--list';
@@ -154,7 +155,7 @@ async function deliverProduct(work, prefix, stage, deadline) {
     join(stage, 'adaptive-example/adaptive.example.json'));
   cpSync(join(work, 'examples/adaptive/skills'), join(stage, 'adaptive-example/skills'), {recursive: true});
   await runQualificationCommand('tar', ['-czf', resolve(archive), '-C', stage, 'protean', 'protean.build.json',
-    'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], options);
+    'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], {...options, env});
 }
 
 function singleRoot(directory) {
