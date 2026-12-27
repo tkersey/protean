@@ -1903,6 +1903,15 @@ pub const Store = struct {
         return @intCast(value);
     }
 
+    pub fn objectFits(self: *Store, body_bytes: u64) !bool {
+        const limit = try self.database.blobLimit();
+        if (body_bytes > limit) return false;
+        const body_serial_type = 12 + 2 * body_bytes;
+        const body_serial_bytes = 1 + std.math.log2_int(u64, body_serial_type) / 7;
+        const header_bytes = 2 + body_serial_bytes;
+        return body_bytes + @sizeOf(Digest) + header_bytes <= limit;
+    }
+
     pub fn putObject(self: *Store, bytes: []const u8) !state.Reference {
         return self.putBytes(.of(bytes), .fresh_digest);
     }
@@ -1950,7 +1959,7 @@ pub const Store = struct {
     ) !void {
         try self.writing();
         errdefer self.rollback();
-        if (ref.bytes > (try self.database.blobLimit())) return error.Capacity;
+        if (!try self.objectFits(ref.bytes)) return error.Capacity;
         try self.database.run(
             "INSERT OR IGNORE INTO objects VALUES(?,zeroblob(?))",
             &.{ .{
@@ -3406,6 +3415,43 @@ test "file-backed objects cross former allocation limits and retain chunk integr
     try writeLargeObjects(a, path, bytes, &sizes, &references);
     try readLargeObjects(a, path, bytes, &sizes, &references);
     try reopenCorruptObject(a, path, bytes);
+}
+
+test "object admission matches SQLite at the record header size transitions" {
+    const a = std.testing.allocator;
+    const db = try sqlite.Database.open(a, ":memory:", true);
+    defer closeTestDatabase(db);
+    var store = try Store.init(a, db, true, @splat(7));
+    defer store.deinit();
+    try std.testing.expect(!try store.objectFits(std.math.maxInt(u64)));
+    const limit = try db.blobLimit();
+    const bytes = try a.alloc(u8, 1_048_570);
+    defer a.free(bytes);
+    @memset(bytes, 'z');
+    for ([_]struct { body: u31, row: u31 }{
+        .{ .body = 57, .row = 92 },
+        .{ .body = 58, .row = 94 },
+        .{ .body = 8_185, .row = 8_221 },
+        .{ .body = 8_186, .row = 8_223 },
+        .{ .body = 262_107, .row = 262_144 },
+        .{ .body = 1_048_569, .row = 1_048_606 },
+        .{ .body = 1_048_570, .row = 1_048_608 },
+    }) |size| {
+        try store.begin();
+        defer store.rollback();
+        defer db.limitLength(@intCast(limit)) catch @panic("cannot restore SQLite limit");
+        try db.limitLength(size.row - 1);
+        try std.testing.expect(!try store.objectFits(size.body));
+        try std.testing.expectError(error.RowTooLarge, db.runRow(
+            "INSERT OR IGNORE INTO objects VALUES(?,zeroblob(?))",
+            &.{ .{ .blob = &digest(bytes[0..size.body]) }, .{ .integer = size.body } },
+        ));
+        try db.limitLength(size.row);
+        try std.testing.expect(try store.objectFits(size.body));
+        const ref = try store.putObject(bytes[0..size.body]);
+        try db.limitLength(size.row - 1);
+        try store.objectRange(ref, 0, &.{});
+    }
 }
 
 test "actual SQLite storage exhaustion rolls back unpublished objects" {

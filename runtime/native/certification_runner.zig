@@ -174,10 +174,7 @@ const Exchanged = struct {
     }
 };
 
-fn exchange(a: std.mem.Allocator, port: Port, input: Input) Exchanged {
-    const flags = c.fcntl(port.fd, c.F_GETFL);
-    if (flags < 0 or c.fcntl(port.fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0) return .{};
-    transmit(port, input) catch return .{};
+fn exchange(a: std.mem.Allocator, port: Port) Exchanged {
     const answered = response(a, port) catch return .{};
     const measured = trailer(a, port) catch {
         if (answered == .cursor) a.free(answered.cursor.bytes);
@@ -186,18 +183,47 @@ fn exchange(a: std.mem.Allocator, port: Port, input: Input) Exchanged {
     return .{ .output = answered, .measured = measured };
 }
 
-fn conclude(port: Port, pid: c_int) bool {
+const End = enum {
+    closed,
+    stopped,
+    failed,
+
+    fn reap(end: End, child: c.struct_protean_replay_child, cost: *u64) c_int {
+        _ = c.close(child.channel);
+        return switch (end) {
+            .closed => c.protean_replay_wait(child, cost),
+            .stopped, .failed => c.protean_replay_abort(child, cost),
+        };
+    }
+};
+
+fn conclude(port: Port, sent: bool) End {
+    if (port.stop.?.load(.acquire)) return .stopped;
+    if (!sent and c.shutdown(port.fd, c.SHUT_WR) != 0) return .failed;
     var scratch: [256]u8 = undefined;
     while (!port.stop.?.load(.acquire)) {
         const count = c.read(port.fd, &scratch, scratch.len);
         if (count > 0) continue;
-        port.settle(count, c.POLLIN) catch |err| {
-            if (err != error.Stopped) return false;
-            break;
-        };
+        if (count == 0) return .closed;
+        port.settle(count, c.POLLIN) catch |err|
+            return if (err == error.Stopped) .stopped else .failed;
     }
-    _ = std.c.kill(pid, .KILL);
-    return true;
+    return .stopped;
+}
+
+test "a partial replay header releases the worker before its watchdog" {
+    var child: c.struct_protean_replay_child = undefined;
+    try std.testing.expectEqual(0, c.protean_replay_launch(std.time.us_per_s, 4, &child));
+    const stop: std.atomic.Value(bool) = .init(false);
+    const port: Port = .{ .fd = child.channel, .stop = &stop };
+    const partial = c.protean_replay_send(port.fd, "x", 1);
+    const end = conclude(port, false);
+    var cost: u64 = std.math.maxInt(u64);
+    const status = end.reap(child, &cost);
+    try std.testing.expectEqual(1, partial);
+    try std.testing.expectEqual(.closed, end);
+    try std.testing.expectEqual(c.PROTEAN_REPLAY_OPERATIONAL, status);
+    try std.testing.expect(cost < std.math.maxInt(u64));
 }
 
 pub fn runUntil(
@@ -216,13 +242,13 @@ pub fn runUntil(
     if (c.protean_replay_launch(granted, watchdog(secondsOf(cpu_us), stalls), &child) != 0)
         return error.WorkerUnavailable;
     const port: Port = .{ .fd = child.channel, .stop = stop };
-    var exchanged = exchange(a, port, input);
-    const killed = conclude(port, child.pid);
-    _ = c.close(child.channel);
+    const sent = if (transmit(port, input)) true else |_| false;
+    var exchanged: Exchanged = if (sent) exchange(a, port) else .{};
+    const end = conclude(port, sent);
     var cost: u64 = 0;
-    const status = c.protean_replay_wait(child, &cost);
-    if (killed or status != 0) exchanged.release(a);
-    if (killed) return error.Stopped;
+    const status = end.reap(child, &cost);
+    if (end != .closed or status != 0) exchanged.release(a);
+    if (end == .stopped) return error.Stopped;
     if (status == c.PROTEAN_REPLAY_FOREIGN) {
         exchanged.output = .{ .verdict = .{
             .incomplete = .{ .key = input.key.raw(), .reason = .origin },

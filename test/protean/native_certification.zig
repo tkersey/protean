@@ -10691,6 +10691,8 @@ test "native_certification. a spawn holds back every launch descriptor until it 
     try std.testing.expect(launched.load(.acquire) and opened.load(.acquire));
     for (fds) |fd| try expectCloseOnExec(fd);
     try expectCloseOnExec(child.channel);
+    const flags = c.fcntl(child.channel, c.F_GETFL);
+    try std.testing.expect(flags >= 0 and flags & c.O_NONBLOCK != 0);
     if (@import("builtin").os.tag == .macos) try std.testing.expect(!early);
 }
 

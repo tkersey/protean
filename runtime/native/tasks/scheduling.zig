@@ -326,11 +326,34 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
+        fn reclaimRealizations(self: *Self, a: std.mem.Allocator) !void {
+            if (self.realizations.vacant()) return;
+            for (self.realizations.jobs) |slot| {
+                const job = slot orelse continue;
+                if (!job.finished() or !job.order.owner_issued) continue;
+                const issuer = job.issuer;
+                if (issuer.work != null or issuer.residual != null) continue;
+                var parent = try self.task(a, issuer.task);
+                defer parent.deinit();
+                if (parent.value.current_occurrence) |id| {
+                    if (same(job.order.operation, &std.fmt.bytesToHex(id, .lower))) {
+                        var pending = try Records.read(self, a, .occurrence, id, issuer.task);
+                        defer pending.deinit();
+                        switch (pending.value.state) {
+                            .settled_reply, .admitted => {},
+                            else => continue,
+                        }
+                    }
+                }
+                self.realizations.remove(job);
+            }
+        }
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
             // Scan one round, without charging or preparing blocked leaves.
             // Each actual transition yields back to the host control channel.
             self.preparations.retain(self.runnable.items(.subject));
             self.realizations.retain(self.runnable.items(.subject));
+            try reclaimRealizations(self, a);
             const count = self.runnable.len;
             for (0..count) |_| {
                 if (self.runnable.len == 0) break;

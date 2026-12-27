@@ -4897,18 +4897,52 @@ fn refuseOversizeResult(
     a: std.mem.Allocator,
     service: *native.tasks.Service(LargeUtf8Types),
 ) !void {
-    const text = try a.alloc(u8, 64 * 1024);
-    @memset(text, 0);
-    const accepted = try service.submit(a, "oversize-result", .{ .bytes = text });
-    try service.namespace.store.database.limitLength(256 * 1024);
+    try expectResultCut(a, service, "oversize-result", 64 * 1024, "", false);
+    try expectResultCut(a, service, "last-fitting-result", 43_684, "x", true);
+    try expectResultCut(a, service, "one-over-result", 43_684, "xx", false);
+    try expectResultCut(a, service, "oversize-row", 43_690, "", false);
+}
+
+fn expectResultCut(
+    a: std.mem.Allocator,
+    service: *native.tasks.Service(LargeUtf8Types),
+    operation: []const u8,
+    zeros: usize,
+    suffix: []const u8,
+    fits: bool,
+) !void {
+    const text = try a.alloc(u8, zeros + suffix.len);
+    @memset(text[0..zeros], 0);
+    @memcpy(text[zeros..], suffix);
+    const accepted = try service.submit(a, operation, .{ .bytes = text });
+    const id = accepted.receipt.task;
+    var initial = try service.task(a, id);
+    defer initial.deinit();
+    const db = service.namespace.store.database;
+    const limit = try db.blobLimit();
+    try db.limitLength(256 * 1024);
+    defer expectCleanup(db.limitLength(@intCast(limit)));
     for (0..4096) |_| {
         if (try service.pump(a) == .idle) break;
     } else return error.TurnNotSettled;
-    var blocked = try service.task(a, accepted.receipt.task);
-    defer blocked.deinit();
-    try std.testing.expectEqual(.publication_refused, blocked.value.blocker.?);
+    var current = try service.task(a, id);
+    defer current.deinit();
     try std.testing.expect(!service.namespace.store.fenced);
-    const refusal = (try rootRow(service.namespace, a, accepted.receipt.task)).cut.?;
+    if (fits) {
+        try std.testing.expectEqual(.completed, current.value.outcome_kind);
+        const result = current.value.client_result.?;
+        try std.testing.expectEqual(262_107, result.bytes);
+        const bytes = try service.namespace.store.object(a, result, null);
+        const expected = try native.json.canonical(a, .{ .string = text });
+        try std.testing.expectEqualStrings(expected, bytes);
+        return;
+    }
+    try std.testing.expectEqual(.publication_refused, current.value.blocker.?);
+    try std.testing.expectEqual(initial.value.execution_revision, current.value.execution_revision);
+    try std.testing.expectEqualDeep(initial.value.checkpoint, current.value.checkpoint);
+    try std.testing.expectEqualDeep(initial.value.outcome, current.value.outcome);
+    try std.testing.expectEqual(null, current.value.client_result);
+    const refusal = (try rootRow(service.namespace, a, id)).cut.?;
     try std.testing.expectEqual(.deterministic, refusal.class.?);
     try std.testing.expectEqualStrings("Capacity", try refusal.@"error".text());
 }

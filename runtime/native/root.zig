@@ -65,6 +65,7 @@ test {
     _ = @import("placement_stage.zig");
     _ = @import("placement_job.zig");
     _ = @import("occurrence.zig");
+    _ = @import("certification_runner.zig");
     _ = @import("store.zig");
     _ = @import("namespace.zig");
     _ = @import("transport.zig");

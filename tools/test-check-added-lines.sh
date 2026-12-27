@@ -307,6 +307,50 @@ task.blocker = if (source) |value| value else |_| .publication_refused;
 task.blocker = fallback orelse .publication_refused;
 task.blocker = if (matches(.publication_refused, before)) null else before;
 task.blocker = if (.publication_refused == before) null else before;
+task.blocker = blk: { break :blk .publication_refused; };
+task.blocker = outer: {
+    if (ready) {
+        break :outer
+            @as(?state.Blocker, state.Blocker.publication_refused);
+    }
+    break :outer null;
+};
+task.blocker = if (ok) null else result: {
+    break :result inner: { break :inner .publication_refused; };
+};
+task.blocker = safe: {
+    const other = ignored: { break :ignored .publication_refused; };
+    if (other == .publication_refused) break :safe null;
+    break :safe .ready;
+};
+task.blocker = switch (choice) {
+    .stop => stop: { break :stop if (ready) .publication_refused else null; },
+    else => null,
+};
+task.blocker = changed: {
+    break :changed .ready;
+};
+task.blocker = parse("blk: { break :blk .publication_refused; }");
+_ = event_meta.eqlById(a, b);
+_ = event_meta.eql(a, b);
+_ = std.meta.eqlById(a, b);
+_ = other_error.PublicationRefused;
+_ = error.PublicationRefusedLater;
+task.other_cut_cancel_refused = false;
+const eq = meta
+    .
+    eql;
+_ = event_meta.eql(a, b) or std.meta.eql(a, b);
+outer: {
+    task.blocker = if (ready) break :outer else .publication_refused;
+}
+task.blocker = chosen: {
+    const local = if (ready) break :chosen .ready else ignored: {
+        break :ignored .publication_refused;
+    };
+    use(local);
+    break :chosen null;
+};
 ZIG
 git add runtime/native/expressions.zig
 git commit --quiet -m expressions
@@ -319,19 +363,28 @@ runtime/native/expressions.zig:7: added refusal writer: task.blocker = switch (c
 runtime/native/expressions.zig:23: added refusal writer: task.blocker = @as(?state.Blocker, .publication_refused);
 runtime/native/expressions.zig:24: added refusal writer: task.blocker = if (source) |value| value else |_| .publication_refused;
 runtime/native/expressions.zig:25: added refusal writer: task.blocker = fallback orelse .publication_refused;
-7 added lines break the added-lines rules.'
+runtime/native/expressions.zig:28: added refusal writer: task.blocker = blk: { break :blk .publication_refused; };
+runtime/native/expressions.zig:29: added refusal writer: task.blocker = outer: {
+runtime/native/expressions.zig:36: added refusal writer: task.blocker = if (ok) null else result: {
+runtime/native/expressions.zig:44: added refusal writer: task.blocker = switch (choice) {
+runtime/native/expressions.zig:58: added std.meta.eql: const eq = meta
+runtime/native/expressions.zig:61: added std.meta.eql: _ = event_meta.eql(a, b) or std.meta.eql(a, b);
+runtime/native/expressions.zig:63: added refusal writer: task.blocker = if (ready) break :outer else .publication_refused;
+14 added lines break the added-lines rules.'
 if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     printf 'check_added_lines.sh misclassified refusal expressions (status %s):\n' "$status" >&2
     cat report >&2
     exit 1
 fi
-sed -i.bak 's/^    \.waiting;/    state.Blocker.publication_refused;/' runtime/native/expressions.zig
+sed -i.bak -e 's/^    \.waiting;/    state.Blocker.publication_refused;/' \
+    -e 's/:changed \.ready;/:changed .publication_refused;/' runtime/native/expressions.zig
 rm runtime/native/expressions.zig.bak
 git commit --quiet -am expression-change
 status=0
 bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
 expected='runtime/native/expressions.zig:21: added refusal writer: task.blocker = if (held) null else
-1 added lines break the added-lines rules.'
+runtime/native/expressions.zig:48: added refusal writer: task.blocker = changed: {
+2 added lines break the added-lines rules.'
 if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     printf 'check_added_lines.sh missed a changed branch (status %s):\n' "$status" >&2
     cat report >&2

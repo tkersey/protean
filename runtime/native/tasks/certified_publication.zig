@@ -67,8 +67,8 @@ pub fn decide(
         else => {},
     }
     if (decided.cause != null) return decided;
-    const limit = try service.namespace.store.database.blobLimit();
-    if (publication.outcome.len > limit or publication.checkpoint.len > limit)
+    const largest = @max(publication.outcome.len, publication.checkpoint.len);
+    if (!try service.namespace.store.objectFits(largest))
         decided.refuse(.oversize, error.Capacity);
     if (decided.cause != null) return decided;
     const outcome = decided.outcome.?.value;
@@ -130,13 +130,13 @@ pub fn decideRoot(
     var decided = try decide(Types, service, a, publication, reason, selected);
     errdefer decided.deinit();
     if (decided.cause != null) return decided;
-    const limit = try service.namespace.store.database.blobLimit();
     const length = switch (decided.outcome.?.value) {
         .completed => |bytes| try measured(Types.Output, a, bytes, &result.output, &decided),
         .failed => |failed| try measured(Types.Failure, a, failed.value, &result.failure, &decided),
         else => return decided,
     };
-    if (length) |held| if (held > limit) decided.refuse(.oversize, error.Capacity);
+    if (length) |held| if (!try service.namespace.store.objectFits(held))
+        decided.refuse(.oversize, error.Capacity);
     return decided;
 }
 

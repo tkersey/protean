@@ -12219,6 +12219,104 @@ fn ViewReplay(comptime selection: enum { before, after }) type {
     };
 }
 
+test "workspace commands keep starting realizations after peer deliveries" {
+    try delegatedAnswerFixture(PeerDelivery(.repeat));
+}
+
+test "workspace commands validate a peer delivery on the issuing service" {
+    try delegatedAnswerFixture(PeerDelivery(.validate));
+}
+
+fn PeerDelivery(comptime check: enum { repeat, validate }) type {
+    return struct {
+        pub fn run(f: anytype) !void {
+            const a = f.scratch;
+            const service = f.service;
+            const task = (try service.submit(a, "guest-owner", {})).receipt.task;
+            var algorithm = source.Builder.init(f.a);
+            defer algorithm.deinit();
+            const program = try support.buildSourceModule(
+                service,
+                a,
+                task,
+                "guest-build",
+                try gcd(&algorithm),
+            );
+            const input = .{ .task = task, .program = program };
+            const work = try gcdWork(service, a, input, "guest-start");
+            var peer = try native.tasks.Service(DelegateTypes).init(
+                f.a,
+                f.io,
+                f.namespace,
+                f.assets,
+                f.application,
+                f.handlers.*,
+                service.profile,
+            );
+            defer support.expectCleanup(peer.close(f.a));
+            var session = try native.Session(DelegateTypes).init(service);
+            defer support.expectCleanup(session.deinit());
+            const count = if (check == .repeat) service.realizations.jobs.len + 1 else 1;
+            for (0..count) |i| {
+                const row = (try service.workspaceWork(a, task, work.id)).value;
+                const op = try std.fmt.allocPrint(a, "switch-{d}", .{i});
+                _ = try service.message(a, op, task, .{ .work = .{ .realize = .{
+                    .expected = .{
+                        .work = try workspaceRef(a, .work, row.id),
+                        .execution_revision = row.execution_revision,
+                        .control_revision = row.control_revision,
+                    },
+                    .realization_revision = row.realization_revision,
+                    .runtime = .{ .packaged = .{} },
+                } } });
+                try publish(f, task, &session);
+                const next = (try service.workspaceWork(a, task, work.id)).value;
+                const expected = row.realization_revision + 1;
+                try std.testing.expectEqual(expected, next.realization_revision);
+                try std.testing.expectEqual(row.control_revision + 1, next.control_revision);
+                const before = (try peer.task(a, task)).value;
+                const label = try std.fmt.allocPrint(a, "peer-resume-{d}", .{i});
+                _ = try peer.resumeTask(a, label, task, before.revision);
+                try deliver(f, &peer, task, before.current_occurrence.?);
+            }
+            if (check == .validate) try service.validateWorkspace(a, task);
+        }
+
+        fn publish(f: anytype, task: [16]u8, session: anytype) !void {
+            const service = f.service;
+            for (0..256) |_| {
+                _ = try session.advance(f.scratch);
+                if (service.realizations.blocks(.{ .task = task })) break;
+                try f.io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.RealizationDidNotStart;
+            for (0..300_000) |_| {
+                _ = service.serveRealizations(f.scratch);
+                if (!service.realizations.running()) return;
+                try f.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.RealizationDidNotFinish;
+        }
+
+        fn deliver(f: anytype, peer: anytype, task: [16]u8, id: [32]u8) !void {
+            const store = &f.namespace.store;
+            for (0..64) |_| {
+                _ = try peer.pump(f.scratch);
+                const bytes = try store.recordBytes(f.scratch, "workspace_reply", id, task) orelse
+                    continue;
+                const reply = try contracts.decodeOwned(
+                    native.workspace.ReplyObservation,
+                    f.scratch,
+                    bytes,
+                );
+                try std.testing.expect(reply.value.evidence == .admitted);
+                try std.testing.expect(reply.value.evidence.admitted.replayed);
+                return;
+            }
+            return error.NoReply;
+        }
+    };
+}
+
 pub fn delegatedAnswerFixture(comptime Harness: type) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;

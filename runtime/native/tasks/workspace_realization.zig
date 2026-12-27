@@ -744,7 +744,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn realizeOrder(self: *Self, a: std.mem.Allocator, order: realization.Order) !Admission {
             const ticket = ticketOf(order);
-            if (try settled(self, order, ticket)) |admitted| return admitted;
+            if (self.workspace_replay == null) {
+                if (try settled(self, order, ticket)) |admitted| return admitted;
+            }
             if (try replay(self, a, order.operation, order.request)) |prior| return prior;
             var view = try inspect(self, a, order);
             defer view.deinit();

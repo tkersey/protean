@@ -52,3 +52,4 @@ int protean_replay_bind_running(void);
 int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_replay_child *child);
 ssize_t protean_replay_send(int fd, const void *bytes, size_t size);
 int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds);
+int protean_replay_abort(struct protean_replay_child child, uint64_t *nanoseconds);

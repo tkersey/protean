@@ -570,6 +570,8 @@ int protean_replay_launch(uint64_t cpu_us, uint64_t watchdog, struct protean_rep
 #else
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) == -1) goto done;
 #endif
+    int flags = fcntl(fds[0], F_GETFL);
+    if (flags == -1 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) == -1) goto fail;
     sigset_t blocked, previous;
     sigfillset(&blocked);
     if (pthread_sigmask(SIG_SETMASK, &blocked, &previous) != 0) goto fail;
@@ -667,10 +669,19 @@ ssize_t protean_replay_send(int fd, const void *bytes, size_t size) {
 #endif
 }
 
-int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds) {
+static int protean_replay_reap(struct protean_replay_child child, uint64_t *nanoseconds, int options) {
     struct rusage usage;
-    int status;
-    while (wait4(child.pid, &status, 0, &usage) < 0) if (errno != EINTR) return -1;
+    int status, aborted = 0;
+    for (;;) {
+        pid_t pid = wait4(child.pid, &status, options, &usage);
+        if (pid > 0) break;
+        if (pid < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        aborted = kill(child.pid, SIGKILL) == 0;
+        options = 0;
+    }
     uint64_t seconds = (uint64_t)usage.ru_utime.tv_sec + (uint64_t)usage.ru_stime.tv_sec;
     uint64_t micros = (uint64_t)usage.ru_utime.tv_usec + (uint64_t)usage.ru_stime.tv_usec;
     *nanoseconds = seconds * 1000000000 + micros * 1000;
@@ -679,9 +690,18 @@ int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds
     if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
     if (WIFEXITED(status) && WEXITSTATUS(status) == PROTEAN_REPLAY_FOREIGN_EXIT)
         return PROTEAN_REPLAY_FOREIGN;
-    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL) return PROTEAN_REPLAY_KILLED;
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+        return aborted ? PROTEAN_REPLAY_OPERATIONAL : PROTEAN_REPLAY_KILLED;
     if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGPROF || WTERMSIG(status) == SIGXCPU))
         return 1;
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM) return 3;
     return 2;
+}
+
+int protean_replay_wait(struct protean_replay_child child, uint64_t *nanoseconds) {
+    return protean_replay_reap(child, nanoseconds, 0);
+}
+
+int protean_replay_abort(struct protean_replay_child child, uint64_t *nanoseconds) {
+    return protean_replay_reap(child, nanoseconds, WNOHANG);
 }

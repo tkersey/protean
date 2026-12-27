@@ -237,21 +237,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     types.releaseRuntime(self.recordingHost(), runtime);
                 } else held.* = try proof.open(binding.image, key) orelse return .permitted;
                 const turn = held.*.?;
-                const limit = try store(self).database.blobLimit();
                 const cut = if (turn.phase == .immediate)
                     try publish(turn, a, Cleanup.superseded)
                 else
                     try Guest.sliceTurn(turn.host, turn.resident, a) orelse return .pending;
-                const outcome = try validate(self, a, cut, limit) orelse return .refused;
+                const outcome = try validate(self, a, cut) orelse return .refused;
                 if (!proof.protected) return .permitted;
                 if (turn.phase == .answer) return finished(outcome);
                 if (outcome != .requested) return .refused;
                 const bytes = try proof.answer(outcome.requested.request) orelse return .refused;
-                if (bytes.len > limit) return .refused;
+                if (!try store(self).objectFits(bytes.len)) return .refused;
                 const control: data.invocation.Control = .{ .reply = bytes };
                 if (turn.phase == .immediate) {
                     const reply = try publish(turn, a, control);
-                    return finished(try validate(self, a, reply, limit) orelse return .refused);
+                    return finished(try validate(self, a, reply) orelse return .refused);
                 }
                 try turn.host.beginAdvance(turn.resident, control, Cleanup.residual_quantum);
                 turn.phase = .answer;
@@ -296,11 +295,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             published: kosmos.Publication,
-            limit: usize,
         ) !?data.invocation.Outcome {
             const receipt = published.checkpoint orelse return null;
             defer self.allocator.free(receipt.state);
-            if (published.outcome.encoded.len > limit or receipt.state.len > limit) return null;
+            const largest = @max(published.outcome.encoded.len, receipt.state.len);
+            if (!try store(self).objectFits(largest)) return null;
             const outcome = (try data.invocation.decode(
                 data.invocation.Outcome,
                 a,

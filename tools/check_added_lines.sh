@@ -42,11 +42,53 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         following[kind,last[kind]] = row
         last[kind] = row
     }
-    function refusalValue(rhs) {
-        gsub(/[ \t]*\.[ \t]*/, ".", rhs)
-        gsub(/@as[ \t]*\([ \t]*[?A-Za-z0-9_.]+[ \t]*,/, "(", rhs)
+    function refusalValue(rhs,   token, n, i, t, depth, result, arm, label, targets, value,
+                          pending, alternative) {
+        if (!index(rhs, "publication_refused")) return 0
+        rhs = substr(rhs, 2)
+        gsub(/@as[ \t]*\([ \t]*[?A-Za-z0-9_. \t]+,/, "(", rhs)
         gsub(/\|[ \t]*[*]?[A-Za-z0-9_]+[ \t]*\|/, " ", rhs)
-        return rhs ~ /(^=|=>|\)|[^A-Za-z0-9_](else|orelse|catch))[ \t(]*[A-Za-z0-9_.]*\.publication_refused([^A-Za-z0-9_]|$)/
+        gsub(/=>|[^A-Za-z0-9_@ \t]/, " & ", rhs)
+        n = split(trim(rhs), token, /[ \t]+/)
+        depth = 0
+        value = result[depth] = 1
+        for (i = 1; i <= n; i++) {
+            t = token[i]
+            if (t == "if") {
+                alternative[depth, ++pending[depth]] = result[depth] = value
+                value = 0
+            } else if (t == "else" && pending[depth]) {
+                value = result[depth] = alternative[depth, pending[depth]--]
+            } else if (t == "break" && token[i + 1] == ":") {
+                i += 2
+                value = result[depth] = (token[i] in targets)
+            } else if (value && token[i + 1] == ":" && token[i + 2] == "{") {
+                targets[t] = 1
+                label[depth + 1] = t
+                i++
+                value = 0
+            } else if (t ~ /[({[]/) {
+                depth++
+                pending[depth] = 0
+                arm[depth] = value && t == "{"
+                value = result[depth] = value && t == "("
+            } else if (t ~ /[])}]/) {
+                if (depth in label) {
+                    delete targets[label[depth]]
+                    delete label[depth]
+                }
+                depth--
+                value = t == ")" && result[depth]
+            } else if (t == "=>" || t == "," || t == ";") {
+                pending[depth] = 0
+                value = result[depth] = t == "=>" && arm[depth]
+            } else if (t ~ /^(else|orelse|catch)$/) {
+                value = result[depth]
+            } else if (value && t == "." && token[i + 1] == "publication_refused") {
+                return 1
+            } else value = value && (t == "." || token[i + 1] == ".")
+        }
+        return 0
     }
     function extent(kind, row, start, call, blocker,   i, j, c, depth, key, rhs) {
         for (i = row; i; i = following[kind,i]) {
@@ -81,7 +123,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         } else added[row,++count[row]] = key
     }
     function calls(kind, row, body,   offset, start, key) {
-        while (match(body, /meta[ \t]*\.[ \t]*eql([ \t]*\()?/) &&
+        while (match(body, /(^|[^A-Za-z0-9_])meta[ \t]*\.[ \t]*eql([ \t]*\(|[^A-Za-z0-9_]|$)/) &&
                offset + RSTART <= length(code[row])) {
             start = RSTART + RLENGTH - 1
             key = substr(body, start, 1) == "(" ? extent(kind, row, offset + start, 1) : text[row]
@@ -99,7 +141,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             rest = substr(body, start + 1)
             left = substr(body, 1, at - 1)
             blocker = substr(body, at, 7) == "blocker"
-            if (blocker && left ~ /[A-Za-z0-9_]$/) continue
+            if (left ~ /[A-Za-z0-9_]$/) continue
             receiver = ""
             i = row
             while (left ~ /^[ \t]*\.?[ \t]*$/ && (i = previous[kind,i])) {
@@ -123,7 +165,8 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         calls(kind, row, body)
         if (!product(path)) return
         if (path != "runtime/native/tasks/turn_verdict.zig" && path != "runtime/native/host.zig" &&
-            match(body, /error[ \t]*\.[ \t]*PublicationRefused/) && RSTART <= length(code[row]))
+            match(body, /(^|[^A-Za-z0-9_])error[ \t]*\.[ \t]*PublicationRefused([^A-Za-z0-9_]|$)/) &&
+            RSTART <= length(code[row]))
             record(kind, row, "PublicationRefused raiser", text[row])
         if (path !~ /(turn_verdict|validation)\.zig$/) writers(kind, row, body)
     }
