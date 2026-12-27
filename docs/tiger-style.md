@@ -4,7 +4,7 @@ This contract applies to all tracked Zig code, including tests,
 examples and build tools. Its upstream reference is
 [TigerBeetle TigerStyle at `ba8d4b3`](https://github.com/tigerbeetle/tigerbeetle/blob/ba8d4b347cbb29057fd52243d2909b7a830f9336/docs/TIGER_STYLE.md).
 It adapts the
-[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/bff97169c78e9b13b7152763806a6e2a575b45e5/docs/engineering/TIGER_STYLE.md)
+[skills-zig TigerStyle contract](https://github.com/tkersey/skills-zig/blob/60e112f78c5de71958a288cbe4f723ca73116153/docs/engineering/TIGER_STYLE.md)
 to Protean's authoring library and native agent host. Safety, performance and
 developer experience are the priorities, in that order.
 
@@ -107,7 +107,7 @@ tool `tools/native/dependencies.zig`, the build-time asset emitter
 ## Mechanical gate
 
 `tools/tiger_style.zig` acquires the immutable `skills-zig` auditor pinned at
-commit `bff97169c78e9b13b7152763806a6e2a575b45e5` (caching clean verified
+commit `60e112f78c5de71958a288cbe4f723ca73116153` (caching clean verified
 checkouts, with `--offline` and `TIGER_STYLE_AUDITOR_DIR` support), runs its
 self-tests and invokes `audit-commit` with `--forbid-global-capabilities`. It is
 a development dependency outside the runtime package dependency graph. Git and

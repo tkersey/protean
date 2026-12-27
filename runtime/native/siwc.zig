@@ -25,16 +25,13 @@ pub const Options = struct {
     clock: Clock = .{},
 };
 
-const coordinators_max: usize = 64;
-
-const Coordination = struct {
-    key: [32]u8 = @splat(0),
-    references: usize = 0,
-    busy: std.atomic.Value(bool) = .init(false),
+const CoordinationLease = struct {
+    key: [32]u8,
+    next: ?*CoordinationLease = null,
 };
-// Fixed-capacity coordination table keeps pointers stable across concurrent
-// selections without acquiring a global allocator.
-var coordinators: [coordinators_max]Coordination = @splat(.{});
+// Stack-allocated active leases serialize concurrent commands per effective
+// account root without a global allocator or a fixed account ceiling.
+var active_leases: ?*CoordinationLease = null;
 var coordinator_mutex: std.Io.Mutex = .init;
 
 fn coordinationKey(root: []const u8, account: []const u8) [32]u8 {
@@ -51,43 +48,45 @@ fn coordinationKey(root: []const u8, account: []const u8) [32]u8 {
     return hash.finalResult();
 }
 
-fn coordinate(io: std.Io, root: []const u8, account: []const u8) !*Coordination {
-    const key = coordinationKey(root, account);
+fn tryAcquireLease(io: std.Io, lease: *CoordinationLease) !bool {
     try coordinator_mutex.lock(io);
     defer coordinator_mutex.unlock(io);
-    var empty: ?*Coordination = null;
-    for (&coordinators) |*item| {
-        if (item.references != 0) {
-            if (std.mem.eql(u8, &item.key, &key)) {
-                item.references = std.math.add(usize, item.references, 1) catch
-                    return error.Capacity;
-                std.debug.assert(item.references > 1);
-                return item;
-            }
-        } else if (empty == null) {
-            empty = item;
-        }
+    var cursor = active_leases;
+    while (cursor) |item| : (cursor = item.next) {
+        if (std.mem.eql(u8, &item.key, &lease.key)) return false;
     }
-    const slot = empty orelse return error.Capacity;
-    std.debug.assert(slot.references == 0);
-    std.debug.assert(!slot.busy.load(.acquire));
-    slot.key = key;
-    slot.references = 1;
-    return slot;
+    lease.next = active_leases;
+    active_leases = lease;
+    return true;
 }
 
-fn release(io: std.Io, item: *Coordination) void {
-    const base = @intFromPtr(&coordinators[0]);
-    const address = @intFromPtr(item);
-    std.debug.assert(address >= base and address < base + @sizeOf(@TypeOf(coordinators)));
-    std.debug.assert((address - base) % @sizeOf(Coordination) == 0);
+fn acquireCoordination(
+    io: std.Io,
+    lease: *CoordinationLease,
+    cancelled: Cancellation,
+) !void {
+    try process.check(io, cancelled);
+    while (!try tryAcquireLease(io, lease)) {
+        try process.check(io, cancelled);
+        try std.Io.sleep(io, .fromMilliseconds(10), .awake);
+    }
+    process.check(io, cancelled) catch |err| {
+        releaseCoordination(io, lease);
+        return err;
+    };
+}
+
+fn releaseCoordination(io: std.Io, lease: *CoordinationLease) void {
     coordinator_mutex.lockUncancelable(io);
     defer coordinator_mutex.unlock(io);
-    std.debug.assert(item.references > 0);
-    item.references -= 1;
-    if (item.references != 0) return;
-    std.debug.assert(!item.busy.load(.acquire));
-    item.key = @splat(0);
+    var slot = &active_leases;
+    while (slot.*) |cursor| : (slot = &cursor.next) {
+        if (cursor != lease) continue;
+        slot.* = lease.next;
+        lease.next = null;
+        return;
+    }
+    unreachable;
 }
 
 fn absolute(path: []const u8) bool {
@@ -133,7 +132,7 @@ pub const Selection = struct {
     resolved: ?[:0]const u8 = null,
     version_checked: bool = false,
     initialization: std.atomic.Value(bool) = .init(false),
-    coordinator: ?*Coordination = null,
+    coordination_key: ?[32]u8 = null,
 
     pub fn init(a: Allocator, io: std.Io, options: Options) !*Selection {
         if (!validLabel(options.account)) return error.InvalidSiwcSelection;
@@ -164,7 +163,6 @@ pub const Selection = struct {
         freeOptional(a, self.options.path);
     }
     pub fn deinit(self: *Selection) void {
-        if (self.coordinator) |item| release(self.io, item);
         if (self.resolved) |path| self.allocator.free(path);
         self.freeOptions();
         const a = self.allocator;
@@ -199,14 +197,14 @@ pub const Selection = struct {
             try protocol.version(output.slice());
             self.version_checked = true;
         }
-        if (self.coordinator == null) {
+        if (self.coordination_key == null) {
             const root = try effectiveRoot(self.allocator, self.io, self.options);
             defer self.allocator.free(root);
-            self.coordinator = try coordinate(self.io, root, self.options.account);
+            self.coordination_key = coordinationKey(root, self.options.account);
         }
         std.debug.assert(self.resolved != null);
         std.debug.assert(self.version_checked);
-        std.debug.assert(self.coordinator != null);
+        std.debug.assert(self.coordination_key != null);
     }
     fn statusWithAllocator(self: *Selection, a: Allocator, cancelled: Cancellation) !Status {
         try self.ready(cancelled);
@@ -220,11 +218,10 @@ pub const Selection = struct {
     }
     pub fn models(self: *Selection, a: Allocator, cancelled: Cancellation) !Catalog {
         try self.ready(cancelled);
-        std.debug.assert(self.coordinator != null and self.version_checked);
-        const gate = &self.coordinator.?.busy;
-        try process.lock(self.io, gate, cancelled);
-        defer gate.store(false, .release);
-        std.debug.assert(gate.load(.acquire));
+        std.debug.assert(self.coordination_key != null and self.version_checked);
+        var coord_lease: CoordinationLease = .{ .key = self.coordination_key.? };
+        try acquireCoordination(self.io, &coord_lease, cancelled);
+        defer releaseCoordination(self.io, &coord_lease);
         var output = self.invoke(a, .models, cancelled) catch |err|
             return self.failureReason(a, err, cancelled);
         defer output.deinit();
@@ -237,11 +234,10 @@ pub const Selection = struct {
         cancelled: Cancellation,
     ) !Lease {
         try self.ready(cancelled);
-        std.debug.assert(self.coordinator != null and self.version_checked);
-        const gate = &self.coordinator.?.busy;
-        try process.lock(self.io, gate, cancelled);
-        defer gate.store(false, .release);
-        std.debug.assert(gate.load(.acquire));
+        std.debug.assert(self.coordination_key != null and self.version_checked);
+        var coord_lease: CoordinationLease = .{ .key = self.coordination_key.? };
+        try acquireCoordination(self.io, &coord_lease, cancelled);
+        defer releaseCoordination(self.io, &coord_lease);
         var output = self.invoke(a, .credential, cancelled) catch |err|
             return self.failureReason(a, err, cancelled);
         defer output.deinit();
@@ -353,7 +349,7 @@ test "selection copies settings without touching helper or store" {
     });
     defer selection.deinit();
     try std.testing.expect(selection.resolved == null);
-    try std.testing.expect(selection.coordinator == null);
+    try std.testing.expect(selection.coordination_key == null);
     try std.testing.expectError(
         error.InvalidSiwcSelection,
         Selection.init(a, std.testing.io, .{ .account = "../bad", .home = "/tmp" }),
@@ -363,31 +359,47 @@ test "selection copies settings without touching helper or store" {
 
 test "coordination shares effective account ownership across selections" {
     const io = std.testing.io;
-    const first = try coordinate(io, "/synthetic/siwc", "personal");
-    defer release(io, first);
-    const second = try coordinate(io, "/synthetic/siwc", "personal");
-    defer release(io, second);
-    try std.testing.expect(first == second);
-    const other = try coordinate(io, "/synthetic/siwc", "work");
-    defer release(io, other);
-    try std.testing.expect(first != other);
-    const split = try coordinate(io, "/synthetic/siwc/p", "ersonal");
-    defer release(io, split);
-    try std.testing.expect(first != split);
+    const key = coordinationKey("/synthetic/siwc", "personal");
+    try std.testing.expectEqual(key, coordinationKey("/synthetic/siwc", "personal"));
+    try std.testing.expect(!std.mem.eql(u8, &key, &coordinationKey("/synthetic/siwc", "work")));
+    try std.testing.expect(
+        !std.mem.eql(u8, &key, &coordinationKey("/synthetic/siwc/p", "ersonal")),
+    );
+
+    var first: CoordinationLease = .{ .key = key };
+    try acquireCoordination(io, &first, null);
+    defer releaseCoordination(io, &first);
+
+    var duplicate: CoordinationLease = .{ .key = key };
+    try std.testing.expect(!try tryAcquireLease(io, &duplicate));
     var cancelled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Canceled, process.lock(io, &first.busy, &cancelled));
-    try std.testing.expect(!first.busy.load(.acquire));
+    try std.testing.expectError(error.Canceled, acquireCoordination(io, &duplicate, &cancelled));
+
+    var other: CoordinationLease = .{ .key = coordinationKey("/synthetic/siwc", "work") };
+    try acquireCoordination(io, &other, null);
+    defer releaseCoordination(io, &other);
+
+    var split: CoordinationLease = .{ .key = coordinationKey("/synthetic/siwc/p", "ersonal") };
+    try acquireCoordination(io, &split, null);
+    defer releaseCoordination(io, &split);
 }
 
-test "coordination releases and reuses static table slots cleanly" {
+test "coordination supports unbounded distinct account pairs without fixed ceiling" {
     const io = std.testing.io;
-    const held = try coordinate(io, "/synthetic/reuse", "personal");
-    try std.testing.expectEqual(@as(usize, 1), held.references);
-    release(io, held);
-    try std.testing.expectEqual(@as(usize, 0), held.references);
-    const reacquired = try coordinate(io, "/synthetic/reuse", "personal");
-    defer release(io, reacquired);
-    try std.testing.expectEqual(@as(usize, 1), reacquired.references);
+    var leases: [96]CoordinationLease = undefined;
+    var count: usize = 0;
+    defer while (count > 0) {
+        count -= 1;
+        releaseCoordination(io, &leases[count]);
+    };
+    for (&leases, 0..) |*lease, index| {
+        var name_buf: [32]u8 = undefined;
+        const account = try std.fmt.bufPrint(&name_buf, "acct-{d}", .{index});
+        lease.* = .{ .key = coordinationKey("/synthetic/many", account) };
+        try acquireCoordination(io, lease, null);
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 96), count);
 }
 
 test {
