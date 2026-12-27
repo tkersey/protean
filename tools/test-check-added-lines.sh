@@ -454,4 +454,46 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+cat > runtime/native/targets.zig <<'ZIG'
+task.blocker = while (pending) : (advance() catch break .publication_refused) {
+    pending = false;
+} else null;
+task.blocker = pick: switch (ok) {
+    true => break :pick .publication_refused,
+    false => null,
+};
+task.blocker = outer: {
+    break :@"outer" .publication_refused;
+};
+if (ok) task.blocker = if (before == .publication_refused) null else before else task.blocker = null;
+if (ok)
+    task.blocker = if (before == .publication_refused) null else before
+else
+    task.blocker = .ready;
+if (ok)
+    task.blocker = .publication_refused
+else
+    task.blocker = null;
+task.blocker = while (outer()) {
+    _ = while (inner()) : (advance() catch break state.Blocker.publication_refused) {
+        next();
+    } else state.Blocker.ready;
+    break .ready;
+} else null;
+ZIG
+git add runtime/native/targets.zig
+git commit --quiet -m targets
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/targets.zig:1: added refusal writer: task.blocker = while (pending) : (advance() catch break .publication_refused) {
+runtime/native/targets.zig:4: added refusal writer: task.blocker = pick: switch (ok) {
+runtime/native/targets.zig:8: added refusal writer: task.blocker = outer: {
+runtime/native/targets.zig:17: added refusal writer: task.blocker = .publication_refused
+4 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified break targets or an enclosing else (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'
