@@ -1369,7 +1369,7 @@ const BuildGraph = struct {
         });
         adaptive_peer.addFileArg2(s.adaptive_application, .{ .make_absolute = true });
         adaptive_peer.addFileArg2(s.adaptive_image, .{ .make_absolute = true });
-        adaptive_peer.addArg("smoke");
+        adaptive_peer.addArgs(&.{ "smoke", "", @tagName(s.realizations.product) });
         s.native_executable.dependOn(&adaptive_peer.step);
         const placement_peer = nativeCheckCommand(s.b);
         placement_peer.addArgs(&.{ "node", "test/protean/native_placement.mjs" });

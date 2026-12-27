@@ -93,6 +93,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) void {
             if (wake.queue == self.runnable) {
                 subjectAddAssumeCapacity(self, wake.subject);
+                if (wake.suspended) self.runnable.suspendWait(wake.subject, wake.occurrence_id);
             } else {
                 appendTo(self, wake.queue, wake.subject, wake.occurrence_id);
             }

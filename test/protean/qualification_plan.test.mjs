@@ -126,12 +126,13 @@ function checkDeadlines(repo, scratch, env, zig) {
     import {syncBuiltinESMExports} from 'node:module';
     let elapsed = 0;
     performance.now = () => elapsed;
-    const {spawn} = child, {rmSync} = fs;
+    const {spawn} = child, {rmSync, renameSync} = fs;
     child.spawn = (program, args, options) => {
       const command = spawn(program, args, options);
       command.once('exit', () => {
         if (args.includes('tools/native/dependencies.zig')) elapsed += Number(process.env.SETUP_MS);
-        if (args.includes('protean')) elapsed += Number(process.env.PRODUCT_MS);
+        if (args.includes('-czf')) elapsed += Number(process.env.ARCHIVE_MS);
+        else if (args.includes('protean')) elapsed += Number(process.env.PRODUCT_MS);
       });
       return command;
     };
@@ -143,22 +144,33 @@ function checkDeadlines(repo, scratch, env, zig) {
       }
       return rmSync(path, options);
     };
+    fs.renameSync = (from, to) => {
+      renameSync(from, to);
+      if (to === process.env.DELAY_OUTPUT) elapsed += 1500000;
+    };
     syncBuiltinESMExports();
   `;
-  for (const [setup, product, release, failure] of [
+  for (const [setup, product, release, failure, packaging = 0, delay] of [
     [899999, 500000, 99999, null],
     [900000, 1, 0, /deadline/],
     [0, 1490000, 0, null],
     [1, 1499999, 0, /deadline/],
+    [1, 1, 0, /deadline/, 1499998],
+    [1, 1, 0, /deadline/, 0, 'release.tar.gz'],
+    [1, 1, 0, /deadline/, 0, 'candidate'],
     [1, 1, 1499998, /deadline/],
     [1, 1, 'fail', /workspace release failed/],
     [1, 1, 'abort', /SIGTERM/],
   ]) {
     const artifacts = mkdtempSync(join(scratch, 'timed-'));
+    const archive = join(artifacts, 'release.tar.gz'), identity = artifacts + '.json';
+    if (delay) writeFileSync(identity, 'previous');
     const build = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(clock),
       'tools/native/qualify.mjs', join(scratch, 'local'), mkdtempSync(join(scratch, 'timed-global-')), '',
       '--build-only', artifacts, '--group', 'product', '--budget-seconds', '1500'],
     {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: zig,
+      PROTEAN_PRODUCT_ARCHIVE: archive, PROTEAN_PRODUCT_IDENTITY: identity, ARCHIVE_MS: String(packaging),
+      DELAY_OUTPUT: delay && join(artifacts, delay),
       SETUP_MS: String(setup), PRODUCT_MS: String(product), RELEASE_MS: String(release)}});
     const log = build.stdout + build.stderr;
     if (failure) {
@@ -167,6 +179,9 @@ function checkDeadlines(repo, scratch, env, zig) {
       assert.doesNotMatch(build.stdout, /^(Passed lane|Selected groups passed|Qualified|Build-only complete)/m);
     } else assert.equal(build.status, 0, log);
     assert.equal(existsSync(join(artifacts, 'candidate')), !failure, log);
+    assert.equal(existsSync(archive), !failure, log);
+    if (delay) assert.equal(readFileSync(identity, 'utf8'), 'previous', log);
+    else assert.equal(existsSync(identity), !failure, log);
     if (release) assert(existsSync(join(artifacts, 'product/bin/protean')), log);
   }
 }
@@ -188,6 +203,11 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
     writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
     mkdirSync(join(repo, 'test/protean'), {recursive: true});
+    mkdirSync(join(repo, 'docs'));
+    mkdirSync(join(repo, 'examples/adaptive/skills'), {recursive: true});
+    for (const file of ['docs/native-single-binary.md', 'examples/adaptive/README.md',
+      'examples/adaptive/adaptive.example.json', 'examples/adaptive/skills/example'])
+      writeFileSync(join(repo, file), 'fixture');
     writeFileSync(join(repo, 'tools/native/verify_product.mjs'), `import {mkdirSync, writeFileSync} from 'node:fs';
 mkdirSync(process.argv[4] + '/bin', {recursive: true});
 writeFileSync(process.argv[4] + '/bin/protean', 'installed');
@@ -282,10 +302,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 const args = process.argv.slice(2);
 if (args[0] === 'build') {
   console.log('zig args', JSON.stringify(args));
+  if (args.includes('check-native-units') && process.env.FAIL_STORAGE) throw Error('storage failed');
   if (args.includes('protean')) {
     const directory = join(args[args.indexOf('--prefix') + 1], 'bin');
     mkdirSync(directory, {recursive: true});
-    writeFileSync(join(directory, 'protean'), 'binary');
+    mkdirSync(join(directory, '../protean/adaptive'), {recursive: true});
+    writeFileSync(join(directory, 'protean'), '#!/bin/sh\\necho \\'{"compiler":"fixture"}\\'\\n', {mode: 0o755});
   }
   if (process.env.PAIR) {
     const core = args.includes('check-realization-blind');
@@ -299,6 +321,28 @@ if (args[0] === 'build') {
 }
 `);
     chmodSync(fakeZig, 0o755);
+    const delivery = mkdtempSync(join(scratch, 'delivery-'));
+    const archive = join(delivery, 'release.tar.gz'), identity = join(delivery, 'identity.json');
+    const qualify = failStorage => spawnSync(process.execPath, ['--import',
+      'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
+      join(scratch, 'local'), join(scratch, 'global'), ''],
+    {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: fakeZig, FAIL_STORAGE: failStorage,
+      PROTEAN_PRODUCT_ARCHIVE: archive, PROTEAN_PRODUCT_IDENTITY: identity}});
+    writeFileSync(archive, 'prior archive');
+    writeFileSync(identity, 'prior identity');
+    const failed = qualify('1');
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stdout, /^Passed lane native /m);
+    assert.match(failed.stderr, /storage failed/);
+    assert.deepEqual(readdirSync(delivery).sort(), ['identity.json', 'release.tar.gz']);
+    assert.equal(readFileSync(identity, 'utf8'), 'prior identity');
+    assert(readFileSync(archive).equals(Buffer.from('prior archive')));
+    const success = qualify('');
+    assert.equal(success.status, 0, success.stdout + success.stderr);
+    assert.deepEqual(readdirSync(delivery).sort(), ['identity.json', 'release.tar.gz']);
+    assert.deepEqual(JSON.parse(readFileSync(identity)), {compiler: 'fixture'});
+    assert.deepEqual(JSON.parse(execFileSync('tar', ['-xOzf', archive, 'protean.build.json'],
+      {env: {...env, TAR_OPTIONS: undefined}})), {compiler: 'fixture'});
     checkDeadlines(repo, scratch, env, fakeZig);
     const darwin = "Object.defineProperty(process,'platform',{value:'darwin'});Object.defineProperty(process,'arch',{value:'arm64'});";
     const mac = (options, opts) => execFileSync(process.execPath, ['--import', 'data:text/javascript,' +

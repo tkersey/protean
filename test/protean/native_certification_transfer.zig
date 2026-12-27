@@ -3557,6 +3557,18 @@ fn refusedPrivateStage(sliced: bool) !void {
     }
 }
 
+fn noticeCall(a: std.mem.Allocator, value: p.Request, id: native.json.Value) !native.json.Value {
+    const json = native.json;
+    var args = json.object();
+    try json.put(a, &args, "request", try native.values.toJson(p.Request, a, value));
+    var call = json.object();
+    try json.put(a, &call, "jsonrpc", json.string("2.0"));
+    try json.put(a, &call, "id", id);
+    try json.put(a, &call, "method", json.string("placement"));
+    try json.put(a, &call, "params", args);
+    return call;
+}
+
 const FramedNoticeLink = struct {
     destination: *Site,
     fail_on_stage: ?usize = null,
@@ -3583,13 +3595,7 @@ const FramedNoticeLink = struct {
             else => {},
         }
         const json = native.json;
-        var args = json.object();
-        try json.put(a, &args, "request", try native.values.toJson(p.Request, a, value));
-        var call = json.object();
-        try json.put(a, &call, "jsonrpc", json.string("2.0"));
-        try json.put(a, &call, "id", json.string("18446744073709551615"));
-        try json.put(a, &call, "method", json.string("placement"));
-        try json.put(a, &call, "params", args);
+        const call = try noticeCall(a, value, json.string("18446744073709551615"));
         const encoded = try json.canonical(a, call);
         if (encoded.len + 1 > (native.protocol.Limits{}).frame_bytes) return error.FrameTooLarge;
         var parsed = try json.parse(a, encoded, .{});
@@ -3718,6 +3724,126 @@ test "native_certification_transfer. bounded placement notices reconcile all siz
     try checkNoticeQuadrant(1, 600, true, true);
     try checkNoticeQuadrant(3000, 1, false, true);
     try checkNoticeQuadrant(600, 600, false, true);
+}
+
+fn noticeBatchFrame(a: std.mem.Allocator, batch: native.json.Value) ![]const native.json.Value {
+    const limits: native.protocol.Limits = .{};
+    const encoded = try native.json.frame(a, batch);
+    const parsed = try native.json.parseInto(a, encoded, .{
+        .bytes = limits.frame_bytes - 1,
+        .tokens = limits.json_tokens,
+        .depth = limits.json_depth,
+        .members = limits.object_members,
+    });
+    try std.testing.expectEqual(limits.batch_elements, parsed.array.items.len);
+    return parsed.array.items;
+}
+
+fn noticeAcknowledgement(
+    a: std.mem.Allocator,
+    result: native.json.Value,
+    staged: bool,
+) !p.NoticeStageReply {
+    const json = native.json;
+    if (staged) return native.values.fromJson(p.NoticeStageReply, a, result);
+    const body = json.get(result, "value") orelse return error.InvalidPeer;
+    if (json.get(body, "fences") != null)
+        return .{ .notice = try native.values.fromJson(p.Signed(p.Notice), a, result) };
+    return .{ .transfer = try native.values.fromJson(p.Signed(p.NoticeTransfer), a, result) };
+}
+
+fn checkNoticeBatch(
+    destination: *Site,
+    request: p.Request,
+    expected: p.Signed(p.Notice),
+) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const json = native.json;
+    const limits: native.protocol.Limits = .{};
+    var batch: json.Value = .{ .array = .init(a) };
+    for (0..limits.batch_elements) |i|
+        try batch.array.append(try noticeCall(a, request, try json.number(a, i)));
+    const calls = try noticeBatchFrame(a, batch);
+    try native.protocol.batchPreflight(calls, limits);
+    var client: native.client.Client(base.Types) = .{
+        .service = &destination.service,
+        .batch = true,
+    };
+    var replies: json.Value = .{ .array = .init(a) };
+    for (calls) |call| {
+        const admitted = native.protocol.admit(call, limits, true);
+        try std.testing.expect(admitted == .call);
+        const rpc = admitted.call;
+        const result = try client.call(a, rpc.method, rpc.params);
+        try replies.array.append(try native.protocol.response(a, rpc.id, result));
+    }
+    const bytes = try Wire.encodeOwned(p.Signed(p.Notice), a, expected);
+    const digest = p.noticePayloadDigest(bytes);
+    var pull = false;
+    for (try noticeBatchFrame(a, replies)) |reply| {
+        const result = json.get(reply, "result") orelse return error.InvalidPeer;
+        try std.testing.expect(try json.fits(a, result, json.projection_limits));
+        switch (try noticeAcknowledgement(a, result, request == .notice_stage)) {
+            .staged => return error.IncompleteNotice,
+            .notice => |notice| try std.testing.expectEqualDeep(expected, notice),
+            .transfer => |transfer| {
+                try p.verify(p.NoticeTransfer, a, transfer, expected.value.site);
+                try std.testing.expectEqualDeep(digest, transfer.value.digest);
+                try std.testing.expectEqual(bytes.len, transfer.value.bytes);
+                pull = true;
+            },
+        }
+    }
+    if (!pull) return;
+    var link: FramedNoticeLink = .{ .destination = destination };
+    const chunk = try link.request(a, .{ .notice_chunk = .{
+        .site = switch (request) {
+            .notice => |v| v.value.site,
+            .notice_stage => |v| v.transfer.value.site,
+            else => unreachable,
+        },
+        .digest = digest,
+        .offset = 0,
+    } });
+    const received = try native.values.fromJson(Wire.Bytes(p.notice_chunk_bytes), a, chunk);
+    try std.testing.expectEqualSlices(u8, bytes, received.bytes);
+}
+
+test "native_certification_transfer. batched placement notice acknowledgements fit one frame" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var placed: Placed = undefined;
+    const sent = try prepareNoticePair(&fixture, &placed, "batch-src", "batch-dst", 1, 73);
+    const payload = try Wire.encodeOwned(p.Signed(p.Notice), a, sent.notice);
+    const transfer = try p.sign(p.NoticeTransfer, a, placed.source_key, .{
+        .site = sent.notice.value.site,
+        .digest = p.noticePayloadDigest(payload),
+        .bytes = payload.len,
+    });
+    var destination: Site = undefined;
+    try reopen(&fixture, &destination, "batch-dst", &placed.destination_config);
+    defer destination.close(&fixture);
+    for ([_]usize{ 30, 31, 64 }) |count| {
+        try seedSiteFences(&destination, parent, count, 73);
+        const expected = try destination.service.placementNotice(a);
+        try std.testing.expectEqual(count, expected.value.fences.items.len);
+        var link: FramedNoticeLink = .{ .destination = &destination };
+        const single = try reconcileFramed(&link, a, placed.destination_peers[0].site, sent);
+        try std.testing.expectEqualDeep(expected, single);
+        try std.testing.expectEqual(count > 30, link.chunk_calls != 0);
+        try checkNoticeBatch(&destination, .{ .notice = sent.notice }, expected);
+        try checkNoticeBatch(&destination, .{ .notice_stage = .{
+            .transfer = transfer,
+            .offset = 0,
+            .bytes = .{ .bytes = payload },
+        } }, expected);
+        try expectFenceCount(&destination, parent, count);
+    }
 }
 
 test "native_certification_transfer. interrupted chunked notices retry without partial installs" {

@@ -19716,6 +19716,8 @@ pub const ReconstructionCase = enum {
     residual_wait_cancel,
     residual_wait_commit,
     residual_wait_abandon,
+    residual_wait_peer,
+    residual_wait_peer_reopen,
     residual_mutation,
     residual_cancel,
     residual_custody,
@@ -22315,6 +22317,7 @@ fn runReconstruction(
         scenario == .residual_wait_park or
         scenario == .residual_wait_cancel or
         doubleYieldWait(scenario) or
+        peerResidualWait(scenario) or
         scenario == .residual_wait_complete;
     const cleanup_command: ?contracts.workspace.Command = if (residual_wait) .{
         .work = .{ .wait = .{ .works = .{ .items = &.{} }, .after = std.math.maxInt(u64) } },
@@ -29081,12 +29084,76 @@ test "WORK-C09 a committed successor wakes a retired controller after unowned in
     try reconstructionContinuity(null, .residual_wait_commit);
 }
 
+fn peerResidualWait(scenario: ReconstructionCase) bool {
+    return scenario == .residual_wait_peer or scenario == .residual_wait_peer_reopen;
+}
+
+fn peerWakeAfterResume(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    waiting: native.testing.state.ControllerResidual,
+) !native.tasks.Work {
+    const task = fixture.task;
+    const service = fixture.service;
+    const subject: native.workspace.Subject = .{ .task = task, .residual = waiting.id };
+    const occurrence = waiting.current_occurrence orelse return error.MissingResidualWait;
+    try std.testing.expectEqual(.waiting_workspace, waiting.blocker.?);
+    try std.testing.expect(waiting.cancellation_applied);
+    try std.testing.expect(service.runnable.awaits(subject, occurrence));
+    try service.park(a);
+    try std.testing.expect(!service.runnable.awaits(subject, occurrence));
+    if (fixture.scenario == .residual_wait_peer_reopen) try s6eReopen(fixture);
+    var peer = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        service.profile,
+    );
+    defer support.expectCleanup(peer.close(fixture.a));
+    const parked = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    _ = try service.resumeTask(a, "resume-with-wait", task, parked.revision);
+    const active = for (0..128) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.MissingSuccessorDispatch;
+    errdefer support.expectCleanup(service.notSent(a, active));
+    try std.testing.expect(active.entry.declaration.inference);
+    try std.testing.expect(active.subject_work == null and active.subject_residual == null);
+    const before = (try service.task(a, task)).value;
+    try std.testing.expectEqual(active.occurrence, before.current_occurrence.?);
+    try std.testing.expectEqual(0, before.messages.items.len);
+    try std.testing.expectEqual(0, peer.owned.items.len);
+    _ = try peer.message(a, "peer-wake-cleanup", task, .{ .bytes = "wake" });
+    const events = try fixture.namespace.store.eventsAfter(a, task, before.event_high, 3);
+    try std.testing.expectEqual(2, events.len);
+    const Event = native.testing.state.Event;
+    const message = (try contracts.decodeOwned(Event, a, events[0])).value;
+    const wake = (try contracts.decodeOwned(Event, a, events[1])).value;
+    try std.testing.expectEqual(.message_queued, message.kind);
+    try std.testing.expectEqual(message.revision, wake.revision);
+    try expectResidualWake(waiting, wake);
+    const index = service.runnable.find(subject, 0) orelse return error.MissingRunnable;
+    try std.testing.expect(index < service.runnable.len);
+    return active;
+}
+
+test "WORK-C09 peer wakes retired cleanup after task resume" {
+    try reconstructionContinuity(null, .residual_wait_peer);
+    try reconstructionContinuity(null, .residual_wait_peer_reopen);
+}
+
 fn reconstructionPumpResidualRead(
     fixture: anytype,
     frame: std.mem.Allocator,
     residual_id: [32]u8,
 ) !void {
     var woke = !fixture.residual_wait;
+    var active: ?native.tasks.Work = null;
+    defer if (active) |work| support.expectCleanup(fixture.service.notSent(frame, work));
     var controller_read_checked = false;
     var completed: usize = 0;
     const yielding = fixture.scenario == .residual_wait_cancel or
@@ -29115,7 +29182,14 @@ fn reconstructionPumpResidualRead(
                     current_occurrence,
                 );
         }
-        if (!woke and residual.schedule == .parked) {
+        if (!woke and peerResidualWait(fixture.scenario)) {
+            if (residual.schedule != .parked) {
+                try pumpCancellationSubject(fixture, frame, residual_id);
+                continue;
+            }
+            active = try peerWakeAfterResume(fixture, frame, residual);
+            woke = true;
+        } else if (!woke and residual.schedule == .parked) {
             try reconstructionWakeResidual(fixture, frame, residual, residual_id);
             woke = true;
         }

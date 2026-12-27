@@ -286,7 +286,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Refusals.gateResume(self, a, &value);
             var reopened = try Refusals.reopenTask(self, a, &value);
             defer reopened.deinit(a);
-            try ensureOwnershipCapacity(self, task_id);
             const rearm = try resumeBinding(self, a, value);
             const children = try workspaceIds(self, a, task_id);
             defer a.free(children);
@@ -316,12 +315,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Refusals.reopenTurns(self, a, &value, &reopened, children[0..turns], &ready);
             const admitted =
                 try receipt(self, a, .@"resume", id, request, value, .resumed, null, null);
-            try persistScheduled(self, a, value, previous, "task.resume", .preserve, ready.items);
+            try persistScheduled(self, a, value, previous, "task.resume", .restore, ready.items);
             for (reopened.retired.items) |removed| {
                 Scheduling.unpace(self, removed.subject);
                 if (removed.blocked) Scheduling.withdraw(self, removed.subject);
             }
-            claim(self, task_id);
             return admitted;
         }
         fn resumeBinding(

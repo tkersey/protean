@@ -59,6 +59,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             queue: *task_types.RunnableQueue,
             subject: workspace.Subject,
             occurrence_id: state.Digest,
+            suspended: bool = false,
         };
         fn ownsWait(self: *Self, parent: state.Task, ownership: Ownership) bool {
             compatible(self, parent) catch return false;
@@ -97,7 +98,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             if (!try hasLocalCustody(self, a, parent.id, null)) return;
             const owned = ownsWait(self, parent.*, ownership);
-            if (!owned and self.namespace.services.first == self.residents and
+            if (!owned and ownership != .restore and
+                self.namespace.services.first == self.residents and
                 self.residents.next == null) return;
             if (!parent.terminal() and parent.blocker == null) {
                 if (parent.current_occurrence) |id| _ = try prepareWakeups(
@@ -121,8 +123,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 const current = residual.value.current_occurrence orelse continue;
                 const subject: workspace.Subject = .{ .task = parent.id, .residual = id };
-                if (!try prepareWakeups(self, a, parent.*, subject, current, owned, wake))
+                if (!try prepareWakeups(self, a, parent.*, subject, current, owned, wake)) {
+                    if (ownership == .restore and !self.runnable.awaits(subject, current))
+                        try wake.append(a, .{
+                            .queue = self.runnable,
+                            .subject = subject,
+                            .occurrence_id = current,
+                            .suspended = true,
+                        });
                     continue;
+                }
                 residual.value.schedule = .queued;
                 residual.value.blocker = null;
                 try Controller.putResidual(self, residual.value);

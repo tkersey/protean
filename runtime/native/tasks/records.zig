@@ -316,11 +316,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var wake: std.ArrayList(Waits.Wakeup) = .empty;
             defer wake.deinit(a);
             try workspaceWaitWakeups(self, a, &successor, ownership, &wake);
-            if (ownership == .acquire) try ensureOwnershipCapacity(self, value.id);
+            if (ownership != .preserve) try ensureOwnershipCapacity(self, value.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len + scheduled.len);
             try store(self).putTask(successor, previous);
             try transition.finish(self.namespace);
-            if (ownership == .acquire) claim(self, value.id);
+            if (ownership != .preserve) claim(self, value.id);
             if (successor.schedule == .parked and
                 (successor.blocker != null or successor.terminal()))
                 Scheduling.removeRoot(self, successor.id);

@@ -51,8 +51,9 @@ const sites = ['source', 'destination'].map((name, index) => {
 const hex = bytes => Buffer.from(bytes).toString('hex');
 const request = (client, tag, value, timeout = 120_000) => client.call('placement', {request: {tag, value}}, timeout);
 const config = (site, peers = []) => writeFileSync(site.config, JSON.stringify({signing_key_file: site.key, transport_directory: site.spool, staging_limits: {bytes: 1073741824, files: 16}, peers}), {mode: 0o600});
+const serviceArgs = site => ['--offline', '--state-dir', site.state, '--placement-config', site.config, ...realization];
 const launch = async site => {
-  const client = new ProteanClient(app.command, ['--offline', '--state-dir', site.state, '--placement-config', site.config, ...realization], {cwd: app.data, env: {PATH: '/nonexistent'}});
+  const client = new ProteanClient(app.command, serviceArgs(site), {cwd: app.data, env: {PATH: '/nonexistent'}});
   client.child.stderr.on('data', bytes => process.stderr.write(bytes));
   const initialized = await client.initialize();
   assert.equal(initialized.capabilities.placement, true);
@@ -84,7 +85,7 @@ try {
   await active.close(); active = null;
   const peer = (local, remote) => ({name: remote.name, public_key: remote.publicKey, namespace: hex(remote.identity.site.namespace), native_build: binary,
     resource_binding: hex(remote.identity.resource_binding), compatibility: Object.fromEntries(Object.entries(compatibility).map(([key, value]) => [key, value === null ? null : hex(value)])),
-    disclosure: {allow_private: true}, command: [app.executable, 'serve', '--transport', 'stdio', '--offline', '--state-dir', remote.state, '--placement-config', remote.config],
+    disclosure: {allow_private: true}, command: [app.executable, 'serve', '--transport', 'stdio', ...serviceArgs(remote)],
     remote_name: local.name, timeout_ms: 120_000});
   config(source, [peer(source, destination)]);
   config(destination, [{...peer(destination, source), archive_limit: 1}]);

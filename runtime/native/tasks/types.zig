@@ -1047,7 +1047,7 @@ pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state
 
 pub const RemoteWorkState = @import("../placement_journal.zig").RemoteWorkState;
 
-pub const Ownership = enum { preserve, acquire };
+pub const Ownership = enum { preserve, acquire, restore };
 
 pub const OccurrenceSubject = struct { image: state.Digest, cancellation: occurrence.Cancellation };
 

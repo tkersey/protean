@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync,
+import {closeSync, copyFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync,
   realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs';
 import {availableParallelism, totalmem} from 'node:os';
 import {basename, dirname, isAbsolute, join, resolve} from 'node:path';
@@ -129,7 +129,37 @@ function seedArchives(work) {
   }
 }
 
-async function deliverProduct(work, prefix, stage, deadline) {
+const productOutputs = [];
+function stageOutput(destination) {
+  const directory = mkdtempSync(join(dirname(resolve(destination)), '.protean-'));
+  const partial = join(directory, 'output');
+  productOutputs.push({directory, partial, destination});
+  return partial;
+}
+
+async function publishOutputs(stamp, checkLane) {
+  const rollback = [];
+  try {
+    for (const {directory, partial, destination} of productOutputs) {
+      const previous = join(directory, 'previous');
+      const replace = existsSync(destination);
+      if (replace) linkSync(destination, previous);
+      renameSync(partial, destination);
+      rollback.push(() => replace ? renameSync(previous, destination) : unlinkSync(destination));
+    }
+    if (productOutputs.length) await checkLane();
+    if (mode === 'build') {
+      renameSync(stamp + '.partial', stamp);
+      rollback.push(() => unlinkSync(stamp));
+      await checkLane();
+    }
+  } catch (error) {
+    for (const restore of rollback.reverse()) restore();
+    throw error;
+  }
+}
+
+async function stageProduct(work, prefix, stage, deadline) {
   const identity = process.env.PROTEAN_PRODUCT_IDENTITY, archive = process.env.PROTEAN_PRODUCT_ARCHIVE;
   if (!identity && !archive) return;
   const options = {signal: controller.signal, deadline};
@@ -142,7 +172,8 @@ async function deliverProduct(work, prefix, stage, deadline) {
   } finally { closeSync(file); }
   if (identity) {
     const build = JSON.parse(readFileSync(manifest));
-    writeFileSync(identity, JSON.stringify(Object.fromEntries(identityKeys.map(key => [key, build[key]]))));
+    const fields = Object.fromEntries(identityKeys.map(key => [key, build[key]]));
+    writeFileSync(stageOutput(identity), JSON.stringify(fields), {mode: 0o600});
   }
   if (!archive) return;
   mkdirSync(join(stage, 'adaptive-example'));
@@ -154,7 +185,7 @@ async function deliverProduct(work, prefix, stage, deadline) {
   cpSync(join(work, 'examples/adaptive/adaptive.example.json'),
     join(stage, 'adaptive-example/adaptive.example.json'));
   cpSync(join(work, 'examples/adaptive/skills'), join(stage, 'adaptive-example/skills'), {recursive: true});
-  await runQualificationCommand('tar', ['-czf', resolve(archive), '-C', stage, 'protean', 'protean.build.json',
+  await runQualificationCommand('tar', ['-czf', stageOutput(archive), '-C', stage, 'protean', 'protean.build.json',
     'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], {...options, env});
 }
 
@@ -448,7 +479,7 @@ try {
       controller.signal.throwIfAborted();
       assert(performance.now() < laneDeadline, 'lane ' + lane.name + ' exceeded its ' + limit + ' s deadline');
     }
-    if (buildsProduct) await deliverProduct(work, product, join(lease.path, 'qualified-product'), laneDeadline);
+    if (buildsProduct) await stageProduct(work, product, join(lease.path, 'qualified-product'), laneDeadline);
     const last = index === lanes.length - 1;
     if (last) {
       clean(work);
@@ -458,10 +489,7 @@ try {
       if (mode === 'build') writeFileSync(stamp + '.partial', candidate, {flag: 'wx'});
     }
     await checkLane();
-    if (last && mode === 'build') {
-      renameSync(stamp + '.partial', stamp);
-      try { await checkLane(); } catch (error) { unlinkSync(stamp); throw error; }
-    }
+    if (last) await publishOutputs(stamp, checkLane);
     console.log(mode === 'build' ? 'Build-only lane' : 'Passed lane', lane.name, seconds(performance.now() - laneOrigin));
   }
   if (mode === 'build') console.log('Build-only complete for', candidate);
@@ -472,6 +500,7 @@ try {
   console.error('Incomplete qualification. Remaining groups:', pending.filter(group => !ran.has(group)).join(', '));
   process.exitCode = 1;
 } finally {
-  lease?.release();
+  try { lease?.release(); }
+  finally { for (const {directory} of productOutputs) rmSync(directory, {recursive: true, force: true}); }
   console.log('Passed', passed, 'groups, skipped', skipped, 'in', seconds(performance.now() - origin));
 }

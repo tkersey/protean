@@ -103,7 +103,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ),
                 .notice => |signed| {
                     try placementNoticed(self, a, signed);
-                    return placementNoticeReplyJson(self, a, signed.value.site);
+                    return placementNoticeReply(self, a, signed.value.site, .plain);
                 },
                 .notice_stage => |v| return placementNoticeStageRequest(self, a, v),
                 .notice_chunk => |v| return placementNoticeChunkRequest(self, a, v),
@@ -370,12 +370,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             requester_site: @import("../placement.zig").Site,
-        ) !@import("../placement.zig").NoticeStageReply {
+            comptime envelope: enum { plain, staged },
+        ) !json.Value {
             const p = @import("../placement.zig");
             const config = self.profile.placement orelse return error.UnsupportedCapability;
             const reply = try placementNotice(self, a);
-            if (p.noticeFitsInline(reply.value)) return .{ .notice = reply };
             defer a.free(reply.value.fences.items);
+            if (p.noticeFitsInline(reply.value)) {
+                const result = switch (envelope) {
+                    .plain => try values.toJson(p.Signed(p.Notice), a, reply),
+                    .staged => try values.toJson(p.NoticeStageReply, a, .{ .notice = reply }),
+                };
+                if (try json.fits(a, result, json.projection_limits)) return result;
+            }
             const encoded = try contracts.encodeOwned(p.Signed(p.Notice), self.allocator, reply);
             errdefer self.allocator.free(encoded);
             const transfer = try p.sign(p.NoticeTransfer, a, config.signing_key, .{
@@ -383,27 +390,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .digest = p.noticePayloadDigest(encoded),
                 .bytes = encoded.len,
             });
+            const result = try switch (envelope) {
+                .plain => values.toJson(p.Signed(p.NoticeTransfer), a, transfer),
+                .staged => values.toJson(p.NoticeStageReply, a, .{ .transfer = transfer }),
+            };
             try self.placement_notices.putOutbound(
                 self.allocator,
                 requester_site,
                 transfer.value.digest,
                 encoded,
             );
-            return .{ .transfer = transfer };
-        }
-        fn placementNoticeReplyJson(
-            self: *Self,
-            a: std.mem.Allocator,
-            requester_site: @import("../placement.zig").Site,
-        ) !json.Value {
-            const p = @import("../placement.zig");
-            const reply = try placementNoticeReply(self, a, requester_site);
-            defer if (reply == .notice) a.free(reply.notice.value.fences.items);
-            return switch (reply) {
-                .notice => |signed| values.toJson(p.Signed(p.Notice), a, signed),
-                .transfer => |transfer| values.toJson(p.Signed(p.NoticeTransfer), a, transfer),
-                .staged => unreachable,
-            };
+            return result;
         }
         fn placementNoticeStageRequest(
             self: *Self,
@@ -434,9 +431,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decoded.deinit();
             if (!contracts.eql(decoded.value.value.site, peer.site)) return error.KeyOwnerMismatch;
             try placementNoticed(self, a, decoded.value);
-            const reply = try placementNoticeReply(self, a, peer.site);
-            defer if (reply == .notice) a.free(reply.notice.value.fences.items);
-            return values.toJson(p.NoticeStageReply, a, reply);
+            return placementNoticeReply(self, a, peer.site, .staged);
         }
         fn placementNoticeChunkRequest(
             self: *Self,

@@ -121,7 +121,8 @@ try {
     assert.equal(unsupported.stderr, 'protean: unsupported state format; use a fresh state directory for this release\n');
   }
 
-  assert.equal(manifest.kosmos_realization, 'core');
+  const expectedRealization = process.argv[7] ?? 'core';
+  assert.equal(manifest.kosmos_realization, expectedRealization);
   const launchRealization = selected => spawnSync(app.command, ['serve', '--transport', 'stdio', '--offline',
     '--kosmos-realization', selected], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}, input: '',
     encoding: 'utf8', timeout: 30_000});
@@ -129,7 +130,7 @@ try {
     const accepted = launchRealization(selected);
     assert.equal(accepted.status, 0, `${selected}: ${accepted.error ?? accepted.stderr}`);
   }
-  for (const [selection, expected] of [[[], manifest.kosmos_realization], ...['core', 'direct'].map(selected =>
+  for (const [selection, expected] of [[[], expectedRealization], ...['core', 'direct'].map(selected =>
     [['--kosmos-realization', selected], selected])]) {
     const launched = new ProteanClient(app.command, ['--offline', '--state-dir', join(app.data, 'realization state'),
       ...selection], {cwd: app.data, env: {PATH: '/nonexistent', HOME: app.data}});
