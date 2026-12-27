@@ -23810,7 +23810,10 @@ const GuestHistory = struct {
         } else return error.NoReadyHandoff;
         const model = try trialOccurrence(service, a, f.task, handoff.occurrence);
         try std.testing.expect(model.state == .admitted);
+        const host = service.roots.host();
+        const residents = (try kosmos.Diagnostics.census(host)).resident;
         try std.testing.expect(try service.pump(a) == .progressed);
+        try std.testing.expectEqual(residents, (try kosmos.Diagnostics.census(host)).resident);
         try std.testing.expectEqualDeep(prepared, (try service.task(a, f.task)).value);
         if (try self.interrupt()) {
             try exportGuestWorkspace(service, a, f.task);

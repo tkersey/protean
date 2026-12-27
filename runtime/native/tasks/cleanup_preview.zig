@@ -6,6 +6,7 @@ const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const Cleanup = @import("../store.zig").Cleanup;
 const types = @import("types.zig");
+const destroyHost = @import("../workspace_build.zig").destroyHost;
 
 const Result = enum { permitted, pending, refused };
 
@@ -29,6 +30,7 @@ pub const Pending = struct {
 
     pub fn destroy(self: *Pending) void {
         self.host.discardResident(self.resident) catch @panic("invalid preview candidate");
+        if (self.phase != .immediate) destroyHost(self.host);
         self.allocator.destroy(self);
     }
 };
@@ -141,9 +143,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return @import("protean_evaluator").recordDigest(@TypeOf(inputs), inputs);
             }
 
+            fn restoreSliced(
+                proof: *const Proof,
+                host: *kosmos.Host,
+                image: state.Reference,
+                executable: types.Executable,
+                checkpoint: []const u8,
+            ) !kosmos.Resident {
+                const self = proof.service;
+                const owner = self.recordingHost();
+                const source = try owner.retainRuntime(executable.prepared);
+                defer types.releaseRuntime(owner, source);
+                const code = try owner.encodeRuntime(source, proof.a);
+                const root = executable.producer.authored.identity;
+                const runtime = try host.admitRuntime(self.allocator, code, root);
+                defer types.releaseRuntime(host, runtime);
+                const program = try store(self).object(proof.a, image, null);
+                const prepared = try host.prepareWithRuntime(
+                    self.allocator,
+                    program,
+                    runtime,
+                    .{ .approved_roots = &.{root} },
+                );
+                defer types.releasePrepared(host, prepared);
+                return host.restore(prepared, self.allocator, checkpoint, executable.producer);
+            }
+
             fn open(proof: *const Proof, image: state.Reference, key: state.Digest) !?*Pending {
                 const self = proof.service;
-                const host = self.recordingHost();
+                const owner = self.recordingHost();
                 const executable = try Controller.prepareController(
                     self,
                     proof.a,
@@ -152,16 +180,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     proof.parent.controller_runtime,
                     if (proof.protected) .all else .authored,
                 ) orelse return null;
-                defer types.releasePrepared(host, executable.prepared);
+                defer types.releasePrepared(owner, executable.prepared);
                 const bytes = try store(self).object(proof.a, proof.initial.checkpoint, null);
-                const resident = try host.restore(
-                    executable.prepared,
-                    self.allocator,
-                    bytes,
-                    executable.producer,
-                );
-                errdefer host.discardResident(resident) catch @panic("invalid preview candidate");
                 const sliced = executable.sliced();
+                const host = if (sliced) try kosmos.Host.createWithChecks(
+                    self.allocator,
+                    .{ .prepared = 1, .resident = 1, .runtime = 1 },
+                    self.roots.checks(),
+                ) else owner;
+                errdefer if (sliced) destroyHost(host);
+                const resident = if (sliced)
+                    try proof.restoreSliced(host, image, executable, bytes)
+                else
+                    try host.restore(
+                        executable.prepared,
+                        self.allocator,
+                        bytes,
+                        executable.producer,
+                    );
+                errdefer host.discardResident(resident) catch @panic("invalid preview candidate");
                 if (sliced) try host.beginAdvance(
                     resident,
                     Cleanup.superseded,
@@ -197,7 +234,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         binding.image,
                         proof.parent.controller_runtime,
                     );
-                    types.releaseRuntime(turn.host, runtime);
+                    types.releaseRuntime(self.recordingHost(), runtime);
                 } else held.* = try proof.open(binding.image, key) orelse return .permitted;
                 const turn = held.*.?;
                 const limit = try store(self).database.blobLimit();
