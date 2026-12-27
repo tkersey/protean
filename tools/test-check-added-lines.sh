@@ -118,6 +118,17 @@ fn w(row: anytype, task: anytype) void {
     _ = .{ .cut = cut };
     row.cut = null;
     task.blocker = .publication_refused;
+    if (ready) row.cut = null;
+    switch (value) {
+        inline else => |entry| entry.cut = next,
+    }
+    if (row.cut == null) return;
+    const text = "if (ready) row.cut = null;";
+    const data =
+        \\row.cut = null;
+    ;
+    rows[index].cut =
+        next;
 }
 ZIG
 printf 'fn w(row: anytype) void {\n    row.cut = null;\n}\n' > runtime/native/tasks/turn_verdict.zig
@@ -131,7 +142,10 @@ status=0
 bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
 expected='runtime/native/tasks/writes.zig:4: added refusal writer: row.cut = null;
 runtime/native/tasks/writes.zig:5: added refusal writer: task.blocker = .publication_refused;
-2 added lines break the added-lines rules.'
+runtime/native/tasks/writes.zig:6: added refusal writer: if (ready) row.cut = null;
+runtime/native/tasks/writes.zig:8: added refusal writer: inline else => |entry| entry.cut = next,
+runtime/native/tasks/writes.zig:15: added refusal writer: rows[index].cut =
+5 added lines break the added-lines rules.'
 if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     printf 'check_added_lines.sh missed a refusal writer outside turn_verdict (status %s):\n' "$status" >&2
     cat report >&2

@@ -39,7 +39,9 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         return path == "runtime/native/tasks/turn_verdict.zig" || path == "runtime/native/host.zig"
     }
     function writer(body) {
-        return body ~ /^[A-Za-z_][A-Za-z0-9_.]*\.cut = / ||
+        if (substr(body, 1, 2) == "\\\\") return 0
+        gsub(/"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047/, "_", body)
+        return body ~ /[]A-Za-z0-9_)?*]\.cut[ \t]*=([^=>]|$)/ ||
             body ~ /blocker = \.publication_refused/ || body ~ /cut_cancel_refused = /
     }
     function extent(body, depth,   i, c, quote, continuing) {

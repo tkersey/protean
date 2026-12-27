@@ -308,7 +308,7 @@ function inventory(work, prefix, host = measuredHost) {
   built('concurrency-tests', buildIn(home('concurrency-tests'), 'build-' + ownerCheck + '-check'));
   add('concurrency', grouped('concurrency-tests', ownerCheck, concurrency, [], 'concurrency'), ['concurrency-tests']);
   add('downstream-identity', [process.execPath, 'test/protean/installations.mjs', inputs, join(product, 'bin/protean')],
-    productReady);
+    ['setup', ...productReady]);
   add('downstream', [process.execPath, 'test/protean/installations.mjs', inputs], ['setup']);
   function combinedBuild(...groups) {
     const targets = [];

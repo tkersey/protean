@@ -58,6 +58,8 @@ for (const host of hosts) {
     for (const output of ['product', 'ahead-tests', 'concurrency-tests', 'realization-direct-tests',
       'realization-lockstep-tests', ...host.outputs]) mkdirSync(join(directory, output));
     const listed = prebuilt();
+    const downstream = lanes(prebuilt('--group', 'downstream-identity'))[0].groups.map(row => row.group);
+    assert(downstream.includes('setup') && downstream.indexOf('setup') < downstream.indexOf('downstream-identity'));
     assert.deepEqual(lanes(listed).map(lane => lane.name), lanes(inventory).map(lane => lane.name));
     assert.match(listed, /^--group concurrency runs concurrency$/m);
     assert.throws(() => prebuilt('--group', host.omitted), new RegExp('prebuilt ' + host.omitted + '-tests is missing'));
@@ -248,11 +250,19 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
       copyFileSync(join(root, 'tools/native', file), join(repo, 'tools/native', file));
     writeFileSync(join(repo, 'tools/tiger-style.sh'), 'test "$1 $2" = "--all HEAD"\n');
     mkdirSync(join(repo, 'conformance/protean'), {recursive: true});
-    for (const file of ['dependencies.lock.json', 'native-dependencies.lock.json'])
-      copyFileSync(join(root, 'conformance/protean', file), join(repo, 'conformance/protean', file));
+    const archives = ['horos-a.tar.gz', 'kosmos-b.tar.gz', 'sqlite.zip'];
+    const digest = name => createHash('sha256').update(name).digest('hex');
+    writeFileSync(join(repo, 'conformance/protean/dependencies.lock.json'), JSON.stringify({
+      boundary: {commit: 'a', archive: {sha256: digest(archives[0])}},
+      world: {commit: 'b', archive: {sha256: digest(archives[1])}},
+    }));
+    writeFileSync(join(repo, 'conformance/protean/native-dependencies.lock.json'),
+      JSON.stringify({sqlite: {archive: {root: 'sqlite', sha256: digest(archives[2])}}}));
+    writeFileSync(join(repo, '.gitignore'), archives.map(name => '/.protean-native/inputs/' + name).join('\n'));
     writeFileSync(join(repo, 'tools/test-tiger-style.sh'), 'exit "${TIGER_EXIT:-77}"\n');
     mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
     writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
+    for (const name of archives) writeFileSync(join(repo, '.protean-native/inputs', name), name);
     mkdirSync(join(repo, 'test/protean'), {recursive: true});
     mkdirSync(join(repo, 'docs'));
     mkdirSync(join(repo, 'examples/adaptive/skills'), {recursive: true});
@@ -265,6 +275,9 @@ writeFileSync(process.argv[4] + '/bin/protean', 'installed');
 console.log('verify archive', process.argv[2]);
 `);
     writeFileSync(join(repo, 'test/protean/installations.mjs'), `import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+import {join} from 'node:path';
+for (const name of ${JSON.stringify(archives)}) assert.equal(readFileSync(join(process.argv[2], name), 'utf8'), name);
 console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
 `);
     for (const file of ['native_placement', 'native_adaptive'])
@@ -328,10 +341,11 @@ console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
     writeFileSync(join(artifacts, 'product/bin/protean'), 'raw');
     const runPrebuilt = (group, overrides, flag = '--group') => execFileSync(process.execPath, ['--import',
       'data:text/javascript,' + encodeURIComponent(linux), 'tools/native/qualify.mjs',
-      join(scratch, 'local'), join(scratch, 'global'), '', '--prebuilt', artifacts, flag, group],
+      join(scratch, 'local'), join(scratch, 'global'), scratch, '--prebuilt', artifacts, flag, group],
     {cwd: repo, encoding: 'utf8', env: {...env, PROTEAN_ZIG_EXE: undefined,
       PROTEAN_PRODUCT_ARCHIVE: join(artifacts, 'release.tar.gz'), ...overrides}});
     const release = runPrebuilt('native-smoke,native-placement,realization-placement');
+    assert.doesNotMatch(release, /^Passed setup /m);
     assert.match(release, /verify archive .*release.tar.gz/);
     assert.equal([...release.matchAll(/installed\/bin\/protean/g)].length, 3);
     assert.throws(() => runPrebuilt('storage'), /not a prebuilt executable check/);
@@ -340,10 +354,12 @@ console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
     for (const output of [runPrebuilt('downstream', compiler, '--lane'),
       runPrebuilt('downstream-identity,native-smoke', compiler)]) {
       assert.equal([...output.matchAll(/^verify archive /gm)].length, 1);
+      assert.equal([...output.matchAll(/^Passed setup /gm)].length, 1);
       assert.match(output, /downstream reference installed/);
     }
     const raw = runPrebuilt('downstream-identity', {...compiler, PROTEAN_PRODUCT_ARCHIVE: undefined});
     assert.doesNotMatch(raw, /verify archive/);
+    assert.match(raw, /^Passed setup /m);
     assert.match(raw, /downstream reference raw/);
     const fakeZig = join(scratch, 'zig.mjs');
     writeFileSync(fakeZig, `#!${process.execPath}
