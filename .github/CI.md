@@ -12,9 +12,10 @@ exact Zig 0.17.1 and safe optimization.
 ## Required inventory
 
 The [TigerStyle gate](../docs/tiger-style.md) runs alongside the qualification
-lanes. It checks every tracked Zig file at the exact committed PR head, main
-push head, or manual-run head, including unchanged code. It runs the pinned
-auditor's tests and launcher integration probes.
+lanes. It checks every tracked Zig file's raw Git blob at the exact committed
+PR head, main push head, or manual-run head, including unchanged code, with
+`--forbid-global-capabilities`. It runs the pinned auditor's self-tests and
+`zig test tools/tiger_style.zig`.
 
 Each lane runs `zig build qualify -- --group GROUPS`, the same command and
 groups as local qualification, against a private checkout of the commit.
@@ -48,8 +49,8 @@ branch. Dispatch the macOS workflow manually to cover a hosted queue that never
 starts.
 
 The macOS workflow has one job, `macOS fallback`, which runs the complete local
-macOS `zig build qualify` on the self-hosted runner: TigerStyle and its launcher
-fixtures, authoring and the bundled-Clang witness, baseline-CPU SHA-256 against
+macOS `zig build qualify` on the self-hosted runner: TigerStyle and its runner
+tests, authoring and the bundled-Clang witness, baseline-CPU SHA-256 against
 the software oracle, the LLVM product with its smoke and placement checks, and
 the downstream consumer with its identity comparison.
 It must finish within 600 seconds of its trigger. It is a separate workflow and

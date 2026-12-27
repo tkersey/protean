@@ -1272,7 +1272,7 @@ const Bootstrap = struct {
         const index = try native.client.identifier(32, Json.string(work.id.bytes));
         var frozen = try self.workSnapshot(start.value, index);
         if (self.read_only) frozen = try self.terminalReceipt(frozen, index) orelse frozen;
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- pumps workspace work until terminal
             var iteration = std.heap.ArenaAllocator.init(self.service.allocator);
             defer iteration.deinit();
             const a = iteration.allocator();

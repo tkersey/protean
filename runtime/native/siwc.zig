@@ -1,6 +1,7 @@
 const std = @import("std");
 const protocol = @import("siwc_protocol.zig");
 const process = @import("siwc_process.zig");
+const Sha256 = @import("hash_abi.zig").Sha256;
 const Allocator = std.mem.Allocator;
 pub const Cancellation = process.Cancellation;
 pub const Clock = process.Clock;
@@ -24,57 +25,69 @@ pub const Options = struct {
     clock: Clock = .{},
 };
 
+const coordinators_max: usize = 64;
+
 const Coordination = struct {
-    next: ?*Coordination,
-    root: []const u8,
-    account: []const u8,
-    references: usize = 1,
+    key: [32]u8 = @splat(0),
+    references: usize = 0,
     busy: std.atomic.Value(bool) = .init(false),
 };
-var coordinators: ?*Coordination = null;
+// Fixed-capacity coordination table keeps pointers stable across concurrent
+// selections without acquiring a global allocator.
+var coordinators: [coordinators_max]Coordination = @splat(.{});
 var coordinator_mutex: std.Io.Mutex = .init;
 
+fn coordinationKey(root: []const u8, account: []const u8) [32]u8 {
+    std.debug.assert(absolute(root));
+    std.debug.assert(validLabel(account));
+    var hash = Sha256.init(.{});
+    hash.update("protean.siwc-coordination.v1\x00");
+    for ([_][]const u8{ root, account }) |component| {
+        var length: [8]u8 = undefined;
+        std.mem.writeInt(u64, &length, @intCast(component.len), .big);
+        hash.update(&length);
+        hash.update(component);
+    }
+    return hash.finalResult();
+}
+
 fn coordinate(io: std.Io, root: []const u8, account: []const u8) !*Coordination {
+    const key = coordinationKey(root, account);
     try coordinator_mutex.lock(io);
     defer coordinator_mutex.unlock(io);
-    var cursor = coordinators;
-    while (cursor) |item| : (cursor = item.next) {
-        if (std.mem.eql(u8, root, item.root) and std.mem.eql(u8, account, item.account)) {
-            item.references += 1;
-            return item;
+    var empty: ?*Coordination = null;
+    for (&coordinators) |*item| {
+        if (item.references != 0) {
+            if (std.mem.eql(u8, &item.key, &key)) {
+                item.references = std.math.add(usize, item.references, 1) catch
+                    return error.Capacity;
+                std.debug.assert(item.references > 1);
+                return item;
+            }
+        } else if (empty == null) {
+            empty = item;
         }
     }
-    const a = std.heap.page_allocator;
-    const item = try a.create(Coordination);
-    errdefer a.destroy(item);
-    const owned_root = try a.dupe(u8, root);
-    errdefer a.free(owned_root);
-    item.* = .{
-        .root = owned_root,
-        .account = try a.dupe(u8, account),
-        .next = coordinators,
-    };
-    coordinators = item;
-    return item;
+    const slot = empty orelse return error.Capacity;
+    std.debug.assert(slot.references == 0);
+    std.debug.assert(!slot.busy.load(.acquire));
+    slot.key = key;
+    slot.references = 1;
+    return slot;
 }
 
 fn release(io: std.Io, item: *Coordination) void {
+    const base = @intFromPtr(&coordinators[0]);
+    const address = @intFromPtr(item);
+    std.debug.assert(address >= base and address < base + @sizeOf(@TypeOf(coordinators)));
+    std.debug.assert((address - base) % @sizeOf(Coordination) == 0);
     coordinator_mutex.lockUncancelable(io);
     defer coordinator_mutex.unlock(io);
+    std.debug.assert(item.references > 0);
     item.references -= 1;
     if (item.references != 0) return;
     std.debug.assert(!item.busy.load(.acquire));
-    var slot = &coordinators;
-    while (slot.*) |cursor| : (slot = &cursor.next) {
-        if (cursor != item) continue;
-        slot.* = item.next;
-        const a = std.heap.page_allocator;
-        a.free(item.root);
-        a.free(item.account);
-        a.destroy(item);
-        return;
-    }
-    unreachable;
+    item.key = @splat(0);
 }
 
 fn absolute(path: []const u8) bool {
@@ -138,6 +151,8 @@ pub const Selection = struct {
         self.options.auth_dir = try copyOptional(a, options.auth_dir);
         self.options.home = try copyOptional(a, options.home);
         self.options.path = try copyOptional(a, options.path);
+        std.debug.assert(validLabel(self.options.account));
+        std.debug.assert(self.options.auth_dir != null or self.options.home != null);
         return self;
     }
     fn freeOptions(self: *Selection) void {
@@ -179,7 +194,7 @@ pub const Selection = struct {
         defer self.initialization.store(false, .release);
         if (self.resolved == null) self.resolved = try self.resolve();
         if (!self.version_checked) {
-            var output = try self.invoke(.version, cancelled);
+            var output = try self.invoke(self.allocator, .version, cancelled);
             defer output.deinit();
             try protocol.version(output.slice());
             self.version_checked = true;
@@ -189,20 +204,29 @@ pub const Selection = struct {
             defer self.allocator.free(root);
             self.coordinator = try coordinate(self.io, root, self.options.account);
         }
+        std.debug.assert(self.resolved != null);
+        std.debug.assert(self.version_checked);
+        std.debug.assert(self.coordinator != null);
+    }
+    fn statusWithAllocator(self: *Selection, a: Allocator, cancelled: Cancellation) !Status {
+        try self.ready(cancelled);
+        std.debug.assert(self.resolved != null and self.version_checked);
+        var output = try self.invoke(a, .status, cancelled);
+        defer output.deinit();
+        return protocol.status(a, output.slice(), self.options.account);
     }
     pub fn status(self: *Selection, cancelled: Cancellation) !Status {
-        try self.ready(cancelled);
-        var output = try self.invoke(.status, cancelled);
-        defer output.deinit();
-        return protocol.status(std.heap.page_allocator, output.slice(), self.options.account);
+        return self.statusWithAllocator(self.allocator, cancelled);
     }
     pub fn models(self: *Selection, a: Allocator, cancelled: Cancellation) !Catalog {
         try self.ready(cancelled);
+        std.debug.assert(self.coordinator != null and self.version_checked);
         const gate = &self.coordinator.?.busy;
         try process.lock(self.io, gate, cancelled);
         defer gate.store(false, .release);
-        var output = self.invoke(.models, cancelled) catch |err|
-            return self.failureReason(err, cancelled);
+        std.debug.assert(gate.load(.acquire));
+        var output = self.invoke(a, .models, cancelled) catch |err|
+            return self.failureReason(a, err, cancelled);
         defer output.deinit();
         return protocol.models(a, output.slice());
     }
@@ -213,24 +237,33 @@ pub const Selection = struct {
         cancelled: Cancellation,
     ) !Lease {
         try self.ready(cancelled);
+        std.debug.assert(self.coordinator != null and self.version_checked);
         const gate = &self.coordinator.?.busy;
         try process.lock(self.io, gate, cancelled);
         defer gate.store(false, .release);
-        var output = self.invoke(.credential, cancelled) catch |err|
-            return self.failureReason(err, cancelled);
+        std.debug.assert(gate.load(.acquire));
+        var output = self.invoke(a, .credential, cancelled) catch |err|
+            return self.failureReason(a, err, cancelled);
         defer output.deinit();
         try process.check(self.io, cancelled);
-        return protocol.credential(
+        const lease = try protocol.credential(
             a,
             output.slice(),
             self.options.account,
             expected,
             self.nowSeconds(),
         );
+        std.debug.assert(lease.token.len > 0 and lease.token.len <= protocol.bearer_bytes_max);
+        return lease;
     }
-    fn failureReason(self: *Selection, original: anyerror, cancelled: Cancellation) anyerror {
+    fn failureReason(
+        self: *Selection,
+        a: Allocator,
+        original: anyerror,
+        cancelled: Cancellation,
+    ) anyerror {
         if (original != error.SiwcCommandFailed) return original;
-        const observed = self.status(cancelled) catch |err|
+        const observed = self.statusWithAllocator(a, cancelled) catch |err|
             return if (err == error.Canceled) err else original;
         return switch (observed.phase) {
             .signed_out, .pending, .reauthentication_required => error.ChatGPTSignInRequired,
@@ -238,7 +271,14 @@ pub const Selection = struct {
             .ready, .refresh_required => original,
         };
     }
-    fn invoke(self: *Selection, command: Command, cancelled: Cancellation) !process.Output {
+    fn invoke(
+        self: *Selection,
+        a: Allocator,
+        command: Command,
+        cancelled: Cancellation,
+    ) !process.Output {
+        std.debug.assert(self.resolved != null);
+        std.debug.assert(command == .version or self.version_checked);
         var argv: [10][]const u8 = undefined;
         argv[0] = self.resolved.?;
         var count: usize = 2;
@@ -255,7 +295,8 @@ pub const Selection = struct {
                 count = 9;
             }
         }
-        return process.run(std.heap.page_allocator, self.io, .{
+        std.debug.assert(count > 0 and count <= argv.len);
+        return process.run(a, self.io, .{
             .argv = argv[0..count],
             .home = if (self.options.auth_dir == null) self.options.home else null,
             .stdout_bytes_max = command.limit(),
@@ -330,9 +371,23 @@ test "coordination shares effective account ownership across selections" {
     const other = try coordinate(io, "/synthetic/siwc", "work");
     defer release(io, other);
     try std.testing.expect(first != other);
+    const split = try coordinate(io, "/synthetic/siwc/p", "ersonal");
+    defer release(io, split);
+    try std.testing.expect(first != split);
     var cancelled = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Canceled, process.lock(io, &first.busy, &cancelled));
     try std.testing.expect(!first.busy.load(.acquire));
+}
+
+test "coordination releases and reuses static table slots cleanly" {
+    const io = std.testing.io;
+    const held = try coordinate(io, "/synthetic/reuse", "personal");
+    try std.testing.expectEqual(@as(usize, 1), held.references);
+    release(io, held);
+    try std.testing.expectEqual(@as(usize, 0), held.references);
+    const reacquired = try coordinate(io, "/synthetic/reuse", "personal");
+    defer release(io, reacquired);
+    try std.testing.expectEqual(@as(usize, 1), reacquired.references);
 }
 
 test {

@@ -127,9 +127,9 @@ function inventory(work, prefix) {
     join(root, 'protean/adaptive/application.json'), join(root, 'protean/adaptive/program.bpi3'), 'smoke', backend];
   const commands = new Map();
   const add = (name, command, needs = []) => commands.set(name, {name, command, needs});
-  add('tigerstyle', ['bash', 'tools/tiger-style.sh', '--all', 'HEAD']);
-  add('tigerstyle-integration', ['bash', 'tools/test-tiger-style.sh',
-    ...(selection?.includes('tigerstyle-integration') ? [] : ['--if-changed', localCache])]);
+  add('tigerstyle', [zig, 'run', 'tools/tiger_style.zig', '--cache-dir', localCache, '--',
+    'audit', '--head', 'HEAD', ...(network === 'offline' ? ['--offline'] : [])]);
+  add('tigerstyle-integration', [zig, 'test', 'tools/tiger_style.zig', '--cache-dir', localCache]);
   add('setup', [zig, 'run', 'tools/native/dependencies.zig', '--cache-dir', localCache, '--', 'setup',
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
     inputs, zig, ...(network === 'offline' ? ['--offline'] : [])]);
@@ -196,13 +196,12 @@ try {
   while (pending.length) {
     const name = pending[0], [program, ...args] = commands.get(name).command;
     const start = performance.now();
-    const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
     if (name === 'setup') seedArchives(work);
     console.log('Starting', name);
-    const code = await runQualificationCommand(program, args, {cwd: work, env, signal: controller.signal,
-      deadline, allowedExitCodes: conditional ? [0, 77] : [0]});
-    if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
-    else { passed++; console.log('Passed', name, seconds(performance.now() - start)); }
+    await runQualificationCommand(program, args, {cwd: work, env, signal: controller.signal,
+      deadline, allowedExitCodes: [0]});
+    passed++;
+    console.log('Passed', name, seconds(performance.now() - start));
     ran.add(name);
     pending.shift();
   }
