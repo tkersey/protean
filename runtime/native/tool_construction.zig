@@ -266,7 +266,7 @@ pub fn run(
             actual.failure.bytes,
             built.interface.failure.bytes,
         )) return error.IncompatibleInterface;
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- runs session quanta until done or canceled
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
         const progress = try session.run(256);
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;

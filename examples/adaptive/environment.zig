@@ -855,13 +855,17 @@ const ConfigurationAdmission = struct {
         for (s.policy.profiles.items) |entry|
             try native.responses_contract.admitProfile(s.contract.route, entry);
         if (s.options.chatgpt_account) |account| {
-            s.selection = try native.siwc.Selection.init(s.a, s.io, .{
-                .account = account,
-                .executable = s.options.siwc_bin,
-                .auth_dir = s.options.siwc_auth_dir,
-                .home = s.options.home,
-                .path = s.options.path,
-            });
+            s.selection = try native.siwc.Selection.init(
+                s.options.scratch_allocator orelse s.a,
+                s.io,
+                .{
+                    .account = account,
+                    .executable = s.options.siwc_bin,
+                    .auth_dir = s.options.siwc_auth_dir,
+                    .home = s.options.home,
+                    .path = s.options.path,
+                },
+            );
             if (s.frozen == null and !s.options.validating) {
                 const status = try s.selection.?.status(null);
                 s.contract.binding = status.binding orelse return error.ChatGPTRegistrationRequired;

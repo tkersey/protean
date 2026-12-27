@@ -587,6 +587,7 @@ const BuildGraph = struct {
             "runtime/native",
             "tools/native",
             "tools/evaluation",
+            "tools/tiger_style.zig",
             "examples/adaptive",
             "test/protean",
             "test/protean/https_probe.zig",

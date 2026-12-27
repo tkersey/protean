@@ -116,24 +116,32 @@ fn equal(a: []const u8, b: []const u8) !void {
     if (!std.mem.eql(u8, a, b)) return error.IdentityMismatch;
 }
 
+const walk_depth_max: usize = 32;
+
+const WalkFrame = struct {
+    dir: Dir,
+    before: std.Io.File.Stat,
+    relative: []const u8,
+    names: []const []const u8,
+    index: usize = 0,
+};
+
 const Inventory = struct {
     files: std.ArrayList(Value) = .empty,
     bytes: u64 = 0,
     maximum_entries: usize = 10000,
 
-    fn walk(
-        inventory: *Inventory,
+    fn openWalkFrame(
+        inventory: *const Inventory,
         c: Context,
         root: Dir,
         relative: []const u8,
-        depth: usize,
-    ) anyerror!void {
-        if (depth > 32) return error.Capacity;
+    ) !WalkFrame {
         var dir = try root.openDir(c.io, if (relative.len == 0) "." else relative, .{
             .iterate = true,
             .follow_symlinks = false,
         });
-        defer dir.close(c.io);
+        errdefer dir.close(c.io);
         const before = try dir.stat(c.io);
         var names: std.ArrayList([]const u8) = .empty;
         var iterator = dir.iterate();
@@ -148,49 +156,85 @@ const Inventory = struct {
                 return std.mem.lessThan(u8, a, b);
             }
         }.less);
-        for (names.items) |name| {
+        return .{ .dir = dir, .before = before, .relative = relative, .names = names.items };
+    }
+
+    fn recordFile(
+        inventory: *Inventory,
+        c: Context,
+        dir: Dir,
+        name: []const u8,
+        path: []const u8,
+        stat: std.Io.File.Stat,
+        mode: u32,
+    ) !void {
+        var file = try dir.openFile(c.io, name, .{
+            .follow_symlinks = false,
+            .allow_directory = false,
+        });
+        defer file.close(c.io);
+        if (!stable(stat, try file.stat(c.io)) or stat.size > max_file) return error.InvalidFile;
+        var reader = file.reader(c.io, &.{});
+        const bytes = try reader.interface.allocRemaining(c.scratch, .limited(max_file));
+        defer c.scratch.free(bytes);
+        if (!stable(stat, try file.stat(c.io)) or !stable(
+            stat,
+            try dir.statFile(c.io, name, .{ .follow_symlinks = false }),
+        ) or bytes.len != stat.size) return error.InputChanged;
+        inventory.bytes = try std.math.add(u64, inventory.bytes, bytes.len);
+        if (inventory.bytes > 1024 * 1024 * 1024) return error.Capacity;
+        try inventory.files.append(
+            c.a,
+            try c.value(.{
+                .path = path,
+                .kind = "file",
+                .mode = mode,
+                .bytes = bytes.len,
+                .sha256 = try c.digest(bytes),
+            }),
+        );
+    }
+
+    fn walk(inventory: *Inventory, c: Context, root: Dir) !void {
+        // Explicit bounded stack preserves sorted directory-before-children order
+        // and verifies every ancestor directory's stability after its subtree finishes.
+        var stack: [walk_depth_max + 1]WalkFrame = undefined;
+        var depth: usize = 0;
+        defer while (depth > 0) {
+            depth -= 1;
+            stack[depth].dir.close(c.io);
+        };
+        stack[0] = try inventory.openWalkFrame(c, root, "");
+        depth = 1;
+        while (depth > 0) {
+            const frame = &stack[depth - 1];
+            if (frame.index == frame.names.len) {
+                if (!stable(frame.before, try frame.dir.stat(c.io))) return error.InputChanged;
+                depth -= 1;
+                frame.dir.close(c.io);
+                continue;
+            }
             if (inventory.files.items.len >= inventory.maximum_entries) return error.Capacity;
-            const path = if (relative.len == 0) name else try c.join(&.{ relative, name });
-            const stat = try dir.statFile(c.io, name, .{ .follow_symlinks = false });
-            const mode = stat.permissions.toMode() & 0o777;
+            const name = frame.names[frame.index];
+            frame.index += 1;
+            const path = if (frame.relative.len == 0)
+                name
+            else
+                try c.join(&.{ frame.relative, name });
+            const stat = try frame.dir.statFile(c.io, name, .{ .follow_symlinks = false });
+            const mode: u32 = @intCast(stat.permissions.toMode() & 0o777);
             if (stat.kind == .directory) {
                 try inventory.files.append(
                     c.a,
                     try c.value(.{ .path = path, .kind = "directory", .mode = mode }),
                 );
-                try inventory.walk(c, root, path, depth + 1);
+                if (depth > walk_depth_max) return error.Capacity;
+                stack[depth] = try inventory.openWalkFrame(c, root, path);
+                depth += 1;
             } else if (stat.kind == .file) {
-                var file = try dir.openFile(c.io, name, .{
-                    .follow_symlinks = false,
-                    .allow_directory = false,
-                });
-                defer file.close(c.io);
-                if (!stable(
-                    stat,
-                    try file.stat(c.io),
-                ) or stat.size > max_file) return error.InvalidFile;
-                var reader = file.reader(c.io, &.{});
-                const bytes = try reader.interface.allocRemaining(c.scratch, .limited(max_file));
-                defer c.scratch.free(bytes);
-                if (!stable(stat, try file.stat(c.io)) or !stable(
-                    stat,
-                    try dir.statFile(c.io, name, .{ .follow_symlinks = false }),
-                ) or bytes.len != stat.size) return error.InputChanged;
-                inventory.bytes = try std.math.add(u64, inventory.bytes, bytes.len);
-                if (inventory.bytes > 1024 * 1024 * 1024) return error.Capacity;
-                try inventory.files.append(
-                    c.a,
-                    try c.value(.{
-                        .path = path,
-                        .kind = "file",
-                        .mode = mode,
-                        .bytes = bytes.len,
-                        .sha256 = try c.digest(bytes),
-                    }),
-                );
+                try inventory.recordFile(c, frame.dir, name, path, stat, mode);
             } else return error.InvalidFile;
         }
-        if (!stable(before, try dir.stat(c.io))) return error.InputChanged;
     }
     fn load(c: Context, path: []const u8, maximum: usize) !Inventory {
         const named = try Dir.cwd().statFile(c.io, path, .{ .follow_symlinks = false });
@@ -199,7 +243,7 @@ const Inventory = struct {
         defer root.close(c.io);
         if (!stable(named, try root.stat(c.io))) return error.InputChanged;
         var result: Inventory = .{ .maximum_entries = maximum };
-        try result.walk(c, root, "", 0);
+        try result.walk(c, root);
         if (!stable(named, try root.stat(c.io)) or !stable(
             named,
             try Dir.cwd().statFile(c.io, path, .{ .follow_symlinks = false }),
@@ -803,6 +847,44 @@ test "source admission binds exact names bytes modes and complete inventory" {
     );
     try temporary.dir.writeFile(c.io, .{ .sub_path = "extra", .data = "" });
     try std.testing.expectError(error.Capacity, Inventory.load(c, path, 1));
+}
+
+test "iterative inventory walk preserves sorted pre-order and enforces depth bound" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const c: Context = .{
+        .a = arena.allocator(),
+        .scratch = std.testing.allocator,
+        .io = std.testing.io,
+    };
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const root_path = try temporary.dir.realPathFileAlloc(c.io, ".", c.a);
+    try temporary.dir.createDirPath(c.io, "a/b");
+    try temporary.dir.writeFile(c.io, .{ .sub_path = "a/1", .data = "1" });
+    try temporary.dir.writeFile(c.io, .{ .sub_path = "a/b/2", .data = "2" });
+    try temporary.dir.writeFile(c.io, .{ .sub_path = "z", .data = "z" });
+    const inventory = try Inventory.load(c, root_path, 16);
+    const expected = [_][]const u8{ "a", "a/1", "a/b", "a/b/2", "z" };
+    try std.testing.expectEqual(expected.len, inventory.files.items.len);
+    for (expected, inventory.files.items) |want, row| {
+        try std.testing.expectEqualStrings(want, try text(row, "path"));
+    }
+
+    var deep = std.testing.tmpDir(.{});
+    defer deep.cleanup();
+    const deep_root = try deep.dir.realPathFileAlloc(c.io, ".", c.a);
+    var rel: std.ArrayList(u8) = .empty;
+    for (0..walk_depth_max) |index| {
+        if (index != 0) try rel.append(c.a, '/');
+        try rel.append(c.a, 'd');
+    }
+    try deep.dir.createDirPath(c.io, rel.items);
+    const at_limit = try Inventory.load(c, deep_root, 64);
+    try std.testing.expectEqual(walk_depth_max, at_limit.files.items.len);
+    try rel.appendSlice(c.a, "/d");
+    try deep.dir.createDirPath(c.io, rel.items);
+    try std.testing.expectError(error.Capacity, Inventory.load(c, deep_root, 64));
 }
 
 test "source and archive admission reject links and corrupt offline transport" {
