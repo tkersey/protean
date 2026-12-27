@@ -1353,7 +1353,7 @@ pub const Driver = opaque {
         if (comptime watching) if (kosmos_refusals.times != 0 and kosmos_refusals.site == site) {
             kosmos_refusals.times -= 1;
             kosmos_refusals.fired += 1;
-            if (kosmos.Capsule.read(std.heap.page_allocator, "")) |_| {
+            if (kosmos.Capsule.read(std.testing.allocator, "")) |_| {
                 return error.InvalidInput;
             } else |_| {}
             return kosmos.Scope.reraise(kosmos_refusals.err, kosmos.Diagnostics.refusal());

@@ -5111,7 +5111,7 @@ fn completeLargeUtf8Result(
     const text = try a.alloc(u8, 4 * 1024 * 1024 + 1);
     @memset(text, 'x');
     const accepted = try service.submit(a, "large-result", .{ .bytes = text });
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- pump until the submitted task ends
         var frame = std.heap.ArenaAllocator.init(parent);
         defer frame.deinit();
         const step = try service.pump(frame.allocator());

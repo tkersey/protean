@@ -248,7 +248,6 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     mkdirSync(join(repo, 'tools/native'), {recursive: true});
     for (const file of readdirSync(join(root, 'tools/native')).filter(name => /\.(mjs|json)$/.test(name)))
       copyFileSync(join(root, 'tools/native', file), join(repo, 'tools/native', file));
-    writeFileSync(join(repo, 'tools/tiger-style.sh'), 'test "$1 $2" = "--all HEAD"\n');
     mkdirSync(join(repo, 'conformance/protean'), {recursive: true});
     const archives = ['horos-a.tar.gz', 'kosmos-b.tar.gz', 'sqlite.zip'];
     const digest = name => createHash('sha256').update(name).digest('hex');
@@ -259,7 +258,6 @@ test('the qualification loop preserves selected groups, Linux owner assignments 
     writeFileSync(join(repo, 'conformance/protean/native-dependencies.lock.json'),
       JSON.stringify({sqlite: {archive: {root: 'sqlite', sha256: digest(archives[2])}}}));
     writeFileSync(join(repo, '.gitignore'), archives.map(name => '/.protean-native/inputs/' + name).join('\n'));
-    writeFileSync(join(repo, 'tools/test-tiger-style.sh'), 'exit "${TIGER_EXIT:-77}"\n');
     mkdirSync(join(repo, '.protean-native/inputs/kosmos/src'), {recursive: true});
     writeFileSync(join(repo, '.protean-native/inputs/kosmos/src/semantic-core.kar'), 'fixture');
     for (const name of archives) writeFileSync(join(repo, '.protean-native/inputs', name), name);
@@ -290,13 +288,6 @@ console.log('downstream reference', readFileSync(process.argv[3], 'utf8'));
     git('init', '--quiet');
     git('add', '.');
     git('commit', '--quiet', '-m', 'fixture');
-    const result = spawnSync(process.execPath, ['tools/native/qualify.mjs', join(scratch, 'local'),
-      join(scratch, 'global'), '', '--group', 'tigerstyle'],
-    {cwd: repo, encoding: 'utf8', timeout: 120_000, env: {...env, PROTEAN_ZIG_EXE: 'zig'}});
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /^Passed tigerstyle \d+\.\d{3}s$/m);
-    assert.match(result.stdout, /^Passed lane selected \d+\.\d{3}s$/m);
-    assert.match(result.stdout, /^Selected groups passed: tigerstyle$/m);
     const artifacts = join(scratch, 'artifacts');
     const assignments = ['owner-tasks', 'workspace-general', 'laws', 'concurrency'];
     for (const lane of assignments) mkdirSync(join(artifacts, lane + '-tests'), {recursive: true});
@@ -367,7 +358,12 @@ import {existsSync, mkdirSync, writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 const args = process.argv.slice(2);
-if (args[0] === 'build') {
+if (args[1] === 'tools/tiger_style.zig') {
+  console.log('tiger args', JSON.stringify(args));
+  if (args[0] === 'test') process.exitCode = Number(process.env.TIGER_EXIT ?? 0);
+  else console.log('audit paths', JSON.stringify([process.env.TIGER_STYLE_AUDITOR_DIR, process.env.TIGER_STYLE_CACHE_DIR,
+    process.env.TIGER_STYLE_ZIG_EXE]));
+} else if (args[0] === 'build') {
   console.log('zig args', JSON.stringify(args));
   if (args.includes('check-native-units') && process.env.FAIL_STORAGE) throw Error('storage failed');
   if (args.includes('protean')) {
@@ -388,6 +384,25 @@ if (args[0] === 'build') {
 }
 `);
     chmodSync(fakeZig, 0o755);
+    const runner = ['tools/tiger_style.zig', '--cache-dir', join(scratch, 'local')];
+    const audit = ['run', ...runner, '--', 'audit', '--head', 'HEAD'];
+    const tigerCalls = output => [...output.matchAll(/^tiger args (.+)$/gm)].map(row => JSON.parse(row[1]));
+    for (const packages of ['', scratch]) {
+      const result = spawnSync(process.execPath, ['tools/native/qualify.mjs', join(scratch, 'local'),
+        join(scratch, 'global'), packages, '--group', 'tigerstyle'],
+      {cwd: repo, encoding: 'utf8', timeout: 120_000, env: {...env, PROTEAN_ZIG_EXE: fakeZig,
+        TIGER_STYLE_AUDITOR_DIR: 'mirror', TIGER_STYLE_CACHE_DIR: 'audit cache',
+        TIGER_STYLE_ZIG_EXE: packages ? 'bin/zig' : 'zig'}});
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+      assert.deepEqual(tigerCalls(result.stdout), [packages ? [...audit, '--offline'] : audit]);
+      assert.deepEqual(JSON.parse(result.stdout.match(/^audit paths (.+)$/m)[1]),
+        [join(realpathSync(repo), 'mirror'), join(realpathSync(repo), 'audit cache'),
+          packages ? join(realpathSync(repo), 'bin/zig') : 'zig']);
+      assert.match(result.stdout, /^Passed tigerstyle \d+\.\d{3}s$/m);
+      assert.match(result.stdout, /^Passed lane selected \d+\.\d{3}s$/m);
+      assert.match(result.stdout, /^Selected groups passed: tigerstyle$/m);
+      assert.match(result.stdout, /^Passed 1 groups, skipped 0 /m);
+    }
     const delivery = mkdtempSync(join(scratch, 'delivery-'));
     const archive = join(delivery, 'release.tar.gz'), identity = join(delivery, 'identity.json');
     const qualify = failStorage => spawnSync(process.execPath, ['--import',
@@ -440,9 +455,14 @@ if (args[0] === 'build') {
     assert.deepEqual(core.slice(1, core.indexOf('-Doptimize=safe')), ['check-protean', 'check-native-hash',
       'check-native-https', 'check-realization-blind', 'build-native-owner-laws-concurrency-check']);
     assert.deepEqual(ahead.slice(1, ahead.indexOf('-Doptimize=safe')), ['protean', 'build-native-ahead-check']);
-    assert(output.indexOf('Passed ahead-roots ') < output.indexOf('Starting product + ahead-tests'));
-    assert(output.indexOf('Starting product + ahead-tests') < output.indexOf('Passed tigerstyle '));
-    assert(output.indexOf('Skipped tigerstyle-integration ') < output.indexOf('Starting native-build-and-tests'));
+    assert.deepEqual(tigerCalls(output), [audit, ['test', ...runner]]);
+    let previous = -1;
+    for (const message of ['Passed ahead-roots ', 'Starting product + ahead-tests', 'Passed tigerstyle ',
+      'Passed tigerstyle-integration ', 'Starting native-build-and-tests']) {
+      const current = output.indexOf(message);
+      assert(current > previous, message);
+      previous = current;
+    }
     const cache = args => args[args.indexOf('--cache-dir') + 1];
     assert.notEqual(cache(core), cache(ahead));
     assert(!core.some(arg => arg.startsWith('-Dahead=')));
@@ -451,9 +471,11 @@ if (args[0] === 'build') {
     assert(suite);
     const groups = JSON.parse(readFileSync(join(root, 'tools/native/qualification_groups.json')));
     assert.deepEqual(JSON.parse(suite[1]), [...groups.laws, ...groups.concurrency.map(index => groups.owner[index])]);
-    assert.match(mac(['--lane', 'native'], {TIGER_EXIT: '0'}), /^Passed tigerstyle-integration /m);
-    assert.throws(() => mac(['--lane', 'native'], {TIGER_EXIT: '1'}), error =>
-      /exit 1/.test(error.stderr) && !/^Passed lane native /m.test(error.stdout));
+    for (const code of ['1', '77']) {
+      assert.throws(() => mac(['--lane', 'native'], {TIGER_EXIT: code}), error =>
+        error.stderr.includes('exit ' + code) && /^Starting tigerstyle-integration$/m.test(error.stdout) &&
+        !/^(Passed lane native |Passed tigerstyle-integration |Starting native-build-and-tests)/m.test(error.stdout));
+    }
     assert.match(output, /suite binary .*product\/verification\/native-ahead/);
     for (const group of ['native-smoke', 'native-placement', 'realization-placement', 'concurrency', 'ahead'])
       assert.equal([...output.matchAll(new RegExp('^Passed ' + group + ' ', 'gm'))].length, 1, group);

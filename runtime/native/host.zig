@@ -97,6 +97,7 @@ pub fn Connection(comptime Types: type) type {
                 .ProtocolState,
                 "correct_request",
             );
+            std.debug.assert(self.initialized);
             if (self.shutdown != null and
                 (request.method == .@"task.submit" or
                     request.method == .@"task.message" or
@@ -119,6 +120,7 @@ pub fn Connection(comptime Types: type) type {
                 .UnsupportedCapability,
                 "correct_request",
             );
+            std.debug.assert(self.initialized and self.client != null);
             const result = client.call(a, request.method, request.params) catch |err| {
                 return self.clientFailure(a, request, client, err);
             };
@@ -153,6 +155,7 @@ pub fn Connection(comptime Types: type) type {
                 failureRecovery(.StateConflict),
             );
             self.shutdown = mode;
+            std.debug.assert(self.shutdown.? == mode);
             var result = json.object();
             try json.put(a, &result, "mode", json.string(@tagName(mode)));
             try json.put(a, &result, "accepted", .{ .bool = true });
@@ -312,6 +315,7 @@ pub fn Connection(comptime Types: type) type {
             }
             if (!accepted) {
                 self.closing = true;
+                std.debug.assert(self.closing and !self.initialized);
                 var fault = try protocol.failure(a, request.id, .ProtocolState, "correct_request");
                 var versions_out: std.array_list.Managed(json.Value) = .init(a);
                 try versions_out.append(json.string(protocol.version));
@@ -322,6 +326,7 @@ pub fn Connection(comptime Types: type) type {
                 return fault;
             }
             self.initialized = true;
+            std.debug.assert(self.initialized and !self.closing);
             var result = json.object();
             try json.put(a, &result, "protocol_version", json.string(protocol.version));
             try json.put(a, &result, "server_instance_id", json.string(self.instance));
@@ -677,6 +682,8 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                     if (frozen) |saved| {
                         if (!std.mem.eql(u8, saved.profile, admitted.bytes) or
                             !std.mem.eql(u8, saved.profile_id, admitted.id)) return 64;
+                        std.debug.assert(std.mem.eql(u8, saved.profile, admitted.bytes));
+                        std.debug.assert(std.mem.eql(u8, saved.profile_id, admitted.id));
                     }
                     self.profile.*.id = admitted.id;
                     self.profile.*.bytes = admitted.bytes;
@@ -686,6 +693,8 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                     self.profile.*.authority.inference = self.options.offline or
                         self.options.authorize_inference;
                     self.profile.*.validate() catch return 64;
+                    std.debug.assert(self.profile.*.id.len > 0 and
+                        !self.profile.*.authority.revoked);
                     self.application.execution_mode = if (self.options.offline) .offline else .live;
                     if (self.service.*) |*owner| owner.profile = self.profile.*;
                 }
@@ -734,6 +743,11 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                 self.application.image_identity,
             );
             for (self.grants) |*grant| grant.resource_identity = self.resource_identity;
+            for (self.grants) |grant| std.debug.assert(std.mem.eql(
+                u8,
+                &grant.resource_identity,
+                &self.resource_identity,
+            ));
             if (self.options.placement_path) |path| {
                 if (self.service.* == null) return 64;
                 self.profile.*.placement = try @import("placement_configuration.zig").load(
@@ -948,6 +962,7 @@ pub fn humanCommand(
     if (command == .@"import-checkpoint") {
         imported = try service.importCheckpoint(frame, operation_id, options.checkpoint_input.?);
         id = imported.?.receipt.task;
+        std.debug.assert(imported != null);
     } else if (command == .run) {
         id = try operation.submit();
     } else {
@@ -985,6 +1000,8 @@ fn HumanOperation(comptime Types: type) type {
             id: [16]u8,
             imported: ?tasks.Admission,
         ) !u8 {
+            std.debug.assert((command == .@"import-checkpoint") == (imported != null));
+            if (imported) |admitted| std.debug.assert(std.mem.eql(u8, &admitted.receipt.task, &id));
             const shutdown_incomplete = if (command == .run or
                 command == .@"resume" or
                 command == .cancel or
@@ -1226,7 +1243,7 @@ fn driveHuman(
         };
     };
     var shutdown_at: ?i64 = null;
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- drives CLI task until parked or interrupted
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const frame = arena.allocator();
@@ -1310,6 +1327,7 @@ fn queueClosed(
         client.service.owned.items
     else
         &.{};
+    std.debug.assert(connection.recovery_offset <= owned.len);
     // Each fixed-width ID occupies 35 bytes including its separator. The fixed
     // envelope (including LF) fits 256 bytes for every mode/disposition. The
     // page cap also keeps structural tokens below the JSON frame profile.
@@ -1349,6 +1367,8 @@ fn queueClosed(
         connection.client != null,
     );
     connection.recovery_offset = end;
+    std.debug.assert(connection.recovery_offset <= owned.len);
+    std.debug.assert(complete == (connection.recovery_offset == owned.len));
     return complete;
 }
 /// Task settlement and complete protocol delivery are separate exit obligations.
@@ -1678,7 +1698,7 @@ fn serve(
         .connection = connection,
         .worker = worker,
     };
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- stdio host loop until shutdown or EOF
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         if (try host.tick(arena.allocator())) |code| {
@@ -1722,6 +1742,7 @@ pub fn HostLoop(comptime Types: type) type {
             if (self.connection.closing and self.code == 0) self.code = 64;
             if (self.shutdown_at != null and
                 self.connection.shutdown == null) self.connection.shutdown = .park;
+            std.debug.assert(self.shutdown_at == null or self.connection.shutdown != null);
             const mode = self.connection.shutdown orelse .park;
             try self.progress(frame, time, mode);
             if (try self.shutdown(frame, time, mode)) |code| return code;
@@ -1933,6 +1954,7 @@ pub fn HostLoop(comptime Types: type) type {
                     ))
                 {
                     if (!service.namespace.store.fenced) try slot.park(frame);
+                    std.debug.assert(self.shutdown_at != null and !slot.busy());
                     self.parked = true;
                     if (self.code == 0 and try service.shutdownIncomplete(frame)) self.code = 2;
                 }
@@ -2004,6 +2026,7 @@ pub fn HostLoop(comptime Types: type) type {
                     return disposition;
                 }
                 if (self.parked) {
+                    std.debug.assert(self.worker == null or !self.worker.?.busy());
                     if (!self.closed_notice and
                         self.writable and
                         self.connection.initialized and

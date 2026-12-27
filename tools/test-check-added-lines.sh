@@ -19,7 +19,7 @@ cat > runtime/native/new.zig <<'ZIG'
 const b = 2;
 // explains b
 fn f(x: u8) void {
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- stop on the matching input
         if (std.meta.eql(x, 1)) return error.PublicationRefused;
     }
 }

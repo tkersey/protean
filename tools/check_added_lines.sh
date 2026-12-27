@@ -27,7 +27,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             token = substr(body, RSTART, RLENGTH)
             body = substr(body, RSTART + RLENGTH)
             if (token == "//") {
-                comment[row] = body !~ /^ *(zig fmt: (on|off)|tiger: event-loop)$/
+                comment[row] = body !~ /^ *(zig fmt: (on|off)|tiger: event-loop -- [^[:space:]].*)$/
                 return source
             }
             if (token == "\\\\") return source "_"

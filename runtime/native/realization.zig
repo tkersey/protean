@@ -12,7 +12,7 @@ const jobs = @import("protean_jobs");
 const Certification = kosmos.Diagnostics.Certification;
 const assert = std.debug.assert;
 
-const job_allocator = std.heap.smp_allocator;
+const job_allocator = jobs.worker_allocator;
 pub const jobs_max = 4;
 
 const capacities: kosmos.Host.Capacities = .{ .prepared = 2, .resident = 1, .runtime = 4 };

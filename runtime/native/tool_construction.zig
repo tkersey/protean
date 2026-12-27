@@ -313,7 +313,7 @@ pub fn run(
         std.debug.panic("tool resident discard failed: {s}", .{@errorName(err)});
     };
     var control: data.invocation.Control = .none;
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- runs session quanta until done or canceled
         if (cancellation) |flag| if (flag.load(.acquire)) return error.Canceled;
         var step = std.heap.ArenaAllocator.init(a);
         defer step.deinit();

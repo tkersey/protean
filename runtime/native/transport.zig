@@ -105,7 +105,7 @@ pub const Transport = struct {
     pub fn next(self: *Transport) !?[]const u8 {
         if (self.pending) |bytes| return bytes;
         if (self.eof) return null;
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- drains stdin until frame, EAGAIN, or EOF
             if (self.input_start == self.input_end) {
                 const count = c.read(0, &self.input, self.input.len);
                 if (count < 0) switch (std.c.errno(count)) {
@@ -290,7 +290,7 @@ test "write opportunity after owner work distinguishes queued output from a stal
     try std.testing.expectEqualStrings("ok\n", &received);
 
     const fill: [4096]u8 = @splat(0);
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- fills pipe buffer until EAGAIN
         const written = c.write(1, &fill, fill.len);
         if (written < 0) {
             if (std.c.errno(written) == .INTR) continue;
@@ -300,7 +300,7 @@ test "write opportunity after owner work distinguishes queued output from a stal
         try std.testing.expect(written > 0);
     }
     // A failed PIPE_BUF-sized write may leave room for a smaller frame.
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- fills remaining pipe bytes until EAGAIN
         const written = c.write(1, &fill, 1);
         if (written < 0) {
             if (std.c.errno(written) == .INTR) continue;

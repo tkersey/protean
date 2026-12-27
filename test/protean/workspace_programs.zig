@@ -135,7 +135,7 @@ test "BUILD-S02 pure slices execute captured raw computation through native cons
     defer a.free(input);
     var session = try kosmos_invocation.Execution.start(&program, a, input);
     defer session.deinit();
-    while (true) switch (try session.run(8)) { // tiger: event-loop
+    while (true) switch (try session.run(8)) { // tiger: event-loop -- run to completion
         .progressed => {},
         .yielded => session.resumeYield(),
         .completed => |value| {
@@ -935,7 +935,7 @@ fn execute(
     var session = try kosmos_invocation.Execution.start(program, a, input);
     defer session.deinit();
     var quanta: u64 = 0;
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- run to completion
         quanta += 1;
         switch (try session.run(8)) {
             .progressed => {},

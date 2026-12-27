@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 pub const Site = enum { preparation, realization, verification };
 
 pub const Thread = std.Thread;
+pub const worker_allocator: std.mem.Allocator = std.heap.c_allocator;
 
 pub var probe: if (builtin.is_test) ?*const fn (Site) std.Thread.SpawnError!void else void =
     if (builtin.is_test) null else {};

@@ -25,7 +25,7 @@ pub fn run(
     var yields: u32 = 0;
     // A scheduler turn may now be only an outer evaluator slice. It is not a
     // guest transition or an effect, so it cannot impose a task lifetime quota.
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- pumps authored demo until task terminates
         // Requests and projections are already durably owned by the service.
         // Keep only this iteration's decoded values; a long adaptive demo must
         // not retain every historical decoding in the caller's report arena.

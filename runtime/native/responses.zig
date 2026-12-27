@@ -89,6 +89,7 @@ pub fn decode(
     try route.validate(contract);
     if (raw.version != 2) return error.InvalidResponseFormat;
     if (raw.format != route.format(contract.route)) return error.InvalidResponseFormat;
+    std.debug.assert(raw.version == 2 and raw.format == route.format(contract.route));
     if (raw.status < 200 or raw.status >= 300) {
         const body = parseBody(a, raw.body.bytes) catch |err| switch (err) {
             error.InvalidJson, error.DuplicateKey, error.Capacity => .null,
@@ -136,6 +137,7 @@ pub fn decode(
             .unsupported = .output,
         },
     };
+    std.debug.assert(is(body, "status", "completed") and output == .array);
     return .{ .body = body };
 }
 
@@ -551,6 +553,7 @@ pub fn OutputNormalizer(comptime P: type) type {
             invocation: P.Request,
             output: json.Value,
         ) !P.Result {
+            std.debug.assert(output == .array);
             var items: std.ArrayList(P.OutputItem) = .empty;
             var calls: usize = 0;
             var refusal: ?[]const u8 = null;
@@ -620,6 +623,12 @@ pub fn acquireSettings(
     if (environment.source == .chatgpt_plan and
         !lease.valid(environment.source.chatgpt_plan.selection.nowSeconds()))
         return .{ .definitely_not_sent = error.ExpiredSiwcCredential };
+    std.debug.assert(equal(config.endpoint.bytes, environment.approved_endpoint));
+    std.debug.assert(ctx.authority.inference and !ctx.authority.revoked and
+        ctx.authority.disclosure);
+    std.debug.assert(config.contract.route != .chatgpt_plan_sse or
+        equal(config.endpoint.bytes, route.endpoint));
+    std.debug.assert(lease.token.len > 0);
     return captureHttp(ctx, config, environment.trust_root, rendered, lease.token);
 }
 
@@ -690,6 +699,11 @@ fn captureHttp(
     rendered: []const u8,
     token: []const u8,
 ) !registry.Acquisition {
+    std.debug.assert(config.endpoint.bytes.len > 0 and token.len > 0);
+    std.debug.assert(ctx.authority.inference and !ctx.authority.revoked and
+        ctx.authority.disclosure);
+    std.debug.assert(config.contract.route != .chatgpt_plan_sse or
+        equal(config.endpoint.bytes, route.endpoint));
     return switch (https.post(ctx.allocator, ctx.io, .{
         .endpoint = config.endpoint.bytes,
         .token = token,

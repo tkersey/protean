@@ -45,7 +45,9 @@ fn emit(value: anytype) !void {
 fn stopAt(point: []const u8) !void {
     if (verifying or !std.mem.eql(u8, phase, point)) return;
     try emit(.{ .cut = phase, .witness = witness });
-    while (true) try process_io.sleep(.fromSeconds(1), .awake); // tiger: event-loop
+    while (true) { // tiger: event-loop -- await the harness crash signal
+        try process_io.sleep(.fromSeconds(1), .awake);
+    }
 }
 fn stopDriven() anyerror!void {
     try stopAt(if (witness.recovery == null) "original-driven" else "lookup-driven");

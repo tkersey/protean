@@ -44,11 +44,17 @@ try {
     config.adaptive.skills = [];
     const configPath = join(app.data, 'plan.json'), absent = join(app.data, 'absent');
     writeFileSync(configPath, JSON.stringify(config));
-    const probe = (...args) => spawnSync(app.command, args, {cwd: app.data, env: {PATH: '/nonexistent', HOME: home}, encoding: 'utf8', timeout: 30_000});
+    const probe = (...args) => {
+      const result = spawnSync(app.command, args, {
+        cwd: app.data, env: {PATH: '/nonexistent', HOME: home}, encoding: 'utf8', timeout: 30_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.signal, null, result.stderr);
+      return result;
+    };
     for (const args of [[], ['--chatgpt-account', 'personal', '--siwc-bin', absent], ['--siwc-auth-dir', absent]]) {
       const result = probe('validate', '--config', configPath, ...args);
-      assert.equal(result.status, 0, JSON.stringify({signal: result.signal, error: result.error?.code, stderr: result.stderr,
-        stdout: result.stdout}));
+      assert.equal(result.status, 0, JSON.stringify({stderr: result.stderr, stdout: result.stdout}));
     }
     assert(!existsSync(join(home, '.config')), 'validation does not create a default store');
     assert(!existsSync(absent), 'validation does not create a selected store');

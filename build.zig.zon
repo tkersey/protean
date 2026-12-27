@@ -24,6 +24,7 @@
         "src",
         "runtime/native",
         "tools/native",
+        "tools/tiger_style.zig",
         "tools/evaluation",
         "tools/check_zig_paths.sh",
         "tools/check_turn_writers.sh",

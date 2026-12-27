@@ -451,7 +451,7 @@ pub const Connection = struct {
     }
 
     fn ready(self: *Connection, fd: c_int, event: c_short, deadline: i64) !void {
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- polls fd until ready, cancel, or deadline
             if (self.cancelled) |flag| if (flag.load(.acquire)) return error.Cancelled;
             const remaining = deadline - std.Io.Clock.awake.now(self.io).toMilliseconds();
             if (remaining <= 0) return error.PeerTimeout;
@@ -732,7 +732,7 @@ test "peer transport close is physical termination rather than semantic cancella
     if (pid == 0) {
         if (c.protean_native_signals_begin(Handler.cancel) != 0) c._exit(2);
         if (c.write(ready[1], "x", 1) != 1) c._exit(3);
-        while (true) _ = c.pause(); // tiger: event-loop
+        while (true) _ = c.pause(); // tiger: event-loop -- test child awaits SIGKILL
     }
     _ = c.close(ready[1]);
     writer_open = false;

@@ -14,7 +14,7 @@ pub const jobs_default: u32 = 3;
 pub const bytes_default: u64 = 256 * 1024 * 1024;
 pub const entries_default: u32 = 256;
 
-const job_allocator = std.heap.smp_allocator;
+const job_allocator = jobs.worker_allocator;
 
 pub const Request = union(enum) {
     compile: struct {

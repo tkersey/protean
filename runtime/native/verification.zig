@@ -5,7 +5,7 @@ const Mailbox = @import("worker.zig").Mailbox;
 const jobs = @import("protean_jobs");
 const assert = std.debug.assert;
 
-pub const allocator = std.heap.smp_allocator;
+pub const allocator = jobs.worker_allocator;
 pub const jobs_max = 4;
 pub const whole_cpu_us: u64 = 600 * std.time.us_per_s;
 pub const refused_ms: i64 = 100;

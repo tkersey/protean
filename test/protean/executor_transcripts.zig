@@ -1289,8 +1289,8 @@ fn laneRealization() !evaluator.Realization {
     return launched.witness.realization();
 }
 
-pub fn agree() !void {
-    var heap = std.heap.SafeAllocator.init(std.heap.page_allocator, .{
+pub fn agree(backing: std.mem.Allocator) !void {
+    var heap = std.heap.SafeAllocator.init(backing, .{
         .stack_trace_frames = 0,
         .check_write_after_free = false,
     });
@@ -1416,7 +1416,7 @@ fn discardFlooredRoot(root: *evaluator.Root) void {
 }
 
 test "executor transcripts agree across core direct and lockstep" {
-    agree() catch |err| {
+    agree(std.heap.page_allocator) catch |err| {
         std.debug.print("law failed with error.{s}\n", .{@errorName(err)});
         return err;
     };

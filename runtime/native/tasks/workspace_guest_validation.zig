@@ -492,7 +492,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     @panic("invalid validation candidate");
                 const finished = if (executable.sliced() and ctx.quantum != 0) sliced: {
                     try host.beginAdvance(execution, ctx.control, ctx.quantum);
-                    while (true) { // tiger: event-loop
+                    while (true) { // tiger: event-loop -- pump to the next execution cut
                         if (try sliceTurn(host, execution, ctx.a)) |done| break :sliced done;
                     }
                 } else try host.publish(

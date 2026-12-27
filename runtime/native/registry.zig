@@ -344,7 +344,7 @@ pub const SendGate = struct {
         observed_hold: ?*std.Io.Event,
     ) !void {
         std.debug.assert(sealed_at > 0);
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- wait for the seal or a fence
             try self.handoff.lockShared(io);
             const value = self.generation;
             if (value != staged and value != fenced and value - 1 >= sealed_at) return;

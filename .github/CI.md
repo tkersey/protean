@@ -69,9 +69,10 @@ exact Zig 0.17.1 and safe optimization.
 ## Required inventory
 
 The [TigerStyle gate](../docs/tiger-style.md) runs alongside the qualification
-lanes. It checks every tracked Zig file at the exact committed PR head, main
-push head, or manual-run head, including unchanged code. It runs the pinned
-auditor's tests and launcher integration probes, tests the added-lines check,
+lanes. It checks the raw Git blob of every tracked Zig file at the exact
+committed head, including unchanged code, with `--forbid-global-capabilities`.
+It runs the pinned auditor's tests and `zig test tools/tiger_style.zig`,
+tests the added-lines check,
 runs `tools/check_added_lines.sh` against the base and head, then runs
 `tools/check-python-types.sh` and the storage model unit tests.
 
@@ -256,7 +257,7 @@ and the Linux lanes of local full qualification.
 
 | Lane | Groups | Checks |
 | --- | --- | --- |
-| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement`, `concurrency`, `ahead` | TigerStyle and its launcher fixtures; authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; one build of the LLVM product with the packaged core compiled ahead of time; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`; the plan, runtime-switch and job-provider tests; the ahead-of-time certification checks. |
+| `native` | `tigerstyle`, `tigerstyle-integration`, `native-build-and-tests`, `native-smoke`, `native-placement`, `realization-placement`, `concurrency`, `ahead` | TigerStyle and its runner tests; authoring, the bundled-Clang witness, baseline-CPU SHA-256, the HTTPS endpoint and the realization laws; one build of the LLVM product with the packaged core compiled ahead of time; the product smoke; placement on the default realization and launched with `--kosmos-realization direct`; the plan, runtime-switch and job-provider tests; the ahead-of-time certification checks. |
 | `storage` | `storage` | Native runtime units, including Apple-specific durability tests, core process-death recovery and the default power-cut workloads. Requires uv and the system C compiler. |
 | `promotion` | `promotion` | The one-entry AOT promotion proof. |
 | `downstream` | `downstream-identity` | The downstream consumer built from fresh sources and its identity comparison with the product. |
@@ -269,7 +270,7 @@ checks. Full local qualification on macOS runs the same six lanes in this order 
 The first lane's deadline counts from `zig build` start. The native lane runs two
 Zig build commands with up to four jobs each. After setup and ahead-root
 preparation, one branch starts the packaged-core product and ahead tests. The
-other runs TigerStyle and its launcher checks, then builds the authoring, hash,
+other runs TigerStyle and its runner tests, then builds the authoring, hash,
 HTTPS and realization-blind checks. It compiles one default-core LLVM owner
 test executable for the law and concurrency groups. Each branch starts its
 dependent tests when its build finishes. Both share the lane deadline and a

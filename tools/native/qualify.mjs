@@ -229,12 +229,13 @@ function inventory(work, prefix, host = measuredHost) {
   const generator = host === supportedHosts[1] ? ['-Ddirect-ahead-generator=true'] : [];
   const ahead = (name, command) => add(name, [...command, ...generator, '-Dahead=' + aheadRoots],
     ['ahead-roots'], home(name));
-  add('tigerstyle', ['bash', 'tools/tiger-style.sh', '--all', 'HEAD']);
-  add('tigerstyle-integration', ['bash', 'tools/test-tiger-style.sh',
-    ...(selection?.includes('tigerstyle-integration') ? [] : ['--if-changed', localCache])]);
+  const offlineArgs = systemPackages ? ['--offline'] : [];
+  add('tigerstyle', [zig, 'run', 'tools/tiger_style.zig', '--cache-dir', localCache, '--',
+    'audit', '--head', 'HEAD', ...offlineArgs]);
+  add('tigerstyle-integration', [zig, 'test', 'tools/tiger_style.zig', '--cache-dir', localCache]);
   add('setup', [zig, 'run', 'tools/native/dependencies.zig', '--cache-dir', localCache, '--', 'setup',
     'conformance/protean/dependencies.lock.json', 'conformance/protean/native-dependencies.lock.json',
-    inputs, zig, ...(systemPackages ? ['--offline'] : [])]);
+    inputs, zig, ...offlineArgs]);
   add('storage', build('check-native-units', 'check-native-recovery-crash',
     ...(host === supportedHosts[0] ? ['check-storage-power'] : []),
     '-Dqualify-storage=true'), ['setup']);
@@ -398,7 +399,7 @@ if (listing) {
   process.exit(0);
 }
 
-let lease, pending = [], passed = 0, skipped = 0;
+let lease, pending = [], passed = 0;
 const ran = new Set();
 try {
   const initial = inventory(source, '');
@@ -445,17 +446,22 @@ try {
       const [program, ...args] = typeof command === 'function' ? command() : command;
       const groupEnv = {...env, PROTEAN_QUALIFICATION_BUDGET_SECONDS: String(budget)};
       if (promotions[name]) groupEnv.PROTEAN_PROMOTION_DIR = promotions[name];
-      const conditional = name === 'tigerstyle-integration' && !selection?.includes(name);
+      if (name === 'tigerstyle') {
+        for (const key of ['TIGER_STYLE_AUDITOR_DIR', 'TIGER_STYLE_CACHE_DIR', 'TIGER_STYLE_ZIG_EXE']) {
+          const path = groupEnv[key];
+          if (key === 'TIGER_STYLE_ZIG_EXE' && !path?.includes('/')) continue;
+          if (path && !isAbsolute(path)) groupEnv[key] = process.cwd() + '/' + path;
+        }
+      }
       if (name === 'setup') seedArchives(work);
       const recorded = measured.get(name);
       console.log('Starting', label,
         ...(recorded && groups.length === 1 ? [`(recorded ${recorded.cold} s cold, ${recorded.warm} s warm)`] : []));
-      const code = await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal, deadline,
-        allowedExitCodes: conditional ? [0, 77] : [0]});
+      await runQualificationCommand(program, args, {cwd: work, env: groupEnv, signal, deadline});
       if (name === 'ahead-roots') singleRoot(aheadRoots);
       assert(performance.now() < deadline, label + ' deadline exceeded');
-      if (code === 77) { skipped++; console.log('Skipped', name, '(launcher inputs unchanged)'); }
-      else { passed += groups.length; console.log('Passed', label, seconds(performance.now() - start)); }
+      passed += groups.length;
+      console.log('Passed', label, seconds(performance.now() - start));
       for (const group of groups) ran.add(group);
     }
     for (const name of lane.groups) {
@@ -508,5 +514,5 @@ try {
 } finally {
   try { lease?.release(); }
   finally { for (const {directory} of productOutputs) rmSync(directory, {recursive: true, force: true}); }
-  console.log('Passed', passed, 'groups, skipped', skipped, 'in', seconds(performance.now() - origin));
+  console.log('Passed', passed, 'groups, skipped 0 in', seconds(performance.now() - origin));
 }

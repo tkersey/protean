@@ -100,7 +100,7 @@ fn findClonePhase(
     var control: horos.data.invocation.Control = .none;
     for (0..400) |_| {
         try host.beginAdvance(original, control, 1);
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- pump until the host publishes a cut
             switch (try host.pump(original, 16)) {
                 .suspended => {},
                 .cut => |cut| {

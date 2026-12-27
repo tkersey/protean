@@ -36,9 +36,9 @@ jobs:
       - name: Enforce TigerStyle on all tracked Zig source
         env:
           TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: bash tools/tiger-style.sh --all "$TIGER_HEAD"
-      - name: Verify TigerStyle selection and failure behavior
-        run: bash tools/test-tiger-style.sh
+        run: zig run tools/tiger_style.zig -- audit --head "$TIGER_HEAD"
+      - name: Verify TigerStyle runner tests
+        run: zig test tools/tiger_style.zig
       - name: Reject added comments, std.meta.eql and stray PublicationRefused raisers
         env:
           TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}

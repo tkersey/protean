@@ -126,7 +126,7 @@ pub const Job = struct {
         connection: anytype,
         move: @FieldType(Input, "move"),
     ) !p.Signed(p.Decision) {
-        while (true) { // tiger: event-loop
+        while (true) { // tiger: event-loop -- retry pending transfer until yield
             var attempt = std.heap.ArenaAllocator.init(self.allocator);
             defer attempt.deinit();
             const a = attempt.allocator();
