@@ -1408,7 +1408,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (result.objects, objects) |object, *reference|
                 reference.* =
                     try store(self).putObject(object);
-            try store(self).retainProjection(adapter.dependencies, result.objects);
+            try store(self).retainProjectionFor(.live, adapter.dependencies, result.objects);
             var projected = raw;
             projected.projection = .{
                 .reply = reply,

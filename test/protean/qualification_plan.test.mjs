@@ -5,8 +5,9 @@ import {chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSyn
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
+import {fileURLToPath} from 'node:url';
 
-const root = new URL('../..', import.meta.url).pathname;
+const root = fileURLToPath(new URL('../..', import.meta.url));
 const essential = ['storage', 'tigerstyle', 'tigerstyle-integration', 'setup', 'product', 'native-smoke', 'native-placement',
   'realization-placement', 'concurrency', 'ahead', 'downstream-identity', 'realization-direct-tests',
   'realization-direct-recovery', 'realization-direct', 'realization-lockstep-tests',

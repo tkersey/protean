@@ -32,7 +32,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             @import("controller_succession.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
-        const Programs = @import("workspace_programs.zig").Operations(Types, Self);
+        const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Preview = @import("cleanup_preview.zig").Operations(Types, Self);
         const Decision = union(enum) { prepare, previewing, cleanup_pending, activated: Step };
 
@@ -42,6 +42,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: state.ControllerSuccession,
         ) !Decision {
+            const runtime = if (initial.phase == .ready)
+                try Controller.successionRuntime(self, a, initial)
+            else
+                null;
+            try Observations.requireRuntimePolicy(self, a, parent.id, runtime);
             switch (try Preview.permits(self, a, parent, initial)) {
                 .refused => return .cleanup_pending,
                 .pending => return .previewing,
@@ -49,7 +54,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return switch (initial.phase) {
                 .preparing => .prepare,
-                .ready => .{ .activated = try activateController(self, a, parent, initial) },
+                .ready => .{
+                    .activated = try activateController(self, a, parent, initial, runtime),
+                },
                 else => error.CorruptState,
             };
         }
@@ -59,6 +66,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             initial: state.ControllerSuccession,
+            runtime: ?state.Reference,
         ) !Step {
             try controller_succession_ops.controllerCutCurrent(self, a, parent, initial);
             const boot = initial.boot orelse return error.CorruptState;
@@ -85,6 +93,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 initial,
+                runtime,
                 program.value,
                 old,
                 epoch,
@@ -344,7 +353,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .preserve,
                 &.{ .{ .task = value.id, .residual = records.residual.id }, .{ .task = value.id } },
             );
-            self.namespace.services.endPreviews(value.id);
+            self.namespace.services.endPreparations(value.id);
             return .progressed;
         }
         fn activateDecodedController(
@@ -352,6 +361,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             initial: state.ControllerSuccession,
+            runtime: ?state.Reference,
             program: workspace.Program,
             old: state.ControllerBinding,
             epoch: u64,
@@ -382,7 +392,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 occurrence_id,
                 epoch,
             );
-            value.controller_runtime = try Controller.successionRuntime(self, a, initial);
+            value.controller_runtime = runtime;
             var operation_value = initial;
             operation_value.phase = .activated;
             operation_value.activated_epoch = epoch;

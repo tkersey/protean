@@ -458,10 +458,7 @@ pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publ
     std.debug.assert(namespace.store.transaction);
     const prior = try stagedKey(namespace.allocator, &namespace.store, publisher);
     try consumeFor(&namespace.store, publisher);
-    if (owner) |held| {
-        try retireStaged(held, publisher.subject(), prior, null);
-        if (publisher.child == null) held.clearWaiting(publisher.task);
-    }
+    if (owner) |held| try retireStaged(held, publisher.subject(), prior, null);
 }
 
 pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publisher) !void {

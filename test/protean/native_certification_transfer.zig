@@ -1395,6 +1395,102 @@ test "native_certification. returning controllers preserve home child replies ac
     try std.testing.expect(db.fenced);
 }
 
+fn subscribeAfter(
+    client: *native.client.Client(base.Types),
+    a: std.mem.Allocator,
+    task_id: []const u8,
+    after: u64,
+) ![]const u8 {
+    const json = native.json;
+    var params = json.object();
+    try json.put(a, &params, "task_id", json.string(task_id));
+    try json.put(a, &params, "after_seq", json.string(try std.fmt.allocPrint(a, "{d}", .{after})));
+    const reply = try client.call(a, .@"task.subscribe", params);
+    return reply.object.get("subscription_id").?.string;
+}
+
+fn expectSubscribedEvent(
+    client: *native.client.Client(base.Types),
+    a: std.mem.Allocator,
+    id: []const u8,
+    seq: u64,
+    kind: []const u8,
+) !void {
+    const notice = (try client.notification(a)) orelse return error.MissingEvent;
+    try std.testing.expectEqualStrings("task.event", notice.object.get("method").?.string);
+    const params = notice.object.get("params").?.object;
+    try std.testing.expectEqualStrings(id, params.get("subscription_id").?.string);
+    const event = params.get("event").?.object;
+    try std.testing.expectEqual(seq, try native.json.decimal(u64, event.get("seq").?));
+    try std.testing.expectEqualStrings(kind, event.get("type").?.string);
+}
+
+test "native_certification. controller return expires divergent subscriptions" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const child = try startYieldingChild(&route, task, true);
+    try route.move(0, 1, task, 1);
+    const source = &(try route.at(0)).service;
+    const cut = (try source.task(a, task)).value.event_high;
+    for ([_][]const u8{ "park-one", "park-two", "park-three" }) |operation| {
+        const work = (try source.workspaceWork(a, task, child.work.?)).value;
+        _ = try source.workspaceControl(
+            a,
+            operation,
+            task,
+            work.id,
+            work.execution_revision,
+            work.control_revision,
+            .park,
+        );
+    }
+    const returning = try route.propose(1, 0, task, 2);
+    try route.moveChild(0, 2, child, 1, 3);
+    const home = &(try route.at(0)).service;
+    var client: native.client.Client(base.Types) = .{ .service = home };
+    const hex = std.fmt.bytesToHex(task, .lower);
+    const advanced = try subscribeAfter(&client, a, &hex, cut);
+    try expectSubscribedEvent(&client, a, advanced, cut + 1, "workspace");
+    const ids = [_][]const u8{
+        advanced,
+        try subscribeAfter(&client, a, &hex, cut + 2),
+        try subscribeAfter(&client, a, &hex, cut + 3),
+    };
+    _ = try route.receive(1, 0, returning, 2);
+    const current = (try home.task(a, task)).value;
+    try std.testing.expectEqual(cut + 2, current.event_high);
+    var closed: [ids.len]bool = @splat(false);
+    for (ids) |_| {
+        const notice = (try client.notification(a)) orelse return error.MissingClosure;
+        const method = notice.object.get("method").?.string;
+        try std.testing.expectEqualStrings("subscription.closed", method);
+        const params = notice.object.get("params").?.object;
+        try std.testing.expectEqualStrings("CursorExpired", params.get("reason").?.string);
+        try std.testing.expectEqualStrings(&hex, params.get("task_id").?.string);
+        const first = try native.json.decimal(u64, params.get("earliest_available_seq").?);
+        const last = try native.json.decimal(u64, params.get("high_water_seq").?);
+        try std.testing.expectEqual(current.event_floor, first);
+        try std.testing.expectEqual(current.event_high, last);
+        const id = params.get("subscription_id").?.string;
+        for (ids, 0..) |expected, i| {
+            if (!std.mem.eql(u8, expected, id)) continue;
+            try std.testing.expect(!closed[i]);
+            closed[i] = true;
+            break;
+        } else return error.UnknownSubscription;
+    }
+    try std.testing.expect(try client.notification(a) == null);
+    const fresh = try subscribeAfter(&client, a, &hex, cut);
+    try expectSubscribedEvent(&client, a, fresh, cut + 1, "imported");
+    try expectSubscribedEvent(&client, a, fresh, cut + 2, "imported");
+    try std.testing.expect(try client.notification(a) == null);
+}
+
 test "native_certification. conflicting admissions leave the departed task intact" {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});

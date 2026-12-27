@@ -155,7 +155,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return true;
         }
         pub fn parkAll(self: *Self) void {
-            self.runnable.clearPreviews();
+            self.runnable.clearPreparations();
             self.runnable.len = 0;
             self.runnable.rows.clearRetainingCapacity();
             self.shutdown_pending.clearRetainingCapacity();

@@ -4,7 +4,6 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("protean_evaluator");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -30,6 +29,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Context = @import("controller_context.zig").Operations(Types, Self);
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
+        const Guest = @import("workspace_guest_validation.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
@@ -291,38 +291,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .task = parent.id,
                 });
                 const initial = try std.mem.concat(a, u8, &.{ anchor, converted });
-                const image =
-                    try store(self).objectContent(a, successor.description.image, null);
-                const host = self.recordingHost();
+                const image = successor.description.image;
                 const reference = try Controller.successionRuntime(self, a, operation_value);
-                const runtime = try Controller.controllerRuntime(
+                const executable = try Controller.prepareController(
                     self,
                     a,
                     parent.id,
-                    successor.description.image,
-                    reference,
-                );
-                defer @import("types.zig").releaseRuntime(host, runtime);
-                const driver = try evaluator.Driver.openSelected(
-                    self.allocator,
-                    host.package(),
                     image,
-                    .{ .initial_args = initial },
-                    runtime,
-                    .reference,
-                );
-                defer evaluator.endOrReap(driver, .discard, self.roots.reaper()) catch
-                    self.namespace.fence();
-                const actual = try driver.drive(a, .none, 256);
-                if (!std.meta.eql(boot.checkpoint, state.Reference{
-                    .digest = storage.digest(actual.checkpoint),
-                    .bytes = actual.checkpoint.len,
-                }) or !std.meta.eql(boot.outcome, state.Reference{
-                    .digest = storage.digest(actual.outcome),
-                    .bytes = actual.outcome.len,
-                })) return error.InvalidArchive;
-                var outcome =
-                    try data.invocation.decode(data.invocation.Outcome, a, actual.outcome);
+                    reference,
+                    .all,
+                ) orelse return error.InvalidArchive;
+                try Guest.validateBoot(self, a, executable, image, initial, operation_value);
+                const encoded = try store(self).object(a, boot.outcome, null);
+                var outcome = try data.invocation.decode(data.invocation.Outcome, a, encoded);
                 defer outcome.deinit();
                 if (outcome.value != .requested) return error.InvalidArchive;
                 var boot_request = try data.invocation.decode(

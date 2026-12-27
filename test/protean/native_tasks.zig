@@ -236,6 +236,7 @@ const CapturingIncrement = struct {
         }
     };
     var dependency_pending = false;
+    var dependency_error: ?anyerror = null;
     var exhausted = false;
     const HostFault = enum {
         allocation,
@@ -318,7 +319,7 @@ const CapturingIncrement = struct {
     ) ![]native.registry.Dependency {
         if (dependency_pending) {
             dependency_pending = false;
-            return error.InvalidCapture;
+            return dependency_error orelse error.InvalidCapture;
         }
         return native.registry.opaqueProjection(a, objects);
     }
@@ -1835,6 +1836,18 @@ const OwnerRecoveryFixture = struct {
         for (std.enums.values(CapturingIncrement.HostFault)) |kind| {
             try self.transientInterpretation(kind);
         }
+        for ([_]anyerror{
+            error.Busy,
+            error.Capacity,
+            error.Closed,
+            error.Constraint,
+            error.AlreadyOpen,
+            error.RecoveryRequired,
+        }) |err| {
+            CapturingIncrement.dependency_error = err;
+            defer CapturingIncrement.dependency_error = null;
+            try self.transientInterpretation(.dependencies);
+        }
         try self.ownerFailuresPropagate();
         try self.failedCapturePublication();
     }
@@ -2079,7 +2092,10 @@ const OwnerRecoveryFixture = struct {
         self: *OwnerRecoveryFixture,
         kind: CapturingIncrement.HostFault,
     ) !void {
-        const label = @tagName(kind);
+        const label = if (CapturingIncrement.dependency_error) |err|
+            @errorName(err)
+        else
+            @tagName(kind);
         const submitted = try self.service.submit(
             self.frame,
             try std.fmt.allocPrint(self.frame, "transient-{s}-capture", .{label}),
@@ -2108,10 +2124,14 @@ const OwnerRecoveryFixture = struct {
         const interpretations = CapturingIncrement.interpretations;
         try self.pumpUntilIdle();
         try std.testing.expectEqual(interpretations + 1, CapturingIncrement.interpretations);
-        try std.testing.expect((try self.occurrenceRecord(task, occurrence_id)).state == .captured);
+        const pending = try self.occurrenceRecord(task, occurrence_id);
+        try std.testing.expect(pending.state == .captured);
+        try std.testing.expectEqual(captured_work.?.attempt, pending.state.captured.id);
         var parked = try self.service.task(self.frame, task);
         defer parked.deinit();
         try std.testing.expect(!parked.value.terminal());
+        try std.testing.expectEqual(.parked, parked.value.schedule);
+        try std.testing.expect(parked.value.blocker == .unavailable_environment);
         CapturingIncrement.fault = null;
         _ = try self.service.resumeTask(
             self.frame,
@@ -2122,6 +2142,7 @@ const OwnerRecoveryFixture = struct {
         try self.pumpUntilIdle();
         const settled = try self.occurrenceRecord(task, occurrence_id);
         try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        try std.testing.expectEqual(captured_work.?.attempt, settled.state.admitted.reply.attempt);
         var result = try horos.data.invocation.decode(
             horos.data.invocation.Result,
             self.frame,
@@ -2186,6 +2207,28 @@ const OwnerRecoveryFixture = struct {
         defer CapturingIncrement.exhausted = false;
         try self.expectInterpretationError(task, work.occurrence, error.OutOfMemory);
         CapturingIncrement.exhausted = false;
+        for ([_]anyerror{
+            error.OutOfMemory,
+            error.StorageUnavailable,
+            error.CorruptState,
+            error.MissingArtifact,
+            error.IncompatibleProfile,
+            error.InvalidState,
+        }) |err| {
+            CapturingIncrement.fault = .dependencies;
+            defer CapturingIncrement.fault = null;
+            CapturingIncrement.dependency_error = err;
+            defer CapturingIncrement.dependency_error = null;
+            try self.expectInterpretationError(task, work.occurrence, err);
+        }
+        const database = self.namespace.store.database;
+        const limit = try database.blobLimit();
+        const interpretations = CapturingIncrement.interpretations;
+        try database.limitLength(1024 * 1024);
+        const retention = self.expectInterpretationError(task, work.occurrence, error.Capacity);
+        try database.limitLength(@intCast(limit));
+        try retention;
+        try std.testing.expectEqual(interpretations + 1, CapturingIncrement.interpretations);
         for ([_]bool{ false, true }) |secondary|
             try self.storageFailure(task, work.occurrence, secondary);
         const bytes = (try self.namespace.store.recordBytes(

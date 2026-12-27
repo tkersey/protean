@@ -19784,6 +19784,7 @@ pub const ReconstructionCase = enum {
     operator_failure,
     operator_failure_plain,
     adopt_body,
+    adopt_boot,
     adopt_denied_offer,
     adopt_unsent_failed,
     adopt_ready_failed,
@@ -22575,6 +22576,10 @@ test "WORK-C09 cleanup adoption before natural exit" {
     try reconstructionContinuity(null, .adopt_body);
 }
 
+test "WORK-C07 authored controller boot yields across restart and allows a peer to run" {
+    try reconstructionContinuity(null, .adopt_boot);
+}
+
 test "WORK-C09 a denied residual offer parks without preventing successor progress" {
     try reconstructionContinuity(null, .adopt_denied_offer);
 }
@@ -22609,7 +22614,7 @@ test "WORK-C09 a second identical cleanup request keeps the predecessor active" 
 
 fn adoptionDuringExit(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .adopt_body, .adopt_denied_offer => true,
+        .adopt_body, .adopt_boot, .adopt_denied_offer => true,
         .adopt_unsent_failed, .adopt_ready_failed, .adopt_unsent, .adopt_ready => true,
         .adopt_handoff, .adopt_handoff_reopen, .adopt_handoff_again, .adopt_handoff_full => true,
         else => false,
@@ -22733,7 +22738,8 @@ fn beginAdoption(
     const environment = owner.source_owner.*.registry.*.environment.*;
     const a = environment.scratch.*;
     const scenario = environment.scenario.*;
-    const code = if (environment.guest != null and environment.guest.?.authored())
+    const code = if (scenario == .adopt_boot or
+        (environment.guest != null and environment.guest.?.authored()))
         try authoredSuccessor(service, owner, a, .usual)
     else
         null;
@@ -22784,7 +22790,8 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     const guest = environment.guest;
     const rearm = scenario == .adopt_ready_failed or scenario == .adopt_ready or
         (guest != null and guest.?.rearm);
-    const body = scenario == .adopt_body or scenario == .adopt_denied_offer;
+    const body = scenario == .adopt_body or scenario == .adopt_denied_offer or
+        scenario == .adopt_boot;
     const first = try adoptionHandoff(service, a, task, !body);
     const by_model = scenario == .adopt_handoff or scenario == .adopt_handoff_reopen or
         scenario == .adopt_handoff_again or scenario == .adopt_handoff_full;
@@ -22803,10 +22810,8 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     if (guest != null and guest.?.direct_cancel)
         return refusedRootCancellation(fixture, open, owner, before, pending);
     const params = try reconstructionOperatorCommand(fixture, a, command);
-    const current = if (guest) |walk|
-        try walk.resumeAdoption(fixture, open, owner, pending)
-    else
-        pending;
+    if (scenario == .adopt_boot) try restartAuthoredBoot(fixture, open, owner);
+    const current = if (guest) |g| try g.resumeAdoption(fixture, open, owner, pending) else pending;
     const op = try finishControllerPreparation(fixture, a);
     try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
     const after = (try service.task(a, task)).value;
@@ -22839,6 +22844,62 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     if (guest) |walk| return walk.run(fixture, open, owner, op, programs);
     if (scenario == .adopt_body)
         try RetiredCleanup.run(fixture, open, owner, after, op, command);
+}
+
+fn restartAuthoredBoot(f: anytype, open: *bool, owner: anytype) !void {
+    const service = f.service;
+    const a = f.scratch;
+    const id = (try service.task(a, f.task)).value.controller_succession.?;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const initial = for (0..256) |_| {
+        const op = try reconstructionRecord(Succession, f, a, kind, id);
+        try std.testing.expect(op.phase == .preparing and op.boot == null);
+        if (op.conversion_work) |conversion| {
+            var work = try service.workspaceWork(a, f.task, conversion);
+            defer work.deinit();
+            if (work.value.terminal()) {
+                try std.testing.expectEqual(.completed, work.value.outcome_kind);
+                break op;
+            }
+        }
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.MissingControllerConversion;
+    const calls = native.evaluator.kosmosCalls();
+    for (0..2) |pass| {
+        const before = (try service.task(a, f.task)).value;
+        const pace = service.roots.baseQuantum();
+        service.roots.pace(1);
+        const starts = calls.begin_advance;
+        const host = service.roots.host();
+        const residents = (try kosmos.Diagnostics.census(host)).resident;
+        try std.testing.expectEqual(.progressed, try service.pump(a));
+        try std.testing.expectEqual(starts + 1, calls.begin_advance);
+        try std.testing.expect((try kosmos.Diagnostics.census(host)).resident <= residents);
+        if (pass == 0) {
+            const peer = (try service.submit(a, "boot-peer", .{ .items = &.{2} })).receipt.task;
+            const revision = (try service.task(a, peer)).value.revision;
+            for (0..16) |_| {
+                try std.testing.expect(try service.pump(a) != .work);
+                if ((try service.task(a, peer)).value.revision > revision) break;
+            } else return error.StarvedBootPeer;
+        }
+        try std.testing.expectEqualDeep(before, (try service.task(a, f.task)).value);
+        const paused = try reconstructionRecord(Succession, f, a, kind, id);
+        try std.testing.expectEqualDeep(initial, paused);
+        service.roots.pace(pace);
+        if (pass == 1) {
+            try readyHandoff(f, open, owner, id, false);
+            try std.testing.expectEqual(starts + 1, calls.begin_advance);
+            return;
+        }
+        try reopenAdoption(f, open, owner);
+        const restored = (try service.task(a, f.task)).value;
+        try std.testing.expectEqualDeep(id, restored.controller_succession.?);
+        const saved = try reconstructionRecord(Succession, f, a, kind, id);
+        try std.testing.expectEqualDeep(initial, saved);
+        _ = try service.resumeTask(a, "resume-sliced-boot", f.task, restored.revision);
+    }
 }
 
 fn adoptCleanupHandoff(
@@ -23543,7 +23604,7 @@ fn cutHistory(tape: *History.Tape, steps: u8) !void {
 }
 
 test "WORK-C09 cleanup previews preserve the handoff across refusal and sliced replay" {
-    try History.check(previewHistory, .preview, 2, &.{ 3, 0, 1 });
+    try History.check(previewHistory, .preview, 2, &.{ 3, 0, 1, 8, 5, 92 });
 }
 
 fn previewHistory(tape: *History.Tape, steps: u8) !void {
@@ -23557,6 +23618,7 @@ fn previewHistory(tape: *History.Tape, steps: u8) !void {
             2 => .replace_authored,
             else => unreachable,
         },
+        .resume_at = if (setup == 1 and try tape.choose(2) == 1) .ready else null,
     };
     const scenario: ReconstructionCase = if (setup == 0) .adopt_handoff_full else .adopt_body;
     try runReconstruction(null, scenario, null, null, &walk);
@@ -23658,10 +23720,22 @@ const GuestHistory = struct {
         const op = try reconstructionRecord(Succession, f, a, "controller_succession", id);
         try std.testing.expect(if (phase == .ready) op.phase == .ready else op.phase == .preparing);
         try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
-        if (try self.interrupt()) {
-            try exportGuestWorkspace(service, a, f.task);
-            try reopenAdoption(f, open, owner);
+        const restart = try self.interrupt();
+        var profile = service.profile;
+        const approved = profile.semantic_construction;
+        defer service.profile.semantic_construction = approved;
+        if (self.authored()) {
+            profile.semantic_construction = switch (try self.tape.choose(3)) {
+                0 => null,
+                1 => .{ .roots = &.{@splat(0)}, .checkers = approved.?.checkers },
+                2 => .{ .roots = approved.?.roots, .checkers = &.{} },
+                else => unreachable,
+            };
         }
+        if (restart) {
+            try exportGuestWorkspace(service, a, f.task);
+            try reopenControllerAt(service, open, owner, owner.path.*, profile);
+        } else service.profile.semantic_construction = profile.semantic_construction;
         const repeat = try self.interrupt();
         var expected = pending;
         expected.state = .ready;
@@ -23677,7 +23751,30 @@ const GuestHistory = struct {
             );
             if (!repeat) break;
         }
+        if (self.authored()) try expectBlockedActivation(f);
         return expected;
+    }
+
+    fn expectBlockedActivation(f: anytype) !void {
+        const a = f.scratch;
+        const service = f.service;
+        const before = (try service.task(a, f.task)).value;
+        const id = before.controller_succession.?;
+        const kind = "controller_succession";
+        const op = try reconstructionRecord(Succession, f, a, kind, id);
+        try std.testing.expectEqual(.ready, op.phase);
+        const pending = try trialOccurrence(service, a, f.task, op.handoff);
+        for (0..2) |_| {
+            const step = try service.pump(a);
+            const after = (try service.task(a, f.task)).value;
+            try std.testing.expectEqual(before.controller_epoch, after.controller_epoch);
+            try std.testing.expectEqualDeep(before, after);
+            const saved = try reconstructionRecord(Succession, f, a, kind, id);
+            try std.testing.expectEqualDeep(op, saved);
+            const live = try trialOccurrence(service, a, f.task, op.handoff);
+            try std.testing.expectEqualDeep(pending, live);
+            try std.testing.expect(step == .idle);
+        }
     }
 
     fn run(
@@ -23824,6 +23921,11 @@ const GuestHistory = struct {
                 recovered.controller_succession,
             );
             _ = try service.resumeTask(a, "resume-during-preview", f.task, recovered.revision);
+        } else {
+            const approved = service.profile.semantic_construction;
+            defer service.profile.semantic_construction = approved;
+            service.profile.semantic_construction = null;
+            try expectBlockedActivation(f);
         }
         const third = try finishControllerPreparation(f, a);
         try std.testing.expectEqual(.activated, third.phase);

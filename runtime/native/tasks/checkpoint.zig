@@ -181,13 +181,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior_compiler_facts = self.compiler_facts;
             if (self.compiler_facts == null) self.compiler_facts = &compiler_facts;
             defer self.compiler_facts = prior_compiler_facts;
-            try prepareCompilerFacts(self, reader.manifest.value, &reader);
+            const manifest = reader.manifest.value;
+            try prepareCompilerFacts(self, manifest, &reader);
             try store(self).begin();
             defer store(self).rollback();
             const departure = try importNamespace(self, a, placement, &reader);
             defer if (departure) |prior| a.free(prior.executors);
-            if (departure) |prior|
-                try replaceDepartedTask(self, prior, reader.manifest.value.operations.items);
+            if (departure) |prior| try replaceDepartedTask(self, prior, manifest.operations.items);
             try reader.acquire(store(self));
             var inspected = inspected: {
                 var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -195,7 +195,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const result = archive_api.inspect(
                     arena.allocator(),
                     store(self),
-                    reader.manifest.value,
+                    manifest,
                     null,
                 ) catch |err| return switch (err) {
                     error.MissingArtifact => error.InvalidArchive,
@@ -207,8 +207,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = inspected.task.value;
             const original_runtime = value.runtime_identity;
             try validateImportedProfile(self, &value);
-            try validateImportedBuild(self, a, reader.manifest.value.build);
-            const manifest = reader.manifest.value;
+            try validateImportedBuild(self, a, manifest.build);
             try checkIncoming(self, a, value, original_runtime, manifest, placement);
             try validateImportedState(self, a, value, inspected.current);
             if (departure) |prior| try prior.complete(self, a);
@@ -216,11 +215,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try requireSettled(self, a, .{ .task = value.id });
             const accepted_custody =
                 try acceptImportedCustody(self, a, value, original_runtime, placement);
-            try retireImportedCustody(self, a, value.id, reader.manifest.value.records.items);
+            try retireImportedCustody(self, a, value.id, manifest.records.items);
             if (departure) |prior| try restoreExecutors(self, a, prior.executors);
             try publishImportedCustody(self, a, &value, placement, accepted_custody);
             try restoreCertification(self, a, value.id, &reader, placement);
-            return publishCheckpointImport(
+            const admitted = try publishCheckpointImport(
                 self,
                 a,
                 id,
@@ -228,9 +227,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value,
                 original_runtime,
                 reader.identity,
-                reader.manifest.value.build,
+                manifest.build,
                 placement,
             );
+            if (departure != null)
+                self.namespace.event_history_generation = store(self).head.generation;
+            return admitted;
         }
         fn restoreCertification(
             self: *Self,

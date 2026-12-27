@@ -65,7 +65,12 @@ fn inlineValue(a: std.mem.Allocator, value: json.Value) !void {
     if (encoded.len > (protocol.Limits{}).inline_bytes) return error.Capacity;
 }
 
-pub const Subscription = struct { id: [16]u8, task: state.TaskId, after: u64 };
+pub const Subscription = struct {
+    id: [16]u8,
+    task: state.TaskId,
+    after: u64,
+    history_generation: u64 = 0,
+};
 
 fn repairHint(blocker: ?state.Blocker) ?[]const u8 {
     return switch (blocker orelse return null) {
@@ -742,11 +747,17 @@ pub fn Client(comptime Types: type) type {
             return discovery.artifactRange(a, ref.digest, ref.bytes, offset, bytes);
         }
 
+        fn nextEvent(self: *Self, a: std.mem.Allocator, subscription: Subscription) !json.Value {
+            if (subscription.history_generation != self.service.namespace.event_history_generation)
+                return error.CursorExpired;
+            return self.events(a, subscription.task, subscription.after, 1);
+        }
+
         /// Called only after the subscribe response has entered the ordered
         /// writer. There is one cursor for both historical and newly saved data.
         pub fn notification(self: *Self, a: std.mem.Allocator) !?json.Value {
             for (&self.subscriptions) |*slot| if (slot.*) |subscription| {
-                const page = self.events(a, subscription.task, subscription.after, 1) catch |err| {
+                const page = self.nextEvent(a, subscription) catch |err| {
                     if (err != error.CursorExpired) return err;
                     var task = try self.service.task(a, subscription.task);
                     defer task.deinit();
@@ -1044,7 +1055,12 @@ pub fn Client(comptime Types: type) type {
                 );
                 @memcpy(id[0..8], &self.subscription_nonce);
                 std.mem.writeInt(u64, id[8..16], self.subscription_counter, .big);
-                slot.* = .{ .id = id, .task = task_id, .after = after };
+                slot.* = .{
+                    .id = id,
+                    .task = task_id,
+                    .after = after,
+                    .history_generation = self.service.namespace.event_history_generation,
+                };
                 try json.put(a, &result_value, "subscription_id", try hexadecimal(a, id));
                 return result_value;
             };

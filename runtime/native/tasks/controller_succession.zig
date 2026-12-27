@@ -101,7 +101,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_value,
             );
             try persist(self, a, value, parent.revision, "controller.preparation", .preserve);
-            if (value.controller_succession == null) self.namespace.services.endPreviews(value.id);
+            if (value.controller_succession == null)
+                self.namespace.services.endPreparations(value.id);
             if (parked) Scheduling.removeRoot(self, value.id);
             return .progressed;
         }
@@ -476,6 +477,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 released.comparison,
             );
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
+            self.namespace.services.endPreparations(value.id);
             try retire(self, a);
             return .progressed;
         }
@@ -522,6 +524,133 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             runnableRemove(self, value.id);
             return .waiting;
         }
+        const Boot = struct {
+            task: state.TaskId,
+            operation_id: state.Digest,
+            image: storage.Content,
+            cut_program: ?kosmos.Prepared = null,
+            input: []const u8,
+            runtime: kosmos.RuntimeArtifact,
+            approval: kosmos.Approval,
+            revision: u64,
+
+            fn identity(boot: Boot, host: *kosmos.Host) !state.Digest {
+                const key = .{
+                    .task = boot.task,
+                    .operation = boot.operation_id,
+                    .image = boot.image.reference,
+                    .input = storage.digest(boot.input),
+                    .runtime = try host.artifactIdentity(boot.runtime),
+                    .producer = boot.approval.producer,
+                };
+                return evaluator.recordDigest(@TypeOf(key), key);
+            }
+            fn open(boot: Boot, self: *Self, a: std.mem.Allocator) !*evaluator.Driver {
+                const owner = self.recordingHost();
+                const execution = self.executionFor(.boot, .{
+                    .task = boot.task,
+                    .work = boot.operation_id,
+                }, boot.revision);
+                if (boot.approval.producer != .authored) return evaluator.Driver.openSelected(
+                    self.allocator,
+                    owner.package(),
+                    boot.image,
+                    .{ .initial_args = boot.input },
+                    boot.runtime,
+                    execution,
+                );
+                const code = try owner.encodeRuntime(boot.runtime, a);
+                defer a.free(code);
+                const host = try kosmos.Host.createWithChecks(
+                    self.allocator,
+                    .{ .prepared = 1, .resident = 1, .runtime = 2 },
+                    self.roots.checks(),
+                );
+                errdefer @import("../workspace_build.zig").destroyHost(host);
+                const root = boot.approval.producer.authored.identity;
+                const runtime = try host.admitRuntime(self.allocator, code, root);
+                defer task_types.releaseRuntime(host, runtime);
+                const driver = try evaluator.Driver.openSelected(
+                    self.allocator,
+                    host.package(),
+                    boot.image,
+                    .{ .initial_args = boot.input },
+                    runtime,
+                    execution,
+                );
+                driver.own(.{ .host = host });
+                return driver;
+            }
+            fn start(
+                boot: Boot,
+                self: *Self,
+                a: std.mem.Allocator,
+                held: *?*task_types.PendingBoot,
+            ) !*evaluator.Driver {
+                if (held.*) |pending| {
+                    if (same(&pending.key, &try boot.identity(self.recordingHost()))) {
+                        const driver = pending.active.driver.work;
+                        driver.revise(boot.revision);
+                        self.residents.active = pending.active;
+                        return driver;
+                    }
+                    pending.destroy();
+                    held.* = null;
+                }
+                const driver = try boot.open(self, a);
+                Lifecycle.install(self, .{
+                    .task = boot.task,
+                    .subject = .{ .preparation = boot.operation_id },
+                    .execution_revision = 0,
+                    .driver = .{ .work = driver },
+                });
+                return driver;
+            }
+            fn step(
+                boot: *Boot,
+                self: *Self,
+                a: std.mem.Allocator,
+                driver: *evaluator.Driver,
+                held: *?*task_types.PendingBoot,
+            ) !?evaluator.Driver.Published {
+                if (!driver.sliced()) return try driver.publish(a, .none, 256);
+                if (!driver.advancing()) switch (try driver.beginAdvance(.none, 256)) {
+                    .ok => {},
+                    .refused => |value| return .{ .refused = value },
+                };
+                switch (try driver.pumpCut(self.roots.baseQuantum())) {
+                    .refused => |value| return .{ .refused = value },
+                    .ok => |done| if (done) {
+                        boot.cut_program = try self.recordingHost().prepareWithRuntime(
+                            self.allocator,
+                            boot.image.bytes,
+                            boot.runtime,
+                            boot.approval.policy(),
+                        );
+                        return try driver.publish(a, .none, 0);
+                    },
+                }
+                const queue = self.runnable;
+                const index = queue.find(.{ .task = boot.task }, 0) orelse
+                    return error.CorruptState;
+                if (index >= queue.len) return error.CorruptState;
+                if (held.* == null) {
+                    const key = try boot.identity(self.recordingHost());
+                    const pending = try self.allocator.create(task_types.PendingBoot);
+                    pending.* = .{
+                        .allocator = self.allocator,
+                        .reaper = self.roots.reaper(),
+                        .key = key,
+                        .active = self.residents.active.?,
+                    };
+                    held.* = pending;
+                }
+                queue.items(.boot)[index] = held.*;
+                held.* = null;
+                self.residents.active = null;
+                return null;
+            }
+        };
         fn driveControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
@@ -543,34 +672,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 image.reference,
                 reference,
             );
-            defer @import("types.zig").releaseRuntime(host, runtime);
-            const revision = try std.math.add(u64, latest.revision, 1);
-            const subject: evaluator.Subject = .{ .task = latest.id, .work = operation_value.id };
-            const driver = evaluator.Driver.openSelected(
-                self.allocator,
-                host.package(),
-                image,
-                .{ .initial_args = input },
-                runtime,
-                self.executionFor(.boot, subject, revision),
-            ) catch |err| return controllerPreparationFailure(
-                self,
-                a,
-                latest,
-                operation_value,
-                kosmos.Scope.report(err),
-            );
-            Lifecycle.install(self, .{
+            defer task_types.releaseRuntime(host, runtime);
+            var boot: Boot = .{
                 .task = latest.id,
-                .subject = .{ .preparation = operation_value.id },
-                .execution_revision = 0,
-                .driver = .{ .work = driver },
-            });
-            const published = driver.publish(a, .none, 256) catch |err| {
+                .operation_id = operation_value.id,
+                .image = image,
+                .input = input,
+                .runtime = runtime,
+                .approval = try host.approval(runtime, a),
+                .revision = try std.math.add(u64, latest.revision, 1),
+            };
+            defer if (boot.cut_program) |prepared| task_types.releasePrepared(host, prepared);
+            var held = self.runnable.takeBoot(latest.id);
+            const driver = boot.start(self, a, &held) catch |err| {
                 const report = kosmos.Scope.report(err);
-                try retire(self, a);
+                if (held) |pending| pending.destroy();
                 return controllerPreparationFailure(self, a, latest, operation_value, report);
             };
+            defer if (held) |pending| pending.allocator.destroy(pending);
+            const published = boot.step(self, a, driver, &held) catch |err| {
+                const report = kosmos.Scope.report(err);
+                if (driver.sliced())
+                    try Lifecycle.endActive(self, .discard)
+                else
+                    try retire(self, a);
+                return controllerPreparationFailure(self, a, latest, operation_value, report);
+            } orelse return .progressed;
             const publication = switch (published) {
                 .published => |value| value,
                 .refused => |refused| return refusedBoot(self, a, latest, operation_value, refused),
@@ -578,6 +705,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(publication.outcome);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
+            var source = try driver.source();
+            if (boot.cut_program) |prepared| source.prepared = prepared;
             return commitControllerBoot(
                 self,
                 a,
@@ -586,7 +715,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 private_ref,
                 input,
                 publication,
-                try driver.source(),
+                source,
             );
         }
         fn validControllerBoot(decided: cuts.Decided, input: []const u8) bool {

@@ -2184,9 +2184,21 @@ pub const Store = struct {
         decode: @import("registry.zig").DependencyDecoder,
         objects: []const []const u8,
     ) !void {
+        return self.retainProjectionFor(.archive, decode, objects);
+    }
+
+    pub fn retainProjectionFor(
+        self: *Store,
+        comptime mode: enum { live, archive },
+        decode: @import("registry.zig").DependencyDecoder,
+        objects: []const []const u8,
+    ) !void {
         try self.writing();
         errdefer self.rollback();
-        const dependencies = try decode(self.allocator, objects);
+        const dependencies = decode(self.allocator, objects) catch |err| {
+            if (mode == .archive) return err;
+            return projectionError(null, err);
+        };
         defer self.allocator.free(dependencies);
         var parents: std.AutoHashMap(Digest, u64) = .init(self.allocator);
         defer parents.deinit();

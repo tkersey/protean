@@ -334,7 +334,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const validation: SegmentValidation = .{
                         .self = ctx.self,
                         .a = ctx.a,
-                        .initial_checkpoint = ctx.initial_checkpoint,
+                        .initial = if (ctx.initial_checkpoint) |bytes|
+                            .{ .checkpoint = bytes }
+                        else
+                            .stored,
                         .control = ctx.control,
                         .quantum = ctx.quantum,
                         .fact = segment_fact,
@@ -361,7 +364,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const validation: SegmentValidation = .{
                 .self = self,
                 .a = a,
-                .initial_checkpoint = try store(self).object(a, input, null),
+                .initial = .{ .checkpoint = try store(self).object(a, input, null) },
                 .control = control,
                 .quantum = quantum,
                 .guest_work = null,
@@ -394,15 +397,62 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return validation.run(executable, encoded, owned);
         }
+        pub fn validateBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            executable: task_types.Executable,
+            image: state.Reference,
+            initial: []const u8,
+            operation: state.ControllerSuccession,
+        ) !void {
+            var owned: ?kosmos.Prepared = executable.prepared;
+            const host = self.recordingHost();
+            defer if (owned) |prepared| task_types.releasePrepared(host, prepared);
+            const boot = operation.boot orelse return error.InvalidArchive;
+            const encoded = try contracts.encodeOwned(data.invocation.Control, a, .none);
+            defer a.free(encoded);
+            const context = .{
+                .domain = @as([]const u8, "controller-boot"),
+                .image = image,
+                .runtime = try task_types.preparedIdentity(host, executable.prepared),
+                .producer = executable.producer,
+                .initial = storage.digest(initial),
+                .quantum = @as(u64, 256),
+                .outcome = boot.outcome,
+            };
+            const validation: SegmentValidation = .{
+                .self = self,
+                .a = a,
+                .initial = .{ .arguments = initial },
+                .control = .none,
+                .quantum = context.quantum,
+                .guest_work = null,
+                .outcome = boot.outcome,
+                .fact = .{
+                    .kind = .guest_segment,
+                    .input = operation.converted orelse return error.InvalidArchive,
+                    .output = boot.checkpoint,
+                    .context = evaluator.recordDigest(@TypeOf(context), context),
+                },
+            };
+            return validation.run(executable, encoded, &owned);
+        }
         const SegmentValidation = struct {
             self: *Self,
             a: std.mem.Allocator,
-            initial_checkpoint: ?[]const u8,
+            initial: union(enum) { stored, arguments: []const u8, checkpoint: []const u8 },
             control: data.invocation.Control,
             quantum: u64,
             fact: CompilerFact,
             guest_work: ?u64,
             outcome: state.Reference,
+
+            fn bytes(ctx: *const @This()) ![]const u8 {
+                return switch (ctx.initial) {
+                    .stored => try store(ctx.self).object(ctx.a, ctx.fact.input, null),
+                    .arguments, .checkpoint => |value| value,
+                };
+            }
 
             fn run(
                 ctx: *const @This(),
@@ -425,18 +475,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ) !void {
                 if (comptime @import("builtin").is_test) ctx.self.guest_segment_replays += 1;
                 const host = ctx.self.recordingHost();
-                const execution = if (ctx.initial_checkpoint) |checkpoint|
+                const execution = if (ctx.initial == .checkpoint)
                     try host.restore(
                         executable.prepared,
                         ctx.self.allocator,
-                        checkpoint,
+                        ctx.initial.checkpoint,
                         executable.producer,
                     )
                 else
                     try host.start(
                         executable.prepared,
                         ctx.self.allocator,
-                        try store(ctx.self).object(ctx.a, ctx.fact.input, null),
+                        try ctx.bytes(),
                     );
                 defer host.discardResident(execution) catch
                     @panic("invalid validation candidate");
@@ -473,14 +523,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (rechecks.refusal(key)) |err| return err;
                 const a = ctx.self.allocator;
                 if (!try rechecks.reserve(a, key)) return;
-                const initial = try a.dupe(u8, ctx.initial_checkpoint orelse
-                    try store(ctx.self).object(ctx.a, ctx.fact.input, null));
+                const initial = try a.dupe(u8, try ctx.bytes());
                 errdefer a.free(initial);
                 rechecks.jobs.appendAssumeCapacity(.{
                     .key = key,
                     .prepared = executable.prepared,
                     .producer = executable.producer,
-                    .restore = ctx.initial_checkpoint != null,
+                    .restore = ctx.initial == .checkpoint,
                     .initial = initial,
                     .control = try a.dupe(u8, encoded_control),
                     .quantum = ctx.quantum,

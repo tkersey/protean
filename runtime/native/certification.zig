@@ -2716,7 +2716,6 @@ pub const Owner = struct {
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
-        self.clearWaiting(task);
         if (!(try self.budgetAuthority(task)).local()) return;
         var value = try self.freezeBalance(task);
         try self.namespace.stageAccountEvict(task);
@@ -2873,6 +2872,7 @@ pub const Owner = struct {
         }
         if (held.verdict == null) {
             const started = self.now();
+            held.waiting = false;
             held.started = true;
             const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
             held.wall +|= self.now() -| started;
@@ -2964,20 +2964,11 @@ pub const Owner = struct {
         };
     }
 
-    pub fn clearWaiting(self: *Owner, task: state.TaskId) void {
-        const requests = &self.namespace.store.request_holds;
-        if (requests.stages.getPtr(.{ .task = task })) |held| held.waiting = false;
-    }
-
-    fn wakeWaiting(self: *Owner) void {
-        var stages = self.namespace.store.request_holds.stages.valueIterator();
-        while (stages.next()) |held| held.waiting = false;
-    }
-
     pub fn verifying(self: *const Owner, task: state.TaskId) bool {
         const requests = &self.namespace.store.request_holds;
         const held = requests.stages.getPtr(.{ .task = task }) orelse return false;
-        return held.run.live or (held.waiting and !self.verifier.vacant());
+        return held.run.live or
+            (held.waiting and self.verifier.asynchronous() and !self.verifier.vacant());
     }
 
     fn backgroundVacant(self: *const Owner) bool {
@@ -3009,7 +3000,6 @@ pub const Owner = struct {
                 turn.yield_adaptive = true;
             } else turn.progressed = true;
             self.verifier.release(index);
-            self.wakeWaiting();
         }
         return turn;
     }
@@ -3032,7 +3022,6 @@ pub const Owner = struct {
                     held.run.live = false;
             },
         };
-        self.wakeWaiting();
         self.verifier.discard();
     }
 
@@ -3287,8 +3276,6 @@ pub const Owner = struct {
         source: Source,
         held: ?Held,
     ) !void {
-        const subject = publisher.subject();
-        if (subject.work == null) self.clearWaiting(subject.task);
         try self.namespace.refusals.flush(self.namespace);
         const certified = used orelse {
             _ = try self.takeSelection(publisher, null, .publication, .surrender);

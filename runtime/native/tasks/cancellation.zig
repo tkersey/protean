@@ -144,7 +144,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // fails, only restart recovery may resume this owner's work.
             errdefer self.namespace.fence();
             self.preparations.cancelTaskWaits(task_id);
-            if (self.certifier) |owner| owner.clearWaiting(task_id);
             self.namespace.services.cancel(task_id);
             // A new cancellation can also interrupt admitted recovery before
             // it acquires the worker. Prior cancellation intent does not abort

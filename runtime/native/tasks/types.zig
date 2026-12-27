@@ -188,7 +188,19 @@ pub const Work = struct {
     }
 };
 const Preview = @import("cleanup_preview.zig").Pending;
+pub const PendingBoot = struct {
+    allocator: std.mem.Allocator,
+    reaper: *evaluator.Reaper,
+    key: state.Digest,
+    active: Active,
+
+    pub fn destroy(self: *PendingBoot) void {
+        evaluator.discardOrReap(self.active.driver.work, self.reaper);
+        self.allocator.destroy(self);
+    }
+};
 pub const Runnable = struct {
+    boot: ?*PendingBoot = null,
     preview: ?*Preview = null,
     subject: workspace.Subject,
     authored_wait: ?state.Digest = null,
@@ -243,17 +255,28 @@ pub const RunnableQueue = struct {
         slot.* = null;
         return held;
     }
-    pub fn clearPreviews(self: *RunnableQueue) void {
-        for (self.items(.preview)) |*slot| {
-            if (slot.*) |held| held.destroy();
-            slot.* = null;
-        }
+    pub fn takeBoot(self: *RunnableQueue, id: state.TaskId) ?*PendingBoot {
+        const index = self.find(.{ .task = id }, 0) orelse return null;
+        const slot = &self.rows.items(.boot)[index];
+        const held = slot.*;
+        slot.* = null;
+        return held;
+    }
+    pub fn clearPreparations(self: *RunnableQueue) void {
+        for (0..self.len) |index| self.endPreparation(index);
+    }
+    fn endPreparation(self: *RunnableQueue, index: usize) void {
+        if (self.items(.preview)[index]) |held| held.destroy();
+        if (self.items(.boot)[index]) |held| held.destroy();
+        self.items(.preview)[index] = null;
+        self.items(.boot)[index] = null;
     }
     pub fn rejoin(self: *RunnableQueue, subject: workspace.Subject) void {
         const index = self.find(subject, 0) orelse return;
         if (index >= self.len or (index + 1) % self.len == self.cursor) return;
         const entry = self.rows.get(index);
         self.items(.preview)[index] = null;
+        self.items(.boot)[index] = null;
         self.removeAt(index);
         self.appendAssumeCapacity(entry);
     }
@@ -290,7 +313,7 @@ pub const RunnableQueue = struct {
             if (self.rows.items(.authored_wait)[index] != null) self.rows.swapRemove(index);
             return;
         }
-        if (self.items(.preview)[index]) |held| held.destroy();
+        self.endPreparation(index);
         self.rows.orderedRemove(index);
         self.len -= 1;
         if (index < self.cursor) self.cursor -= 1;
@@ -636,10 +659,12 @@ pub const Services = struct {
         }
     }
 
-    pub fn endPreviews(self: Services, id: state.TaskId) void {
+    pub fn endPreparations(self: Services, id: state.TaskId) void {
         var next = self.first;
         while (next) |pool| : (next = pool.next) {
-            if (pool.runnable.takePreview(id)) |held| held.destroy();
+            const queue = &pool.runnable;
+            const index = queue.find(.{ .task = id }, 0) orelse continue;
+            if (index < queue.len) queue.endPreparation(index);
         }
     }
 

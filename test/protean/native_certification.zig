@@ -11773,6 +11773,70 @@ test "native_certification. a root waiting for a verifier slot does not rerun it
     try finishVerified(service, parent, task);
 }
 
+const VerifierWaitChange = enum { close_peer, collect_peer, rollback, direct };
+
+fn checkVerifierWait(change: VerifierWaitChange) !void {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("full-verifier", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    var peer = try held.fixture.open(&held.namespace, true);
+    var peer_open = true;
+    defer if (peer_open) expectCleanup(peer.close(held.fixture.arena.allocator()));
+    var session = try native.Session(fair.FairTypes).init(&peer);
+    defer if (peer_open and peer.session_attached) expectCleanup(session.deinit());
+    if (change == .collect_peer) {
+        try occupyVerifier(peer.certifier.?);
+        peer.certifier.?.verifier.join();
+    }
+    FullVerifier.arm();
+    defer FullVerifier.disarm();
+    try occupyVerifier(owner);
+    deferred_turns = 0;
+    owner.probe.comparing = countDeferredTurn;
+    defer owner.probe.comparing = null;
+    const task = try submit(service, parent, "full-verifier", @as(u32, 1));
+    for (0..16) |_| try pumpOnce(service, parent);
+    try std.testing.expectEqual(@as(u32, 1), deferred_turns);
+    try std.testing.expect(service.verifying(.{ .task = task }));
+    switch (change) {
+        .close_peer => {
+            try session.deinit();
+            try peer.close(held.fixture.arena.allocator());
+            peer_open = false;
+        },
+        .collect_peer => try std.testing.expect(try peer.serveVerifications()),
+        .rollback => {
+            const db = &held.namespace.store;
+            try db.begin();
+            defer db.rollback();
+            const stage = certification.request_stage;
+            try stage.discardStaged(&held.namespace, owner, .{ .task = task });
+        },
+        .direct => {
+            FullVerifier.disarm();
+            try held.session.deinit();
+            owner.verifier.refused_until = std.math.maxInt(i64);
+            try std.testing.expect(!service.verifying(.{ .task = task }));
+            return finishVerified(service, parent, task);
+        },
+    }
+    try std.testing.expect(!owner.verifier.vacant());
+    for (0..16) |_| try pumpOnce(service, parent);
+    try std.testing.expect(!owner.verifier.vacant());
+    try std.testing.expectEqual(@as(u32, 1), deferred_turns);
+    FullVerifier.disarm();
+    try awaitVerifier(service);
+    try std.testing.expectEqual(verification_testing.jobs_max, FullVerifier.entered.load(.acquire));
+    try finishVerified(service, parent, task);
+}
+
+test "native_certification. a root waiting for a verifier slot follows the pumping service" {
+    for (std.enums.values(VerifierWaitChange)) |change| try checkVerifierWait(change);
+}
+
 fn laterProbation(owner: *certification.Owner, first: certification.Id) !certification.Job {
     const jobs = try owner.jobs(std.testing.allocator);
     defer std.testing.allocator.free(jobs);

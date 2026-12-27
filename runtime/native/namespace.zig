@@ -395,6 +395,7 @@ pub const Namespace = struct {
     lock: c_int,
     database: *sqlite.Database,
     store: journal.Store,
+    event_history_generation: u64 = 0,
     services: @import("tasks/types.zig").Services = .{},
     replay_active: @import("certification.zig").Occupancy = .{},
     fences: @import("certification.zig").FenceLog = .{},

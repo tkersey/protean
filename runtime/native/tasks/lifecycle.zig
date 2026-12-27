@@ -677,8 +677,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.placement_peers.deinit(self.allocator);
             self.placement_notices.deinit(self.allocator);
             try retireAll(self, a);
+            self.runnable.clearPreparations();
             try self.roots.reaper().drain();
-            self.runnable.clearPreviews();
             self.rechecks.deinit(self.allocator, self.recordingHost());
             self.runtime_cache.release(self.recordingHost());
             if (self.certifier) |owner| {
