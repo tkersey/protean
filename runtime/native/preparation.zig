@@ -586,8 +586,7 @@ pub const Preparations = struct {
 
     fn unstarted(job: *Job) void {
         job.probe = jobs.no_probe;
-        job.execute();
-        job.phase.store(.finished, .release);
+        job.run();
     }
 
     fn collect(self: *Preparations) !bool {

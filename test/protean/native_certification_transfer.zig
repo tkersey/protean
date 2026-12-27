@@ -1409,6 +1409,19 @@ fn subscribeAfter(
     return reply.object.get("subscription_id").?.string;
 }
 
+fn expectNotificationRetry(
+    client: *native.client.Client(base.Types),
+    a: std.mem.Allocator,
+) !void {
+    var preview = client.*;
+    var measure = std.testing.FailingAllocator.init(a, .{});
+    _ = (try preview.notification(measure.allocator())) orelse return error.MissingNotification;
+    var fault = std.testing.FailingAllocator.init(a, .{ .fail_index = measure.alloc_index - 1 });
+    const before = client.subscriptions;
+    try std.testing.expectError(error.OutOfMemory, client.notification(fault.allocator()));
+    try std.testing.expectEqualDeep(before, client.subscriptions);
+}
+
 fn expectSubscribedEvent(
     client: *native.client.Client(base.Types),
     a: std.mem.Allocator,
@@ -1455,6 +1468,7 @@ test "native_certification. controller return expires divergent subscriptions" {
     var client: native.client.Client(base.Types) = .{ .service = home };
     const hex = std.fmt.bytesToHex(task, .lower);
     const advanced = try subscribeAfter(&client, a, &hex, cut);
+    try expectNotificationRetry(&client, a);
     try expectSubscribedEvent(&client, a, advanced, cut + 1, "workspace");
     const ids = [_][]const u8{
         advanced,
@@ -1464,6 +1478,7 @@ test "native_certification. controller return expires divergent subscriptions" {
     _ = try route.receive(1, 0, returning, 2);
     const current = (try home.task(a, task)).value;
     try std.testing.expectEqual(cut + 2, current.event_high);
+    try expectNotificationRetry(&client, a);
     var closed: [ids.len]bool = @splat(false);
     for (ids) |_| {
         const notice = (try client.notification(a)) orelse return error.MissingClosure;

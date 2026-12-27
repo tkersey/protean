@@ -5529,6 +5529,49 @@ test "public session seals outward reads before notification cursors and keeps v
     try std.testing.expectEqual(sixth, namespace.store.sealed_generation.?);
 }
 
+test "public session seals an expired subscription before reporting its range" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(GeneratedQuantaApplication);
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const namespace = &fixture.namespace;
+    var session = try native.Session(FairTypes).init(service);
+    defer expectCleanup(session.deinit());
+    const task = (try service.submit(a, "expired-range", 896)).receipt.task;
+    const before = (try service.task(a, task)).value.event_high;
+    var client: native.client.Client(FairTypes) = .{ .service = service };
+    var params = native.json.object();
+    const hex = std.fmt.bytesToHex(task, .lower);
+    try native.json.put(a, &params, "task_id", native.json.string(&hex));
+    try native.json.put(a, &params, "after_seq", native.json.string("0"));
+    try std.testing.expectError(
+        error.OutOfMemory,
+        client.call(std.testing.failing_allocator, .@"task.subscribe", params),
+    );
+    try std.testing.expect(try client.notification(a) == null);
+    const reply = try client.call(a, .@"task.subscribe", params);
+    const id = reply.object.get("subscription_id").?.string;
+    namespace.event_history_generation = namespace.store.head.generation;
+    for (0..16) |_| {
+        try std.testing.expectEqual(.progressed, try session.advance(a));
+        if (namespace.store.batch != null) break;
+    } else return error.NoStagedEvent;
+    const staged = (try service.task(a, task)).value;
+    try std.testing.expect(staged.event_high > before);
+    try std.testing.expectError(error.Unsealed, namespace.sealedHead());
+    const notice = (try client.notification(a)) orelse return error.MissingClosure;
+    try std.testing.expectEqualStrings("subscription.closed", notice.object.get("method").?.string);
+    const fields = notice.object.get("params").?.object;
+    try std.testing.expectEqualStrings(id, fields.get("subscription_id").?.string);
+    const last = try native.json.decimal(u64, fields.get("high_water_seq").?);
+    try std.testing.expectEqual(staged.event_high, last);
+    _ = try namespace.sealedHead();
+    try std.testing.expect(try client.notification(a) == null);
+}
+
 test "public session seals a waiting turn while another subject remains runnable" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -6902,6 +6945,53 @@ test "public session wakes from an idle wait when a source render finishes" {
     try session.idleWait(.fromMilliseconds(5000));
     const waited = std.Io.Clock.awake.now(fixture.io).toMilliseconds() - waiting;
     try std.testing.expect(waited < 1000);
+}
+
+test "public session wakes for a source render completed after thread refusal" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(ColdSection);
+    try fixture.initHandlersWith(.{
+        .identity = "cold-section",
+        .resource_role = "workspace",
+        .kind = .workspace,
+        .payload_schema = ColdSection.payload,
+        .resume_schema = ColdSection.replySchema,
+        .workspace = ColdSection.authorize,
+    });
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const root = (try service.submit(a, "inline-cold-section", 0)).receipt.task;
+    var session = try native.Session(FairTypes).init(service);
+    defer expectCleanup(session.deinit());
+    const jobs = native.testing.jobs;
+    jobs.probe = struct {
+        fn refuse(_: jobs.Site) std.Thread.SpawnError!void {
+            return error.SystemResources;
+        }
+    }.refuse;
+    defer jobs.probe = null;
+    var wake = [_]std.posix.pollfd{
+        .{ .fd = session.wakeHandle(), .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    for (0..8) |_| {
+        try std.testing.expectEqual(.none, try session.collect(a, false));
+        try std.testing.expectEqual(0, try std.posix.poll(&wake, 0));
+        _ = try session.advance(a);
+        if (service.preparations.running.items.len != 0) break;
+    } else return error.NoPreparation;
+    const job = service.preparations.running.items[0];
+    try std.testing.expect(job.thread == null and job.phase.load(.acquire) == .finished);
+    try std.testing.expect(service.preparations.blocks(.{ .task = root }));
+    try std.testing.expect(!session.busy() and !session.verifying());
+    try std.testing.expectEqual(1, try std.posix.poll(&wake, 0));
+    try std.testing.expectEqual(std.posix.POLL.IN, wake[0].revents);
+    try session.idleWait(.fromMilliseconds(1000));
+    try std.testing.expectEqual(.none, try session.collect(a, false));
+    try std.testing.expectEqual(0, try std.posix.poll(&wake, 0));
+    _ = try session.advance(a);
+    try std.testing.expect(!service.preparations.blocks(.{ .task = root }));
 }
 
 test "public session returns from an idle wait whose duration is negative" {

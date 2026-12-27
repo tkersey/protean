@@ -129,6 +129,8 @@ function seedArchives(work) {
   }
 }
 
+const identityPath = process.env.PROTEAN_PRODUCT_IDENTITY;
+const archivePath = process.env.PROTEAN_PRODUCT_ARCHIVE;
 const productOutputs = [];
 function stageOutput(destination) {
   const directory = mkdtempSync(join(dirname(resolve(destination)), '.protean-'));
@@ -160,8 +162,7 @@ async function publishOutputs(stamp, checkLane) {
 }
 
 async function stageProduct(work, prefix, stage, deadline) {
-  const identity = process.env.PROTEAN_PRODUCT_IDENTITY, archive = process.env.PROTEAN_PRODUCT_ARCHIVE;
-  if (!identity && !archive) return;
+  if (!identityPath && !archivePath) return;
   const options = {signal: controller.signal, deadline};
   mkdirSync(stage);
   const binary = join(prefix, 'bin/protean');
@@ -170,12 +171,12 @@ async function stageProduct(work, prefix, stage, deadline) {
   try {
     await runQualificationCommand(binary, ['describe-build'], {...options, stdio: ['ignore', file, 'inherit']});
   } finally { closeSync(file); }
-  if (identity) {
+  if (identityPath) {
     const build = JSON.parse(readFileSync(manifest));
     const fields = Object.fromEntries(identityKeys.map(key => [key, build[key]]));
-    writeFileSync(stageOutput(identity), JSON.stringify(fields), {mode: 0o600});
+    writeFileSync(stageOutput(identityPath), JSON.stringify(fields), {mode: 0o600});
   }
-  if (!archive) return;
+  if (!archivePath) return;
   mkdirSync(join(stage, 'adaptive-example'));
   cpSync(binary, join(stage, 'protean'));
   cpSync(join(work, 'tools/native/install.mjs'), join(stage, 'install.mjs'));
@@ -185,7 +186,7 @@ async function stageProduct(work, prefix, stage, deadline) {
   cpSync(join(work, 'examples/adaptive/adaptive.example.json'),
     join(stage, 'adaptive-example/adaptive.example.json'));
   cpSync(join(work, 'examples/adaptive/skills'), join(stage, 'adaptive-example/skills'), {recursive: true});
-  await runQualificationCommand('tar', ['-czf', stageOutput(archive), '-C', stage, 'protean', 'protean.build.json',
+  await runQualificationCommand('tar', ['-czf', stageOutput(archivePath), '-C', stage, 'protean', 'protean.build.json',
     'install.mjs', 'RUNBOOK.md', 'ADAPTIVE.md', 'adaptive-program', 'adaptive-example'], {...options, env});
 }
 
@@ -201,7 +202,7 @@ function inventory(work, prefix, host = measuredHost) {
     (!laneName || laneName === 'native') && budgetSeconds <= laneSeconds;
   const shared = batchNative ? new Map([['concurrency-tests', 'native-checks'], ['ahead-tests', 'product']]) : new Map();
   const home = name => join(artifacts ?? prefix, shared.get(name) ?? name);
-  const archive = mode === 'run' && process.env.PROTEAN_PRODUCT_ARCHIVE;
+  const archive = mode === 'run' && archivePath;
   const [product, productReady] = archive ?
     [join(prefix, 'installed'), ['verify-product']] : [home('product'), ['product']];
   const groups = JSON.parse(readFileSync(join(work, 'tools/native/qualification_groups.json')));
@@ -357,6 +358,8 @@ function selected(commands, names, selectionMode = mode) {
     if (runs) result.add(group);
   }
   for (const name of names) include(name, false);
+  if (selectionMode !== 'run' && (identityPath || archivePath) && names.includes('native-build-and-tests'))
+    include('product', false);
   return [...result];
 }
 

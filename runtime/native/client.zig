@@ -424,6 +424,15 @@ pub fn Client(comptime Types: type) type {
             return result;
         }
 
+        fn sealedEventTask(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: state.TaskId,
+        ) !contracts.Decoded(state.Task) {
+            try self.service.namespace.barrier();
+            return self.service.task(a, id);
+        }
+
         pub fn events(
             self: *Self,
             a: std.mem.Allocator,
@@ -431,8 +440,7 @@ pub fn Client(comptime Types: type) type {
             after: u64,
             limit: u32,
         ) !json.Value {
-            try self.service.namespace.barrier();
-            var decoded = try self.service.task(a, id);
+            var decoded = try self.sealedEventTask(a, id);
             defer decoded.deinit();
             const task = decoded.value;
             if (after < task.event_floor - 1) return error.CursorExpired;
@@ -635,8 +643,8 @@ pub fn Client(comptime Types: type) type {
             first: u64,
             last: u64,
         } {
-            try self.service.namespace.barrier();
-            var task = try self.service.task(a, try identifier(16, try field(params, "task_id")));
+            const id = try identifier(16, try field(params, "task_id"));
+            var task = try self.sealedEventTask(a, id);
             defer task.deinit();
             return .{ .first = task.value.event_floor, .last = task.value.event_high };
         }
@@ -759,7 +767,7 @@ pub fn Client(comptime Types: type) type {
             for (&self.subscriptions) |*slot| if (slot.*) |subscription| {
                 const page = self.nextEvent(a, subscription) catch |err| {
                     if (err != error.CursorExpired) return err;
-                    var task = try self.service.task(a, subscription.task);
+                    var task = try self.sealedEventTask(a, subscription.task);
                     defer task.deinit();
                     var params = json.object();
                     try json.put(
@@ -782,16 +790,18 @@ pub fn Client(comptime Types: type) type {
                         "high_water_seq",
                         try counter(a, task.value.event_high),
                     );
+                    const notice = try protocol.notification(a, "subscription.closed", params);
                     slot.* = null;
-                    return try protocol.notification(a, "subscription.closed", params);
+                    return notice;
                 };
                 const events_value = page.object.get("events").?.array.items;
                 if (events_value.len == 0) continue;
                 var params = json.object();
                 try json.put(a, &params, "subscription_id", try hexadecimal(a, subscription.id));
                 try json.put(a, &params, "event", events_value[0]);
+                const notice = try protocol.notification(a, "task.event", params);
                 slot.*.?.after = try json.decimal(u64, page.object.get("next_after_seq").?);
-                return try protocol.notification(a, "task.event", params);
+                return notice;
             };
             return null;
         }
@@ -808,6 +818,13 @@ pub fn Client(comptime Types: type) type {
             // backing this arena with the response arena would retain it again.
             var scratch = std.heap.ArenaAllocator.init(self.service.allocator);
             defer scratch.deinit();
+            const prior = switch (method) {
+                .@"task.subscribe", .@"task.unsubscribe" => self.*,
+                else => null,
+            };
+            errdefer if (prior) |saved| {
+                self.* = saved;
+            };
             const result = self.dispatch(scratch.allocator(), method, params) catch |err| {
                 if (!self.service.namespace.store.fenced) try self.service.namespace.barrier();
                 return err;

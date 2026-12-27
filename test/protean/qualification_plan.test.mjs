@@ -441,8 +441,25 @@ if (args[0] === 'build') {
     assert.match(output, /suite binary .*product\/verification\/native-ahead/);
     for (const group of ['native-smoke', 'native-placement', 'realization-placement', 'concurrency', 'ahead'])
       assert.equal([...output.matchAll(new RegExp('^Passed ' + group + ' ', 'gm'))].length, 1, group);
-    const [explicit] = calls(mac(['--group', 'native-build-and-tests']));
+    const checks = calls(mac(['--group', 'native-build-and-tests']));
+    assert.equal(checks.length, 1);
+    const [explicit] = checks;
     assert(explicit.includes('check-native-laws') && !explicit.includes('check-realization-blind'));
+    for (const [deliverIdentity, deliverArchive] of [[true, false], [false, true], [true, true]]) {
+      writeFileSync(archive, 'prior archive');
+      writeFileSync(identity, 'prior identity');
+      const requested = calls(mac(['--group', 'native-build-and-tests'], {
+        PROTEAN_PRODUCT_IDENTITY: deliverIdentity ? identity : undefined,
+        PROTEAN_PRODUCT_ARCHIVE: deliverArchive ? archive : undefined,
+      }));
+      assert.equal(requested.filter(args => args.includes('check-native-laws')).length, 1);
+      assert.equal(requested.filter(args => args.includes('protean')).length, 1);
+      if (deliverIdentity) assert.deepEqual(JSON.parse(readFileSync(identity)), {compiler: 'fixture'});
+      else assert.equal(readFileSync(identity, 'utf8'), 'prior identity');
+      if (deliverArchive) assert.deepEqual(JSON.parse(execFileSync('tar', ['-xOzf', archive, 'protean.build.json'],
+        {env: {...env, TAR_OPTIONS: undefined}})), {compiler: 'fixture'});
+      else assert.equal(readFileSync(archive, 'utf8'), 'prior archive');
+    }
     const individual = calls(mac(['--group', 'concurrency-tests,ahead-tests']));
     assert.equal(individual.length, 2);
     const ordinaryJobs = Number(individual[0].find(arg => /^-j[0-9]+$/.test(arg)).slice(2));

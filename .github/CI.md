@@ -226,6 +226,9 @@ Only after every stage, job and downstream identity comparison succeeds does
 the terminal job recheck those bytes and retain the Linux archive for 14 days.
 For release use the successful terminal job's commit, attempt and digest.
 Local qualification packages the macOS product using the same contents.
+On macOS, selecting `--group native-build-and-tests` with
+`PROTEAN_PRODUCT_IDENTITY` or `PROTEAN_PRODUCT_ARCHIVE` also selects the
+ahead-of-time product build. In `--prebuilt` mode the archive is an input.
 
 ## Self-hosted fallback
 
