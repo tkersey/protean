@@ -8484,12 +8484,10 @@ const WorkerValidation = struct {
     proposal: []const u8,
 };
 
-fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
-    const a = fixture.scratch;
-    const service = fixture.service;
+fn validationProposal(service: anytype, a: std.mem.Allocator) ![]const u8 {
     const code = try support.packagedRuntime(service.roots, a);
     const exported = try kosmos.Compiler.exportSource(a, code, native.testing.digest(code), .{});
-    const proposal = try native.source_records.encodeRecord(
+    return native.source_records.encodeRecord(
         native.program_construction.CandidateDocument,
         a,
         .{ .version = 1, .proposal = .{
@@ -8497,6 +8495,12 @@ fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
             .steps = &.{},
         } },
     );
+}
+
+fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const proposal = try validationProposal(service, a);
     const document = try native.source_records.encode(a, fixture.gcd_module);
     const seed = try service.submit(a, "seed", .{ .program = .{ .describe = .{
         .section = .runtimes,
@@ -12227,21 +12231,33 @@ test "workspace commands validate a peer delivery on the issuing service" {
     try delegatedAnswerFixture(PeerDelivery(.validate));
 }
 
-fn PeerDelivery(comptime check: enum { repeat, validate }) type {
+test "workspace commands discard a queued switch after a peer rejects the request" {
+    try delegatedAnswerFixture(PeerDelivery(.denied));
+}
+
+fn PeerDelivery(comptime check: enum { repeat, validate, denied }) type {
     return struct {
         pub fn run(f: anytype) !void {
             const a = f.scratch;
             const service = f.service;
+            const profile = service.profile;
+            if (check == .denied) try validatedPolicy(service, null);
+            defer if (check == .denied) {
+                service.allocator.free(service.profile.semantic_construction.?.roots);
+                service.profile = profile;
+            };
             const task = (try service.submit(a, "guest-owner", {})).receipt.task;
             var algorithm = source.Builder.init(f.a);
             defer algorithm.deinit();
-            const program = try support.buildSourceModule(
-                service,
-                a,
-                task,
-                "guest-build",
-                try gcd(&algorithm),
-            );
+            const module = try gcd(&algorithm);
+            const selected: ?Validated = if (check == .denied)
+                try guestRuntime(f, task, module)
+            else
+                null;
+            const program = if (selected) |selection|
+                selection.program
+            else
+                try support.buildSourceModule(service, a, task, "guest-build", module);
             const input = .{ .task = task, .program = program };
             const work = try gcdWork(service, a, input, "guest-start");
             var peer = try native.tasks.Service(DelegateTypes).init(
@@ -12251,11 +12267,14 @@ fn PeerDelivery(comptime check: enum { repeat, validate }) type {
                 f.assets,
                 f.application,
                 f.handlers.*,
-                service.profile,
+                profile,
             );
             defer support.expectCleanup(peer.close(f.a));
             var session = try native.Session(DelegateTypes).init(service);
             defer support.expectCleanup(session.deinit());
+            if (selected) |selection| {
+                return verifyDenial(f, &peer, &session, work, selection);
+            }
             const count = if (check == .repeat) service.realizations.jobs.len + 1 else 1;
             for (0..count) |i| {
                 const row = (try service.workspaceWork(a, task, work.id)).value;
@@ -12269,7 +12288,8 @@ fn PeerDelivery(comptime check: enum { repeat, validate }) type {
                     .realization_revision = row.realization_revision,
                     .runtime = .{ .packaged = .{} },
                 } } });
-                try publish(f, task, &session);
+                try start(f, task, &session);
+                try finish(f);
                 const next = (try service.workspaceWork(a, task, work.id)).value;
                 const expected = row.realization_revision + 1;
                 try std.testing.expectEqual(expected, next.realization_revision);
@@ -12282,13 +12302,61 @@ fn PeerDelivery(comptime check: enum { repeat, validate }) type {
             if (check == .validate) try service.validateWorkspace(a, task);
         }
 
-        fn publish(f: anytype, task: [16]u8, session: anytype) !void {
+        fn verifyDenial(
+            f: anytype,
+            peer: anytype,
+            session: anytype,
+            work: anytype,
+            selection: Validated,
+        ) !void {
+            const a = f.scratch;
+            const service = f.service;
+            const task = selection.task;
+            const command = try switchCommand(a, work, selection.runtime);
+            _ = try service.message(a, "switch", task, .{ .work = .{ .realize = command } });
+            try start(f, task, session);
+            const before = (try peer.task(a, task)).value;
+            _ = try peer.resumeTask(a, "peer", task, before.revision);
+            try deliver(f, peer, task, before.current_occurrence.?);
+            try finish(f);
+            const after = (try service.workspaceWork(a, task, work.id)).value;
+            try std.testing.expectEqual(work.realization_revision, after.realization_revision);
+            try std.testing.expectEqual(work.control_revision, after.control_revision);
+            return service.validateWorkspace(a, task);
+        }
+
+        fn guestRuntime(f: anytype, task: [16]u8, module: source.Module) !Validated {
+            const a = f.scratch;
+            const service = f.service;
+            const derived = try deriveValidationCandidate(
+                service,
+                a,
+                task,
+                try native.source_records.encode(a, module),
+                try validationProposal(service, a),
+            );
+            _ = try service.message(a, "check", task, .{ .program = .{
+                .validate = .{ .candidate = derived.candidate },
+            } });
+            const capture = try captureSemanticSuccess(service, f.a, task, true);
+            return .{
+                .task = task,
+                .program = derived.program,
+                .runtime = try acquireValidatedRuntime(service, a, capture),
+            };
+        }
+
+        fn start(f: anytype, task: [16]u8, session: anytype) !void {
             const service = f.service;
             for (0..256) |_| {
                 _ = try session.advance(f.scratch);
                 if (service.realizations.blocks(.{ .task = task })) break;
                 try f.io.sleep(.fromMilliseconds(1), .awake);
             } else return error.RealizationDidNotStart;
+        }
+
+        fn finish(f: anytype) !void {
+            const service = f.service;
             for (0..300_000) |_| {
                 _ = service.serveRealizations(f.scratch);
                 if (!service.realizations.running()) return;
@@ -12308,6 +12376,13 @@ fn PeerDelivery(comptime check: enum { repeat, validate }) type {
                     f.scratch,
                     bytes,
                 );
+                if (check == .denied) {
+                    try std.testing.expect(reply.value.evidence == .rejected);
+                    return std.testing.expectEqualStrings(
+                        "SemanticPolicyDenied",
+                        reply.value.evidence.rejected.code.bytes,
+                    );
+                }
                 try std.testing.expect(reply.value.evidence == .admitted);
                 try std.testing.expect(reply.value.evidence.admitted.replayed);
                 return;

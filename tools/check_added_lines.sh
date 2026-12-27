@@ -42,38 +42,53 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         following[kind,last[kind]] = row
         last[kind] = row
     }
-    function candidate(rhs, result) {
-        if (!index(rhs, "publication_refused")) return 0
+    function candidate(rhs, target, result) {
+        if (target == "" && !index(rhs, "publication_refused")) return 0
+        gsub(/\t/, " ", target)
         gsub(/\t/, " ", rhs)
-        result[1] = substr(rhs, 2)
+        result["target"] = target
+        result["value"] = substr(rhs, 2)
         return 1
     }
-    function extent(kind, row, start, call, blocker, result,
-                    i, j, c, depth, key, rhs, capture, prior) {
+    function extent(kind, row, start, mode, result,
+                    i, j, c, depth, key, rhs, capture, prior, target) {
         for (i = row; i; i = following[kind,i]) {
             if (start > length(code[i])) {
                 start -= length(code[i]) + 1
             } else {
                 for (j = start; j <= length(code[i]); j++) {
                     c = substr(code[i], j, 1)
+                    if (mode == "equals") {
+                        if (c ~ /[ \t]/) continue
+                        if (c != "=" || substr(code[i], j + 1, 1) ~ /[=>]/) return ""
+                        mode = "value"
+                        start = j
+                    }
                     if (c ~ /[({[]/) depth++
                     else if (c ~ /[])}]/) depth--
-                    if (blocker && !depth && c == "|") capture = prior == ")"
+                    if (mode == "field" && !depth) {
+                        target = "@field" rhs substr(text[i], start, j - start + 1)
+                        rhs = ""
+                        mode = "equals"
+                        continue
+                    }
+                    if (mode == "value" && !depth && c == "|") capture = prior == ")"
                     if (c !~ /[ \t]/) prior = c
-                    if (depth < 0 || (!depth && (call || c == ";" || (!capture && c == ",")))) {
-                        if (blocker && !candidate(rhs substr(text[i], start, j - start), result))
+                    if (depth < 0 || (!depth && (mode == "call" || c == ";" || (!capture && c == ",")))) {
+                        if (mode == "value" && !candidate(rhs substr(text[i], start, j - start), target, result))
                             return ""
                         return key (i == row ? text[i] : substr(text[i], 1, j))
                     }
                 }
-                if (blocker) rhs = rhs substr(text[i], start) "\r"
+                if (mode == "value" || mode == "field") rhs = rhs substr(text[i], start) "\r"
                 start = 1
             }
             key = key text[i] " "
         }
-        return blocker && !candidate(rhs, result) ? "" : key
+        if (mode == "field" || mode == "equals") return ""
+        return mode == "value" && !candidate(rhs, target, result) ? "" : key
     }
-    function record(kind, row, rule, key, expression) {
+    function record(kind, row, rule, key, expression, target) {
         key = rule SUBSEP key
         if (kind == "-") {
             removed[key]++
@@ -83,14 +98,14 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             removed[key]--
         } else {
             added[row,++count[row]] = key
-            check[row,count[row]] = expression
+            check[row,count[row]] = target "\t" expression
         }
     }
     function calls(kind, row, body,   offset, start, key) {
         while (match(body, /(^|[^A-Za-z0-9_])meta[ \t]*\.[ \t]*eql([ \t]*\(|[^A-Za-z0-9_]|$)/) &&
                offset + RSTART <= length(code[row])) {
             start = RSTART + RLENGTH - 1
-            key = substr(body, start, 1) == "(" ? extent(kind, row, offset + start, 1) : text[row]
+            key = substr(body, start, 1) == "(" ? extent(kind, row, offset + start, "call") : text[row]
             record(kind, row, "std.meta.eql", key)
             offset += start
             body = substr(body, start + 1)
@@ -98,9 +113,17 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
     }
     function writers(kind, row, body,   rest, at, left, receiver, i, start, blocker, key, result) {
         rest = body
-        while (match(rest, /(cut|cut_cancel_refused|blocker)[ \t]*=([^=>]|$)/)) {
+        while (match(rest, /@field[ \t]*\(|(cut|cut_cancel_refused|blocker)[ \t]*=([^=>]|$)/)) {
             at = length(body) - length(rest) + RSTART
             if (at > length(code[row])) break
+            if (substr(body, at, 1) == "@") {
+                start = at + RLENGTH - 1
+                rest = substr(body, start + 1)
+                key = extent(kind, row, start, "field", result)
+                if (key != "")
+                    record(kind, row, "refusal writer", key, result["value"], result["target"])
+                continue
+            }
             start = at + index(substr(body, at), "=") - 1
             rest = substr(body, start + 1)
             left = substr(body, 1, at - 1)
@@ -116,15 +139,15 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                 if (substr(body, at) ~ /^cut[ \t]*=/) continue
                 receiver = ""
             }
-            key = extent(kind, row, start, 0, blocker, result)
+            key = extent(kind, row, start, blocker ? "value" : "writer", result)
             if (key != "")
-                record(kind, row, "refusal writer", receiver key, blocker ? result[1] : "")
+                record(kind, row, "refusal writer", receiver key, blocker ? result["value"] : "")
         }
     }
     function classify(kind, row,   body, i, n) {
         if (comment[row]) record(kind, row, "comment", text[row])
         body = code[row]
-        if (body !~ /meta|error|cut|blocker/) return
+        if (body !~ /meta|error|cut|blocker|@field/) return
         i = row
         for (n = 1; n < 4 && (i = following[kind,i]); n++) body = body " " code[i]
         calls(kind, row, body)

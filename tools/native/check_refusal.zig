@@ -67,12 +67,39 @@ fn parsedValue(tree: *const Ast) bool {
         tree.tokenTag(e.token + @intFromBool(e.token_is_prev)) == .keyword_else;
 }
 
+fn parseValue(a: Allocator, expression: []const u8) !Ast {
+    const source = try a.dupeSentinel(u8, expression, 0);
+    std.mem.replaceScalar(u8, source, '\r', '\n');
+    return Ast.parse(a, source, .{ .mode = .zon });
+}
+
+fn violatesRule(a: Allocator, target: []const u8, expression: []const u8) !bool {
+    if (target.len == 0) return expression.len == 0 or try refusal(a, expression);
+    const tree = try parseValue(a, target);
+    if (tree.errors.len != 0) return error.InvalidFieldTarget;
+    var buffer: [2]Node = undefined;
+    const args = tree.builtinCallParams(&buffer, tree.rootDecls()[0]) orelse
+        return error.InvalidFieldTarget;
+    if (args.len != 2) return error.InvalidFieldTarget;
+    var name = args[1];
+    while (tree.nodeTag(name) == .grouped_expression) name = tree.nodeData(name).node_and_token[0];
+    const literal = tree.tokenSlice(tree.nodeMainToken(name));
+    const field = switch (tree.nodeTag(name)) {
+        .string_literal => try std.zig.string_literal.parseAlloc(a, literal),
+        .multiline_string_literal => if (tree.firstToken(name) == tree.lastToken(name))
+            literal[2..]
+        else
+            return false,
+        else => return false,
+    };
+    if (std.mem.eql(u8, field, "blocker")) return refusal(a, expression);
+    return std.mem.eql(u8, field, "cut") or std.mem.eql(u8, field, "cut_cancel_refused");
+}
+
 const Exit = struct { target: Node, value: Node };
 
 fn refusal(a: Allocator, expression: []const u8) !bool {
-    const source = try a.dupeSentinel(u8, expression, 0);
-    std.mem.replaceScalar(u8, source, '\r', '\n');
-    const tree = try Ast.parse(a, source, .{ .mode = .zon });
+    const tree = try parseValue(a, expression);
     if (!parsedValue(&tree)) return error.InvalidBlockerExpression;
     var exits: std.ArrayList(Exit) = .empty;
     for (tree.nodes.items(.tag), 0..) |tag, i| {
@@ -142,17 +169,16 @@ pub fn main(init: std.process.Init) !void {
         var fields = std.mem.splitScalar(u8, line, '\t');
         const row = try std.fmt.parseInt(usize, fields.next().?, 10);
         if (last == row) continue;
+        const target = fields.next() orelse return error.MissingTarget;
         const expression = fields.next() orelse return error.MissingExpression;
         var arena = std.heap.ArenaAllocator.init(init.gpa);
         defer arena.deinit();
         const message = fields.rest();
-        if (expression.len != 0) {
-            const writes = refusal(arena.allocator(), expression) catch |err| {
-                std.log.err("cannot classify {s}", .{message});
-                return err;
-            };
-            if (!writes) continue;
-        }
+        const violation = violatesRule(arena.allocator(), target, expression) catch |err| {
+            std.log.err("cannot classify {s}", .{message});
+            return err;
+        };
+        if (!violation) continue;
         try output.interface.print("{s}\n", .{message});
         last = row;
         found += 1;

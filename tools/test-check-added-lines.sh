@@ -496,4 +496,72 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+cat > runtime/native/fields.zig <<'ZIG'
+@field(task, "blocker") = .publication_refused;
+@field(task, "cut") = null;
+@field(task.scheduling, "cut_cancel_refused") = false;
+@field(@field(tasks[index(a, b)], "task"), "bl\x6fcker") = if (ready) null else .publication_refused;
+@field(
+    lookup(")", a, b),
+    "blocker",
+)
+    = switch (choice) {
+    .stop => .ready,
+    else => null,
+};
+@field(task, "blocker") = if (before == .publication_refused) null else before;
+@field(task, "blocker") = parse(".publication_refused");
+@field(task, "blocker") = .publication_refused_later;
+@field(task, "other_blocker") = .publication_refused;
+@field(task, "cut_more") = false;
+@field(task, name) = .publication_refused;
+@field(task, "cu" ++ "t") = false;
+@field(task, "cut").other = null;
+@field(task, "cut")[i] = null;
+_ = @field(task, "cut") == null;
+_ = @field(task, "cut_cancel_refused") != true;
+_ = "@field(task, \"cut\") = null;";
+@field(task, "cut") = previous;
+@field(task,
+    \\cut
+) = next;
+@field(task, "blocker") = choose(.publication_refused);
+_ = switch (status) { @field(task, "cut") => true, else => false };
+@field(task, "cut").* = null;
+@field(task, "other") = null; @field(task, "blocker") = .publication_refused;
+ZIG
+printf '%s\n' '@field(task, "cut") = null;' > runtime/native/tasks/validation.zig
+printf '%s\n' '@field(task, "blocker") = .publication_refused;' >> runtime/native/tasks/turn_verdict.zig
+printf '%s\n' '@field(task, "cut_cancel_refused") = true;' > test/fields.zig
+git add runtime test
+git commit --quiet -m fields
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/fields.zig:1: added refusal writer: @field(task, "blocker") = .publication_refused;
+runtime/native/fields.zig:2: added refusal writer: @field(task, "cut") = null;
+runtime/native/fields.zig:3: added refusal writer: @field(task.scheduling, "cut_cancel_refused") = false;
+runtime/native/fields.zig:4: added refusal writer: @field(@field(tasks[index(a, b)], "task"), "bl\x6fcker") = if (ready) null else .publication_refused;
+runtime/native/fields.zig:25: added refusal writer: @field(task, "cut") = previous;
+runtime/native/fields.zig:26: added refusal writer: @field(task,
+runtime/native/fields.zig:32: added refusal writer: @field(task, "other") = null; @field(task, "blocker") = .publication_refused;
+7 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified @field writes (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+sed -i.bak -e '1d' -e 's/\.stop => \.ready/.stop => .publication_refused/' runtime/native/fields.zig
+rm runtime/native/fields.zig.bak
+printf '%s\n' '@field(task, "blocker") = .publication_refused;' >> runtime/native/fields.zig
+git commit --quiet -am field-change
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/fields.zig:4: added refusal writer: @field(
+1 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a changed @field branch or reported a move (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

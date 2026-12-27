@@ -744,10 +744,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn realizeOrder(self: *Self, a: std.mem.Allocator, order: realization.Order) !Admission {
             const ticket = ticketOf(order);
-            if (self.workspace_replay == null) {
-                if (try settled(self, order, ticket)) |admitted| return admitted;
-            }
-            if (try replay(self, a, order.operation, order.request)) |prior| return prior;
+            if (try settled(self, a, order, ticket)) |prior| return prior;
             var view = try inspect(self, a, order);
             defer view.deinit();
             const eligible = try eligibility(self, a);
@@ -798,11 +795,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             hash.final(&digest);
             return digest;
         }
-        fn settled(self: *Self, order: realization.Order, ticket: state.Digest) !?Admission {
-            const job = self.realizations.find(ticket) orelse return null;
+        fn settled(
+            self: *Self,
+            a: std.mem.Allocator,
+            order: realization.Order,
+            ticket: state.Digest,
+        ) !?Admission {
+            const local = if (self.workspace_replay == null)
+                self.realizations.find(ticket)
+            else
+                null;
+            const job = local orelse return replay(self, a, order.operation, order.request);
             if (!job.finished()) return error.PreparationPending;
             defer self.realizations.remove(job);
             if (job.receipt) |receipt| return firstDelivery(receipt, order.operation);
+            if (try replay(self, a, order.operation, order.request)) |prior| return prior;
             const decided = switch (job.outcome) {
                 .refused => |refusal| return refusal.raise(),
                 .decided => |value| value,
@@ -890,6 +897,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return job.committed(admitted.receipt);
         }
+        pub fn realizationPending(
+            self: *Self,
+            a: std.mem.Allocator,
+            job: *const realization.Job,
+        ) !bool {
+            if (!job.order.owner_issued) return true;
+            const issuer = job.issuer;
+            if (issuer.work != null or issuer.residual != null or
+                !same(&issuer.task, &job.order.task)) return false;
+            var parent = try self.task(a, issuer.task);
+            defer parent.deinit();
+            const id = parent.value.current_occurrence orelse return false;
+            if (!same(job.order.operation, &std.fmt.bytesToHex(id, .lower))) return false;
+            var pending = try Records.read(self, a, .occurrence, id, issuer.task);
+            defer pending.deinit();
+            return pending.value.state == .ready and pending.value.work == null and
+                pending.value.residual == null;
+        }
         fn commitJob(
             self: *Self,
             a: std.mem.Allocator,
@@ -899,6 +924,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior_issuer = self.owner_operation;
             self.owner_operation = if (job.order.owner_issued) job.order.operation else null;
             defer self.owner_operation = prior_issuer;
+            if (!try realizationPending(self, a, job)) return error.StaleRealization;
             var view = inspect(self, a, job.order) catch return error.StaleRealization;
             defer view.deinit();
             const fresh = try eligibility(self, a);
