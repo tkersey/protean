@@ -42,55 +42,14 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         following[kind,last[kind]] = row
         last[kind] = row
     }
-    function refusalValue(rhs,   token, n, i, t, depth, result, arm, label, targets, value,
-                          pending, alternative) {
+    function candidate(rhs, result) {
         if (!index(rhs, "publication_refused")) return 0
-        rhs = substr(rhs, 2)
-        gsub(/@as[ \t]*\([ \t]*[?A-Za-z0-9_. \t]+,/, "(", rhs)
-        gsub(/\|[ \t]*[*]?[A-Za-z0-9_]+[ \t]*\|/, " ", rhs)
-        gsub(/=>|[^A-Za-z0-9_@ \t]/, " & ", rhs)
-        n = split(trim(rhs), token, /[ \t]+/)
-        depth = 0
-        value = result[depth] = 1
-        for (i = 1; i <= n; i++) {
-            t = token[i]
-            if (t == "if") {
-                alternative[depth, ++pending[depth]] = result[depth] = value
-                value = 0
-            } else if (t == "else" && pending[depth]) {
-                value = result[depth] = alternative[depth, pending[depth]--]
-            } else if (t == "break" && token[i + 1] == ":") {
-                i += 2
-                value = result[depth] = (token[i] in targets)
-            } else if (value && token[i + 1] == ":" && token[i + 2] == "{") {
-                targets[t] = 1
-                label[depth + 1] = t
-                i++
-                value = 0
-            } else if (t ~ /[({[]/) {
-                depth++
-                pending[depth] = 0
-                arm[depth] = value && t == "{"
-                value = result[depth] = value && t == "("
-            } else if (t ~ /[])}]/) {
-                if (depth in label) {
-                    delete targets[label[depth]]
-                    delete label[depth]
-                }
-                depth--
-                value = t == ")" && result[depth]
-            } else if (t == "=>" || t == "," || t == ";") {
-                pending[depth] = 0
-                value = result[depth] = t == "=>" && arm[depth]
-            } else if (t ~ /^(else|orelse|catch)$/) {
-                value = result[depth]
-            } else if (value && t == "." && token[i + 1] == "publication_refused") {
-                return 1
-            } else value = value && (t == "." || token[i + 1] == ".")
-        }
-        return 0
+        gsub(/\t/, " ", rhs)
+        result[1] = substr(rhs, 2)
+        return 1
     }
-    function extent(kind, row, start, call, blocker,   i, j, c, depth, key, rhs) {
+    function extent(kind, row, start, call, blocker, result,
+                    i, j, c, depth, key, rhs, capture, prior) {
         for (i = row; i; i = following[kind,i]) {
             if (start > length(code[i])) {
                 start -= length(code[i]) + 1
@@ -99,20 +58,22 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                     c = substr(code[i], j, 1)
                     if (c ~ /[({[]/) depth++
                     else if (c ~ /[])}]/) depth--
-                    if (!depth && (call || c ~ /[,;]/)) {
-                        if (blocker && !refusalValue(rhs substr(code[i], start, j - start + 1)))
+                    if (blocker && !depth && c == "|") capture = prior == ")"
+                    if (c !~ /[ \t]/) prior = c
+                    if (depth < 0 || (!depth && (call || c == ";" || (!capture && c == ",")))) {
+                        if (blocker && !candidate(rhs substr(text[i], start, j - start), result))
                             return ""
                         return key (i == row ? text[i] : substr(text[i], 1, j))
                     }
                 }
-                if (blocker) rhs = rhs substr(code[i], start) " "
+                if (blocker) rhs = rhs substr(text[i], start) "\r"
                 start = 1
             }
             key = key text[i] " "
         }
-        return blocker && !refusalValue(rhs) ? "" : key
+        return blocker && !candidate(rhs, result) ? "" : key
     }
-    function record(kind, row, rule, key) {
+    function record(kind, row, rule, key, expression) {
         key = rule SUBSEP key
         if (kind == "-") {
             removed[key]++
@@ -120,7 +81,10 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         } else if (before[row,key] > 0) {
             before[row,key]--
             removed[key]--
-        } else added[row,++count[row]] = key
+        } else {
+            added[row,++count[row]] = key
+            check[row,count[row]] = expression
+        }
     }
     function calls(kind, row, body,   offset, start, key) {
         while (match(body, /(^|[^A-Za-z0-9_])meta[ \t]*\.[ \t]*eql([ \t]*\(|[^A-Za-z0-9_]|$)/) &&
@@ -132,7 +96,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             body = substr(body, start + 1)
         }
     }
-    function writers(kind, row, body,   rest, at, left, receiver, i, start, blocker, key) {
+    function writers(kind, row, body,   rest, at, left, receiver, i, start, blocker, key, result) {
         rest = body
         while (match(rest, /(cut|cut_cancel_refused|blocker)[ \t]*=([^=>]|$)/)) {
             at = length(body) - length(rest) + RSTART
@@ -152,8 +116,9 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                 if (substr(body, at) ~ /^cut[ \t]*=/) continue
                 receiver = ""
             }
-            key = extent(kind, row, start, 0, blocker)
-            if (key != "") record(kind, row, "refusal writer", receiver key)
+            key = extent(kind, row, start, 0, blocker, result)
+            if (key != "")
+                record(kind, row, "refusal writer", receiver key, blocker ? result[1] : "")
         }
     }
     function classify(kind, row,   body, i, n) {
@@ -177,16 +142,19 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         }
         for (i = 1; i <= rows; i++) {
             if (!(i in count)) continue
-            rule = ""
+            serial++
             for (k = 1; k <= count[i]; k++) {
                 key = added[i,k]
-                if (removed[key] > 0) removed[key]--
-                else if (rule == "") rule = substr(key, 1, index(key, SUBSEP) - 1)
+                if (removed[key] > 0) {
+                    removed[key]--
+                    continue
+                }
+                rule = substr(key, 1, index(key, SUBSEP) - 1)
+                printf "%d\t%s\t%s:%d: added %s: %s\n",
+                    serial, check[i,k], path, number[i], rule, text[i]
             }
-            if (rule == "") continue
-            printf "%s:%d: added %s: %s\n", path, number[i], rule, text[i]
-            found++
         }
+        delete check
         rows = 0
         delete text
         delete code
@@ -220,6 +188,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
     /^[-+ ]/ || /^$/ {
         row = ++rows
         side[row] = substr($0, 1, 1)
+        sub(/\r$/, "", $0)
         text[row] = trim(substr($0, 2))
         code[row] = lex(text[row], row)
         if (side[row] != "+") append("-", row)
@@ -228,11 +197,5 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             append("+", row)
         }
     }
-    END {
-        flush()
-        if (found) {
-            printf "%d added lines break the added-lines rules.\n", found
-            exit 1
-        }
-    }
-'
+    END { flush() }
+' | zig run "$(dirname -- "${BASH_SOURCE[0]}")/native/check_refusal.zig"

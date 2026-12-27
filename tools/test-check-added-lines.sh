@@ -391,4 +391,67 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+cat > runtime/native/loops.zig <<'ZIG'
+task.blocker = for (values) |value| {
+    if (value) break .ready;
+} else null;
+ZIG
+git add runtime/native/loops.zig
+git commit --quiet -m loop
+sed -i.bak 's/break \.ready;/break .publication_refused;/' runtime/native/loops.zig
+rm runtime/native/loops.zig.bak
+cat >> runtime/native/loops.zig <<'ZIG'
+task.blocker = target: while (next()) |value| {
+    if (value) break :target .publication_refused;
+} else null;
+task.blocker = while (pending()) {
+    if (ready) break .ready;
+} else .publication_refused;
+task.blocker = for (values, 0..) |value, i| {
+    if (selected(value, i)) break .publication_refused;
+} else null;
+task.blocker = outer: while (pending()) {
+    for (values) |value| {
+        if (value) break :outer .publication_refused;
+    }
+} else null;
+task.blocker = while (pending()) {
+    for (values) |value| {
+        if (value) break;
+    } else break .publication_refused;
+} else null;
+task.blocker = while (pending()) {
+    _ = for (values) |value| {
+        if (value) break state.Blocker.publication_refused;
+    } else state.Blocker.ready;
+    break .ready;
+} else null;
+task.blocker = while (before != .publication_refused) {
+    const local = state.Blocker.publication_refused;
+    if (before == local) break null;
+} else .ready;
+task.blocker = if (select(
+    \\one
+    \\two
+) and before != .publication_refused) .ready else null;
+_ = Task{ .blocker = if (before == .publication_refused) .ready else null };
+task.blocker = parse(".publication_refused"); task.blocker = .publication_refused;
+ZIG
+git commit --quiet -am loops
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/loops.zig:1: added refusal writer: task.blocker = for (values) |value| {
+runtime/native/loops.zig:4: added refusal writer: task.blocker = target: while (next()) |value| {
+runtime/native/loops.zig:7: added refusal writer: task.blocker = while (pending()) {
+runtime/native/loops.zig:10: added refusal writer: task.blocker = for (values, 0..) |value, i| {
+runtime/native/loops.zig:13: added refusal writer: task.blocker = outer: while (pending()) {
+runtime/native/loops.zig:18: added refusal writer: task.blocker = while (pending()) {
+runtime/native/loops.zig:38: added refusal writer: task.blocker = parse(".publication_refused"); task.blocker = .publication_refused;
+7 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified loop results (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'
