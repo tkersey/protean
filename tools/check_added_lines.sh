@@ -42,7 +42,13 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         following[kind,last[kind]] = row
         last[kind] = row
     }
-    function extent(kind, row, start, call,   i, j, c, depth, key) {
+    function refusalValue(rhs) {
+        gsub(/[ \t]*\.[ \t]*/, ".", rhs)
+        gsub(/@as[ \t]*\([ \t]*[?A-Za-z0-9_.]+[ \t]*,/, "(", rhs)
+        gsub(/\|[ \t]*[*]?[A-Za-z0-9_]+[ \t]*\|/, " ", rhs)
+        return rhs ~ /(^=|=>|\)|[^A-Za-z0-9_](else|orelse|catch))[ \t(]*[A-Za-z0-9_.]*\.publication_refused([^A-Za-z0-9_]|$)/
+    }
+    function extent(kind, row, start, call, blocker,   i, j, c, depth, key, rhs) {
         for (i = row; i; i = following[kind,i]) {
             if (start > length(code[i])) {
                 start -= length(code[i]) + 1
@@ -51,14 +57,18 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                     c = substr(code[i], j, 1)
                     if (c ~ /[({[]/) depth++
                     else if (c ~ /[])}]/) depth--
-                    if (!depth && (call || c ~ /[,;]/))
+                    if (!depth && (call || c ~ /[,;]/)) {
+                        if (blocker && !refusalValue(rhs substr(code[i], start, j - start + 1)))
+                            return ""
                         return key (i == row ? text[i] : substr(text[i], 1, j))
+                    }
                 }
+                if (blocker) rhs = rhs substr(code[i], start) " "
                 start = 1
             }
             key = key text[i] " "
         }
-        return key
+        return blocker && !refusalValue(rhs) ? "" : key
     }
     function record(kind, row, rule, key) {
         key = rule SUBSEP key
@@ -80,14 +90,16 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             body = substr(body, start + 1)
         }
     }
-    function writers(kind, row, body,   rest, at, left, receiver, i, start) {
+    function writers(kind, row, body,   rest, at, left, receiver, i, start, blocker, key) {
         rest = body
-        while (match(rest, /(cut|cut_cancel_refused)[ \t]*=([^=>]|$)|blocker[ \t]*=[ \t]*\.[ \t]*publication_refused/)) {
+        while (match(rest, /(cut|cut_cancel_refused|blocker)[ \t]*=([^=>]|$)/)) {
             at = length(body) - length(rest) + RSTART
             if (at > length(code[row])) break
             start = at + index(substr(body, at), "=") - 1
             rest = substr(body, start + 1)
             left = substr(body, 1, at - 1)
+            blocker = substr(body, at, 7) == "blocker"
+            if (blocker && left ~ /[A-Za-z0-9_]$/) continue
             receiver = ""
             i = row
             while (left ~ /^[ \t]*\.?[ \t]*$/ && (i = previous[kind,i])) {
@@ -98,7 +110,8 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                 if (substr(body, at) ~ /^cut[ \t]*=/) continue
                 receiver = ""
             }
-            record(kind, row, "refusal writer", receiver extent(kind, row, start, 0))
+            key = extent(kind, row, start, 0, blocker)
+            if (key != "") record(kind, row, "refusal writer", receiver key)
         }
     }
     function classify(kind, row,   body, i, n) {

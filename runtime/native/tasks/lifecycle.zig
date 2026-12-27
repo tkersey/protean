@@ -4,6 +4,7 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const storage = @import("../store.zig");
 const Namespace = @import("../namespace.zig").Namespace;
+const Realizations = @import("../realization.zig").Realizations;
 const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
 const registry = @import("../registry.zig");
@@ -83,9 +84,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer if (self.owns_roots) self.roots.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});
             };
-            const Realizations = @import("../realization.zig").Realizations;
             self.realizations = try Realizations.create(a, io, roots.reaper());
             errdefer self.realizations.destroy(a);
+            try namespace.barrier();
             _ = try store(&self).auditRetention(handlers, application.image_identity);
             const certifier = try a.create(certification.Owner);
             errdefer a.destroy(certifier);

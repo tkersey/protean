@@ -5606,6 +5606,56 @@ test "public session rounds a positive sub-millisecond idle wait up to a millise
     try std.testing.expectEqual(std.math.maxInt(c_int), wait(.fromSeconds(1 << 40)));
 }
 
+test "public session keeps advancing after a peer opens on a staged quantum" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssetsWith(GeneratedQuantaApplication);
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const namespace = &fixture.namespace;
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    const task = (try fixture.service.submit(a, "peer-quantum", 896)).receipt.task;
+    for (0..16) |_| {
+        try std.testing.expectEqual(.progressed, try session.advance(a));
+        if (namespace.store.batch != null) break;
+    } else return error.NoStagedEvent;
+    const generation = namespace.store.head.generation;
+    var staged = try fixture.service.task(a, task);
+    defer staged.deinit();
+    const revision = staged.value.execution_revision;
+    try std.testing.expectError(error.Unsealed, namespace.sealedHead());
+    {
+        try namespace.store.begin();
+        defer namespace.store.rollback();
+        try std.testing.expectError(error.Busy, peerService(&fixture));
+    }
+    try std.testing.expectError(error.Unsealed, namespace.sealedHead());
+    {
+        var peer = try peerService(&fixture);
+        defer expectCleanup(peer.close(a));
+        try std.testing.expectEqual(generation + 1, (try namespace.sealedHead()).head.generation);
+        var observed = try peer.task(a, task);
+        defer observed.deinit();
+        try std.testing.expectEqual(revision, observed.value.execution_revision);
+        try std.testing.expectEqual(staged.value.event_high, observed.value.event_high);
+    }
+    for (0..2) |_| {
+        try std.testing.expectEqual(.progressed, try session.advance(a));
+        var next = try fixture.service.task(a, task);
+        defer next.deinit();
+        if (next.value.execution_revision == revision) {
+            try std.testing.expectEqual(staged.value.event_high, next.value.event_high);
+            continue;
+        }
+        try std.testing.expectEqual(revision + 1, next.value.execution_revision);
+        try std.testing.expectEqual(staged.value.event_high + 1, next.value.event_high);
+        return;
+    }
+    return error.MissingSuccessor;
+}
+
 test "public session batches pure quantum cuts up to the dispatch boundary" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

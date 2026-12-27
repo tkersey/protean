@@ -279,4 +279,63 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+cat > runtime/native/expressions.zig <<'ZIG'
+work.value.blocker = if (cancelling) null else .publication_refused;
+work.value.blocker = state.Blocker.publication_refused;
+task.blocker = if (ready)
+    .publication_refused
+else
+    null;
+task.blocker = switch (choice) {
+    .stop => state.Blocker
+        .publication_refused,
+    else => null,
+};
+task.blocker = if (before == .publication_refused) null else fallback;
+task.blocker = switch (before) {
+    .publication_refused, .waiting => null,
+    else => before,
+};
+task.blocker = null; consume(.publication_refused);
+task.blocker = parse(".publication_refused");
+task.blocker = .publication_refused_later;
+task.other_blocker = .publication_refused;
+task.blocker = if (held) null else
+    .waiting;
+task.blocker = @as(?state.Blocker, .publication_refused);
+task.blocker = if (source) |value| value else |_| .publication_refused;
+task.blocker = fallback orelse .publication_refused;
+task.blocker = if (matches(.publication_refused, before)) null else before;
+task.blocker = if (.publication_refused == before) null else before;
+ZIG
+git add runtime/native/expressions.zig
+git commit --quiet -m expressions
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/expressions.zig:1: added refusal writer: work.value.blocker = if (cancelling) null else .publication_refused;
+runtime/native/expressions.zig:2: added refusal writer: work.value.blocker = state.Blocker.publication_refused;
+runtime/native/expressions.zig:3: added refusal writer: task.blocker = if (ready)
+runtime/native/expressions.zig:7: added refusal writer: task.blocker = switch (choice) {
+runtime/native/expressions.zig:23: added refusal writer: task.blocker = @as(?state.Blocker, .publication_refused);
+runtime/native/expressions.zig:24: added refusal writer: task.blocker = if (source) |value| value else |_| .publication_refused;
+runtime/native/expressions.zig:25: added refusal writer: task.blocker = fallback orelse .publication_refused;
+7 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified refusal expressions (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+sed -i.bak 's/^    \.waiting;/    state.Blocker.publication_refused;/' runtime/native/expressions.zig
+rm runtime/native/expressions.zig.bak
+git commit --quiet -am expression-change
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/expressions.zig:21: added refusal writer: task.blocker = if (held) null else
+1 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a changed branch (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'
