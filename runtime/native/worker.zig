@@ -61,14 +61,14 @@ pub const Worker = struct {
     arena: std.heap.ArenaAllocator = undefined,
     work: tasks.Work = undefined,
     send_gate: *registry.SendGate = undefined,
-    send: registry.SendGate.Send = .{},
+    send: *registry.SendGate.Send = undefined,
     plan_probe: jobs.Probe = jobs.no_probe,
     send_probe: if (@import("builtin").is_test) ?*SendProbe else void =
         if (@import("builtin").is_test) null else {},
     authority: registry.Authority = undefined,
     environment: ?*anyopaque = null,
     checks: ?*kosmos.Checks = null,
-    mailbox: ?*const Mailbox = null,
+    mailbox: ?Mailbox = null,
     future: ?std.Io.Future(void) = null,
     cancel_future: ?std.Io.Future(void) = null,
     done: std.Io.Event = .unset,
@@ -94,7 +94,6 @@ pub const Worker = struct {
     }
     pub fn deinit(self: *Worker, a: std.mem.Allocator) !void {
         if (self.future != null) return error.Busy;
-        self.send.retire();
         try self.tools.deinit();
         a.destroy(self);
     }
@@ -111,15 +110,17 @@ pub const Worker = struct {
         if (issued.sealed_at == 0 or issued.sealed_at > head.head.generation)
             return error.Unsealed;
         if (issued.started) return error.Busy;
+        self.send_gate = &owner.namespace.store.send_gate;
+        if (handsOriginal(issued.*))
+            self.send = try owner.attempts.authorizeSend(self.send_gate, issued.attempt);
         const checks = try owner.workChecks().retain();
         errdefer checks.release();
         self.arena = .init(self.allocator);
         self.work = issued.*;
-        self.send_gate = &owner.namespace.store.send_gate;
         self.authority = owner.profile.authority;
         self.environment = owner.profile.environment;
         self.checks = checks;
-        self.mailbox = mailbox;
+        self.mailbox = if (mailbox) |value| value.* else null;
         self.result = null;
         self.failure = null;
         self.invoked = false;
@@ -127,10 +128,8 @@ pub const Worker = struct {
         self.joined.reset();
         self.cancellation.store(false, .release);
         self.cancel_future = null;
-        if (handsOriginal(issued.*)) self.send_gate.authorize(&self.send, issued.attempt);
         self.future = self.io.concurrent(execute, .{self}) catch |err| {
             self.checks = null;
-            self.send.retire();
             self.arena.deinit();
             return err;
         };
@@ -281,7 +280,7 @@ pub const Worker = struct {
             send,
             ctx,
             self.work.sealed_at,
-            &self.send,
+            self.send,
             &self.invoked,
             if (probe) |control| &control.held else null,
         );
@@ -341,7 +340,6 @@ pub const Worker = struct {
     /// Called after join and durable result/unknown publication by the owner.
     pub fn release(self: *Worker) !void {
         if (self.future != null) return error.Busy;
-        self.send.retire();
         if (self.checks) |held| held.release();
         self.checks = null;
         self.arena.deinit();

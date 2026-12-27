@@ -351,6 +351,8 @@ pub const Scheduling = struct {
 pub const attempts_count_default: u32 = 32;
 pub const attempts_bytes_default: u64 = 512 * 1024 * 1024;
 pub const Attempts = struct {
+    const Send = registry.SendGate.Send;
+    sends: []Send = &.{},
     items: std.ArrayList(Work) = .empty,
     bytes: u64 = 0,
     count_max: u32 = attempts_count_default,
@@ -358,11 +360,39 @@ pub const Attempts = struct {
 
     pub fn reserve(self: *Attempts, a: std.mem.Allocator) !void {
         if (self.count_max == 0) return error.InvalidState;
+        if (!self.idle()) return error.Busy;
+        const sends = try a.alloc(Send, self.count_max);
+        errdefer a.free(sends);
         try self.items.ensureTotalCapacityPrecise(a, self.count_max);
+        @memset(sends, .{});
+        a.free(self.sends);
+        self.sends = sends;
+    }
+
+    fn registered(self: *Attempts, id: state.Digest) ?*Send {
+        for (self.sends) |*send| {
+            if (send.gate != null and same(&send.attempt, &id)) return send;
+        }
+        return null;
+    }
+
+    pub fn authorizeSend(
+        self: *Attempts,
+        gate: *registry.SendGate,
+        id: state.Digest,
+    ) !*Send {
+        if (self.registered(id)) |send| return send;
+        for (self.sends) |*send| {
+            if (send.gate != null) continue;
+            gate.authorize(send, id);
+            return send;
+        }
+        return error.InvalidState;
     }
 
     pub fn deinit(self: *Attempts, a: std.mem.Allocator) void {
         std.debug.assert(self.items.items.len == 0);
+        a.free(self.sends);
         self.items.deinit(a);
         self.* = undefined;
     }
@@ -433,6 +463,7 @@ pub const Attempts = struct {
     pub fn take(self: *Attempts, work: Work) ?Work {
         for (self.items.items, 0..) |item, index| if (item.sameAttempt(work)) {
             const removed = self.items.swapRemove(index);
+            if (self.registered(removed.attempt)) |send| send.retire();
             self.bytes -= removed.retainedBytes();
             return removed;
         };

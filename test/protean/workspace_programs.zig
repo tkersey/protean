@@ -19718,6 +19718,7 @@ pub const ReconstructionCase = enum {
     residual_wait_abandon,
     residual_wait_peer,
     residual_wait_peer_reopen,
+    residual_wait_child,
     residual_mutation,
     residual_cancel,
     residual_custody,
@@ -24386,6 +24387,8 @@ fn reconstructionInitialSource(
     scenario: ReconstructionCase,
     cleanup_command: ?contracts.workspace.Command,
 ) ![]const u8 {
+    if (scenario == .residual_wait_child)
+        return native.source_records.encode(scratch, try ChildResumeWait.initial(source_builder));
     if (scenario == .adopt_handoff_again or scenario == .adopt_denied_offer)
         return native.source_records.encode(
             scratch,
@@ -29146,6 +29149,170 @@ test "WORK-C09 peer wakes retired cleanup after task resume" {
     try reconstructionContinuity(null, .residual_wait_peer_reopen);
 }
 
+const ChildResumeWait = struct {
+    const State = native.testing.state;
+
+    fn initial(b: *source.Builder) !source.Module {
+        const original = try Reconstruction.controllerWithReplay(b, false, false, null, 0, true);
+        const entry = original.functions[original.entry];
+        const workspace = entry.effects[1];
+        const operation = original.effects[workspace];
+        const wait: contracts.workspace.Command = .{ .work = .{ .wait = .{
+            .works = .{ .items = &.{} },
+            .after = std.math.maxInt(u64),
+        } } };
+        var dispatch = original.terms[entry.body.?].match_sum;
+        const branches = try b.allocator().dupe(@TypeOf(dispatch.cases[0]), dispatch.cases);
+        const payload = try contracts.encodeOwned(contracts.workspace.Command, b.allocator(), wait);
+        branches[1].body = try b.bind(
+            try b.variable(operation.result),
+            try b.term(.{ .perform = .{ .effect = workspace, .payload = try b.literal(.{
+                .schema = operation.payload,
+                .bytes = payload,
+            }) } }),
+            branches[1].body,
+        );
+        dispatch.cases = branches;
+        b.functions.items[original.entry].body = try b.term(.{ .match_sum = dispatch });
+        return b.module(original.entry, original.failure);
+    }
+
+    fn indexed(
+        b: *source.Builder,
+        service: anytype,
+        a: std.mem.Allocator,
+        task: [16]u8,
+    ) !source.Module {
+        var child = source.Builder.init(a);
+        defer child.deinit();
+        const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
+        const started = try gcdWork(service, a, .{ .task = task, .program = program }, "selected");
+        try std.testing.expectEqual(.parked, started.schedule);
+        try std.testing.expectEqual(.explicit_only, started.policy.continuation);
+        const faults = native.evaluator.kosmosRefusals();
+        defer faults.* = .{};
+        faults.* = .{ .err = error.Busy, .site = .pump, .times = 1 };
+        _ = try (BoundedPumpRetry{}).issue(service, a, started, "refuse-selected");
+        try std.testing.expectEqual(1, faults.fired);
+        const refused = (try service.workspaceWork(a, task, started.id)).value;
+        try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+        try std.testing.expectEqual(1, refused.cut.?.refusals);
+        const selected = try workspaceRef(a, .work, refused.id);
+        return Reconstruction.controllerWithCleanup(b, true, true, .{ .work = .{ .wait = .{
+            .works = .{ .items = &.{selected} },
+            .after = refused.event_watermark,
+        } } }, 0);
+    }
+
+    fn adopt(
+        f: anytype,
+        name: []const u8,
+        programs: [3]contracts.workspace.Ref,
+    ) !State.ControllerSuccession {
+        const service = f.service;
+        const a = f.scratch;
+        const work = try adoptionHandoff(service, a, f.task, false);
+        try service.notSent(a, work);
+        const before = (try service.task(a, f.task)).value;
+        const command = try replacementCommand(a, programs, before);
+        _ = try service.adoptController(a, name, f.task, before.revision, command);
+        const op = try finishControllerPreparation(f, a);
+        try std.testing.expectEqual(.activated, op.phase);
+        return op;
+    }
+
+    fn run(
+        owner: anytype,
+        task: [16]u8,
+        original: contracts.workspace.Ref,
+        programs: [3]contracts.workspace.Ref,
+    ) !void {
+        const service = owner.service;
+        const a = owner.scratch.*;
+        const f = .{
+            .service = service,
+            .task = task,
+            .scratch = a,
+            .namespace = service.namespace,
+        };
+        _ = try adopt(f, "install-wait", programs);
+        const second = try adopt(f, "retire-wait", .{ original, programs[2], programs[1] });
+        const id = second.residual orelse return error.MissingResidual;
+        const waiting = for (0..256) |_| {
+            const root = (try service.task(a, task)).value;
+            const residual = try RetiredCleanup.read(f, id);
+            if (root.schedule == .parked and residual.blocker == .waiting_workspace) {
+                const current = root.current_occurrence orelse return error.MissingRootWait;
+                try std.testing.expect(service.runnable.awaits(.{ .task = task }, current));
+                break residual;
+            }
+            try std.testing.expect(try service.pump(a) != .work);
+        } else return error.MissingWorkspaceWait;
+        try std.testing.expect(waiting.cancellation_applied and waiting.schedule == .parked);
+        try service.validateWorkspace(a, task);
+        try reopenAdoption(f, owner.service_open, owner.namespace_owner.*);
+        try checkResume(f, waiting);
+    }
+
+    fn checkResume(f: anytype, waiting: State.ControllerResidual) !void {
+        const service = f.service;
+        const a = f.scratch;
+        const task = f.task;
+        const before = (try service.task(a, task)).value;
+        try std.testing.expectEqual(0, service.owned.items.len);
+        try std.testing.expectEqual(0, before.messages.items.len);
+        try std.testing.expectEqual(null, before.cancellation);
+        const root = try reconstructionRecord(
+            native.workspace.Wait,
+            f,
+            a,
+            "workspace_wait",
+            before.current_occurrence.?,
+        );
+        try std.testing.expectEqual(0, root.selection.works.items.len);
+        const wait = try reconstructionRecord(
+            native.workspace.Wait,
+            f,
+            a,
+            "workspace_wait",
+            waiting.current_occurrence.?,
+        );
+        try std.testing.expectEqual(1, wait.selection.works.items.len);
+        const id = try nativeIdentity(wait.selection.works.items[0]);
+        const child = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.parked, child.schedule);
+        try std.testing.expectEqual(wait.selection.after, child.event_watermark);
+        try std.testing.expect(!child.terminal());
+        _ = try service.resumeTask(a, "resume-child", task, before.revision);
+        const after = (try service.task(a, task)).value;
+        try std.testing.expectEqual(before.revision + 1, after.revision);
+        try std.testing.expectEqual(before.current_occurrence, after.current_occurrence);
+        const reopened = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(child.execution_revision, reopened.execution_revision);
+        try std.testing.expectEqual(child.cut.?.reopens + 1, reopened.cut.?.reopens);
+        try std.testing.expect(reopened.event_watermark > wait.selection.after);
+        const events = try f.namespace.store.eventsAfter(a, task, before.event_high, 3);
+        try std.testing.expectEqual(2, events.len);
+        const resumed = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+        const wake = (try contracts.decodeOwned(State.Event, a, events[1])).value;
+        try std.testing.expectEqual(.resumed, resumed.kind);
+        try std.testing.expectEqual(reopened.event_watermark, resumed.seq);
+        try std.testing.expectEqual(1, resumed.workspace_publications.items.len);
+        try std.testing.expectEqual(id, resumed.workspace_publications.items[0].work);
+        try std.testing.expectEqual(after.revision, resumed.revision);
+        try std.testing.expectEqual(after.revision, wake.revision);
+        try expectResidualWake(waiting, wake);
+        const subject: native.workspace.Subject = .{ .task = task, .residual = waiting.id };
+        const index = service.runnable.find(subject, 0) orelse return error.MissingRunnable;
+        try std.testing.expect(index < service.runnable.len);
+        try service.validateWorkspace(a, task);
+    }
+};
+
+test "WORK-C09 resume wakes retired cleanup when its selected child reopens" {
+    try reconstructionContinuity(null, .residual_wait_child);
+}
+
 fn reconstructionPumpResidualRead(
     fixture: anytype,
     frame: std.mem.Allocator,
@@ -30329,7 +30496,9 @@ fn reconstructionPrograms(
             (scenario == .conversion_interrupt or
                 scenario == .cancellation or
                 scenario == .operator_cancel)) .diverge else .valid;
-        const module = if (i == 0) try Reconstruction.controller(
+        const module = if (i == 0 and scenario == .residual_wait_child)
+            try ChildResumeWait.indexed(&b, service, scratch, task)
+        else if (i == 0) try Reconstruction.controller(
             &b,
             true,
             false,
@@ -30591,6 +30760,8 @@ fn reconstructionProgramsOwner(task_owner: anytype) !void {
         &programs,
         &indexed_source,
     );
+    if (service_owner.scenario.* == .residual_wait_child)
+        return ChildResumeWait.run(service_owner, task_owner.task.*, task_owner.a_ref.*, programs);
     try reconstructionRejectInitialBinding(
         &service_owner.service.*,
         service_owner.a.*,

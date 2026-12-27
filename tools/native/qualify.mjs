@@ -382,13 +382,16 @@ for (const host of supportedHosts) inventory(source, '', host);
 
 if (listing) {
   const {commands, full} = inventory(source, '');
-  for (const lane of plan(commands, full)) {
+  const planned = plan(commands, full);
+  for (const lane of planned) {
     const {limit} = lane;
     console.log(`Lane ${lane.name} (${limit} s) runs ` +
       lane.groups.map(name => `${name} (${groupBudget(name, limit)} s)`).join(', '));
   }
-  if (!selection && !laneName)
-    for (const name of commands.keys()) console.log('--group', name, 'runs', selected(commands, [name]).join(', '));
+  if (!selection && !laneName) {
+    const groups = mode === 'run' ? new Set(planned.flatMap(lane => lane.groups)) : commands.keys();
+    for (const name of groups) console.log('--group', name, 'runs', selected(commands, [name]).join(', '));
+  }
   process.exit(0);
 }
 

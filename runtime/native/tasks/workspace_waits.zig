@@ -44,10 +44,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             selection: @FieldType(wc.Work, "wait"),
         ) !bool {
-            var ready = parent.messages.items.len != 0 or parent.cancellation != null;
+            const selected = try selectedWorkReady(self, a, parent.id, selection);
+            return selected or parent.messages.items.len != 0 or parent.cancellation != null;
+        }
+        fn selectedWorkReady(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            selection: @FieldType(wc.Work, "wait"),
+        ) !bool {
+            var ready = false;
             for (selection.works.items) |ref| {
                 const id = try wp.identity(ref, .work);
-                var work = try Programs.retainedWorkspaceWork(self, a, parent.id, id);
+                var work = try Programs.retainedWorkspaceWork(self, a, task_id, id);
                 defer work.deinit();
                 ready = ready or
                     work.value.event_watermark > selection.after or
@@ -83,8 +92,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (queue == self.runnable) {
                     if (!owned) continue;
                 } else if (!queue.awaits(subject, id)) continue;
-                if (start == wake.items.len and !try workspaceWaitReadyAt(self, a, parent, id))
-                    return false;
+                if (start == wake.items.len and
+                    !try workspaceWaitReadyAt(self, a, parent, id, .all)) return false;
                 try wake.append(a, .{ .queue = queue, .subject = subject, .occurrence_id = id });
             }
             return start != wake.items.len;
@@ -124,14 +133,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const current = residual.value.current_occurrence orelse continue;
                 const subject: workspace.Subject = .{ .task = parent.id, .residual = id };
                 if (!try prepareWakeups(self, a, parent.*, subject, current, owned, wake)) {
-                    if (ownership == .restore and !self.runnable.awaits(subject, current))
-                        try wake.append(a, .{
-                            .queue = self.runnable,
-                            .subject = subject,
-                            .occurrence_id = current,
-                            .suspended = true,
-                        });
-                    continue;
+                    if (ownership != .restore) continue;
+                    const ready = !owned and
+                        try workspaceWaitReadyAt(self, a, parent.*, current, .selected_work);
+                    if (ready or !self.runnable.awaits(subject, current)) try wake.append(a, .{
+                        .queue = self.runnable,
+                        .subject = subject,
+                        .occurrence_id = current,
+                        .suspended = !ready,
+                    });
+                    if (!ready) continue;
                 }
                 residual.value.schedule = .queued;
                 residual.value.blocker = null;
@@ -144,6 +155,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             id: state.Digest,
+            source: enum { all, selected_work },
         ) !bool {
             const bytes = (try store(self).recordBytes(
                 a,
@@ -157,7 +169,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending = try Records.read(self, a, .occurrence, id, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready) return false;
-            return workspaceWaitReady(self, a, parent, waiting.value.selection);
+            return switch (source) {
+                .selected_work => selectedWorkReady(self, a, parent.id, waiting.value.selection),
+                .all => workspaceWaitReady(self, a, parent, waiting.value.selection),
+            };
         }
         pub fn settleWorkspaceReply(
             self: *Self,

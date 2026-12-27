@@ -5226,6 +5226,7 @@ const FairGate = struct {
     released: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
     entered: std.atomic.Value(u32) = .init(0),
     open: std.atomic.Value(bool) = .init(false),
+    release_event: ?*std.Io.Event = null,
 
     fn hold(self: *FairGate, slot: usize, task: [16]u8) void {
         self.held[slot] = std.fmt.bytesToHex(task, .lower);
@@ -5245,6 +5246,7 @@ const FairGate = struct {
     fn pass(self: *FairGate, ctx: native.Context) !void {
         const slot = self.slotOf(ctx.task_id) orelse return;
         _ = self.entered.fetchAdd(1, .acq_rel);
+        if (self.release_event) |event| return event.waitUncancelable(ctx.io);
         for (0..60_000) |_| {
             if (self.open.load(.acquire) or self.released[slot].load(.acquire)) return;
             try ctx.checkCancellation();
@@ -5718,7 +5720,8 @@ test "public session owns worker lifetime after failed launch and publication" {
         vtable.concurrent = SessionLaunchFailure.concurrent;
         fixture.service.io.vtable = &vtable;
         var session = try native.Session(FairTypes).init(&fixture.service);
-        defer session.deinit() catch @panic("session left busy");
+        var session_live = true;
+        defer if (session_live) expectCleanup(session.deinit());
         const accepted = try fixture.service.submit(fixture.frame, "session-launch-failure", 1);
         for (0..8) |_| {
             _ = session.advance(failing.allocator()) catch |err| {
@@ -5742,7 +5745,12 @@ test "public session owns worker lifetime after failed launch and publication" {
         try std.testing.expect(!session.busy() and fixture.service.attempts.idle());
         try std.testing.expectEqual(.none, session.slots[0].publication);
         try std.testing.expectEqual(.none, try session.collect(fixture.frame, false));
-        if (failure != .consumed) {
+        if (failure == .consumed) {
+            const pending = fencedAttempt(accepted.receipt.task, session.slots[0].worker.?);
+            session_live = false;
+            try session.deinit();
+            try expectReopenedUnsent(&fixture, pending);
+        } else {
             var task = try fixture.service.task(fixture.frame, accepted.receipt.task);
             defer task.deinit();
             try std.testing.expectEqual(
@@ -5812,6 +5820,49 @@ fn submitHeld(fixture: *FairSchedulingFixture, slot: usize) ![16]u8 {
     const id = (try fixture.service.submit(fixture.frame, name, 1)).receipt.task;
     FairCapture.gate.hold(slot, id);
     return id;
+}
+
+test "public session wakes only its moved owner after a held acquisition" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const Session = native.Session(FairTypes);
+    var spare = try @FieldType(Session, "mailbox").init();
+    defer spare.deinit();
+    var storage = try Session.init(&fixture.service);
+    var moved: Session = undefined;
+    var owner = &storage;
+    defer expectCleanup(owner.deinit());
+    var release: std.Io.Event = .unset;
+    FairCapture.gate = .{ .release_event = &release };
+    defer FairCapture.gate.release_event = null;
+    defer sessionDrain(&fixture, owner);
+    defer release.set(fixture.io);
+    const task = try submitHeld(&fixture, 0);
+    try sessionUntilHeld(&fixture, owner, 1);
+    try std.testing.expectEqual(.none, try owner.collect(fixture.frame, false));
+    const handle = owner.wakeHandle();
+    moved = storage;
+    owner = &moved;
+    storage = undefined;
+    storage.mailbox = spare;
+    try std.testing.expectEqual(handle, owner.wakeHandle());
+    var descriptors = [_]std.posix.pollfd{
+        .{ .fd = owner.wakeHandle(), .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = storage.mailbox.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    try std.testing.expectEqual(0, try std.posix.poll(&descriptors, 0));
+    release.set(fixture.io);
+    try std.testing.expectEqual(1, try std.posix.poll(&descriptors, 5000));
+    try std.testing.expectEqual(std.posix.POLL.IN, descriptors[0].revents);
+    try std.testing.expectEqual(0, descriptors[1].revents);
+    try std.testing.expectEqual(.completed, try owner.collect(fixture.frame, false));
+    try std.testing.expectEqual(0, try std.posix.poll(&descriptors, 0));
+    try std.testing.expect(!owner.busy());
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+    try std.testing.expectEqual(1, try fairCaptures(&fixture, task));
 }
 
 fn cancelShutdown(fixture: *FairSchedulingFixture, session: *native.Session(FairTypes)) !u8 {
@@ -6346,12 +6397,16 @@ test "public session reopens a fenced unsent attempt as definitely not sent" {
     try fixture.initHandlers();
     try fixture.initOwner();
     const pending = try fenceAuthorizedSend(&fixture, .held);
-    try sessionPublicationReopen(&fixture);
+    try expectReopenedUnsent(&fixture, pending);
+}
+
+fn expectReopenedUnsent(fixture: *FairSchedulingFixture, pending: FencedAttempt) !void {
+    try sessionPublicationReopen(fixture);
     const a = fixture.frame;
     var task = try fixture.service.task(a, pending.task);
     defer task.deinit();
     try std.testing.expectEqual(pending.occurrence, task.value.current_occurrence.?);
-    const saved = try fairOccurrenceRecord(&fixture, pending.task, pending.occurrence);
+    const saved = try fairOccurrenceRecord(fixture, pending.task, pending.occurrence);
     var page = try fixture.service.attemptPage(a, pending.task, task.value.revision, null, 1);
     defer page.deinit();
     try std.testing.expectEqual(1, page.attempts.len);

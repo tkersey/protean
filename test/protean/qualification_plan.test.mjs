@@ -13,8 +13,10 @@ const essential = ['storage', 'tigerstyle', 'tigerstyle-integration', 'setup', '
   'realization-direct-recovery', 'realization-direct', 'realization-lockstep-tests',
   'realization-lockstep-recovery', 'realization-lockstep'];
 const hosts = [
-  {platform: 'darwin', arch: 'arm64', required: ['native-build-and-tests', 'promotion']},
-  {platform: 'linux', arch: 'x64', required: ['authoring-https', 'laws', 'direct-smoke', 'owner-tasks', 'workspace-general']},
+  {platform: 'darwin', arch: 'arm64', required: ['native-build-and-tests', 'promotion'],
+    outputs: ['promotion-tests'], omitted: 'laws'},
+  {platform: 'linux', arch: 'x64', required: ['authoring-https', 'laws', 'direct-smoke', 'owner-tasks', 'workspace-general'],
+    outputs: ['laws-tests', 'direct-product', 'owner-tasks-tests', 'workspace-general-tests'], omitted: 'promotion'},
 ];
 
 function list({platform, arch}, ...options) {
@@ -45,6 +47,25 @@ for (const host of hosts) {
   test(`full qualification on ${host.platform} ${host.arch} runs every required group`, () => {
     const planned = new Set(lanes(list(host)).flatMap(lane => lane.groups.map(entry => entry.group)));
     assert.deepEqual([...essential, ...host.required].filter(group => !planned.has(group)), []);
+  });
+
+  test(`prebuilt listing on ${host.platform} ${host.arch} requires only the host plan's outputs`, t => {
+    const directory = mkdtempSync(join(tmpdir(), 'protean-prebuilt-'));
+    t.after(() => rmSync(directory, {recursive: true, force: true}));
+    const prebuilt = (...options) => list(host, '--prebuilt', directory, ...options);
+    const inventory = list(host);
+    assert(inventory.includes('--group ' + host.omitted + ' runs '));
+    for (const output of ['product', 'ahead-tests', 'concurrency-tests', 'realization-direct-tests',
+      'realization-lockstep-tests', ...host.outputs]) mkdirSync(join(directory, output));
+    const listed = prebuilt();
+    assert.deepEqual(lanes(listed).map(lane => lane.name), lanes(inventory).map(lane => lane.name));
+    assert.match(listed, /^--group concurrency runs concurrency$/m);
+    assert.throws(() => prebuilt('--group', host.omitted), new RegExp('prebuilt ' + host.omitted + '-tests is missing'));
+    mkdirSync(join(directory, host.omitted + '-tests'));
+    assert.deepEqual(lanes(prebuilt('--group', host.omitted))[0].groups.map(row => row.group), [host.omitted]);
+    rmSync(join(directory, 'product'), {recursive: true});
+    assert.throws(() => prebuilt(), /prebuilt product is missing/);
+    assert.throws(() => prebuilt('--lane', 'native'), /prebuilt product is missing/);
   });
 }
 

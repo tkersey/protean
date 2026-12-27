@@ -21,14 +21,17 @@ pub const NoticeBuffers = struct {
     };
 
     incoming: std.AutoHashMapUnmanaged(p.Site, Incoming) = .empty,
-    outbound: std.AutoHashMapUnmanaged(p.Site, Outbound) = .empty,
+    outbound: std.AutoHashMapUnmanaged(p.Site, std.ArrayList(Outbound)) = .empty,
 
     pub fn deinit(self: *NoticeBuffers, a: std.mem.Allocator) void {
         var incoming = self.incoming.valueIterator();
         while (incoming.next()) |entry| entry.bytes.deinit(a);
         self.incoming.deinit(a);
         var outbound = self.outbound.valueIterator();
-        while (outbound.next()) |entry| a.free(entry.bytes);
+        while (outbound.next()) |history| {
+            for (history.items) |entry| a.free(entry.bytes);
+            history.deinit(a);
+        }
         self.outbound.deinit(a);
         self.* = .{};
     }
@@ -88,8 +91,16 @@ pub const NoticeBuffers = struct {
         owned_bytes: []u8,
     ) !void {
         const entry = try self.outbound.getOrPut(a, site);
-        if (entry.found_existing) a.free(entry.value_ptr.bytes);
-        entry.value_ptr.* = .{ .digest = digest, .bytes = owned_bytes };
+        const history = entry.value_ptr;
+        if (!entry.found_existing) history.* = .empty;
+        const limit = (protocol.Limits{}).batch_elements;
+        const discard = for (history.items, 0..) |item, i| {
+            if (contracts.eql(item.digest, digest)) break i;
+        } else if (history.items.len == limit) @as(?usize, 0) else null;
+        if (discard) |i| {
+            a.free(history.orderedRemove(i).bytes);
+        } else try history.ensureUnusedCapacity(a, 1);
+        history.appendAssumeCapacity(.{ .digest = digest, .bytes = owned_bytes });
     }
 
     pub fn outboundChunk(
@@ -98,8 +109,10 @@ pub const NoticeBuffers = struct {
         digest: p.Digest,
         offset_u64: u64,
     ) ![]const u8 {
-        const held = self.outbound.get(site) orelse return error.InvalidTransfer;
-        if (!contracts.eql(held.digest, digest)) return error.InvalidTransfer;
+        const history = self.outbound.get(site) orelse return error.InvalidTransfer;
+        const held = for (history.items) |item| {
+            if (contracts.eql(item.digest, digest)) break item;
+        } else return error.InvalidTransfer;
         const offset = std.math.cast(usize, offset_u64) orelse return error.InvalidTransfer;
         if (offset >= held.bytes.len) return error.InvalidTransfer;
         const length = @min(p.notice_chunk_bytes, held.bytes.len - offset);
