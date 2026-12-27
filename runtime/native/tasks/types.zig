@@ -771,9 +771,16 @@ pub const Services = struct {
         return false;
     }
 
+    pub fn cancelWorkWait(self: Services, task: state.TaskId, work: state.Digest) void {
+        var next = self.first;
+        while (next) |pool| : (next = pool.next)
+            pool.preparations.cancelWait(.{ .task = task, .work = work });
+    }
+
     pub fn cancel(self: Services, task: state.TaskId) void {
         var next = self.first;
         while (next) |pool| : (next = pool.next) {
+            pool.preparations.cancelTaskWaits(task);
             for (pool.attempts.items.items) |*work| {
                 if (same(&work.task, &task)) work.cancel_requested = true;
             }
@@ -787,6 +794,7 @@ pub const Residents = struct {
     allocator: std.mem.Allocator,
     roots: *evaluator.Roots,
     attempts: Attempts = .{},
+    preparations: @import("../preparation.zig").Preparations,
     recoveries: std.AutoHashMapUnmanaged(state.Digest, void) = .empty,
     runnable: RunnableQueue = .{},
     freeze_wait: ?struct {

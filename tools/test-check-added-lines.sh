@@ -203,4 +203,80 @@ for setting in GIT_LITERAL_PATHSPECS=1 GIT_NOGLOB_PATHSPECS=1 GIT_GLOB_PATHSPECS
     fi
 done
 
+cat > runtime/native/split.zig <<'ZIG'
+fn w(task: anytype) void {
+    task.blocker =
+        .publication_refused;
+    task.scheduling.cut_cancel_refused =
+        task.condition;
+    task
+        .cut = null;
+    _ = .{
+        .cut = null,
+    };
+    if (task
+        .cut == null) return;
+    const sample = "std.meta.eql(a, b)";
+    const message = "error.PublicationRefused";
+    const data =
+        \\std.meta.eql(error.PublicationRefused, b)
+    ;
+    const quoted = "\"//std.meta.eql(";
+    const byte = '(';
+    _ = std.meta
+        .eql(x, y);
+    if (ready) return error
+        .PublicationRefused;
+    _ = "std.meta.eql("; return error.PublicationRefused;
+}
+ZIG
+git add runtime/native/split.zig
+git commit --quiet -m split
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/split.zig:2: added refusal writer: task.blocker =
+runtime/native/split.zig:4: added refusal writer: task.scheduling.cut_cancel_refused =
+runtime/native/split.zig:7: added refusal writer: .cut = null;
+runtime/native/split.zig:20: added std.meta.eql: _ = std.meta
+runtime/native/split.zig:22: added PublicationRefused raiser: if (ready) return error
+runtime/native/split.zig:24: added PublicationRefused raiser: _ = "std.meta.eql("; return error.PublicationRefused;
+6 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified split writes or literal contents (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
+cat > runtime/native/continued.zig <<'ZIG'
+task.blocker =
+    .ready;
+task.scheduling.cut_cancel_refused =
+    false;
+row.cut =
+    previous;
+const matches = std.meta.eql(
+    ")", other);
+if (std.meta.eql(x, y)) task.blocker =
+    .ready;
+ZIG
+git add runtime/native/continued.zig
+git commit --quiet -m continued
+sed -i.bak -e 's/\.ready/.publication_refused/' -e 's/false/true/' -e 's/previous/next/' \
+    -e 's/")"/"("/' runtime/native/continued.zig
+rm runtime/native/continued.zig.bak
+git commit --quiet -am rhs
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/continued.zig:1: added refusal writer: task.blocker =
+runtime/native/continued.zig:3: added refusal writer: task.scheduling.cut_cancel_refused =
+runtime/native/continued.zig:5: added refusal writer: row.cut =
+runtime/native/continued.zig:7: added std.meta.eql: const matches = std.meta.eql(
+runtime/native/continued.zig:9: added refusal writer: if (std.meta.eql(x, y)) task.blocker =
+5 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a changed continuation (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

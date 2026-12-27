@@ -497,7 +497,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidState;
             }
             const verdict = try admitControl(self, a, &parent.value, &value, command);
-            if (command == .cancel_unknown) return cancelUnknownChild(
+            if (command != .park and !command.isCancellation() and
+                workspaceParentStopped(self, parent.value)) return error.InvalidState;
+            const admitted = if (command == .cancel_unknown) try cancelUnknownChild(
                 self,
                 a,
                 parent.value,
@@ -506,10 +508,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 operation_id,
                 request,
                 publication_command,
-            );
-            if (command != .park and command != .cancel and
-                workspaceParentStopped(self, parent.value)) return error.InvalidState;
-            const admitted = try workspaceControlAdmitted(
+            ) else try workspaceControlAdmitted(
                 self,
                 a,
                 parent.value,
@@ -520,8 +519,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 publication_command,
             );
-            if (command == .cancel)
-                self.preparations.cancelWait(.{ .task = task_id, .work = work_id });
+            if (command.isCancellation()) self.namespace.services.cancelWorkWait(task_id, work_id);
             return admitted;
         }
         pub fn parkWorkspaceOnClose(

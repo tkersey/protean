@@ -6834,6 +6834,11 @@ const ColdSection = struct {
 };
 
 test "cancel shutdown settles a task waiting for a held source render before reopen" {
+    try cancelDuringRender(false);
+    try cancelDuringRender(true);
+}
+
+fn cancelDuringRender(through_peer: bool) !void {
     var hold: native.testing.jobs.Hold = .{ .point = .started };
     defer hold.drain();
     var fixture: FairSchedulingFixture = .{};
@@ -6851,7 +6856,7 @@ test "cancel shutdown settles a task waiting for a held source render before reo
     const root = (try fixture.service.submit(fixture.frame, "read-cold-section", 0)).receipt.task;
     fixture.service.preparations.probe.hold = &hold;
     defer hold.release();
-    const code = shutdown: {
+    {
         var session = try native.Session(FairTypes).init(&fixture.service);
         defer expectCleanup(session.deinit());
         for (0..8) |_| {
@@ -6860,13 +6865,26 @@ test "cancel shutdown settles a task waiting for a held source render before reo
         }
         try std.testing.expect(fixture.service.preparations.blocks(.{ .task = root }));
         try hold.reached(10);
-        break :shutdown try cancelShutdown(&fixture, &session);
-    };
+        if (through_peer) {
+            try session.barrier();
+            {
+                var peer = try peerService(&fixture);
+                defer expectCleanup(peer.close(fixture.frame));
+                _ = try peer.requestCancel(fixture.frame, "stop-render", root, "stop");
+            }
+            for (0..16) |_| {
+                _ = try session.tick(fixture.frame);
+                try session.barrier();
+                var saved = try fixture.service.task(fixture.frame, root);
+                defer saved.deinit();
+                if (saved.value.terminal()) break;
+            } else return error.CancellationBlockedByRender;
+        } else try std.testing.expectEqual(0, try cancelShutdown(&fixture, &session));
+    }
     try sessionPublicationReopen(&fixture);
     var saved = try fixture.service.task(fixture.frame, root);
     defer saved.deinit();
     try std.testing.expectEqual(.cancelled, saved.value.outcome_kind);
-    try std.testing.expectEqual(0, code);
     try std.testing.expect(!hold.released.isSet());
 }
 
@@ -7183,7 +7201,7 @@ test "a synchronous section read shares the pending render and its page bytes" {
     const task = (try fixture.service.submit(fixture.frame, "shared-render", 0)).receipt.task;
     var record = try fixture.service.task(fixture.frame, task);
     defer record.deinit();
-    const pool = &fixture.service.preparations;
+    const pool = fixture.service.preparations;
     const expected = try inspectedSection(&fixture, record.value);
     pool.abandon();
     const started = pool.started;
@@ -7211,7 +7229,7 @@ test "queued preparation inputs share the byte limit with results held for reade
     try fixture.initAssets();
     try fixture.initHandlers();
     try fixture.initOwner();
-    const pool = &fixture.service.preparations;
+    const pool = fixture.service.preparations;
     const support = @import("workspace_test_support.zig");
     const runtime = try support.packagedRuntime(fixture.service.roots, fixture.frame);
     const checks = fixture.service.roots.checks();
@@ -19707,7 +19725,7 @@ fn queueShutdownPreparations(
     deliver: bool,
 ) !u64 {
     const service = &fixture.service;
-    const pool = &service.preparations;
+    const pool = service.preparations;
     const runtime = try workspace_test_support.packagedRuntime(service.roots, fixture.frame);
     const checks = service.roots.checks();
     pool.abandon();
@@ -19741,15 +19759,66 @@ fn queueShutdownPreparations(
     return shared_bytes;
 }
 
+fn cancelSharedPreparation(deliver: bool, whole_task: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fairRealizationOwner(&fixture, .direct);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    var peer = try peerService(&fixture);
+    defer expectCleanup(peer.close(a));
+    const task = (try service.submit(a, "source-root", 4)).receipt.task;
+    const work = try workspace_test_support.startYieldingWork(service, a, task);
+    const other = (try service.submit(a, "source-peer", 4)).receipt.task;
+    const root: native.workspace.Subject = .{ .task = task };
+    const child: native.workspace.Subject = .{ .task = task, .work = work };
+    const kept: native.workspace.Subject = .{ .task = other };
+    _ = try queueShutdownPreparations(&fixture, .{ root, child, kept }, deliver);
+    if (whole_task) {
+        _ = try peer.requestCancel(a, "stop-root", task, "stop");
+    } else {
+        var saved = try peer.workspaceWork(a, task, work);
+        defer saved.deinit();
+        _ = try peer.workspaceControl(
+            a,
+            "stop-child",
+            task,
+            work,
+            saved.value.execution_revision,
+            saved.value.control_revision,
+            .{ .cancel = .{ .bytes = "stop" } },
+        );
+    }
+    const pool = service.preparations;
+    const count: usize = if (whole_task) 1 else 2;
+    if (deliver) {
+        try std.testing.expectEqual(count, pool.deliveries.items.len);
+        try std.testing.expectEqual(count, pool.ready.items.len);
+        for (pool.deliveries.items) |delivery| {
+            try std.testing.expect(contracts.eql(delivery.subject, kept) or
+                (!whole_task and contracts.eql(delivery.subject, root)));
+        }
+        for (pool.ready.items) |item| try std.testing.expectEqual(1, item.held);
+    } else {
+        try std.testing.expectEqual(count, pool.queued.items.len);
+        try std.testing.expectEqual(!whole_task, pool.blocks(root));
+        try std.testing.expect(!pool.blocks(child) and pool.blocks(kept));
+    }
+}
+
 test "cancel shutdown settles paced transient refusal and clears task preparation waits" {
     try settlePacedRoot();
+    for ([_]bool{ false, true }) |deliver| {
+        try cancelSharedPreparation(deliver, false);
+        try cancelSharedPreparation(deliver, true);
+    }
     for ([_]bool{ false, true }) |deliver| {
         var fixture: FairSchedulingFixture = .{};
         defer fixture.deinit();
         try fairRealizationOwner(&fixture, .direct);
         const a = fixture.frame;
         const service = &fixture.service;
-        const pool = &service.preparations;
+        const pool = service.preparations;
         const task = (try service.submit(a, "waiting-root", 4)).receipt.task;
         const work = try workspace_test_support.startYieldingWork(service, a, task);
         const other = (try service.submit(a, "waiting-peer", 4)).receipt.task;

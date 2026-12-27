@@ -86,7 +86,7 @@ pub fn Service(comptime Types: type) type {
         owner_epoch: state.Digest = undefined,
         attempts: *Attempts,
         scheduling: task_types.Scheduling = .{},
-        preparations: @import("preparation.zig").Preparations = undefined,
+        preparations: *@import("preparation.zig").Preparations,
         realizations: *@import("realization.zig").Realizations = undefined,
         session_attached: bool = false,
         dispatch_gate: DispatchGate = .unrestricted,

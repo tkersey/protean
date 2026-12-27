@@ -62,7 +62,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }, null) != .program) return error.InvalidAssets;
                 break :roots supplied;
             } else try evaluator.Roots.openDefault(a, image);
-            residents.* = .{ .allocator = a, .roots = roots };
+            residents.* = .{ .allocator = a, .roots = roots, .preparations = .init(a) };
+            errdefer residents.preparations.close();
             var self: Self = .{
                 .residents = residents,
                 .attempts = &residents.attempts,
@@ -77,7 +78,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .profile_objects = profile_objects,
                 .roots = roots,
                 .owns_roots = profile.roots == null,
-                .preparations = .init(a),
+                .preparations = &residents.preparations,
             };
             errdefer if (self.owns_roots) self.roots.close() catch |err| {
                 std.log.err("unpublished program cleanup failed: {s}", .{@errorName(err)});
@@ -699,8 +700,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.namespace.services.detach(self.residents);
             self.residents.recoveries.deinit(self.allocator);
             self.attempts.deinit(self.allocator);
-            self.allocator.destroy(self.residents);
             self.preparations.close();
+            self.allocator.destroy(self.residents);
             self.realizations.destroy(self.allocator);
             self.allocator.free(self.profile_objects.resources);
             self.* = undefined;

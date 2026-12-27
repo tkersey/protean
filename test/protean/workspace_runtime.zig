@@ -14909,7 +14909,7 @@ fn exerciseSemanticRuntimes(
     packaged: SemanticRuntime,
     edited: SemanticRuntime,
 ) !void {
-    const pool = &fixture.service.preparations;
+    const pool = fixture.service.preparations;
     const prior = pool.started;
     const packaged_sections = try expectSemanticRuntimePages(fixture, packaged);
     try std.testing.expectEqual(prior + packaged_sections, pool.started);
@@ -15152,7 +15152,7 @@ fn expectSemanticDeferral(
     var arena = std.heap.ArenaAllocator.init(fixture.a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const pool = &fixture.service.preparations;
+    const pool = fixture.service.preparations;
     const missing: contracts.workspace.SemanticSection = .{ .helper = std.math.maxInt(u32) };
     const evidence: contracts.workspace.SemanticSection = .{ .evidence = .{} };
     const page: contracts.workspace.Page = .{ .maximum = 4096 };
@@ -15199,7 +15199,7 @@ fn expectSemanticDeferral(
 }
 
 fn coldPreparations(fixture: SemanticPages, retained: SemanticRuntime) !void {
-    const pool = &fixture.service.preparations;
+    const pool = fixture.service.preparations;
     pool.abandon();
     const page: contracts.workspace.Page = .{ .maximum = 1 };
     _ = try semanticSourcePage(fixture, fixture.a, retained.selector, .{ .selected = .{} }, page);
@@ -15207,7 +15207,7 @@ fn coldPreparations(fixture: SemanticPages, retained: SemanticRuntime) !void {
 }
 
 fn awaitPreparation(fixture: SemanticPages, subject: native.workspace.Subject) !void {
-    const pool = &fixture.service.preparations;
+    const pool = fixture.service.preparations;
     for (0..600_000) |_| {
         _ = try pool.advance();
         if (!pool.blocks(subject)) return;

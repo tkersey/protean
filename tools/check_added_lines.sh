@@ -21,79 +21,129 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
     function product(path) {
         return path ~ /^(runtime|src)\//
     }
-    function comment(text,   i, c, quote) {
-        if (!index(text, "//")) return 0
-        for (i = 1; i <= length(text); i++) {
-            c = substr(text, i, 1)
-            if (quote != "") {
-                if (c == "\\") i++
-                else if (c == quote) quote = ""
-            } else if (c == "\"" || c == "\047") quote = c
-            else if (substr(text, i, 2) == "\\\\") return 0
-            else if (substr(text, i, 2) == "//")
-                return substr(text, i) !~ /^\/\/ *(zig fmt: (on|off)|tiger: event-loop)$/
-        }
-        return 0
-    }
-    function raiser(path) {
-        return path == "runtime/native/tasks/turn_verdict.zig" || path == "runtime/native/host.zig"
-    }
-    function writer(body) {
-        if (substr(body, 1, 2) == "\\\\") return 0
-        gsub(/"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047/, "_", body)
-        return body ~ /[]A-Za-z0-9_)?*]\.cut[ \t]*=([^=>]|$)/ ||
-            body ~ /blocker = \.publication_refused/ || body ~ /cut_cancel_refused = /
-    }
-    function extent(body, depth,   i, c, quote, continuing) {
-        continuing = depth > 0
-        for (i = 1; i <= length(body); i++) {
-            c = substr(body, i, 1)
-            if (quote != "") {
-                if (c == "\\") i++
-                else if (c == quote) quote = ""
-            } else if (c == "\"" || c == "\047") quote = c
-            else if (substr(body, i, 2) == "\\\\" || substr(body, i, 2) == "//") break
-            else if (c == "(" && (depth || (i > 8 && substr(body, i - 8, 8) == "meta.eql")))
-                depth++
-            else if (c == ")" && depth && --depth == 0 && continuing) return i
-        }
-        return -depth
-    }
-    function finish(kind, row, body,   key) {
-        key = "C" SUBSEP path SUBSEP body
-        if (kind == "+") call[row] = key
-        else if (row) before[row] = key
-        else removed[key]++
-    }
-    function flush(   kind, k) {
-        for (kind in open) {
-            for (k = 1; k <= open[kind]; k++) finish(kind, owner[kind,k], calls[kind,k])
-            open[kind] = 0
-        }
-    }
-    function extend(kind, body, row,   k, kept, end) {
-        kept = 0
-        for (k = 1; k <= open[kind]; k++) {
-            end = extent(body, opened[kind,k])
-            if (end > 0)
-                finish(kind, owner[kind,k], calls[kind,k] " " substr(body, 1, end))
-            else {
-                kept++
-                calls[kind,kept] = calls[kind,k] " " body
-                opened[kind,kept] = -end
-                owner[kind,kept] = owner[kind,k]
+    function lex(body, row,   source, token) {
+        while (match(body, /"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|\/\/|\\\\/)) {
+            source = source substr(body, 1, RSTART - 1)
+            token = substr(body, RSTART, RLENGTH)
+            body = substr(body, RSTART + RLENGTH)
+            if (token == "//") {
+                comment[row] = body !~ /^ *(zig fmt: (on|off)|tiger: event-loop)$/
+                return source
             }
+            if (token == "\\\\") return source "_"
+            gsub(/./, "_", token)
+            source = source token
         }
-        open[kind] = kept
-        if (!index(body, "meta.eql(")) return
-        end = extent(body, 0)
-        if (end == 0) finish(kind, row, body)
-        else {
-            k = ++open[kind]
-            calls[kind,k] = body
-            opened[kind,k] = -end
-            owner[kind,k] = row
+        return source body
+    }
+    function append(kind, row) {
+        if (code[row] ~ /^[ \t]*$/) return
+        previous[kind,row] = last[kind]
+        following[kind,last[kind]] = row
+        last[kind] = row
+    }
+    function extent(kind, row, start, call,   i, j, c, depth, key) {
+        for (i = row; i; i = following[kind,i]) {
+            if (start > length(code[i])) {
+                start -= length(code[i]) + 1
+            } else {
+                for (j = start; j <= length(code[i]); j++) {
+                    c = substr(code[i], j, 1)
+                    if (c ~ /[({[]/) depth++
+                    else if (c ~ /[])}]/) depth--
+                    if (!depth && (call || c ~ /[,;]/))
+                        return key (i == row ? text[i] : substr(text[i], 1, j))
+                }
+                start = 1
+            }
+            key = key text[i] " "
         }
+        return key
+    }
+    function record(kind, row, rule, key) {
+        key = rule SUBSEP key
+        if (kind == "-") {
+            removed[key]++
+            if (side[row] != "-") before[row,key]++
+        } else if (before[row,key] > 0) {
+            before[row,key]--
+            removed[key]--
+        } else added[row,++count[row]] = key
+    }
+    function calls(kind, row, body,   offset, start, key) {
+        while (match(body, /meta[ \t]*\.[ \t]*eql([ \t]*\()?/) &&
+               offset + RSTART <= length(code[row])) {
+            start = RSTART + RLENGTH - 1
+            key = substr(body, start, 1) == "(" ? extent(kind, row, offset + start, 1) : text[row]
+            record(kind, row, "std.meta.eql", key)
+            offset += start
+            body = substr(body, start + 1)
+        }
+    }
+    function writers(kind, row, body,   rest, at, left, receiver, i, start) {
+        rest = body
+        while (match(rest, /(cut|cut_cancel_refused)[ \t]*=([^=>]|$)|blocker[ \t]*=[ \t]*\.[ \t]*publication_refused/)) {
+            at = length(body) - length(rest) + RSTART
+            if (at > length(code[row])) break
+            start = at + index(substr(body, at), "=") - 1
+            rest = substr(body, start + 1)
+            left = substr(body, 1, at - 1)
+            receiver = ""
+            i = row
+            while (left ~ /^[ \t]*\.?[ \t]*$/ && (i = previous[kind,i])) {
+                left = code[i] " " left
+                receiver = text[i] " " receiver
+            }
+            if (left !~ /[]A-Za-z0-9_)?*][ \t]*\.[ \t]*$/) {
+                if (substr(body, at) ~ /^cut[ \t]*=/) continue
+                receiver = ""
+            }
+            record(kind, row, "refusal writer", receiver extent(kind, row, start, 0))
+        }
+    }
+    function classify(kind, row,   body, i, n) {
+        if (comment[row]) record(kind, row, "comment", text[row])
+        body = code[row]
+        if (body !~ /meta|error|cut|blocker/) return
+        i = row
+        for (n = 1; n < 4 && (i = following[kind,i]); n++) body = body " " code[i]
+        calls(kind, row, body)
+        if (!product(path)) return
+        if (path != "runtime/native/tasks/turn_verdict.zig" && path != "runtime/native/host.zig" &&
+            match(body, /error[ \t]*\.[ \t]*PublicationRefused/) && RSTART <= length(code[row]))
+            record(kind, row, "PublicationRefused raiser", text[row])
+        if (path !~ /(turn_verdict|validation)\.zig$/) writers(kind, row, body)
+    }
+    function flush(   i, k, key, rule) {
+        for (i = 1; i <= rows; i++) {
+            if (side[i] != "+") classify("-", i)
+            if (side[i] != "-") classify("+", i)
+        }
+        for (i = 1; i <= rows; i++) {
+            if (!(i in count)) continue
+            rule = ""
+            for (k = 1; k <= count[i]; k++) {
+                key = added[i,k]
+                if (removed[key] > 0) removed[key]--
+                else if (rule == "") rule = substr(key, 1, index(key, SUBSEP) - 1)
+            }
+            if (rule == "") continue
+            printf "%s:%d: added %s: %s\n", path, number[i], rule, text[i]
+            found++
+        }
+        rows = 0
+        delete text
+        delete code
+        delete comment
+        delete side
+        delete number
+        delete previous
+        delete following
+        delete last
+        delete removed
+        delete before
+        delete count
+        delete added
     }
     /^diff --git / { flush(); header = 1; next }
     header && /^\+\+\+ / {
@@ -111,48 +161,19 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         line = substr(range[1], 2) + 0
         next
     }
-    /^-/ {
-        body = trim(substr($0, 2))
-        removed["L" SUBSEP path SUBSEP body]++
-        extend("-", body, 0)
-        next
-    }
-    /^\+/ || /^ / || /^$/ {
-        current = line++
-        shared = substr($0, 1, 1) != "+"
-        if (shared && !open["-"] && !open["+"] && !index($0, "meta.eql(")) next
-        body = trim(substr($0, 2))
-        row = 0
-        if (!shared || index(body, "meta.eql(")) {
-            row = ++added
-            text[row] = body
-            where[row] = path ":" current
-            file[row] = path
+    /^[-+ ]/ || /^$/ {
+        row = ++rows
+        side[row] = substr($0, 1, 1)
+        text[row] = trim(substr($0, 2))
+        code[row] = lex(text[row], row)
+        if (side[row] != "+") append("-", row)
+        if (side[row] != "-") {
+            number[row] = line++
+            append("+", row)
         }
-        if (shared) extend("-", body, row)
-        extend("+", body, row)
     }
     END {
         flush()
-        for (i in before) if (before[i] != call[i]) removed[before[i]]++
-        for (i = 1; i <= added; i++) {
-            if (i in before && before[i] == call[i]) continue
-            body = text[i]
-            rule = ""
-            key = "L" SUBSEP file[i] SUBSEP body
-            if (!(i in before) && comment(body)) rule = "comment"
-            else if (body ~ /meta\.eql/) {
-                rule = "std.meta.eql"
-                key = call[i]
-            } else if (body ~ /error\.PublicationRefused/ && product(file[i]) && !raiser(file[i]))
-                rule = "PublicationRefused raiser"
-            else if (writer(body) && product(file[i]) && file[i] !~ /(turn_verdict|validation)\.zig$/)
-                rule = "refusal writer"
-            if (rule == "") continue
-            if (removed[key] > 0) { removed[key]--; continue }
-            printf "%s: added %s: %s\n", where[i], rule, body
-            found++
-        }
         if (found) {
             printf "%d added lines break the added-lines rules.\n", found
             exit 1
