@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import {chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -138,6 +138,27 @@ test('ahead roots preserve adjacent files, the source and prior outputs', t => {
   writeFileSync(join(source, name), 'conflict');
   assert.throws(() => write(source));
   assert.equal(readFileSync(join(source, name), 'utf8'), 'conflict');
+});
+
+test('ahead roots follow source and output aliases before parent components', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'protean ahead '));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const actual = join(cwd, 'real parent');
+  const core = Buffer.from([0, 42, 255]);
+  const name = createHash('sha256').update(core).digest('hex') + '.kar';
+  mkdirSync(join(actual, 'src'), {recursive: true});
+  writeFileSync(join(actual, 'src/semantic-core.kar'), core);
+  mkdirSync(join(cwd, 'src'));
+  writeFileSync(join(cwd, 'src/semantic-core.kar'), 'other core');
+  mkdirSync(join(cwd, 'build roots'));
+  symlinkSync('real parent/src', join(cwd, 'source link'));
+  const script = join(root, 'tools/native/ahead_roots.mjs');
+  for (const source of ['./source link/..', cwd + '/source link/..']) {
+    const output = execFileSync(process.execPath, [script, source, source + '/./build roots'], {cwd, encoding: 'utf8'});
+    assert.equal(output, join(realpathSync(actual), 'build roots') + '\n');
+    assert.deepEqual(readFileSync(join(actual, 'build roots', name)), core);
+    assert.deepEqual(readdirSync(join(cwd, 'build roots')), []);
+  }
 });
 
 function checkDeadlines(repo, scratch, env, zig) {

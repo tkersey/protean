@@ -1,19 +1,20 @@
 import {createHash} from 'node:crypto';
-import {closeSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync} from 'node:fs';
-import {join, resolve} from 'node:path';
+import {closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 export function aheadRoots(kosmos, directory) {
-  const core = readFileSync(join(kosmos, 'src/semantic-core.kar'));
+  const core = readFileSync(join(realpathSync.native(kosmos), 'src/semantic-core.kar'));
   const name = createHash('sha256').update(core).digest('hex') + '.kar';
   mkdirSync(directory, {recursive: true});
-  const target = join(directory, name);
+  const roots = realpathSync.native(directory);
+  const target = join(roots, name);
   let file;
   try {
     file = openSync(target, 'wx');
   } catch (error) {
     if (error.code !== 'EEXIST' || !lstatSync(target).isFile() || !readFileSync(target).equals(core)) throw error;
-    return resolve(directory);
+    return roots;
   }
   try {
     try { writeFileSync(file, core); } finally { closeSync(file); }
@@ -21,7 +22,7 @@ export function aheadRoots(kosmos, directory) {
     unlinkSync(target);
     throw error;
   }
-  return resolve(directory);
+  return roots;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {

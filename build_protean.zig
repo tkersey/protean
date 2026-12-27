@@ -319,6 +319,7 @@ const BuildGraph = struct {
             return std.Io.Dir.realPathFileAbsoluteAlloc(b.graph.io, path, b.allocator) catch |err|
                 std.debug.panic("ahead directory: {t}", .{err});
         }
+        b.dependOnDirectoryContents(b.graph.cwdRelativePath(path));
         return path;
     }
 
