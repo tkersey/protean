@@ -96,6 +96,7 @@ pub fn Session(comptime Types: type) type {
         pub fn idleWait(self: *Self, duration: std.Io.Duration) !void {
             try self.barrier();
             for (self.slots) |*slot| if (slot.ready()) return;
+            if (self.service.realizations.queued() != 0) return;
             try jobs.wait(self.service.io, &self.mailbox, waitMilliseconds(duration));
         }
 
@@ -181,7 +182,7 @@ pub fn Session(comptime Types: type) type {
             frame: std.mem.Allocator,
             verified: *VerificationTurn,
         ) !Progress {
-            for (self.slots) |*slot| if (slot.publication != .none) return error.Busy;
+            for (self.slots) |*slot| if (slot.publication != .none) return .waiting;
             if (try self.service.scheduleCertification(.due, verified)) return .progressed;
             const reserved = try reserveSlot(self.service, self.slots);
             return switch (try self.service.pump(frame)) {

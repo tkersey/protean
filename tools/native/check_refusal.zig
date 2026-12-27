@@ -73,27 +73,43 @@ fn parseValue(a: Allocator, expression: []const u8) !Ast {
     return Ast.parse(a, source, .{ .mode = .zon });
 }
 
-fn violatesRule(a: Allocator, target: []const u8, expression: []const u8) !bool {
-    if (target.len == 0) return expression.len == 0 or try refusal(a, expression);
-    const tree = try parseValue(a, target);
-    if (tree.errors.len != 0) return error.InvalidFieldTarget;
+fn ungroup(tree: *const Ast, expression: Node) Node {
+    var node = expression;
+    while (tree.nodeTag(node) == .grouped_expression) node = tree.nodeData(node).node_and_token[0];
+    return node;
+}
+
+fn selector(a: Allocator, tree: *const Ast, node: Node) !?[]const u8 {
+    if (tree.nodeTag(node) == .field_access)
+        return try identifier(a, tree, tree.nodeData(node).node_and_token[1]);
     var buffer: [2]Node = undefined;
-    const args = tree.builtinCallParams(&buffer, tree.rootDecls()[0]) orelse
-        return error.InvalidFieldTarget;
+    const args = tree.builtinCallParams(&buffer, node) orelse return null;
+    if (!std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) return null;
     if (args.len != 2) return error.InvalidFieldTarget;
-    var name = args[1];
-    while (tree.nodeTag(name) == .grouped_expression) name = tree.nodeData(name).node_and_token[0];
+    const name = ungroup(tree, args[1]);
     const literal = tree.tokenSlice(tree.nodeMainToken(name));
-    const field = switch (tree.nodeTag(name)) {
+    return switch (tree.nodeTag(name)) {
         .string_literal => try std.zig.string_literal.parseAlloc(a, literal),
         .multiline_string_literal => if (tree.firstToken(name) == tree.lastToken(name))
             literal[2..]
         else
-            return false,
-        else => return false,
+            null,
+        else => null,
     };
+}
+
+fn violatesRule(a: Allocator, target: []const u8, expression: []const u8) !bool {
+    if (target.len == 0) return expression.len == 0 or try refusal(a, expression);
+    const tree = try parseValue(a, target);
+    if (tree.errors.len != 0) return error.InvalidFieldTarget;
+    const node = ungroup(&tree, tree.rootDecls()[0]);
+    const field = if (tree.nodeTag(node) == .identifier)
+        try identifier(a, &tree, tree.nodeMainToken(node))
+    else
+        try selector(a, &tree, node) orelse return false;
     if (std.mem.eql(u8, field, "blocker")) return refusal(a, expression);
-    return std.mem.eql(u8, field, "cut") or std.mem.eql(u8, field, "cut_cancel_refused");
+    return std.mem.eql(u8, field, "cut_cancel_refused") or
+        (tree.nodeTag(node) != .identifier and std.mem.eql(u8, field, "cut"));
 }
 
 const Exit = struct { target: Node, value: Node };
@@ -118,7 +134,9 @@ fn refusal(a: Allocator, expression: []const u8) !bool {
         const token = tree.nodeMainToken(node);
         const data = tree.nodeData(node);
         var buffer: [2]Node = undefined;
-        if (tree.fullIf(node)) |branch| {
+        if (try selector(a, &tree, node)) |field| {
+            if (std.mem.eql(u8, field, "publication_refused")) return true;
+        } else if (tree.fullIf(node)) |branch| {
             try values.append(a, branch.ast.then_expr);
             if (branch.ast.else_expr.unwrap()) |other| try values.append(a, other);
         } else if (tree.fullSwitch(node)) |choice| {
@@ -128,12 +146,8 @@ fn refusal(a: Allocator, expression: []const u8) !bool {
             if (args.len == 2 and std.mem.eql(u8, tree.tokenSlice(token), "@as"))
                 try values.append(a, args[1]);
         } else switch (tree.nodeTag(node)) {
-            .enum_literal, .field_access => {
-                const field = if (tree.nodeTag(node) == .enum_literal)
-                    token
-                else
-                    data.node_and_token[1];
-                if (std.mem.eql(u8, try identifier(a, &tree, field), "publication_refused"))
+            .enum_literal => {
+                if (std.mem.eql(u8, try identifier(a, &tree, token), "publication_refused"))
                     return true;
             },
             .grouped_expression, .unwrap_optional => try values.append(a, data.node_and_token[0]),

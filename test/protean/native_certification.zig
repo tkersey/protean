@@ -9182,6 +9182,16 @@ test "native_concurrency. a switch queued before session detach is delivered onc
             realizeDeferred(service, a, issuer, id, command),
         );
         try awaitQueued(service, 1);
+        try std.testing.expectEqual(.none, try session.collect(a, false));
+        var wake = [_]std.posix.pollfd{
+            .{ .fd = session.wakeHandle(), .events = std.posix.POLL.IN, .revents = 0 },
+        };
+        try std.testing.expectEqual(0, try std.posix.poll(&wake, 0));
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        try session.idleWait(.fromSeconds(5));
+        const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io));
+        try std.testing.expect(elapsed.toMilliseconds() < 4500);
+        try std.testing.expectEqual(1, service.realizations.queued());
     }
     const job = try soleRealization(service);
     try std.testing.expectEqual(.progressed, try service.pump(a));

@@ -564,4 +564,61 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+cat > runtime/native/selectors.zig <<'ZIG'
+((task.blocker)) = .publication_refused;
+(@field(task, "cut")) = null;
+(task.scheduling.cut_cancel_refused) = false;
+(task.cut) = null; (task.cut) = true;
+task.blocker = @field(Blocker, "publication_refused");
+task.blocker = @field(Blocker, "publication_\x72efused");
+@field(task, "blocker") = @field(Blocker, "publication_\x72efused");
+(
+    @field(task, ("blocker"))
+) = if (
+    held
+) null else @field(Blocker,
+    \\publication_refused
+);
+_ = (task.cut) == null;
+_ = @field(Blocker, "publication_refused");
+(task.other_blocker) = .publication_refused;
+(@field(task, "other")) = .publication_refused;
+@field(task, names.cut) = false;
+task.blocker = @field(Blocker, names.publication_refused);
+task.blocker = @field(Blocker, "publication_refused_later");
+task.blocker = choose(@field(Blocker, "publication_refused"));
+task.blocker = if (before == @field(Blocker, "publication_refused")) null else before;
+ZIG
+git add runtime/native/selectors.zig
+git commit --quiet -m selectors
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/selectors.zig:1: added refusal writer: ((task.blocker)) = .publication_refused;
+runtime/native/selectors.zig:2: added refusal writer: (@field(task, "cut")) = null;
+runtime/native/selectors.zig:3: added refusal writer: (task.scheduling.cut_cancel_refused) = false;
+runtime/native/selectors.zig:4: added refusal writer: (task.cut) = null; (task.cut) = true;
+runtime/native/selectors.zig:5: added refusal writer: task.blocker = @field(Blocker, "publication_refused");
+runtime/native/selectors.zig:6: added refusal writer: task.blocker = @field(Blocker, "publication_\x72efused");
+runtime/native/selectors.zig:7: added refusal writer: @field(task, "blocker") = @field(Blocker, "publication_\x72efused");
+runtime/native/selectors.zig:9: added refusal writer: @field(task, ("blocker"))
+8 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified grouped writers or selected values (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+sed -i.bak -e '1d' -e 's/^    held$/    ready/' runtime/native/selectors.zig
+rm runtime/native/selectors.zig.bak
+printf '%s\n' '((task.blocker)) = .publication_refused;' >> runtime/native/selectors.zig
+git commit --quiet -am selector-change
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/selectors.zig:8: added refusal writer: @field(task, ("blocker"))
+1 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed a changed condition or reported a move (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'

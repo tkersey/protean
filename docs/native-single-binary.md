@@ -86,11 +86,16 @@ returns when a worker or a preparation, realization or certification job
 signals completion, or when the supplied awake-clock timeout passes. The timeout
 is clamped to between zero and `maxInt(c_int)` milliseconds, so a negative
 duration does not block. A completion signalled since the last `collect` ends
-the wait at once. Custom hosts call `session.barrier()` before reading state
+the wait at once. A queued realization switch also ends the wait, even if
+`collect` drained its signal. Call `advance` to answer the switch.
+Custom hosts call `session.barrier()` before reading state
 for a reply, notification, publication or export. In-process scheduling views
 can read the staged state. Discard derived views when the owning Store fences
 or its `validation_epoch` changes on rollback. One session may attach at a time.
-Each `collect` publishes at most one ready result. Collect all outstanding
+Each `collect` publishes at most one ready result in round-robin order. If a
+retryable failure leaves a result pending, another worker can publish first.
+While a publication still needs a retry, `advance` returns `.waiting` without
+dispatching new work. Continue collecting or calling `tick`. Collect all outstanding
 worker results before `park` or `deinit` and release the session before
 closing the service. Before reporting idle, the session starts any newly
 queued preparations that fit the preparation worker limit. Detaching

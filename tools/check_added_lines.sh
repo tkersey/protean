@@ -43,15 +43,34 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         last[kind] = row
     }
     function candidate(rhs, target, result) {
-        if (target == "" && !index(rhs, "publication_refused")) return 0
+        if (target == "" && rhs !~ /publication_refused|\\/) return 0
         gsub(/\t/, " ", target)
         gsub(/\t/, " ", rhs)
         result["target"] = target
         result["value"] = substr(rhs, 2)
         return 1
     }
+    function groupedTarget(kind, i, end,   j, c, depth, suffix, target, left) {
+        for (; i; i = previous[kind,i]) {
+            for (j = end - 1; j; j--) {
+                c = substr(code[i], j, 1)
+                if (c == ")") depth++
+                if (c != "(" || --depth) continue
+                left = trim(substr(code[i], 1, j - 1))
+                if (left == "") left = trim(code[previous[kind,i]])
+                if (target != "") return left ~ /(^|[^A-Za-z0-9_])(if|while|for)$|:$/ ? target : ""
+                target = substr(text[i], j, end - j) suffix
+                if (left ~ /\)$/) continue
+                if (left ~ /(^|[^A-Za-z0-9_])(else|defer|errdefer|comptime|nosuspend)$/) return target
+                return left ~ /[]A-Za-z0-9_?*:]$/ ? "" : target
+            }
+            if (target == "") suffix = "\r" substr(text[i], 1, end - 1) suffix
+            end = length(code[previous[kind,i]]) + 1
+        }
+        return ""
+    }
     function extent(kind, row, start, mode, result,
-                    i, j, c, depth, key, rhs, capture, prior, target) {
+                    i, j, c, depth, key, rhs, capture, prior, target, grouped) {
         for (i = row; i; i = following[kind,i]) {
             if (start > length(code[i])) {
                 start -= length(code[i]) + 1
@@ -60,7 +79,16 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                     c = substr(code[i], j, 1)
                     if (mode == "equals") {
                         if (c ~ /[ \t]/) continue
+                        if (c == ")") {
+                            grouped = 1
+                            continue
+                        }
                         if (c != "=" || substr(code[i], j + 1, 1) ~ /[=>]/) return ""
+                        if (grouped) {
+                            target = groupedTarget(kind, i, j)
+                            if (target == "") return ""
+                            key = target SUBSEP key
+                        }
                         mode = "value"
                         start = j
                     }
@@ -111,24 +139,22 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
             body = substr(body, start + 1)
         }
     }
-    function writers(kind, row, body,   rest, at, left, receiver, i, start, blocker, key, result) {
+    function writers(kind, row, body,   rest, at, left, receiver, i, start, op, blocker, key, result) {
         rest = body
-        while (match(rest, /@field[ \t]*\(|(cut|cut_cancel_refused|blocker)[ \t]*=([^=>]|$)/)) {
+        while (match(rest, /@field[ \t]*\(|(cut|cut_cancel_refused|blocker)[ \t]*(\)|=([^=>]|$))/)) {
             at = length(body) - length(rest) + RSTART
             if (at > length(code[row])) break
-            if (substr(body, at, 1) == "@") {
-                start = at + RLENGTH - 1
-                rest = substr(body, start + 1)
-                key = extent(kind, row, start, "field", result)
+            start = at + match(substr(body, at), /[()=]/) - 1
+            op = substr(body, start, 1)
+            rest = substr(body, start + 1)
+            left = substr(body, 1, at - 1)
+            if (op != "(" && left ~ /[A-Za-z0-9_]$/) continue
+            if (op != "=") {
+                key = extent(kind, row, start, op == "(" ? "field" : "equals", result)
                 if (key != "")
                     record(kind, row, "refusal writer", key, result["value"], result["target"])
                 continue
             }
-            start = at + index(substr(body, at), "=") - 1
-            rest = substr(body, start + 1)
-            left = substr(body, 1, at - 1)
-            blocker = substr(body, at, 7) == "blocker"
-            if (left ~ /[A-Za-z0-9_]$/) continue
             receiver = ""
             i = row
             while (left ~ /^[ \t]*\.?[ \t]*$/ && (i = previous[kind,i])) {
@@ -139,6 +165,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                 if (substr(body, at) ~ /^cut[ \t]*=/) continue
                 receiver = ""
             }
+            blocker = substr(body, at, 7) == "blocker"
             key = extent(kind, row, start, blocker ? "value" : "writer", result)
             if (key != "")
                 record(kind, row, "refusal writer", receiver key, blocker ? result["value"] : "")

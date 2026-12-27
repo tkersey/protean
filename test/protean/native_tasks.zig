@@ -5766,6 +5766,69 @@ test "public session owns worker lifetime across retryable publication failure" 
     ));
 }
 
+test "public session owns worker lifetime across concurrent publication retries" {
+    for ([_]usize{ 1, 2 }) |failures| {
+        try retryPublications(failures, .tick);
+        try retryPublications(failures, .split);
+    }
+}
+
+fn retryPublications(failures: usize, mode: enum { tick, split }) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const placement: native.placement.Configuration = .{
+        .signing_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(46)),
+        .peers = &.{},
+    };
+    fixture.service.profile.placement = &placement;
+    var session = try native.Session(FairTypes).init(&fixture.service);
+    defer expectCleanup(session.deinit());
+    defer sessionDrain(&fixture, &session);
+    const frame = fixture.frame;
+    const ids = [_][16]u8{
+        (try fixture.service.submit(frame, "retry-a", 1)).receipt.task,
+        (try fixture.service.submit(frame, "retry-b", 1)).receipt.task,
+    };
+    for (0..16) |_| {
+        _ = try session.advance(frame);
+        if (session.slots[1].worker) |second| if (second.future != null) break;
+    } else return error.WorkerLaunchNotReached;
+    try session.barrier();
+    for (session.slots[0..2]) |slot| {
+        try slot.worker.?.completion().waitTimeout(fixture.io, SendHandoff.timeout);
+    }
+    for (0..failures) |i| {
+        var failing = std.testing.FailingAllocator.init(frame, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, session.collect(failing.allocator(), false));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(.joined, session.slots[i].publication);
+    }
+    for (0..ids.len) |i| {
+        const progress = switch (mode) {
+            .tick => try session.tick(frame),
+            .split => step: {
+                try std.testing.expectEqual(.completed, try session.collect(frame, false));
+                break :step try session.advance(frame);
+            },
+        };
+        if (i == 0) try std.testing.expectEqual(.waiting, progress);
+        try std.testing.expectEqual(i == 0, session.busy());
+        try session.barrier();
+        const published = (failures + i) % ids.len;
+        try std.testing.expectEqual(1, try fairCaptures(&fixture, ids[published]));
+        try std.testing.expectEqual(i, try fairCaptures(&fixture, ids[1 - published]));
+    }
+    for (ids) |id| {
+        try sessionUntilTerminal(&fixture, &session, id);
+        try std.testing.expectEqual(1, try fairCaptures(&fixture, id));
+    }
+    try std.testing.expect(fixture.service.attempts.idle());
+    try std.testing.expectEqual(2, FairCapture.acquisitions);
+}
+
 test "public session owns worker lifetime after consumed publication failure" {
     for ([_]SessionPublicationFailure{ .allocation, .storage }) |failure| {
         var fixture: FairSchedulingFixture = .{};
