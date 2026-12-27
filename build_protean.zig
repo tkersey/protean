@@ -273,11 +273,12 @@ const BuildGraph = struct {
             "Authenticated immutable Horos source copy",
         );
         if (s.source) |root| {
-            if (root == .cwd_relative and !std.fs.path.isAbsolute(root.cwd_relative)) {
-                const cwd = std.process.currentPathAlloc(s.b.graph.io, s.b.allocator) catch |err|
-                    std.debug.panic("Horos source directory: {t}", .{err});
-                s.source = .{ .cwd_relative = s.b.pathResolve(&.{ cwd, root.cwd_relative }) };
-            }
+            const path = switch (root) {
+                .cwd_relative => |path| path,
+                .relative => |rel| if (rel.base == .cwd) rel.sub_path else null,
+                else => null,
+            };
+            if (path) |text| s.source = s.b.graph.cwdRelativePath(s.horosDirectory(text));
         } else if (!s.native_enabled and s.b.pkg_hash.len == 0) {
             const entry = std.Build.package_map.get(s.horosPackage());
             if (entry == null or !entry.?.available) {
@@ -302,6 +303,27 @@ const BuildGraph = struct {
             "sqlite-source",
             "Authenticated optional native SQLite source",
         ) orelse s.b.path(".protean-native/inputs/sqlite");
+    }
+
+    fn horosDirectory(s: *BuildGraph, path: []const u8) []const u8 {
+        const b = s.b;
+        var components = std.fs.path.componentIterator(path);
+        var component = components.last();
+        while (component) |part| : (component = components.previous()) {
+            if (!std.mem.eql(u8, part.name, "..")) continue;
+            b.graph.poisonCache();
+            const parent = std.Io.Dir.cwd().realPathFileAlloc(
+                b.graph.io,
+                part.path,
+                b.allocator,
+            ) catch |err| std.debug.panic("Horos source directory: {t}", .{err});
+            const tail = std.mem.trimStart(u8, path[part.path.len..], std.fs.path.sep_str);
+            return b.pathResolve(&.{ parent, tail });
+        }
+        if (std.fs.path.isAbsolute(path)) return path;
+        const cwd = std.process.currentPathAlloc(b.graph.io, b.allocator) catch |err|
+            std.debug.panic("Horos source directory: {t}", .{err});
+        return b.pathResolve(&.{ cwd, path });
     }
 
     fn aheadDirectory(s: *BuildGraph) ?[]const u8 {
@@ -1881,25 +1903,25 @@ const BuildGraph = struct {
             "check-native-units",
             "Run the native runtime unit tests, including storage and recovery",
         );
-        const native_unit_tests = s.nativeTestRoot(s.checked_environment);
         const qualifying = s.b.option(
             bool,
             "qualify-storage",
             "Report native units and build the standalone storage probe",
         ) orelse false;
-        if (qualifying) {
-            const tests = s.native_graph.compileTests(native_unit_tests, &.{});
-            const run = nativeCheckCommand(s.b);
-            run.addArgs(&.{ "node", "tools/native/qualification_tests.mjs" });
-            run.addFileArg2(tests.getEmittedBin(), .{ .make_absolute = true });
-            run.addArg("--native-units");
-            units.dependOn(&run.step);
-        } else {
-            _ = s.native_graph.testModule(units, native_unit_tests);
+        for ([_]*std.Build.Module{ s.checked_environment, s.checked_launch }) |source| {
+            const native_unit_tests = s.nativeTestRoot(source);
+            if (qualifying) {
+                const tests = s.native_graph.compileTests(native_unit_tests, &.{});
+                const run = nativeCheckCommand(s.b);
+                run.addArgs(&.{ "node", "tools/native/qualification_tests.mjs" });
+                run.addFileArg2(tests.getEmittedBin(), .{ .make_absolute = true });
+                run.addArg("--native-units");
+                units.dependOn(&run.step);
+            } else {
+                _ = s.native_graph.testModule(units, native_unit_tests);
+            }
         }
         s.native_owner_support.dependOn(units);
-        const evaluator_unit_tests = s.nativeTestRoot(s.checked_launch);
-        _ = s.native_graph.testModule(s.native_owner_support, evaluator_unit_tests);
         const crash_module = s.native_graph.module("test/protean/native_recovery_crash.zig");
         crash_module.strip = s.optimize != .debug;
         crash_module.addImport("kosmos", s.checked_kosmos);

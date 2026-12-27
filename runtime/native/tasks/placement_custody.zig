@@ -652,7 +652,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 !std.meta.eql(intent.destination_native, peer.native_build) or
                 !std.meta.eql(intent.compatibility, peer.compatibility) or
                 !std.meta.eql(intent.resources, peer.resource_binding) or
-                !std.meta.eql(
+                !contracts.eql(
                     intent.resources,
                     try self.resourceIdentity(a),
                 ) or

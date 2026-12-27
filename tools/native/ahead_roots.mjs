@@ -25,7 +25,7 @@ export function aheadRoots(kosmos, directory) {
   return roots;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)) {
   const [kosmos, directory] = process.argv.slice(2);
   if (!kosmos || !directory || process.argv.length !== 4)
     throw new Error('usage: ahead_roots.mjs KOSMOS_SOURCE DIRECTORY');

@@ -296,7 +296,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (prior.guard != null or
                         !equalGuards(guard, initialGuard(guard.candidate, guard.code)) or
                         selection.realization_revision != prior.realization_revision or
-                        !std.meta.eql(
+                        !contracts.eql(
                             try wp.identity(selection.candidate, try guardKind(
                                 self,
                                 a,

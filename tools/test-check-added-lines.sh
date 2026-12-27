@@ -88,6 +88,18 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     cat report >&2
     exit 1
 fi
+printf "const c1 = 1;\nconst c2 = 2;\nconst m = std.meta.eql(1, 1);\n$call    x, y);\n" > runtime/native/calls.zig
+printf "$call    x, y) and ready;\n" > runtime/native/other.zig
+git commit --quiet -am arguments
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/calls.zig:4: added std.meta.eql: const h = std.meta.eql(
+1 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh missed changed arguments under an unchanged opener (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
 printf '// zig fmt: off\nconst s = "a"\n++ "b";\nfn g() !void {\n    return error.PublicationRefused;\n}\n' > runtime/native/joined.zig
 git add -A
 git commit --quiet -m joined

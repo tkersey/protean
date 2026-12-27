@@ -1022,7 +1022,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const profiles_match = std.meta.eql(
                         peer.compatibility,
                         try placementCompatibility(placement.service, placement.a, subject),
-                    ) and std.meta.eql(
+                    ) and contracts.eql(
                         peer.resource_binding,
                         try placement.service.resourceIdentity(placement.a),
                     );

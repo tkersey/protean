@@ -1,6 +1,7 @@
 //! Verification-only source emission and read-only clone-phase inspection.
 //! The full invocation/source-oracle peer remains in workspace_semantics.zig.
 const std = @import("std");
+const contracts = @import("protean_contracts");
 const horos = @import("horos");
 const native = @import("protean_native");
 const kosmos = @import("kosmos");
@@ -165,7 +166,7 @@ pub fn capsulePhase(
     defer runtime.deinit();
     const envelope = try kosmos.Capsule.read(a, capsule_bytes);
     if (envelope.record.kind != .outer_execution or envelope.record.operation == null or
-        !std.meta.eql(
+        !contracts.eql(
             envelope.record.artifact,
             native.evaluator.referenceOf(runtime_bytes),
         )) return error.InvalidPhase;

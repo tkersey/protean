@@ -1255,7 +1255,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .instrument_model, .instrument_snapshot => instrument.identity,
                 };
             if (artifact.version != 2 or !same(artifact.construction_contract.bytes, contract) or
-                !std.meta.eql(
+                !contracts.eql(
                     artifact.authoring_identity,
                     storage.digest(kosmos.Compiler.horos_package),
                 )) return error.IncompatibleProfile;

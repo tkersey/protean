@@ -97,8 +97,9 @@ Ubuntu archive after it, and gives each mirror 20 seconds, so a stalled or
 unreachable mirror falls through to the next. Each test's start
 and finish is appended to the file `PROTEAN_QUALIFICATION_PROGRESS` names,
 which the job prints as it grows, so a job stopped by its time limit still shows
-which tests ran and for how long. Storage qualification runs the complete
-native unit executable in order and reports each recovery phase from before
+which tests ran and for how long. Storage qualification runs every test in the
+native runtime and launch unit executables in order within each executable.
+It reports each recovery phase from before
 process launch through both reopens. Its standalone crash probe runs the same
 fixture without compiling the optional recurrence evaluator.
 
@@ -127,7 +128,7 @@ executable's Zig protocol version against 0.17.1.
 | Lane | Build job | Run job | Checks |
 | --- | --- | --- | --- |
 | `authoring` | `authoring-https` | | Source inventory, `check-protean`, `check-native-hash` and `check-native-https`: authoring, model/value contracts, construction, compile-time rejection, helper integrity, adaptive asset emission, formatting, the single SHA-256 entry point, the bundled-Clang header and failure witness, runtime SHA-256 dispatch for the baseline x86-64 CPU against the software oracle, wire checks and the independent HTTPS endpoint. It builds and runs in one job, as before the split. |
-| `storage` | `storage` | | Run the native runtime unit tests, including namespace, SQLite and store recovery, and the default-core crash/reopen probe. macOS-specific tests skip on Linux. |
+| `storage` | `storage` | | Run the native runtime and launch unit tests, including driver custody, namespace, SQLite and store recovery, and the default-core crash/reopen probe. macOS-specific tests skip on Linux. |
 | `native` | `product` | `verify-product`, `native-smoke`, `native-placement`, `realization-placement` | The build job compiles the adaptive product with LLVM and Kosmos's packaged core compiled ahead of time (`-Dahead`), records its identity and packs its release archive. The run job installs the archived runtime and verifies its manifest and protocol/state rejection through the isolated native deployment and executes it through authenticated transfer, reopen, refusal and duplicate-acceptance checks, once on its default realization and once launched with `--kosmos-realization direct`. |
 | `concurrency` | `concurrency-tests` | `concurrency` | The build job compiles the plan and runtime-switch tests and the job-provider tests (owner groups listed under `concurrency`) with LLVM: compiled by the self-hosted backend each takes one to five minutes on a hosted runner, which put the realization runs past their limit. The job-provider tests check that every preparation, realization and verification job starts through the job provider and runs on a thread of its own; that does not depend on the test realization, so they run once, here. The run job runs these tests in four parallel groups. |
 | `owner-tasks` | `owner-tasks-tests` | `owner-tasks` | The run job executes every default-core owner test outside the required laws and concurrency lanes, including the root, admission and adaptive L6/L9 cells. |

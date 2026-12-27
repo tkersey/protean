@@ -867,7 +867,7 @@ pub const RootHistory = struct {
         }
         if (event.root_publication) |publication| {
             if (event.revision <= self.previous_revision) return error.InvalidArchive;
-            const same_controller = std.meta.eql(
+            const same_controller = contracts.eql(
                 publication.before.controller,
                 publication.after().controller,
             );

@@ -117,6 +117,15 @@ test('a hosted build job may extend its lane only to the budget of the build it 
     assert.throws(() => list(linux, '--budget-seconds', '901', '--group', groups), groups);
 });
 
+test('ahead roots can be imported without a script path', () => {
+  const program = 'import {aheadRoots} from "./tools/native/ahead_roots.mjs"; console.log(typeof aheadRoots);';
+  for (const args of [[], ['--eval', program]]) {
+    const output = execFileSync(process.execPath, ['--input-type=module', ...args],
+      {cwd: root, encoding: 'utf8', input: program});
+    assert.equal(output, 'function\n');
+  }
+});
+
 test('ahead roots preserve adjacent files, the source and prior outputs', t => {
   const source = mkdtempSync(join(tmpdir(), 'protean-ahead-'));
   t.after(() => rmSync(source, {recursive: true, force: true}));

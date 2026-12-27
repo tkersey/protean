@@ -11,7 +11,7 @@ fi
 base=$(git rev-parse --verify "$1^{tree}")
 head=$(git rev-parse --verify "$2^{commit}")
 
-git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-context=0 -U0 \
+git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-context=0 -U2147483647 \
     --text --no-textconv --no-color --no-ext-diff --no-renames "$base" "$head" -- ':(top)*.zig' | awk '
     function trim(text) {
         sub(/^[ \t]+/, "", text)
@@ -42,49 +42,55 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         return body ~ /^[A-Za-z_][A-Za-z0-9_.]*\.cut = / ||
             body ~ /blocker = \.publication_refused/ || body ~ /cut_cancel_refused = /
     }
-    function depth(text, from,   count, i, c) {
-        count = 0
-        for (i = from; i <= length(text); i++) {
-            c = substr(text, i, 1)
-            if (c == "(") count++
-            else if (c == ")") count--
+    function extent(body, depth,   i, c, quote, continuing) {
+        continuing = depth > 0
+        for (i = 1; i <= length(body); i++) {
+            c = substr(body, i, 1)
+            if (quote != "") {
+                if (c == "\\") i++
+                else if (c == quote) quote = ""
+            } else if (c == "\"" || c == "\047") quote = c
+            else if (substr(body, i, 2) == "\\\\" || substr(body, i, 2) == "//") break
+            else if (c == "(" && (depth || (i > 8 && substr(body, i - 8, 8) == "meta.eql")))
+                depth++
+            else if (c == ")" && depth && --depth == 0 && continuing) return i
         }
-        return count
+        return -depth
     }
-    function finish(k) {
-        if (sign == "-") removed["C" SUBSEP path SUBSEP calls[k]]++
-        else call[owner[k]] = "C" SUBSEP path SUBSEP calls[k]
+    function finish(kind, row, body,   key) {
+        key = "C" SUBSEP path SUBSEP body
+        if (kind == "+") call[row] = key
+        else if (row) before[row] = key
+        else removed[key]++
     }
-    function flush(   k) {
-        for (k = 1; k <= open; k++) finish(k)
-        open = 0
-        sign = ""
+    function flush(   kind, k) {
+        for (kind in open) {
+            for (k = 1; k <= open[kind]; k++) finish(kind, owner[kind,k], calls[kind,k])
+            open[kind] = 0
+        }
     }
-    function extend(kind, body, index_,   k, kept, at) {
-        if (kind != sign) flush()
-        sign = kind
+    function extend(kind, body, row,   k, kept, end) {
         kept = 0
-        for (k = 1; k <= open; k++) {
-            calls[k] = calls[k] " " body
-            opened[k] += depth(body, 1)
-            if (opened[k] <= 0) finish(k)
+        for (k = 1; k <= open[kind]; k++) {
+            end = extent(body, opened[kind,k])
+            if (end > 0)
+                finish(kind, owner[kind,k], calls[kind,k] " " substr(body, 1, end))
             else {
                 kept++
-                calls[kept] = calls[k]
-                opened[kept] = opened[k]
-                owner[kept] = owner[k]
+                calls[kind,kept] = calls[kind,k] " " body
+                opened[kind,kept] = -end
+                owner[kind,kept] = owner[kind,k]
             }
         }
-        open = kept
-        at = index(body, "meta.eql(")
-        if (at == 0) return
-        open++
-        calls[open] = body
-        opened[open] = depth(body, at + 8)
-        owner[open] = index_
-        if (opened[open] <= 0) {
-            finish(open)
-            open--
+        open[kind] = kept
+        if (!index(body, "meta.eql(")) return
+        end = extent(body, 0)
+        if (end == 0) finish(kind, row, body)
+        else {
+            k = ++open[kind]
+            calls[kind,k] = body
+            opened[kind,k] = -end
+            owner[kind,k] = row
         }
     }
     /^diff --git / { flush(); header = 1; next }
@@ -109,21 +115,30 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         extend("-", body, 0)
         next
     }
-    /^\+/ {
-        added++
-        text[added] = substr($0, 2)
-        where[added] = path ":" line
-        file[added] = path
-        line++
-        extend("+", trim(text[added]), added)
+    /^\+/ || /^ / || /^$/ {
+        current = line++
+        shared = substr($0, 1, 1) != "+"
+        if (shared && !open["-"] && !open["+"] && !index($0, "meta.eql(")) next
+        body = trim(substr($0, 2))
+        row = 0
+        if (!shared || index(body, "meta.eql(")) {
+            row = ++added
+            text[row] = body
+            where[row] = path ":" current
+            file[row] = path
+        }
+        if (shared) extend("-", body, row)
+        extend("+", body, row)
     }
     END {
         flush()
+        for (i in before) if (before[i] != call[i]) removed[before[i]]++
         for (i = 1; i <= added; i++) {
-            body = trim(text[i])
+            if (i in before && before[i] == call[i]) continue
+            body = text[i]
             rule = ""
             key = "L" SUBSEP file[i] SUBSEP body
-            if (comment(body)) rule = "comment"
+            if (!(i in before) && comment(body)) rule = "comment"
             else if (body ~ /meta\.eql/) {
                 rule = "std.meta.eql"
                 key = call[i]

@@ -1535,7 +1535,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !json.Value {
             var selected = try contracts.decodeOwned(workspace.Runtime, a, bytes);
             defer selected.deinit();
-            if (!std.meta.eql(selected.value.task, task_id) or !std.meta.eql(
+            if (!contracts.eql(selected.value.task, task_id) or !contracts.eql(
                 (try workspace.runtimeSelection(a, selected.value)).digest,
                 receipt_value.workspace.?,
             )) return error.CorruptState;
