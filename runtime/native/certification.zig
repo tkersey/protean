@@ -2739,42 +2739,142 @@ pub const Owner = struct {
         try self.putLedger(value);
     }
 
-    fn carriedArrival(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+    fn operationNamesKey(operation: ?state.OuterOperation, key: Id) bool {
+        const attempt = (operation orelse return false).attempt orelse return false;
+        return contracts.eql(attempt.key, key);
+    }
+
+    fn carriedArrivalMatch(self: *Owner, task: state.TaskId, key: Id) !bool {
         const raw = try self.body(.adaptive_arrival, &task, self.allocator) orelse return false;
         defer self.allocator.free(raw);
-        if (!contracts.eql(try decode(Id, raw), chosen.key)) return false;
+        return contracts.eql(try decode(Id, raw), key);
+    }
+
+    fn carriedRootArrival(self: *Owner, root: state.Task, key: Id) !bool {
+        if (root.terminal() or state.Blocker.certificationDecided(root.blocker) or
+            root.blocker == .denied) return false;
+        const store = &self.namespace.store;
+        if (try store.root_stages.contains(store, root.id)) return false;
+        const id = state.controllerExecutionIdentity(root.id);
+        const Root = state.RootOperation;
+        if (try parkRecord(Root, "root_operation", store, self.allocator, id, root.id)) |found| {
+            var op = found;
+            defer op.deinit();
+            if (operationNamesKey(op.value.pending, key)) return false;
+        }
+        return true;
+    }
+
+    fn carriedWorkRole(self: *Owner, root: state.Task, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const item = subject.work.?;
+        const Work = @import("workspace_state.zig").Work;
+        var held = try parkRecord(Work, "workspace_work", store, a, item, root.id) orelse
+            return false;
+        defer held.deinit();
+        if (held.value.terminal() or state.Blocker.certificationDecided(held.value.blocker) or
+            (root.terminal() and held.value.cancellation == null)) return false;
+        if (try request_stage.present(store, .of(subject, .work))) return false;
+        var remote = try @import("placement_journal.zig").remoteWorkState(store, a, root.id, item);
+        defer remote.deinit();
+        const latest = remote.latest orelse return true;
+        const observed = latest.value.report.?.value.work_state.?;
+        return remoteHoldsSelection(observed, held.value.execution_revision, key);
+    }
+
+    fn carriedResidualRole(self: *Owner, root: state.Task, subject: Subject) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const Res = state.ControllerResidual;
+        var held = try parkRecord(
+            Res,
+            "controller_residual",
+            store,
+            a,
+            subject.work.?,
+            root.id,
+        ) orelse return false;
+        defer held.deinit();
+        if (residualTerminal(held.value) or state.Blocker.certificationDecided(held.value.blocker))
+            return false;
+        return !try request_stage.present(store, .of(subject, .residual));
+    }
+
+    fn carriedBootRole(self: *Owner, root: state.Task, subject: Subject) !bool {
+        if (state.Blocker.certificationDecided(root.blocker)) return false;
+        const store = &self.namespace.store;
+        if (!try request_stage.bootCurrent(self.allocator, store, root, subject.work.?))
+            return false;
+        return !try request_stage.present(store, .of(subject, .boot));
+    }
+
+    fn childKeyBacked(self: *Owner, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        for ([_]request_stage.Role{ .work, .boot, .residual }) |role| {
+            const staged = try request_stage.stagedKey(a, store, .of(subject, role));
+            if (contracts.eql(staged, @as(?Id, key))) return true;
+        }
+        const item = subject.work.?;
+        const Work = @import("workspace_state.zig").Work;
+        if (try parkRecord(Work, "workspace_work", store, a, item, subject.task)) |w| {
+            var held = w;
+            defer held.deinit();
+            const guard = held.value.guard;
+            if (operationNamesKey(held.value.outer_operation, key) or
+                (guard != null and operationNamesKey(guard.?.reference_operation, key)))
+                return true;
+        }
+        const Res = state.ControllerResidual;
+        if (try parkRecord(Res, "controller_residual", store, a, item, subject.task)) |r| {
+            var held = r;
+            defer held.deinit();
+            if (operationNamesKey(held.value.outer_operation, key)) return true;
+        }
+        return false;
+    }
+
+    fn carriedChildArrival(
+        self: *Owner,
+        root: state.Task,
+        subject: Subject,
+        key: Id,
+        retiring: ?request_stage.Role,
+    ) !bool {
+        if (try self.childKeyBacked(subject, key)) return false;
+        if (retiring != .work and try self.carriedWorkRole(root, subject, key)) return true;
+        if (retiring != .residual and try self.carriedResidualRole(root, subject)) return true;
+        if (retiring != .boot and try self.carriedBootRole(root, subject)) return true;
+        return false;
+    }
+
+    fn siblingCarriedArrival(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        retiring: request_stage.Role,
+    ) !bool {
+        if (!try self.carriedArrivalMatch(subject.task, key)) return false;
+        const store = &self.namespace.store;
+        var root = store.decodedTask(self.allocator, subject.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return self.carriedChildArrival(root.value, subject, key, retiring);
+    }
+
+    fn carriedArrival(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        if (!try self.carriedArrivalMatch(task, chosen.key)) return false;
         const store = &self.namespace.store;
         var root = store.decodedTask(self.allocator, task) catch |err|
             return if (err == error.UnknownTask) false else err;
         defer root.deinit();
-        if (root.value.terminal()) return false;
         const subject: Subject = .{
             .task = task,
             .work = if (chosen.has_work != 0) chosen.work else null,
         };
-        if (subject.work == null)
-            return root.value.blocker != .denied and !try store.root_stages.contains(store, task);
-        for ([_]request_stage.Role{ .work, .boot, .residual }) |role| {
-            if (try request_stage.bytesFor(self.allocator, store, .of(subject, role))) |bytes| {
-                self.allocator.free(bytes);
-                return false;
-            }
-        }
-        const a = self.allocator;
-        const item = subject.work.?;
-        const Work = @import("workspace_state.zig").Work;
-        if (try parkRecord(Work, "workspace_work", store, a, item, task)) |w| {
-            var held = w;
-            defer held.deinit();
-            if (held.value.terminal()) return false;
-        }
-        const Res = state.ControllerResidual;
-        if (try parkRecord(Res, "controller_residual", store, a, item, task)) |r| {
-            var held = r;
-            defer held.deinit();
-            if (residualTerminal(held.value)) return false;
-        }
-        return true;
+        if (subject.work == null) return self.carriedRootArrival(root.value, chosen.key);
+        return self.carriedChildArrival(root.value, subject, chosen.key, null);
     }
 
     pub fn pruneSelection(self: *Owner, task: state.TaskId) !void {
@@ -2821,6 +2921,7 @@ pub const Owner = struct {
                 if (resident != role) return null;
             }
             if (role != .work and try self.workSelection(subject, chosen.key)) return null;
+            if (try self.siblingCarriedArrival(subject, chosen.key, role)) return null;
         }
         var value = try self.loadLedger(subject.task);
         if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;

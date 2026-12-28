@@ -285,9 +285,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const step = try pumpRunnable(self, a);
             if (step == .waiting and cleanup_count > 1 and self.shutdown_cancel_requested)
                 self.scheduling.shutdown_rescan = true;
-            if (step != .idle or cleanup_count <= 1) return step;
-            if (try pumpOwnedCleanup(self, a, cleanup_count - 1)) return .progressed;
-            return pumpRunnable(self, a);
+            var result = step;
+            if (result != .idle and result != .waiting) return result;
+            if (result == .idle and cleanup_count > 1) {
+                if (try pumpOwnedCleanup(self, a, cleanup_count - 1)) return .progressed;
+                result = try pumpRunnable(self, a);
+                if (result != .idle and result != .waiting) return result;
+            }
+            return if (try wakeWaitingResiduals(self, a)) .progressed else result;
         }
         fn blockedAt(self: *Self, index: usize) bool {
             const id = self.runnable.items(.subject)[index];
@@ -427,6 +432,47 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
+        fn readyWaitingResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            residual: state.ControllerResidual,
+        ) !bool {
+            if (residual.schedule != .parked or residual.blocker != .waiting_workspace or
+                !residual.cancellation_applied) return false;
+            const current = residual.current_occurrence orelse return false;
+            return Waits.workspaceWaitReadyAt(self, a, parent, current, .all);
+        }
+        fn rootIdleForResidualWait(self: *Self, parent: state.Task) bool {
+            if (parent.schedule == .parked or parent.schedule == .active or
+                parent.blocker != null) return true;
+            const root: workspace.Subject = .{ .task = parent.id };
+            const index = self.runnable.find(root, 0) orelse return true;
+            if (index >= self.runnable.len) return true;
+            if (self.runnable.items(.policy_denied)[index]) return true;
+            return !self.verifying(root) and !blockedAt(self, index);
+        }
+        fn wakeWaitingResiduals(self: *Self, a: std.mem.Allocator) !bool {
+            for (self.owned.items) |id| {
+                if (!try hasLocalCustody(self, a, id, null)) continue;
+                var parent = try self.task(a, id);
+                defer parent.deinit();
+                compatible(self, parent.value) catch continue;
+                if (!rootIdleForResidualWait(self, parent.value)) continue;
+                const ids = try controllerResidualIds(self, a, id);
+                defer a.free(ids);
+                for (ids) |residual_id| {
+                    var saved = try Records.read(self, a, .controller_residual, residual_id, id);
+                    defer saved.deinit();
+                    const residual = saved.value;
+                    if (residual.outcome_kind == .completed or residual.outcome_kind == .failed or
+                        residual.outcome_kind == .cancelled) continue;
+                    if (!try readyWaitingResidual(self, a, parent.value, residual)) continue;
+                    if (try wakeWaitingResidual(self, a, parent.value)) return true;
+                }
+            }
+            return false;
+        }
         fn settleControllerResiduals(self: *Self, a: std.mem.Allocator, parent: state.Task) !bool {
             const ids = try controllerResidualIds(self, a, parent.id);
             defer a.free(ids);
@@ -439,17 +485,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 if (residual.schedule != .parked) {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
-                } else if (parent.schedule == .parked and
-                    residual.blocker == .waiting_workspace and
-                    residual.cancellation_applied and
-                    residual.current_occurrence != null and
-                    try Waits.workspaceWaitReadyAt(
-                        self,
-                        a,
-                        parent,
-                        residual.current_occurrence.?,
-                        .all,
-                    ))
+                } else if ((parent.schedule == .parked or parent.schedule == .active) and
+                    try readyWaitingResidual(self, a, parent, residual))
                 {
                     if (try wakeWaitingResidual(self, a, parent)) return true;
                 } else if (parent.cancellation != null and

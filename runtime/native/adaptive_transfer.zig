@@ -72,7 +72,7 @@ pub const Grant = struct {
     pub fn validate(self: Grant) !void {
         if (self.version != state.Archive.wire_version) return error.InvalidTransfer;
         const ledger = self.ledger;
-        if (ledger.spent > ledger.earned or ledger.reserved > ledger.earned - ledger.spent or
+        if (ledger.spent > ledger.earned or ledger.reserved > ledger.unspent() or
             ledger.lost > ledger.spent or ledger.outstanding.empty() !=
             (ledger.outstanding.issuer == 0) or
             ledger.eligible > 1 or ledger.closed > 1) return error.InvalidTransfer;
@@ -357,4 +357,26 @@ fn expectCompleteGrant(grant: Grant) !void {
     try std.testing.expectEqualDeep(grant, try Grant.decode(a, wire));
     for (0..wire.len) |length|
         try std.testing.expectError(error.InvalidTransfer, Grant.decode(a, wire[0..length]));
+}
+
+test "E8 F9 Grant.validate accounts for ledger overrun in reserved budget" {
+    const key: cert.Key = .{ .origin = @splat(9), .issuer = 1, .sequence = 9 };
+    const task: state.TaskId = @splat(9);
+    var grant: Grant = .{
+        .transfer = @splat(8),
+        .ledger = .{
+            .task = task,
+            .earned = 100,
+            .spent = 60,
+            .overrun = 30,
+            .reserved = 20,
+            .outstanding = key,
+            .eligible = 1,
+            .selections = 1,
+        },
+        .pending = .{ .key = key, .has_work = 0, .work = @splat(0) },
+    };
+    try std.testing.expectError(error.InvalidTransfer, grant.validate());
+    grant.ledger.reserved = 10;
+    try grant.validate();
 }

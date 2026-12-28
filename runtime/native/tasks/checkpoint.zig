@@ -599,6 +599,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &.{ .{ .integer = @backingInt(kind) }, .{ .blob = &task } },
                 );
             }
+            db.root_stages.remove(db, task);
         }
         fn importCheckpointRequest(
             _: *Self,

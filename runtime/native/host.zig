@@ -2098,8 +2098,6 @@ pub fn HostLoop(comptime Types: type) type {
                 }
                 if (self.parked) {
                     std.debug.assert(self.worker == null or !self.worker.?.busy());
-                    const replaying = if (self.worker) |slot| slot.verifying() else false;
-                    if (replaying) return null;
                     if (!self.closed_notice and
                         self.writable and
                         self.connection.initialized and
@@ -2116,7 +2114,9 @@ pub fn HostLoop(comptime Types: type) type {
                         );
                         if (self.closed_notice) self.progressed = true;
                     }
-                    if (!self.writable or self.transport.count == 0) return self.code;
+                    const replaying = if (self.worker) |slot| slot.verifying() else false;
+                    if (!replaying and (!self.writable or self.transport.count == 0))
+                        return self.code;
                 }
             }
             return null;

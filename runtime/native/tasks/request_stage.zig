@@ -377,9 +377,11 @@ fn checkSubject(value: *const Stage, publisher: Publisher) !void {
         return error.CorruptState;
 }
 
+const marker_bytes_max = @sizeOf(cert.Id) + 1;
+
 pub fn isMarker(raw: []const u8) bool {
     return raw.len == 0 or raw.len == 1 or raw.len == @sizeOf(cert.Id) or
-        raw.len == @sizeOf(cert.Id) + 1;
+        raw.len == marker_bytes_max;
 }
 
 fn decidedTag(blocker: state.Blocker) ?u8 {
@@ -760,7 +762,7 @@ pub fn retireStopped(
             .{ .integer = @backingInt(cert.Kind.request_stage) },
             .{ .blob = &task },
             .{ .blob = &last },
-            .{ .integer = @sizeOf(cert.Id) },
+            .{ .integer = marker_bytes_max },
             .{ .integer = @intFromBool(at == .terminal) },
             .{ .blob = &task },
         },
@@ -982,7 +984,7 @@ fn publisherHeld(
         return .{
             .blocker = blocker,
             .execution_revision = root.value.execution_revision,
-            .control_revision = null,
+            .control_revision = root.value.revision,
         };
     };
     return switch (child.role) {
@@ -996,7 +998,7 @@ fn publisherHeld(
             break :blk .{
                 .blocker = blocker,
                 .execution_revision = root.value.execution_revision,
-                .control_revision = null,
+                .control_revision = root.value.revision,
             };
         },
     };
@@ -1009,6 +1011,7 @@ fn exportedKey(
     raw: []const u8,
 ) !?cert.Id {
     if (isMarker(raw)) return rowKey(a, publisher, raw);
+    if (state.Blocker.certificationDecided(held.blocker)) return null;
     var decoded = try contracts.decodeBorrowed(Stage, a, raw);
     defer decoded.deinit();
     try checkSubject(&decoded.value, publisher);

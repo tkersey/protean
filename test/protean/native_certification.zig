@@ -8050,6 +8050,7 @@ test "native_certification. a held request must fit including the storage row" {
     defer fixture.deinit();
     const a = fixture.arena.allocator();
     const owner = fixture.service.certifier.?;
+    fixture.program = try workspaceQuestion(&fixture.service, a, fixture.task, false);
     owner.hold = true;
     const store = &fixture.namespace.store;
     const source = try fixture.start("measure");
@@ -18621,7 +18622,7 @@ test "native_certification. E7 F10 delegated suspended and guarded work stay par
     try std.testing.expectEqual(.queued, Guards.guardSchedule(guard, work.policy, null));
 }
 
-test "native_jobs. E7 F15 HostLoop.shutdown collects verifications and defers server.closed" {
+test "native_jobs. E7 F15 HostLoop.shutdown queues server.closed before waiting for replays" {
     var held: VerifierFixture = undefined;
     try held.init("e7-f15-shutdown");
     defer held.deinit();
@@ -18659,12 +18660,333 @@ test "native_jobs. E7 F15 HostLoop.shutdown collects verifications and defers se
     try loop.progress(frame.allocator(), start, .park);
     try std.testing.expect(loop.parked);
     try std.testing.expectEqual(null, try loop.shutdown(frame.allocator(), start, .park));
-    try std.testing.expect(!loop.closed_notice);
+    try std.testing.expect(loop.closed_notice);
     VerifyHold.release();
     owner.verifier.join();
     try std.testing.expect(session.verifying());
     try std.testing.expectEqual(null, try loop.shutdown(frame.allocator(), start, .park));
     try std.testing.expect(!session.verifying());
-    try std.testing.expect(loop.closed_notice);
     try std.testing.expect(loop.progressed);
+}
+
+test "native_jobs. E8 F2 HostLoop.shutdown exits cleanly at deadline after flushed closed notice" {
+    var held: VerifierFixture = undefined;
+    try held.init("e8-f2-deadline");
+    defer held.deinit();
+    const service = &held.service;
+    _ = try complete(service, std.testing.allocator, "e8-f2", text("e8-f2"));
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    var client: native.client.Client(Types) = .{ .service = service };
+    var connection: native.testing.Connection(Types) = .{
+        .application = &held.fixture.application,
+        .instance = "e8-f2",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .initialized = true,
+        .shutdown = .park,
+    };
+    const parent = std.testing.allocator;
+    var transport = try native.testing.Transport.init(parent, std.testing.io, connection.limits);
+    defer transport.deinit();
+    const start = transport.now();
+    var loop: native.testing.HostLoop(Types) = .{
+        .connection = &connection,
+        .transport = &transport,
+        .worker = &session,
+        .shutdown_at = start,
+        .writable = true,
+    };
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    try loop.progress(frame.allocator(), start, .park);
+    try std.testing.expectEqual(null, try loop.shutdown(frame.allocator(), start, .park));
+    try std.testing.expect(loop.closed_notice);
+    transport.count = 0;
+    VerifyHold.release();
+    const code = try loop.shutdown(
+        frame.allocator(),
+        start + connection.limits.output_stall_ms,
+        .park,
+    );
+    try std.testing.expectEqual(@as(?u8, 0), code);
+}
+
+test "native_certification. E8 F1 retireStopped ignores 49-byte decided work markers" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(a, "e8-f1-task", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, true);
+    const opened = try service.workspaceStart(a, "e8-f1-work", task, program, &.{}, .{});
+    const work_id = opened.receipt.workspace.?;
+    const key: certification.Key = .{ .origin = @splat(8), .issuer = 1, .sequence = 1 };
+    const pub_work = certification.request_stage.Publisher.of(
+        .{ .task = task, .work = work_id },
+        .work,
+    );
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    var work = try service.workspaceWork(a, task, work_id);
+    defer work.deinit();
+    work.value.schedule = .parked;
+    work.value.blocker = .certification_mismatch;
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
+    try certification.request_stage.importParked(a, store, task, &.{.{
+        .child = pub_work.child,
+        .key = key,
+    }});
+    try certification.request_stage.retireStopped(owner, task, .terminal);
+    try std.testing.expectEqual(
+        .certification_mismatch,
+        (try certification.request_stage.markerBlocker(a, store, pub_work)).?,
+    );
+    try ns.commit("test.e8-f1");
+}
+
+test "native_certification. E8 F6 parkedStages omits forfeited keys for decided and stale boot" {
+    var held: VerifierFixture = undefined;
+    try held.init("e8-f6-boot");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const store = &held.namespace.store;
+    const task = try submit(service, std.testing.allocator, "e8-f6", text("e8-f6"));
+    const boot_id: [32]u8 = @splat(0x86);
+    const key: certification.Key = .{ .origin = @splat(8), .issuer = 1, .sequence = 6 };
+    const pub_boot: certification.request_stage.Publisher = .{
+        .task = task,
+        .child = .{ .work = boot_id, .role = .boot },
+    };
+    try store.begin();
+    defer store.rollback();
+    try putBootSuccession(owner, task, boot_id, .preparing);
+    var cur = try store.decodedTask(a, task);
+    defer cur.deinit();
+    var parked = cur.value;
+    parked.revision += 1;
+    parked.schedule = .parked;
+    parked.blocker = .certification_incomplete;
+    try store.putTask(parked, cur.value.revision);
+    try putSyntheticStage(owner, pub_boot, key, parked.execution_revision, parked.revision);
+    const decided_stages = try certification.request_stage.parkedStages(a, store, task);
+    defer a.free(decided_stages);
+    try std.testing.expectEqual(@as(usize, 1), decided_stages.len);
+    try std.testing.expectEqual(null, decided_stages[0].key);
+    parked.blocker = .certification_deferred;
+    const stale_rev = parked.revision;
+    parked.revision += 1;
+    try store.putTask(parked, stale_rev);
+    const stale_stages = try certification.request_stage.parkedStages(a, store, task);
+    defer a.free(stale_stages);
+    try std.testing.expectEqual(@as(usize, 1), stale_stages.len);
+    try std.testing.expectEqual(null, stale_stages[0].key);
+    try held.namespace.commit("test.e8-f6");
+}
+
+test "native_certification. E8 F7a carriedArrival forfeits dead and keeps terminal residual" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("e8-f7a"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&service, a, "e8-f7a", text("e8-f7a"));
+    const subject: certification.Subject = .{ .task = task, .work = @splat(0x87) };
+    const estimate = std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, estimate, owner.now()));
+    const key = (try reselect(owner, subject, any_pair, estimate)) orelse return error.NoSelection;
+    owner.certifier().release.?(owner.certifier().context, key);
+    const store = &ns.store;
+    const arrival = @backingInt(certification.Kind.adaptive_arrival);
+    {
+        try store.begin();
+        defer store.rollback();
+        try store.putCertification(arrival, &task, std.mem.asBytes(&key));
+        try owner.pruneSelection(task);
+        try std.testing.expectEqual(null, try owner.selection(task));
+        try ns.commit("test.e8-f7a-empty");
+    }
+    const key2 = (try reselect(owner, subject, any_pair, estimate)) orelse return error.NoSelection;
+    owner.certifier().release.?(owner.certifier().context, key2);
+    try store.begin();
+    defer store.rollback();
+    try store.putCertification(arrival, &task, std.mem.asBytes(&key2));
+    try retainAlias(owner, subject, key2, any_pair);
+    const T = native.testing.state.ControllerResidual;
+    const raw = (try store.recordBytes(a, "controller_residual", subject.work.?, task)).?;
+    defer a.free(raw);
+    var res = try contracts.decodeOwned(T, a, raw);
+    defer res.deinit();
+    res.value.outer_operation = null;
+    try store.putTurnRecord(T, "controller_residual", subject.work.?, task, res.value);
+    var root = try store.decodedTask(a, task);
+    defer root.deinit();
+    var done = root.value;
+    const prev = done.revision;
+    done.revision += 1;
+    done.outcome_kind = .completed;
+    try store.putTask(done, prev);
+    try owner.pruneSelection(task);
+    try std.testing.expect(contracts.eql((try owner.selection(task)).?.key, key2));
+    res.value.blocker = .certification_incomplete;
+    try store.putTurnRecord(T, "controller_residual", subject.work.?, task, res.value);
+    try owner.pruneSelection(task);
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try ns.commit("test.e8-f7a");
+}
+
+test "native_certification. E8 F7b equal-ID work sibling preserves unbacked residual arrival" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("e8-f7b"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&service, a, "e8-f7b", text("e8-f7b"));
+    const id: [32]u8 = @splat(0x88);
+    const subject: certification.Subject = .{ .task = task, .work = id };
+    const estimate = std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, estimate, owner.now()));
+    const key = (try reselect(owner, subject, any_pair, estimate)) orelse return error.NoSelection;
+    owner.certifier().release.?(owner.certifier().context, key);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    try retainAlias(owner, subject, key, any_pair);
+    const T = native.testing.state.ControllerResidual;
+    const raw = (try store.recordBytes(a, "controller_residual", id, task)).?;
+    defer a.free(raw);
+    var res = try contracts.decodeOwned(T, a, raw);
+    defer res.deinit();
+    res.value.outer_operation = null;
+    try store.putTurnRecord(T, "controller_residual", id, task, res.value);
+    const Work = native.workspace.Work;
+    const ref = res.value.checkpoint;
+    try store.createRecord(Work, "workspace_work", id, task, .{
+        .id = id,
+        .task = task,
+        .program = @splat(1),
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .completed,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .policy = .{},
+        .event_watermark = 1,
+    });
+    const arrival = @backingInt(certification.Kind.adaptive_arrival);
+    try store.putCertification(arrival, &task, std.mem.asBytes(&key));
+    try owner.pruneSelection(task);
+    try std.testing.expect(contracts.eql((try owner.selection(task)).?.key, key));
+    const source = service.roots.source();
+    try owner.settlePublication(.of(subject, .work), 2, null, source, null);
+    try std.testing.expect(contracts.eql((try owner.selection(task)).?.key, key));
+    try ns.commit("test.e8-f7b");
+}
+
+test "native_certification. E8 F8 root_stages remove stays coherent across rollback and commit" {
+    var held: VerifierFixture = undefined;
+    try held.init("e8-f8-roots");
+    defer held.deinit();
+    const service = &held.service;
+    const store = &held.namespace.store;
+    const task = try submit(service, std.testing.allocator, "e8-f8", text("e8-f8"));
+    const stage_kind = @backingInt(certification.Kind.request_stage);
+    try store.begin();
+    try store.putCertification(stage_kind, &task, &.{});
+    try held.namespace.commit("test.e8-f8-seed");
+    try std.testing.expect(try store.root_stages.contains(store, task));
+    try store.begin();
+    try store.database.run(
+        "DELETE FROM certification WHERE kind=? AND substr(id,1,16)=?",
+        &.{ .{ .integer = stage_kind }, .{ .blob = &task } },
+    );
+    store.root_stages.remove(store, task);
+    try std.testing.expect(!try store.root_stages.contains(store, task));
+    store.rollback();
+    try std.testing.expect(try store.root_stages.contains(store, task));
+    try store.begin();
+    try store.database.run(
+        "DELETE FROM certification WHERE kind=? AND substr(id,1,16)=?",
+        &.{ .{ .integer = stage_kind }, .{ .blob = &task } },
+    );
+    store.root_stages.remove(store, task);
+    try held.namespace.commit("test.e8-f8-delete");
+    try std.testing.expect(!try store.root_stages.contains(store, task));
+}
+
+test "native_certification. E8 F10 refused initial work start discards staged RequestStage" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const task = (try service.submit(a, "e8-f10-task", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, false);
+    const Hook = struct {
+        fn onCompare(
+            _: *certification.Owner,
+            _: certification.Subject,
+            _: certification.Certified,
+        ) anyerror!void {
+            native.evaluator.kosmosRefusals().* = .{
+                .err = error.InvalidInput,
+                .site = .publish,
+                .times = 1,
+            };
+        }
+    };
+    const owner = service.certifier.?;
+    owner.hold = true;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    owner.probe.comparing = Hook.onCompare;
+    defer {
+        owner.hold = false;
+        owner.probe.replay_allocator = null;
+        owner.probe.comparing = null;
+        native.evaluator.kosmosRefusals().* = .{};
+    }
+    const policy: native.workspace.RunPolicy = .{
+        .stop = .terminal,
+        .continuation = .owner_scheduled,
+    };
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.workspaceStart(a, "e8-f10-fail", task, program, &.{}, policy),
+    );
+    const rows = try ns.store.certifications(a, @backingInt(certification.Kind.request_stage));
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+    try certification.request_stage.requireParked(a, &ns.store, task);
 }

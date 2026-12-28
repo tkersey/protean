@@ -478,6 +478,14 @@ fn kosmosCall(comptime site: []const u8) void {
     if (comptime watching) @field(kosmos_calls, site) += 1;
 }
 pub const Settlement = Refusal;
+const Settler = opaque {
+    fn from(target: *Driver) *Settler {
+        return @ptrCast(target);
+    }
+    fn driver(self: *Settler) *Driver {
+        return @ptrCast(self);
+    }
+};
 pub fn Outcome(comptime T: type) type {
     return union(enum) {
         ok: T,
@@ -486,7 +494,9 @@ pub fn Outcome(comptime T: type) type {
         pub fn value(self: @This()) !T {
             return switch (self) {
                 .ok => |held| held,
-                .refused => |refused| blk: {
+                .refused => |refused| if (refused.settler) |owner|
+                    owner.driver().failed(refused)
+                else blk: {
                     std.debug.assert(refused.settlement == null);
                     break :blk switch (refused.origin) {
                         .kosmos => |origin| kosmos.Scope.reraise(origin.err, origin.reason),
@@ -506,6 +516,7 @@ pub const Reaper = struct {
     }
     pub fn push(self: *Reaper, driver: *Driver) void {
         std.debug.assert(driver.storage().life == .ending);
+        if (self.holds(driver)) return;
         driver.storage().reap_next = if (self.head) |ptr| asDriver(ptr) else null;
         self.head = driver;
     }
@@ -546,6 +557,7 @@ pub const Reaper = struct {
 };
 
 pub fn endOrReap(driver: *Driver, teardown: Teardown, reaper: *Reaper) !void {
+    if (reaper.holds(driver)) return;
     if (!driver.live() and !driver.ending()) {
         driver.freeEnded();
         return;
@@ -689,7 +701,7 @@ pub const Program = opaque {
         runtime: ?kosmos.RuntimeArtifact,
         selected: Realization,
     ) !*Program {
-        std.debug.assert(runtime == null or selected == .core);
+        if (runtime != null and selected != .core) return error.InvalidInput;
         const owner = try a.create(ProgramStorage);
         errdefer a.destroy(owner);
         const copied_image = try a.dupe(u8, image_bytes);
@@ -1625,6 +1637,7 @@ pub const Driver = opaque {
         },
         pair: ?Certification.Pair = null,
         settlement: ?Settlement = null,
+        settler: ?*Settler = null,
 
         pub fn cause(self: Refused) anyerror {
             return switch (self.origin) {
@@ -1911,6 +1924,7 @@ pub const Driver = opaque {
             .origin = .{ .kosmos = .{ .err = origin.failure, .reason = origin.reason } },
             .pair = pair,
             .settlement = settlement,
+            .settler = if (settlement != null) Settler.from(self) else null,
         };
     }
     fn executingPair(self: *Driver, origin: *kosmos.Resolved) !?Certification.Pair {
@@ -3008,7 +3022,16 @@ pub const Root = opaque {
     }
     pub fn completed(self: *Root, output: std.mem.Allocator, turn: Request) !Stepped {
         try self.begin(turn);
-        return try self.drive(output, std.math.maxInt(u64)) orelse error.UnfinishedTurn;
+        errdefer self.abortUnstartedTurn();
+        const stepped_value = try self.drive(output, std.math.maxInt(u64)) orelse
+            return error.UnfinishedTurn;
+        if (stepped_value == .refused) self.abortUnstartedTurn();
+        return stepped_value;
+    }
+    fn abortUnstartedTurn(self: *Root) void {
+        const owner = self.storage();
+        const current = owner.turn orelse return;
+        if (current.phase == .requested and !owner.driver.advancing()) self.endTurn();
     }
     fn turnedOrFailed(self: *Root, stepped_value: Stepped) !Turned {
         return switch (stepped_value) {
@@ -6462,4 +6485,99 @@ test "E7 F1 Program.close and Roots.close reject ended drivers awaiting destroy"
     try std.testing.expectError(error.UnfinishedSession, launched.close());
     try root.destroy();
     try launched.close();
+}
+
+test "E8 F14a Root.complete clears unstarted turn on refusal so Root remains reusable" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f14a close: {s}", .{@errorName(err)});
+    const root = try launched.roots.start(
+        a,
+        @splat(0x81),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    defer root.destroy() catch |err| std.debug.panic("f14a destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("f14a end: {s}", .{@errorName(err)});
+    kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    defer kosmos_refusals = .{};
+    try std.testing.expectError(
+        error.Busy,
+        root.complete(a, .{ .control = .none, .quantum = 256 }),
+    );
+    try std.testing.expect(root.live());
+    const next = try root.complete(a, .{ .control = .none, .quantum = 256 });
+    a.free(next.outcome);
+}
+
+test "E8 F14b Outcome.value settles certified settling refusal cleanly" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f14b detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(0x82) },
+        .revision = 1,
+    };
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = owned },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f14b destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f14b discard: {s}", .{@errorName(err)});
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    defer kosmos_refusals = .{};
+    try std.testing.expectError(
+        error.InvalidInput,
+        (try driver.pumpCut(root_base_quantum)).value(),
+    );
+    try std.testing.expectEqual(@as(u32, 1), capture.surrendered);
+}
+
+test "E8 F14c endOrReap and Reaper.push guard duplicate teardown on ending driver" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    var reaper: Reaper = .{};
+    teardown_faults = .{ .err = error.Busy, .effect = .teardown, .times = 1 };
+    defer teardown_faults = .{};
+    try std.testing.expectError(error.Busy, endOrReap(driver, .retire, &reaper));
+    try std.testing.expect(reaper.holds(driver));
+    reaper.push(driver);
+    try endOrReap(driver, .discard, &reaper);
+    try std.testing.expect(reaper.holds(driver));
+    teardown_faults = .{};
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}
+
+test "E8 F14d Program.openSelected rejects non-core realization with explicit runtime" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    try std.testing.expectError(
+        error.InvalidInput,
+        Program.openSelected(a, host.package(), .of(&image), foreign, .direct),
+    );
 }

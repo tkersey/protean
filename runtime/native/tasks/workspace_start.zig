@@ -604,6 +604,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const driver = self.residents.active.?.driver.work;
             return Refusals.refuseRequest(self, released.reject(driver, why));
         }
+        fn discardInitialStartStage(self: *Self, work: stage.Publisher) void {
+            if (store(self).fenced) return;
+            const has = stage.present(store(self), work) catch {
+                self.namespace.fence();
+                return;
+            };
+            if (!has) return;
+            stage.discardFor(self.namespace, self.certifier, work) catch self.namespace.fence();
+        }
+        fn resolveInitialCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            start: WorkspaceStartAdmission,
+            latest: *state.Task,
+            id: state.Digest,
+            image: storage.Content,
+            driver: *evaluator.Driver,
+            cut: *evaluator.Driver.Publication,
+            request: state.Digest,
+            blocker: *?state.Blocker,
+        ) !cuts.Decision {
+            const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
+            const work = stage.Publisher.of(subject, .work);
+            const basis: stage.Basis =
+                .{ .revision = 0, .control = request, .control_revision = null };
+            var decision = try cuts.begin(Types, self, a, work, null, cut.*, false, basis, null);
+            errdefer decision.deinit();
+            if (decision == .refused) return refuseStartedCut(self, driver, decision, cut.*);
+            if (decision == .release) return decision;
+            blocker.* = initialBlocker(decision);
+            return restartInitialPublication(
+                self,
+                a,
+                start,
+                latest,
+                id,
+                image,
+                cut,
+                basis,
+                blocker.*,
+            );
+        }
         fn workspacePublishStartedDriver(
             self: *Self,
             a: std.mem.Allocator,
@@ -619,8 +661,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
         ) !Admission {
             const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
-            const execution = self.execution(subject, start_revision);
             var latest = parent;
+            const execution = self.execution(subject, start_revision);
             const driver = try workspaceStartDriver(self, a, start, id, image, execution);
             const native_started = std.Io.Clock.awake.now(self.io);
             const sliced = driver.sliced();
@@ -632,28 +674,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .refused => |refused| return Refusals.refuseRequest(self, refused),
             };
             defer a.free(cut.outcome);
-            const basis: stage.Basis =
-                .{ .revision = 0, .control = request, .control_revision = null };
-            const work = stage.Publisher.of(subject, .work);
-            var decision = try cuts.begin(Types, self, a, work, null, cut, false, basis, null);
-            defer decision.deinit();
+            var committed = false;
+            defer if (!committed) discardInitialStartStage(self, .of(subject, .work));
             defer store(self).rollback();
-            if (decision == .refused) return refuseStartedCut(self, driver, decision, cut);
             var blocker: ?state.Blocker = null;
-            if (decision != .release) {
-                blocker = initialBlocker(decision);
-                decision = try restartInitialPublication(
-                    self,
-                    a,
-                    start,
-                    &latest,
-                    id,
-                    image,
-                    &cut,
-                    basis,
-                    blocker,
-                );
-            }
+            var decision = try resolveInitialCut(
+                self,
+                a,
+                start,
+                &latest,
+                id,
+                image,
+                driver,
+                &cut,
+                request,
+                &blocker,
+            );
+            defer decision.deinit();
             const admitted = try workspaceCreateStartedWork(
                 self,
                 a,
@@ -671,6 +708,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_types.elapsedSince(self.io, native_started),
                 request,
             );
+            committed = true;
             if (blocker != null) try retire(self, a);
             return admitted;
         }
@@ -723,10 +761,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return Refusals.refuseRequest(self, refused);
             }
-            if (decision != .release) {
-                try stage.discardFor(self.namespace, self.certifier, work);
-                return error.InvalidInitialCheckpoint;
-            }
+            if (decision != .release) return error.InvalidInitialCheckpoint;
             return decision;
         }
         const WorkIdentity = struct {

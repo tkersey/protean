@@ -134,6 +134,7 @@ pub fn responseRefusal(
     );
     defer query.deinit();
     var reply_count: u32 = 0;
+    var client_count: u32 = 0;
     while (try query.step() == .row) {
         var event = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
         defer event.deinit();
@@ -150,12 +151,18 @@ pub fn responseRefusal(
                 return .ordinary;
             const count_then = if (prior.cut) |held| held.refusals else 0;
             if (reply_count > count_then) return .retained;
+            if (client_count > count_then) return .client;
             if (prior.cancellation == null or !hasResponse(item.control.delivery)) return .ordinary;
             if (prior.outer_operation) |pending|
                 return if (pending.guest_quantum == 0) .retained else .ordinary;
             if (count_then == 0) return .client;
-            reply_count = if (item.control.delivery == .settled_reply and
-                !try clientCut(db, a, event.value)) count_then else 0;
+            if (try clientCut(db, a, event.value)) {
+                reply_count = 0;
+                client_count = count_then;
+            } else {
+                client_count = 0;
+                reply_count = if (item.control.delivery == .settled_reply) count_then else 0;
+            }
         }
     }
     return .ordinary;
@@ -703,7 +710,7 @@ pub fn abandon(task: *state.Task, turn: Turn, next_floor: ?u64) !void {
         .residual => |row| {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
             endOuter(row, next_floor);
-            if (row.blocker == .publication_refused) row.blocker = null;
+            row.blocker = null;
         },
         .work => |row| {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
@@ -1951,11 +1958,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 prior.facts.cancelling = false;
                 prior.facts.ordinary_reply = false;
             }
-            const refused_cancel = if (request and pending_turn == null)
-                prior.record.class != null and prior.record.cancel
-            else
-                cancel;
-            const v, var record = Verdict.refusal(prior, value, refused_cancel);
+            const prior_cancel = request and pending_turn == null and
+                prior.record.class != null and prior.record.cancel;
+            const v, var record = Verdict.refusal(prior, value, if (prior_cancel) true else cancel);
+            if (prior_cancel and v == .blocks) record.cancel = false;
             if (record.class == .transient and record.pair == null)
                 record.pair = try livePair(self, pending_turn);
             if (turn != .succession) record.at = if (pending_turn) |pending|
@@ -1972,8 +1978,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
             var settled = staged;
             settled.release_stage = !heldTurn(turn) and switch (turn) {
-                .work => |row| row.schedule == .parked,
-                .residual, .root, .succession => true,
+                inline .work, .residual => |row| row.schedule == .parked,
+                .root, .succession => true,
             };
             return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
         }
@@ -2047,7 +2053,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const stages = certification.request_stage;
             if (v == .abandons) switch (turn) {
                 .root => {},
-                .succession, .work, .residual => try stages.discardStaged(
+                .succession, .work, .residual => try stages.supersedeStaged(
                     self.namespace,
                     self.certifier,
                     stagePublisher(turn, task.id),
@@ -2091,7 +2097,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn discardRequest(self: *Self, subject: workspace.Subject) !void {
-            try certification.request_stage.discardStaged(
+            try certification.request_stage.supersedeStaged(
                 self.namespace,
                 self.certifier,
                 publisherFor(subject),

@@ -457,11 +457,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn controlledBlocker(
             prior: ?state.Blocker,
-            _: workspace.ResidualCommand,
+            command: workspace.ResidualCommand,
             refused: bool,
         ) ?state.Blocker {
             if (refused) return .unavailable_environment;
-            return if (state.Blocker.certification(prior)) prior else null;
+            if (command == .park) return if (state.Blocker.certification(prior)) prior else null;
+            return if (state.Blocker.certificationDecided(prior)) prior else null;
         }
         fn rearmControllerResidual(
             self: *Self,
@@ -640,7 +641,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .{ .task = value.task, .work = value.id },
                     .residual,
                 );
-                if (state.Blocker.certification(value.blocker))
+                if (value.schedule == .parked and state.Blocker.certification(value.blocker))
                     try stages.supersedeHeld(
                         self.namespace,
                         self.certifier,
