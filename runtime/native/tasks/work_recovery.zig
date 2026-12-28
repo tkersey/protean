@@ -500,12 +500,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try subjectAdd(self, .{ .task = parent.id, .work = id });
                 return false;
             }
-            if (!controller) return false;
-            if (parent.cancellation != null or
+            if ((controller and parent.cancellation != null) or
                 (child.value.cancellation != null and
                     child.value.blocker == .certification_deferred))
-                return settleChildCancellation(self, a, parent, &child.value);
-            if (parent.terminal() and child.value.cancellation == null and
+                return settleChildCancellation(self, a, parent, controller, &child.value);
+            if (controller and parent.terminal() and child.value.cancellation == null and
                 child.value.schedule != .parked)
             {
                 try parkWorkspaceOnClose(self, a, parent.id, id);
@@ -518,6 +517,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
+            controller: bool,
             child: *workspace.Work,
         ) !bool {
             const readiness = try Refusals.cancelReadiness(self, a, parent, child);
@@ -530,7 +530,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.event_high,
             ) else .pending;
             if (intent == .stopped) return false;
-            if (intent == .pending and parent.cancellation == null) return false;
+            if (intent == .pending and (!controller or parent.cancellation == null)) return false;
             if (readiness == .delayed) {
                 self.scheduling.shutdown_rescan = true;
                 return false;

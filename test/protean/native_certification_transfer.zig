@@ -3499,6 +3499,148 @@ test "native_certification. remote cleanup waits on a decision and retries a def
     try std.testing.expectEqual(.requested, resumed.outcome);
 }
 
+var executor_defer_failures: u32 = 0;
+
+fn failExecutorRelease() anyerror!void {
+    if (executor_defer_failures == 0) return;
+    executor_defer_failures -= 1;
+    return error.Busy;
+}
+
+fn moveYieldingCancellationChild(route: *Route, task: [16]u8) ![32]u8 {
+    const support = @import("workspace_test_support.zig");
+    const a = route.fixture.arena.allocator();
+    const service = &(try route.at(0)).service;
+    var builder = @import("horos").source.Builder.init(a);
+    defer builder.deinit();
+    const program = try @import("workspace_sources.zig").yieldingCancellation(&builder);
+    const encoded = try native.source_records.encode(a, program);
+    const built = try service.workspaceCommand(a, "build-cancel-child", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{} },
+        } },
+    });
+    const id = try support.nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(a, "start-cancel-child", task, id, &.{}, .{});
+    const work = (try service.workspaceWork(a, task, started.receipt.workspace.?)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    try route.moveChild(0, 1, .{ .task = task, .work = work.id }, 1, 3);
+    route.peers[1].channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = "home" };
+    return work.id;
+}
+
+fn prepareExecutorCancel(
+    route: *Route,
+    task: [16]u8,
+    work_id: [32]u8,
+    via_remote: bool,
+) !?p.Signed(p.Control) {
+    const support = @import("workspace_test_support.zig");
+    const a = route.fixture.arena.allocator();
+    const before = (try (try route.at(1)).service.workspaceWork(a, task, work_id)).value;
+    if (!via_remote) return null;
+    const home = &(try route.at(0)).service;
+    const bytes = try home.placementControl(a, "remote-cancel-child", task, .{ .cancel = .{
+        .expected = .{
+            .work = try support.workspaceRef(a, .work, work_id),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .reason = .{ .bytes = "remote-stop" },
+    } });
+    return (try Wire.decodeOwned(p.Signed(p.Control), a, bytes)).value;
+}
+
+fn verifyExecutorDeferredCancel(
+    remote: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+    explicit_park: bool,
+) !void {
+    const held = (try remote.service.workspaceWork(a, task, work_id)).value;
+    try std.testing.expect(!held.terminal());
+    try std.testing.expect(held.cancellation != null);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(try remote.service.shutdownIncomplete(a));
+    if (explicit_park) {
+        _ = try remote.service.workspaceControl(
+            a,
+            "park-executor-cancel",
+            task,
+            work_id,
+            held.execution_revision,
+            held.control_revision,
+            .park,
+        );
+        for (0..8) |_| try std.testing.expectEqual(.idle, try remote.service.pump(a));
+        const still = (try remote.service.workspaceWork(a, task, work_id)).value;
+        try std.testing.expect(!still.terminal());
+        try std.testing.expectEqual(.parked, still.schedule);
+        try remote.service.validateWorkspace(a, task);
+        return;
+    }
+    for (0..64) |_| {
+        _ = try remote.service.pump(a);
+        const cur = (try remote.service.workspaceWork(a, task, work_id)).value;
+        if (cur.terminal()) {
+            try std.testing.expectEqual(.cancelled, cur.outcome_kind);
+            try std.testing.expect(!try remote.service.shutdownIncomplete(a));
+            try remote.service.validateWorkspace(a, task);
+            return;
+        }
+    }
+    return error.ExecutorDeferredCancelStranded;
+}
+
+fn executorDeferredCancelCase(via_remote: bool, explicit_park: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const work_id = try moveYieldingCancellationChild(&route, task);
+    const remote_cancel = try prepareExecutorCancel(&route, task, work_id, via_remote);
+    const remote = try route.at(1);
+    if (remote_cancel == null) {
+        const before = (try remote.service.workspaceWork(a, task, work_id)).value;
+        _ = try remote.service.workspaceControl(
+            a,
+            "claim-executor-child",
+            task,
+            work_id,
+            before.execution_revision,
+            before.control_revision,
+            .{ .delegate = .{ .stop = .terminal, .continuation = .owner_scheduled } },
+        );
+        try std.testing.expect(remote.service.owned.items.len != 0);
+    }
+    executor_defer_failures = 1;
+    defer executor_defer_failures = 0;
+    remote.owner().probe.releasing = failExecutorRelease;
+    defer remote.owner().probe.releasing = null;
+    if (remote_cancel) |command| {
+        const bytes = try remote.service.placementExecuteControl(a, "home", command);
+        const report = (try Wire.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+        try std.testing.expectEqual(.observed, report.value.reply.disposition);
+    } else {
+        try remote.service.cancelOwned(a, "executor-shutdown", "host requested cancellation");
+    }
+    remote.owner().probe.releasing = null;
+    try std.testing.expectEqual(@as(u32, 0), executor_defer_failures);
+    try verifyExecutorDeferredCancel(remote, a, task, work_id, explicit_park);
+}
+
+test "native_certification. non-controller executor retries deferred child cancellation" {
+    try executorDeferredCancelCase(false, false);
+    try executorDeferredCancelCase(true, false);
+    try executorDeferredCancelCase(true, true);
+}
+
 test "native_certification. a PrivateStageUnavailable import refused at its cut is recorded" {
     try refusedPrivateStage(false);
     try refusedPrivateStage(true);

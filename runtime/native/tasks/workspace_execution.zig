@@ -1047,11 +1047,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
         ) !bool {
             if (work.schedule != .parked) return true;
-            if (work.blocker != .certification_deferred or
-                !try hasLocalCustody(self, a, parent.id, null))
-                return false;
+            if (work.blocker != .certification_deferred) return false;
             if (work.cancellation != null)
                 return try Recovery.cancellationIntent(self, a, work, parent.event_high) == .retry;
+            if (!try hasLocalCustody(self, a, parent.id, null)) return false;
             return Succession.deferredConversion(self, a, parent, work);
         }
         pub fn workspaceContinuation(value: workspace.Work) data.invocation.Control {
