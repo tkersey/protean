@@ -20107,7 +20107,7 @@ test "WORK-C07 a memory refusal at a conversion start never fails the host" {
 }
 
 test "WORK-C07 deferred certification on controller conversion retries lawfully" {
-    try History.check(conversionHistory, .conversion, 1, &.{ 2, 7, 22, 1, 5, 14, 15, 10, 3 });
+    try History.check(conversionHistory, .conversion, 2, &.{ 4, 9, 3, 1, 2, 26, 5, 47, 8, 6, 34 });
 }
 
 fn conversionHistory(tape: *History.Tape, _: u8) !void {
@@ -20118,7 +20118,7 @@ fn conversionHistory(tape: *History.Tape, _: u8) !void {
         2 => error.OutOfMemory,
         else => unreachable,
     };
-    const action: ConversionDeferred.Action = switch (try tape.choose(7)) {
+    const action: ConversionDeferred.Action = switch (try tape.choose(10)) {
         0 => .single,
         1 => .repeat_paced,
         2 => .reopen,
@@ -20126,6 +20126,9 @@ fn conversionHistory(tape: *History.Tape, _: u8) !void {
         4 => .cancel_deferred,
         5 => .stale_message,
         6 => .non_deferred_refusal,
+        7 => .delegate_explicit_only,
+        8 => .stale_abort_deferred_cancel,
+        9 => .stale_after_cancel_deferred,
         else => unreachable,
     };
     ConversionDeferred.state = .{ .stage = stage, .fault = fault_err, .action = action };
@@ -25517,6 +25520,9 @@ const ConversionDeferred = struct {
         cancel_deferred,
         stale_message,
         non_deferred_refusal,
+        delegate_explicit_only,
+        stale_abort_deferred_cancel,
+        stale_after_cancel_deferred,
     };
     const Config = struct {
         stage: Stage,
@@ -25534,6 +25540,12 @@ const ConversionDeferred = struct {
         if (remaining == 0) return;
         remaining -= 1;
         return injected_err;
+    }
+
+    fn needsYieldingWork(cfg: Config) bool {
+        return cfg.stage == .yield or cfg.action == .cancel_deferred or
+            cfg.action == .non_deferred_refusal or cfg.action == .stale_abort_deferred_cancel or
+            cfg.action == .stale_after_cancel_deferred;
     }
 
     fn clearComparisonWait(service: anytype, task: [16]u8, work: [32]u8) ?*i96 {
@@ -25751,6 +25763,152 @@ fn checkConversionCancelDeferred(
     try std.testing.expectEqual(.certification_deferred, held.blocker.?);
     try std.testing.expect(held.cancellation != null);
     try checkConversionTerminalOutcome(fixture, frame, id, .failed, "ControllerConversionCanceled");
+    try std.testing.expect(!try fixture.service.shutdownIncomplete(frame));
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn checkConversionDelegateExplicit(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    deferred: DeferredConversionWork,
+    park_first: bool,
+) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    var current = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    if (park_first) {
+        _ = try fixture.service.workspaceControl(
+            frame,
+            "park-before-delegate-conversion",
+            fixture.task,
+            current.id,
+            current.execution_revision,
+            current.control_revision,
+            .park,
+        );
+        current = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    }
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "delegate-explicit-conversion",
+        fixture.task,
+        current.id,
+        current.execution_revision,
+        current.control_revision,
+        .{ .delegate = .{ .stop = .terminal, .continuation = .explicit_only } },
+    );
+    for (0..8) |_| try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    const still = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
+    try std.testing.expectEqual(.preparing, still.phase);
+    try std.testing.expectEqual(null, still.diagnostic);
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try std.testing.expectEqual(.explicit_only, held.policy.continuation);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "advance-explicit-conversion",
+        fixture.task,
+        held.id,
+        held.execution_revision,
+        held.control_revision,
+        .advance,
+    );
+    const advanced = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try checkForgedSpontaneousAfterPark(fixture, frame, advanced.event_watermark);
+    if (!advanced.terminal()) _ = try fixture.service.workspaceControl(
+        frame,
+        "restore-owner-conversion",
+        fixture.task,
+        advanced.id,
+        advanced.execution_revision,
+        advanced.control_revision,
+        .{ .delegate = .{ .stop = .terminal, .continuation = .owner_scheduled } },
+    );
+}
+
+fn expectConversionCancelledSettled(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    work_id: [32]u8,
+) !void {
+    errdefer if (fixture.service.attempts.first()) |pending|
+        support.expectCleanup(fixture.service.notSent(frame, pending));
+    for (0..256) |_| {
+        const step = try fixture.service.pump(frame);
+        if (step == .work) try fixture.service.notSent(frame, step.work);
+        const work = (try fixture.service.workspaceWork(frame, fixture.task, work_id)).value;
+        if (work.terminal()) {
+            try std.testing.expectEqual(.cancelled, work.outcome_kind);
+            try std.testing.expectEqual(null, work.current_occurrence);
+            try std.testing.expect(!try fixture.service.shutdownIncomplete(frame));
+            try fixture.service.validateWorkspace(frame, fixture.task);
+            return;
+        }
+    }
+    return error.DeferredCancelStranded;
+}
+
+fn checkConversionStaleAbortDeferredCancel(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: [32]u8,
+) !bool {
+    _ = try fixture.service.message(frame, "stale-abort-deferred", fixture.task, .{
+        .bytes = "Abort while cancel defers",
+    });
+    {
+        const owner = fixture.service.certifier.?;
+        ConversionDeferred.remaining = 1;
+        owner.probe.releasing = ConversionDeferred.failRelease;
+        defer owner.probe.releasing = null;
+        try checkConversionTerminalOutcome(fixture, frame, id, .aborted, "StaleInstructions");
+        try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    }
+    const parent = (try fixture.service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(null, parent.controller_succession);
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, work_id)).value;
+    try std.testing.expect(!held.terminal());
+    try std.testing.expect(held.cancellation != null);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(try fixture.service.shutdownIncomplete(frame));
+    try expectConversionCancelledSettled(fixture, frame, work_id);
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn checkConversionStaleAfterCancelDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work: native.workspace.Work,
+) !bool {
+    {
+        const owner = fixture.service.certifier.?;
+        ConversionDeferred.remaining = 1;
+        owner.probe.releasing = ConversionDeferred.failRelease;
+        defer owner.probe.releasing = null;
+        _ = try fixture.service.workspaceControl(
+            frame,
+            "cancel-before-stale-abort",
+            fixture.task,
+            work.id,
+            work.execution_revision,
+            work.control_revision,
+            .{ .cancel = .{ .bytes = "Cancel before stale abort" } },
+        );
+        try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    }
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, work.id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null);
+    _ = try fixture.service.message(frame, "stale-after-cancel-deferred", fixture.task, .{
+        .bytes = "Abort after cancel deferred",
+    });
+    try checkConversionTerminalOutcome(fixture, frame, id, .aborted, "StaleInstructions");
+    try expectConversionCancelledSettled(fixture, frame, work.id);
     ConversionDeferred.state.?.verified = true;
     return true;
 }
@@ -25767,9 +25925,7 @@ fn reconstructionConversionDeferred(
     const Succession = native.testing.state.ControllerSuccession;
     const op = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
     if (op.phase != .preparing) return false;
-    const need_work = cfg.stage == .yield or cfg.action == .cancel_deferred or
-        cfg.action == .non_deferred_refusal;
-    if (need_work) {
+    if (ConversionDeferred.needsYieldingWork(cfg.*)) {
         const wid = op.conversion_work orelse return false;
         const work = (try fixture.service.workspaceWork(frame, fixture.task, wid)).value;
         if (work.terminal()) return false;
@@ -25779,6 +25935,10 @@ fn reconstructionConversionDeferred(
             return checkConversionNonDeferredRefusal(fixture, frame, id, wid);
         if (cfg.action == .cancel_deferred)
             return checkConversionCancelDeferred(fixture, frame, id, work);
+        if (cfg.action == .stale_abort_deferred_cancel)
+            return checkConversionStaleAbortDeferredCancel(fixture, frame, id, wid);
+        if (cfg.action == .stale_after_cancel_deferred)
+            return checkConversionStaleAfterCancelDeferred(fixture, frame, id, work);
     } else {
         if (op.conversion_work != null) return false;
         cfg.injected = true;
@@ -25820,6 +25980,8 @@ fn applyConversionDeferral(
         );
     } else if (cfg.action == .explicit_park) {
         try checkConversionExplicitPark(fixture, frame, id, deferred);
+    } else if (cfg.action == .delegate_explicit_only) {
+        try checkConversionDelegateExplicit(fixture, frame, id, deferred, cfg.stage == .yield);
     } else if (cfg.action == .stale_message) {
         _ = try fixture.service.message(frame, "stale-during-deferred-conv", fixture.task, .{
             .bytes = "Revise while conversion deferred",
@@ -31043,9 +31205,7 @@ fn reconstructionPrograms(
                 try yieldingSuccessor(&b, try yieldingSuccessor(&b, module))
             else if (i == 1 and scenario == .conversion_deferred and
                 ConversionDeferred.state != null and
-                (ConversionDeferred.state.?.stage == .yield or
-                    ConversionDeferred.state.?.action == .cancel_deferred or
-                    ConversionDeferred.state.?.action == .non_deferred_refusal))
+                ConversionDeferred.needsYieldingWork(ConversionDeferred.state.?))
                 try yieldingSuccessor(&b, module)
             else
                 module,

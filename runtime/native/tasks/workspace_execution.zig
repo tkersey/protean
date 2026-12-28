@@ -1050,9 +1050,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.blocker != .certification_deferred or
                 !try hasLocalCustody(self, a, parent.id, null))
                 return false;
-            if (work.cancellation != null and parent.cancellation != null and
-                try Recovery.cancellationIntent(self, a, work, parent.event_high) == .retry)
-                return true;
+            if (work.cancellation != null)
+                return try Recovery.cancellationIntent(self, a, work, parent.event_high) == .retry;
             return Succession.deferredConversion(self, a, parent, work);
         }
         pub fn workspaceContinuation(value: workspace.Work) data.invocation.Control {

@@ -313,6 +313,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
         ) !bool {
             if (work.blocker != .certification_deferred or work.current_occurrence != null or
+                work.cancellation != null or work.policy.continuation != .owner_scheduled or
                 work.terminal() or parent.cancellation != null or parent.terminal()) return false;
             const id = parent.controller_succession orelse return false;
             var saved = try record(
@@ -346,6 +347,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             watermark: u64,
         ) !bool {
             if (work.blocker != .certification_deferred or work.current_occurrence != null or
+                work.cancellation != null or work.policy.continuation != .owner_scheduled or
                 work.terminal()) return false;
             if (try Access.workspaceStoppedAt(self, a, parent.id, watermark)) return false;
             if (try Recovery.workspaceExplicitlyParkedAt(self, a, work, watermark)) return false;
@@ -355,7 +357,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (operation_value.phase == .rejected or operation_value.event_cut > watermark)
                 return false;
             if (operation_value.activation_event) |at| if (watermark >= at) return false;
-            return successionCurrentAt(self, a, parent.id, operation_value.event_cut, watermark);
+            const admitted_event = if (operation_value.operator_admission) |op| op.event else null;
+            return successionCurrentAt(
+                self,
+                a,
+                parent.id,
+                operation_value.event_cut,
+                watermark,
+                admitted_event,
+            );
         }
         fn conversionSuccession(
             self: *Self,
@@ -387,6 +397,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             event_cut: u64,
             watermark: u64,
+            admitted_event: ?u64,
         ) !bool {
             const start = std.math.cast(i64, event_cut) orelse return error.InvalidArchive;
             const end = std.math.cast(i64, watermark) orelse return error.InvalidArchive;
@@ -402,6 +413,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (saved.value.root_publication != null) return false;
                 switch (saved.value.kind) {
                     .message_queued, .controller => return false,
+                    .controller_requested => if (admitted_event == null or
+                        saved.value.seq != admitted_event.?) return false,
                     else => {},
                 }
             }
@@ -420,12 +433,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (conversion.value.blocker == .certification_deferred and
                     conversion.value.current_occurrence == null)
                 {
-                    if (try Recovery.workspaceExplicitlyParkedAt(
-                        self,
-                        a,
-                        conversion.value,
-                        parent.event_high,
-                    )) return .idle;
+                    if (conversion.value.cancellation != null or
+                        conversion.value.policy.continuation != .owner_scheduled or
+                        try Recovery.workspaceExplicitlyParkedAt(
+                            self,
+                            a,
+                            conversion.value,
+                            parent.event_high,
+                        )) return .idle;
                     const subject: workspace.Subject = .{
                         .task = parent.id,
                         .work = conversion.value.id,

@@ -185,18 +185,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (prior.blocker == .certification_deferred and
                         ctx.event_value.kind == .workspace_progress and
                         ctx.item.control_revision == before.control_revision and
-                        ((prior.cancellation != null and try Recovery.cancellationIntent(
-                            ctx.self,
-                            ctx.a,
-                            prior,
-                            ctx.event_value.seq - 1,
-                        ) == .retry) or try Succession.deferredConversionAt(
-                            ctx.self,
-                            ctx.a,
-                            ctx.parent,
-                            prior,
-                            ctx.event_value.seq - 1,
-                        )))
+                        (if (prior.cancellation != null)
+                            try Recovery.cancellationIntent(
+                                ctx.self,
+                                ctx.a,
+                                prior,
+                                ctx.event_value.seq - 1,
+                            ) == .retry
+                        else
+                            try Succession.deferredConversionAt(
+                                ctx.self,
+                                ctx.a,
+                                ctx.parent,
+                                prior,
+                                ctx.event_value.seq - 1,
+                            )))
                     {
                         ctx.retrying_cleanup = true;
                         return;

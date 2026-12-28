@@ -500,37 +500,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try subjectAdd(self, .{ .task = parent.id, .work = id });
                 return false;
             }
-            if (!controller or parent.cancellation == null) {
-                if (controller and parent.terminal() and child.value.cancellation == null and
-                    child.value.schedule != .parked)
-                {
-                    try parkWorkspaceOnClose(self, a, parent.id, id);
-                    subjectRemove(self, .{ .task = parent.id, .work = id });
-                    return true;
-                }
-                return false;
+            if (!controller) return false;
+            if (parent.cancellation != null or
+                (child.value.cancellation != null and
+                    child.value.blocker == .certification_deferred))
+                return settleChildCancellation(self, a, parent, &child.value);
+            if (parent.terminal() and child.value.cancellation == null and
+                child.value.schedule != .parked)
+            {
+                try parkWorkspaceOnClose(self, a, parent.id, id);
+                subjectRemove(self, .{ .task = parent.id, .work = id });
+                return true;
             }
-            const readiness = try Refusals.cancelReadiness(self, a, parent, &child.value);
+            return false;
+        }
+        fn settleChildCancellation(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            child: *workspace.Work,
+        ) !bool {
+            const readiness = try Refusals.cancelReadiness(self, a, parent, child);
             if (readiness == .blocked) return false;
             if (readiness == .delayed and !self.shutdown_cancel_requested) return false;
-            const intent = if (child.value.cancellation != null) try cancellationIntent(
+            const intent = if (child.cancellation != null) try cancellationIntent(
                 self,
                 a,
-                child.value,
+                child.*,
                 parent.event_high,
             ) else .pending;
             if (intent == .stopped) return false;
+            if (intent == .pending and parent.cancellation == null) return false;
             if (readiness == .delayed) {
                 self.scheduling.shutdown_rescan = true;
                 return false;
             }
             if (intent == .retry) {
-                try subjectAdd(self, .{ .task = parent.id, .work = id });
+                try subjectAdd(self, .{ .task = parent.id, .work = child.id });
                 return false;
             }
             const operation_id = try std.fmt.allocPrint(a, "task-cancel-{s}-{d}", .{
-                std.fmt.bytesToHex(id, .lower),
-                child.value.control_revision,
+                std.fmt.bytesToHex(child.id, .lower),
+                child.control_revision,
             });
             defer a.free(operation_id);
             const prior_issuer = Records.issue(self, operation_id);
@@ -539,9 +550,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 operation_id,
                 parent.id,
-                id,
-                child.value.execution_revision,
-                child.value.control_revision,
+                child.id,
+                child.execution_revision,
+                child.control_revision,
                 .{ .cancel = parent.cancellation.? },
             );
             return true;
@@ -618,12 +629,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer command.deinit();
                 if (command.value != .control) continue;
                 const issued = command.value.control.command;
-                if (issued == .park) return .stopped;
+                if (issued == .park or
+                    (issued == .delegate and issued.delegate.continuation == .explicit_only))
+                    return .stopped;
+                if (issued == .delegate) {
+                    if (!deferred) return .stopped;
+                    acknowledged = true;
+                    continue;
+                }
                 if (!issued.isCancellation()) continue;
                 if (!deferred) return .stopped;
                 acknowledged = true;
             }
-            return .stopped;
+            return if (acknowledged) .retry else .stopped;
         }
         pub fn recover(self: *Self, a: std.mem.Allocator, selected: ?state.TaskId) !void {
             const ids = try store(self).taskIds(a, true);
