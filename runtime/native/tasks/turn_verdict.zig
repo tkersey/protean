@@ -1299,7 +1299,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!follows(moved, prior_rec)) return false;
             if (after.origin == held.origin)
                 return moved.guest_revision == prior_rec.guest_revision;
-            return after.origin >= held.revision and moved.guest_revision == 0;
+            return after.origin > held.revision and moved.guest_revision == 0;
         }
         pub fn stamp(
             self: *Self,
@@ -1419,7 +1419,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const owner = contracts.eql(record.provenance.execution, provenance.execution) and
                 contracts.eql(record.provenance.custody, provenance.custody) and
                 samePublication(record.provenance.publication, provenance.publication);
-            if (record.outer_revision != at.revision or !owner or
+            if (record.kind != .outer_execution or record.outer_revision != at.revision or !owner or
                 (exact and !contracts.eql(record.provenance, provenance)))
                 return error.InvalidArchive;
             return held;
@@ -1440,6 +1440,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (turn.pending() != null) return error.InvalidArchive;
                 if (turn != .residual and held.origin != @max(1, floorOfTurn(turn) orelse 0))
                     return error.InvalidArchive;
+            } else if (turn.pending()) |pending| {
+                if (!contracts.eql(held.capsule.?, pending.capsule)) return error.InvalidArchive;
             }
             var now = try anchored(self, a, parent, turn, held, turn != .root);
             defer now.deinit();
@@ -1583,6 +1585,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             turn: Turn,
             after: state.CutRecord,
+            stamped: bool,
         ) !bool {
             const pair = after.pair orelse return true;
             const Programs = @import("workspace_programs.zig").Operations(Types, Self);
@@ -1606,7 +1609,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (turn == .residual) if (after.at) |at| if (at.capsule != null) {
                 var pos = try position(self, a, at.capsule, at.revision);
                 defer pos.deinit();
-                return contracts.eql(pair.artifact, pos.record().?.artifact.digest);
+                const same_capsule = contracts.eql(pair.artifact, pos.record().?.artifact.digest);
+                if (stamped or same_capsule) return same_capsule;
             };
             if (contracts.eql(after.executable, self.profile.runtime_identity)) {
                 const packaged = try self.roots.retainRuntime();
@@ -1634,17 +1638,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             const recomputed = premises(parent, turn, after.executable);
             const base = before orelse baseOf(after, recomputed);
+            const stamped = !contracts.eql(base.at, after.at);
             if (refusalOf(before, after, recomputed)) {
                 if (!try refusalAdmitted(store(self), a, parent, turn, after, work_cancel))
                     return error.InvalidArchive;
-                if (!try pairAdmitted(self, a, parent, turn, after)) return error.InvalidArchive;
+                if (!try pairAdmitted(self, a, parent, turn, after, stamped))
+                    return error.InvalidArchive;
                 try stampAdmitted(self, a, parent, turn, base.at, after.at);
                 return .refusal;
             }
             if (!reopenOf(before, after, recomputed)) return error.InvalidArchive;
             const replay = try reopenedTurn(self, a, base, turn.pending());
             if (!reopenAdmitted(turn, base, replay, after)) return error.InvalidArchive;
-            if (!try pairAdmitted(self, a, parent, turn, after)) return error.InvalidArchive;
+            if (!try pairAdmitted(self, a, parent, turn, after, stamped))
+                return error.InvalidArchive;
             try stampAdmitted(self, a, parent, turn, base.at, after.at);
             return .reopen;
         }
@@ -1963,7 +1970,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const prior_hold = heldTurn(turn);
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
             var settled = staged;
-            settled.lapsed = prior_hold and turn == .residual;
+            settled.lapsed = prior_hold and !heldTurn(turn);
             return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
         }
 
@@ -2171,7 +2178,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const Succession = state.ControllerSuccession;
             var saved =
                 try Records.record(self, Succession, a, "controller_succession", id, value.id);
-            if (saved.value.phase == .preparing) return saved;
+            if (saved.value.phase == .preparing and
+                saved.value.next_message == value.next_message and
+                contracts.eql(@as(?state.Digest, saved.value.predecessor), value.controller) and
+                contracts.eql(@as(?state.Digest, saved.value.handoff), value.current_occurrence) and
+                contracts.eql(saved.value.checkpoint, value.checkpoint) and
+                contracts.eql(saved.value.policy, value.profile)) return saved;
             saved.deinit();
             return null;
         }

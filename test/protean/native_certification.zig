@@ -2306,9 +2306,19 @@ pub fn armedRecord(
     source: evaluator.Source,
     key: certification.Key,
 ) ![]u8 {
+    return armedRecordPayload(a, owner, source, key, "selected");
+}
+
+fn armedRecordPayload(
+    a: std.mem.Allocator,
+    owner: *certification.Owner,
+    source: evaluator.Source,
+    key: certification.Key,
+    payload: []const u8,
+) ![]u8 {
     const prepared = try owner.host.derive(source.prepared, .core);
     defer expectCleanup(owner.host.releasePrepared(prepared));
-    const arguments = try protean.contracts.encodeOwned(Types.Input, a, text("selected"));
+    const arguments = try protean.contracts.encodeOwned(Types.Input, a, text(payload));
     const resident = try owner.host.start(prepared, a, arguments);
     defer expectCleanup(owner.host.discardResident(resident));
     try Certification.arm(owner.host, resident, key.raw());
@@ -13317,7 +13327,7 @@ fn putBootSuccession(
         .checkpoint = value.checkpoint,
         .outcome = ref,
         .event_cut = value.event_high,
-        .next_message = 0,
+        .next_message = value.next_message,
         .policy = value.profile,
         .phase = phase,
     };
@@ -18012,4 +18022,275 @@ test "native_certification. generated publication histories preserve exact proof
         try accountingHistory(&tape, @intCast(activations + 1));
     }
     try History.check(accountingHistory, .accounting, 12, &.{ 17, 101, 733 });
+}
+
+test "native_certification. E6 F4 task.resume and cancel clear stages and parkedBoot checks phase" {
+    const parent = std.testing.allocator;
+    var held: FairVerifier = undefined;
+    try held.init("e6-f4", true);
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const task = try submit(service, parent, "e6-f4", @as(u32, 1));
+    const boot_id: [32]u8 = @splat(0x5c);
+    const key: certification.Key = .{ .origin = @splat(7), .issuer = 1, .sequence = 9 };
+    const store = &held.namespace.store;
+    {
+        try store.begin();
+        defer store.rollback();
+        try putBootSuccession(owner, task, boot_id, .ready);
+        var cur = try store.decodedTask(a, task);
+        defer cur.deinit();
+        var parked = cur.value;
+        parked.revision += 1;
+        parked.schedule = .parked;
+        parked.blocker = .certification_deferred;
+        try store.putTask(parked, cur.value.revision);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            certification.request_stage.importParked(a, store, task, &.{.{
+                .child = .{ .work = boot_id, .role = .boot },
+                .key = key,
+            }}),
+        );
+        try putBootSuccession(owner, task, boot_id, .preparing);
+        const root_stage = @backingInt(certification.Kind.request_stage);
+        try store.putCertification(root_stage, &task, std.mem.asBytes(&key));
+        const boot_addr = task ++ boot_id ++ [1]u8{2};
+        try store.putCertification(root_stage, &boot_addr, std.mem.asBytes(&key));
+        try held.namespace.commit("test.e6-f4-markers");
+    }
+    const before = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "e6-f4-resume", task, before.revision);
+    try std.testing.expectEqual(
+        null,
+        try certification.request_stage.stagedKey(a, store, .{ .task = task }),
+    );
+    const boot_pub: certification.request_stage.Publisher = .{
+        .task = task,
+        .child = .{ .work = boot_id, .role = .boot },
+    };
+    try std.testing.expectEqual(
+        null,
+        try certification.request_stage.stagedKey(a, store, boot_pub),
+    );
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        certification.request_stage.loadFor(a, store, boot_pub),
+    );
+    _ = try service.message(a, "e6-f4-msg", task, 7);
+    try std.testing.expectEqual(
+        null,
+        try certification.request_stage.loadFor(a, store, boot_pub),
+    );
+}
+
+test "native_certification. E6 F5 terminal root closes after putTask and prunes held work" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(a, "e6-f5", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, a, task, true);
+    const staged = try stageDeferredWork(&service, a, task, program);
+    try std.testing.expect(try owner.selection(task) != null);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    try owner.pruneSelection(task);
+    try std.testing.expect(try owner.selection(task) != null);
+    var cur = try store.decodedTask(a, task);
+    defer cur.deinit();
+    var done = cur.value;
+    done.revision += 1;
+    done.outcome_kind = .completed;
+    done.schedule = .parked;
+    try store.putTask(done, cur.value.revision);
+    try certification.request_stage.retireStopped(owner, task, .terminal);
+    try owner.close(task);
+    try ns.commit("test.e6-f5-close");
+    try std.testing.expectEqual(null, try owner.selection(task));
+    const ledger = try owner.ledger(task);
+    try std.testing.expect(ledger.closed != 0 and ledger.outstanding.empty());
+    try std.testing.expectEqual(@as(u64, 0), ledger.reserved);
+    _ = staged;
+}
+
+test "native_certification. E6 F7 selectAttempt preserves post-probation adaptive when slots full" {
+    const a = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("e6-f7-slots");
+    defer held.deinit();
+    const first = &held.service;
+    try warm(first, a, certification.probation);
+    _ = try drain(first);
+    const owner = first.certifier.?;
+    const task = try submit(first, a, "e6-f7", text("e6-f7"));
+    const pair = try rewrittenPair(a, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    const other: certification.Pair = .{
+        .artifact = @splat(0x77),
+        .compiler = pair.compiler,
+        .code = pair.code,
+    };
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var pstate = try owner.pairState(other);
+    pstate.compared_publications = certification.probation;
+    pstate.estimate = estimate;
+    try store.putCertification(
+        @backingInt(certification.Kind.pair),
+        std.mem.asBytes(&pstate.pair),
+        std.mem.asBytes(&pstate),
+    );
+    var seed_idx: usize = 0;
+    while (seed_idx < owner.programs.len) : (seed_idx += 1) {
+        if (owner.programs[seed_idx] != null) continue;
+        var art: [32]u8 = @splat(@intCast(seed_idx + 1));
+        owner.programs[seed_idx] = .{
+            .artifact = art,
+            .image = first.roots.source().image,
+            .prepared = first.roots.source().prepared,
+            .owned = false,
+        };
+        _ = &art;
+    }
+    try held.namespace.commit("test.e6-f7-fill");
+    const exec = first.execution(.{ .task = task }, 1);
+    const certifier = exec.certified.certifier;
+    owner.frozen = owner.now();
+    try std.testing.expect(
+        try certifier.select(certifier.context, .{ .task = task }, other, first.roots.source()) ==
+            .skipped,
+    );
+    owner.frozen = owner.now() + 10 * @max(estimate, slice_charge);
+    const selected =
+        try certifier.select(certifier.context, .{ .task = task }, other, first.roots.source());
+    try std.testing.expect(selected == .selected);
+    certifier.release.?(certifier.context, selected.selected);
+}
+
+test "native_certification. E6 F8 Owner.close outside transaction keeps live account state" {
+    const a = std.testing.allocator;
+    var held: VerifierFixture = undefined;
+    try held.init("e6-f8-close");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&held.service, a, "e6-f8", text("e6-f8"));
+    const subject: certification.Subject = .{ .task = task };
+    try std.testing.expectEqual(
+        null,
+        try owner.adaptive(subject, any_pair, std.time.ns_per_ms, owner.now()),
+    );
+    owner.frozen = owner.now() + 10 * slice_charge;
+    _ = try owner.adaptive(subject, any_pair, std.time.ns_per_ms, owner.now());
+    try std.testing.expect(held.namespace.accounts.tasks.contains(task));
+    try std.testing.expectError(error.InvalidState, owner.close(task));
+    try std.testing.expect(held.namespace.accounts.tasks.contains(task));
+    try std.testing.expectEqual(@as(u64, 0), (try owner.ledger(task)).closed);
+}
+
+test "native_certification. E6 F10 takeSelection clears residual and boot own resident selection" {
+    const a = std.testing.allocator;
+    inline for ([_]certification.request_stage.Role{ .residual, .boot }) |role| {
+        var held: VerifierFixture = undefined;
+        try held.init(if (role == .residual) "e6-f10-res" else "e6-f10-boot");
+        defer held.deinit();
+        const first = &held.service;
+        try warm(first, a, certification.probation);
+        _ = try drain(first);
+        const owner = first.certifier.?;
+        const task = try submit(first, a, "e6-f10", text("e6-f10"));
+        const subject: certification.Subject = .{ .task = task, .work = @splat(0) };
+        const pair = try rewrittenPair(a, owner);
+        const estimate = (try owner.pairState(pair)).estimate;
+        const exec = first.executionFor(role, subject, 1);
+        const certifier = exec.certified.certifier;
+        const source = first.roots.source();
+        owner.frozen = owner.now();
+        try std.testing.expect(
+            try certifier.select(certifier.context, subject, pair, source) == .skipped,
+        );
+        owner.frozen = owner.now() + 10 * @max(estimate, slice_charge);
+        const selected = try certifier.select(certifier.context, subject, pair, source);
+        try std.testing.expect(selected == .selected);
+        const key = selected.selected;
+        defer certifier.release.?(certifier.context, key);
+        const store = &held.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try owner.settlePublication(.of(subject, role), 1, null, source, null);
+        try held.namespace.commit("test.e6-f10");
+        try std.testing.expectEqual(null, try owner.selection(task));
+        try std.testing.expect((try owner.ledger(task)).outstanding.empty());
+    }
+}
+
+test "native_certification. E6 F11 oversized adaptive cursor settles incomplete" {
+    var held: VerifierFixture = undefined;
+    try held.init("e6-f11-cursor");
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    try warm(service, std.testing.allocator, certification.probation);
+    _ = try drain(service);
+    const a = held.fixture.arena.allocator();
+    const pair = try rewrittenPair(a, owner);
+    const estimate = (try owner.pairState(pair)).estimate;
+    owner.frozen = std.time.ns_per_s;
+    try std.testing.expectEqual(
+        null,
+        try owner.adaptive(adaptive_subject, pair, estimate, owner.now()),
+    );
+    owner.frozen = owner.now() + 10 * @max(slice_charge, estimate);
+    const key = try owner.adaptive(adaptive_subject, pair, estimate, owner.now()) orelse
+        return error.NoFundedFirstSlice;
+    const big: [4096]u8 = @splat('x');
+    const source = service.roots.source();
+    const record = try armedRecordPayload(a, owner, source, key, &big);
+    {
+        try held.namespace.store.begin();
+        defer held.namespace.store.rollback();
+        try owner.settle(adaptive_subject, 1, .{
+            .pair = pair,
+            .attempt = .{ .key = key, .pair = pair, .record = record },
+        }, source, null);
+        try held.namespace.commit("test.e6-f11-seed");
+    }
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    const job = try onlyJob(owner);
+    const before = try owner.pairState(job.pair.toPair());
+    owner.probe.completed_cursor = false;
+    const grant = try owner.slice(job);
+    const balance = try owner.ledger(job.task);
+    owner.frozen = owner.now() + 10 * (grant.nanoseconds -| balance.available());
+    try std.testing.expect(try service.certify());
+    owner.verifier.join();
+    const idx = owner.verifier.completed() orelse return error.MissingResult;
+    const cursor_len = owner.verifier.active()[idx].?.result.finished.output.cursor.bytes.len;
+    try std.testing.expect(cursor_len > @sizeOf(certification.ExposureWindow));
+    const db = held.namespace.store.database;
+    const limit = try db.blobLimit();
+    defer expectCleanup(db.limitLength(@intCast(limit)));
+    try db.limitLength(@intCast(cursor_len - 1));
+    try awaitVerifier(service);
+    try db.limitLength(@intCast(limit));
+    const after = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(before.incomplete + 1, after.incomplete);
+    const left = try owner.jobs(std.testing.allocator);
+    defer std.testing.allocator.free(left);
+    try std.testing.expectEqual(@as(usize, 0), left.len);
+    try std.testing.expect((try owner.ledger(job.task)).outstanding.empty());
 }

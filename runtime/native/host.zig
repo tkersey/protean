@@ -1339,10 +1339,12 @@ fn driveHuman(
 }
 fn awaitReplays(comptime Types: type, slot: *Session(Types), started: i64) !void {
     while (slot.verifying()) {
+        _ = try slot.service.collectVerifications();
+        if (!slot.verifying()) return;
         const time = std.Io.Clock.awake.now(slot.service.io).toMilliseconds();
         if (interrupts.load(.acquire) > 1 or time - started >= 5000) return slot.stop();
         slot.mailbox.drain();
-        try slot.idleWait(.fromMilliseconds(20));
+        try slot.waitReplays(.fromMilliseconds(20));
     }
 }
 var interrupts: std.atomic.Value(u32) = .init(0);

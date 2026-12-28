@@ -715,13 +715,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 // Host suspension drops volatile ownership, not the child's
                 // admitted scheduling intent. Explicit task resume restores
                 // eligible children; a controller work.park remains durable.
-                if (!try hasLocalCustody(self, a, id, null) and
-                    !try hasFrozenCustody(self, a, id, null))
-                    continue;
+                const local = try hasLocalCustody(self, a, id, null);
+                const frozen = !local and try hasFrozenCustody(self, a, id, null);
+                if (!local and !frozen) continue;
                 const recovery = try Cancellation.interruptQueuedRecoveries(self, a, id, .park);
                 if (recovery == .peer_root or self.namespace.services.find(.{ .task = id }) != null)
                     continue;
                 _ = try yieldController(self, a, .{ .task = id });
+                if (frozen) continue;
                 var decoded = try task(self, a, id);
                 defer decoded.deinit();
                 var value = decoded.value;
@@ -732,21 +733,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).begin();
                 defer store(self).rollback();
                 try event(self, &value, .parked, "{}");
-                try certification.request_stage.supersedeStale(
-                    self.namespace,
-                    self.certifier,
-                    .{ .task = value.id },
-                    value.revision,
-                    null,
-                );
-                if (value.controller_succession) |boot|
-                    try certification.request_stage.supersedeStale(
-                        self.namespace,
-                        self.certifier,
-                        .of(.{ .task = value.id, .work = boot }, .boot),
-                        value.revision,
-                        null,
-                    );
                 try persist(self, a, value, previous, "task.park", .preserve);
                 const Scheduling = @import("scheduling.zig").Operations(Types, Self);
                 Scheduling.removeRoot(self, id);

@@ -5094,3 +5094,25 @@ test "native_certification. generated child histories preserve custody through p
     try jointHistory(&tape, 5);
     try History.check(jointHistory, .joint, 5, &.{810001});
 }
+
+test "native_certification. E6 F6 service.park preserves frozen placement custody controller" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const source = try route.at(0);
+    const subject: p.Subject = .{ .task = task };
+    const before_task = (try source.service.task(a, task)).value;
+    const cut = try source.service.placementCut(a, subject);
+    const intent = try source.service.placementFreeze(a, subject, Route.names[1], cut, @splat(66));
+    try source.service.park(a);
+    const after_task = (try source.service.task(a, task)).value;
+    const after_cut = try source.service.placementCut(a, subject);
+    try std.testing.expectEqual(before_task.revision, after_task.revision);
+    try std.testing.expectEqual(before_task.event_high, after_task.event_high);
+    try std.testing.expectEqual(before_task.schedule, after_task.schedule);
+    try std.testing.expectEqualDeep(intent.cut, after_cut);
+}

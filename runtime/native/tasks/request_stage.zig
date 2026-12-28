@@ -461,10 +461,26 @@ pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publ
     if (owner) |held| try retireStaged(held, publisher.subject(), prior, null);
 }
 
+fn detachMarker(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    publisher: Publisher,
+    raw: []const u8,
+) !void {
+    const a = namespace.allocator;
+    const store = &namespace.store;
+    if (try rowKey(a, publisher, raw)) |key| {
+        const id = Address.of(publisher);
+        try store.putCertification(stage_kind, id.slice(), &.{});
+        if (owner) |held| try retireStaged(held, publisher.subject(), key, null);
+    } else if (owner) |held| try held.pruneSelection(publisher.task);
+}
+
 pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publisher) !void {
     const raw = try bytesFor(namespace.allocator, &namespace.store, publisher) orelse return;
     defer namespace.allocator.free(raw);
-    if (!isMarker(raw)) try discardStaged(namespace, owner, publisher);
+    if (isMarker(raw)) return detachMarker(namespace, owner, publisher, raw);
+    try discardStaged(namespace, owner, publisher);
 }
 
 pub fn supersedeWork(
@@ -472,23 +488,18 @@ pub fn supersedeWork(
     owner: ?*cert.Owner,
     work: @import("../workspace_state.zig").Work,
 ) !void {
-    const held_owner = if (owner) |held| if (held.holds(work.task)) held else null else null;
     const subject: cert.Subject = .{ .task = work.task, .work = work.id };
     const publisher: Publisher = .of(subject, .work);
+    if (work.terminal()) return discardStaged(namespace, owner, publisher);
     if (!state.Blocker.certification(work.blocker))
-        return supersedeStaged(namespace, held_owner, publisher);
+        return supersedeStaged(namespace, owner, publisher);
     const store = &namespace.store;
     const a = namespace.allocator;
     var saved = load(a, store, subject) catch |err| switch (err) {
         error.PrivateStageUnavailable => {
             const raw = try bytesFor(a, store, publisher) orelse return;
             defer a.free(raw);
-            if (try rowKey(a, publisher, raw)) |key| {
-                const id = Address.of(publisher);
-                try store.putCertification(stage_kind, id.slice(), &.{});
-                if (held_owner) |held| try retireStaged(held, subject, key, null);
-            } else if (held_owner) |held| try held.pruneSelection(work.task);
-            return;
+            return detachMarker(namespace, owner, publisher, raw);
         },
         else => return err,
     } orelse return;
@@ -497,7 +508,7 @@ pub fn supersedeWork(
         saved.value.control_revision = null;
         try saved.value.put(a, store, publisher);
     }
-    if (held_owner) |held| try retireStaged(held, subject, saved.value.key, null);
+    if (owner) |held| try retireStaged(held, subject, saved.value.key, null);
 }
 
 pub fn supersedeStale(
@@ -510,13 +521,107 @@ pub fn supersedeStale(
     const a = namespace.allocator;
     const raw = try bytesFor(a, &namespace.store, publisher) orelse return;
     defer a.free(raw);
-    if (isMarker(raw)) return;
+    if (isMarker(raw)) return detachMarker(namespace, owner, publisher, raw);
     var saved = try contracts.decodeBorrowed(Stage, a, raw);
     defer saved.deinit();
     try checkSubject(&saved.value, publisher);
     if (saved.value.stale(control_revision) or
         (execution != null and saved.value.superseded(publisher, execution.?)))
         try discardStaged(namespace, owner, publisher);
+}
+
+pub fn reconcileTask(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    task: state.Task,
+) !void {
+    std.debug.assert(namespace.store.transaction);
+    try reconcileRootStage(namespace, owner, task);
+    try reconcileBootStages(namespace, owner, task);
+}
+
+fn reconcileRootStage(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    task: state.Task,
+) !void {
+    const store = &namespace.store;
+    if (!try store.root_stages.contains(store, task.id)) return;
+    const a = namespace.allocator;
+    if (try parkedRoot(a, store, task.id)) return;
+    const publisher: Publisher = .{ .task = task.id };
+    const raw = try bytesFor(a, store, publisher) orelse return;
+    defer a.free(raw);
+    if (isMarker(raw)) {
+        if (task.terminal()) return discardStaged(namespace, owner, publisher);
+        return detachMarker(namespace, owner, publisher, raw);
+    }
+    var saved = try contracts.decodeBorrowed(Stage, a, raw);
+    defer saved.deinit();
+    try checkSubject(&saved.value, publisher);
+    if (task.terminal() or saved.value.stale(task.revision) or
+        saved.value.revision != task.execution_revision)
+        try discardStaged(namespace, owner, publisher);
+}
+
+fn bootPreparing(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+    id: state.Digest,
+    next_message: u64,
+) !bool {
+    const raw = try store.recordBytes(a, "controller_succession", id, task) orelse return false;
+    defer a.free(raw);
+    var decoded = try contracts.decodeOwned(state.ControllerSuccession, a, raw);
+    defer decoded.deinit();
+    return decoded.value.phase == .preparing and decoded.value.next_message == next_message;
+}
+
+fn reconcileBootStages(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    task: state.Task,
+) !void {
+    const store = &namespace.store;
+    const a = namespace.allocator;
+    const last = task.id ++ @as([33]u8, @splat(255));
+    var query = try store.database.prepare(
+        "SELECT id FROM certification WHERE kind=? AND id BETWEEN ? AND ? AND length(id)=49",
+        &.{ .{ .integer = stage_kind }, .{ .blob = &task.id }, .{ .blob = &last } },
+    );
+    defer query.deinit();
+    var boots: std.ArrayList(state.Digest) = .empty;
+    defer boots.deinit(a);
+    while (try query.step() == .row) {
+        const publisher = try publisherOf(try query.bytes(0));
+        if (publisher.roleOf() == .boot) try boots.append(a, publisher.child.?.work);
+    }
+    for (boots.items) |boot_id| {
+        if (try parkedBoot(a, store, task.id, boot_id)) continue;
+        const publisher: Publisher = .{
+            .task = task.id,
+            .child = .{ .work = boot_id, .role = .boot },
+        };
+        const raw = try bytesFor(a, store, publisher) orelse continue;
+        defer a.free(raw);
+        const active = !task.terminal() and
+            contracts.eql(task.controller_succession, @as(?state.Digest, boot_id)) and
+            try bootPreparing(a, store, task.id, boot_id, task.next_message);
+        if (isMarker(raw)) {
+            if (!active)
+                try discardStaged(namespace, owner, publisher)
+            else
+                try detachMarker(namespace, owner, publisher, raw);
+            continue;
+        }
+        var saved = try contracts.decodeBorrowed(Stage, a, raw);
+        defer saved.deinit();
+        try checkSubject(&saved.value, publisher);
+        if (!active or saved.value.stale(task.revision) or
+            saved.value.revision != task.execution_revision)
+            try discardStaged(namespace, owner, publisher);
+    }
 }
 
 pub fn consumeSettled(store: *storage.Store, publisher: Publisher, key: cert.Id) !void {
@@ -741,12 +846,7 @@ fn parkedBoot(
     defer root.deinit();
     if (root.value.schedule != .parked or !state.Blocker.certification(root.value.blocker) or
         !contracts.eql(root.value.controller_succession, @as(?state.Digest, id))) return false;
-    var query = try store.database.prepare(
-        "SELECT 1 FROM records WHERE task=? AND id=? AND kind='controller_succession'",
-        &.{ .{ .blob = &task }, .{ .blob = &id } },
-    );
-    defer query.deinit();
-    return try query.step() == .row;
+    return bootPreparing(a, store, task, id, root.value.next_message);
 }
 
 pub fn currentRevision(

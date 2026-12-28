@@ -593,7 +593,6 @@ const TurnStart = struct {
 const Storage = struct {
     parent: std.mem.Allocator,
     program: *Program,
-    own_program: bool,
     resident: kosmos.Resident,
     checkpoint: ?kosmos.Checkpoint,
     capsule: ?kosmos.CapsuleReceipt,
@@ -638,6 +637,8 @@ const ProgramStorage = struct {
     runtime: kosmos.Digest,
     approval: kosmos.Approval,
     residents: usize = 0,
+    refs: usize = 0,
+    driver_owned: bool = false,
     prepared_held: bool = true,
     artifact_held: bool = true,
 };
@@ -922,7 +923,7 @@ pub const Driver = opaque {
         const program = try Program.openSelected(a, host, image, runtime, .core);
         errdefer program.destroyUnreferenced();
         const driver = try startFloored(a, program, instance, execution, floor);
-        driver.storage().own_program = true;
+        program.storage().driver_owned = true;
         return driver;
     }
     /// The owning task supplies the authenticated capsule verifier. Content
@@ -1007,7 +1008,6 @@ pub const Driver = opaque {
         owner.* = .{
             .parent = a,
             .program = program,
-            .own_program = true,
             .resident = resident,
             .continuation_only = confined,
             .checkpoint = null,
@@ -1017,7 +1017,9 @@ pub const Driver = opaque {
             .producer = approval.producer,
             .owned = execution.owned(),
         };
+        program.storage().driver_owned = true;
         program.storage().residents += 1;
+        program.storage().refs += 1;
         return @ptrCast(owner);
     }
 
@@ -1208,13 +1210,21 @@ pub const Driver = opaque {
                 owner.segment_origin = null;
                 if (next_program) |prog| {
                     const previous = owner.program;
-                    const was_owned = owner.own_program;
-                    previous.storage().residents -= 1;
+                    const prev_storage = previous.storage();
+                    prev_storage.residents -= 1;
+                    prev_storage.refs -= 1;
+                    prog.storage().driver_owned = true;
                     prog.storage().residents += 1;
+                    prog.storage().refs += 1;
                     owner.program = prog;
-                    owner.own_program = true;
                     next_program = null;
-                    if (was_owned) previous.destroyUnreferenced();
+                    if (prev_storage.driver_owned) {
+                        if (prev_storage.refs == 0) {
+                            previous.destroyUnreferenced();
+                        } else if (prev_storage.residents == 0) {
+                            unwound(previous.releaseHandles());
+                        }
+                    }
                 }
                 self.acceptPublication();
                 owner.attempt = .none;
@@ -1561,7 +1571,6 @@ pub const Driver = opaque {
         owner.* = .{
             .parent = a,
             .program = program,
-            .own_program = false,
             .resident = switch (instance) {
                 .initial_args => |args| try host.start(prepared, a, args),
                 .state => |state| try host.restoreFloored(prepared, a, state, producer, floor),
@@ -1581,6 +1590,7 @@ pub const Driver = opaque {
             .owned = owned,
         };
         program.storage().residents += 1;
+        program.storage().refs += 1;
         return @ptrCast(owner);
     }
 
@@ -1800,6 +1810,7 @@ pub const Driver = opaque {
             held.resolved = first_resolved;
             return err;
         };
+        const pair = held.pair;
         const result = Failure.of(refused.cause());
         if (result.settles() or (kind == .memory and result == .memory)) {
             self.releaseSlot(held.key);
@@ -1809,7 +1820,7 @@ pub const Driver = opaque {
             if (held.record == null) held.resolved = resolved;
         }
         if (!refused.settles() and refused.pair == null)
-            refused.pair = held.pair;
+            refused.pair = pair;
         return refused;
     }
     fn callScoped(self: *Driver, comptime f: anytype, args: anytype) !Outcome(Called(f)) {
@@ -1931,8 +1942,8 @@ pub const Driver = opaque {
                     owner.attempt.dropped.held = false;
                 }
                 var omitted = owner.attempt.omission().?;
-                omitted.pair = pair.* orelse return null;
                 owner.attempt = .none;
+                omitted.pair = pair.* orelse return null;
                 return .{ .missing = omitted };
             },
             .armed => |armed| {
@@ -2008,7 +2019,9 @@ pub const Driver = opaque {
         switch (owner.life) {
             .ended => return error.InvalidState,
             .live => self.mark(.discard),
-            .ending => {},
+            .ending => |*held| if (held.resident) {
+                held.teardown = .discard;
+            },
         }
         const ending_value = &owner.life.ending;
         if (ending_value.key) |key| {
@@ -2467,7 +2480,7 @@ pub const Driver = opaque {
             var record: ?[]u8 = null;
             if (!kind.settles() and kind != .memory) {
                 record = owner.parent.dupe(u8, attempt.record) catch blk: {
-                    initial = kosmos.resolve(error.OutOfMemory);
+                    initial = .{ .failure = error.OutOfMemory, .reason = "" };
                     break :blk null;
                 };
             }
@@ -2515,7 +2528,9 @@ pub const Driver = opaque {
             try self.giveBack(key);
             ending_value.key = null;
         }
-        if (ending_value.program) {
+        if (ending_value.program and
+            owner.program.storage().residents <= @intFromBool(ending_value.resident))
+        {
             try endFault(.release);
             try owner.program.releaseHandles();
             ending_value.program = false;
@@ -2560,7 +2575,7 @@ pub const Driver = opaque {
         owner.life = .{ .ending = .{
             .teardown = teardown,
             .key = key,
-            .program = owner.own_program,
+            .program = owner.program.storage().driver_owned,
         } };
     }
     fn tearDown(self: *Driver, teardown: Teardown) !void {
@@ -2605,7 +2620,13 @@ pub const Driver = opaque {
     fn freeEnded(self: *Driver) void {
         const owner = self.storage();
         std.debug.assert(owner.life == .ended);
-        if (owner.own_program) owner.program.freeStorage();
+        const program = owner.program;
+        const held = program.storage();
+        held.refs -= 1;
+        if (held.driver_owned and held.refs == 0) {
+            std.debug.assert(held.residents == 0);
+            program.freeStorage();
+        }
         owner.parent.destroy(owner);
     }
     pub fn reapInto(self: *Driver, reaper: *Reaper) void {
@@ -3254,10 +3275,6 @@ pub const Root = opaque {
         const prev = previous.storage();
         next.storage().origin_checkpoint = prev.origin_checkpoint;
         if (prev.handed_control) |c| next.storage().handed_control = c;
-        if (prev.own_program and next.storage().program == prev.program) {
-            prev.own_program = false;
-            next.storage().own_program = true;
-        }
         owner.driver = next;
         owner.core_episode = core_episode;
         if (!core_episode) owner.fallback_observed = false;
@@ -6240,4 +6257,183 @@ test "E5 C15 Root.observeHome counts one undeclared fallback once across retries
     try std.testing.expectEqual(@as(u64, 1), launched.witness.fallbacks());
     try root.retire();
     try std.testing.expectEqual(@as(u64, 1), launched.witness.fallbacks());
+}
+
+fn reapedSelectedRoot(
+    a: std.mem.Allocator,
+    launched: Launched,
+    image: []const u8,
+    foreign: kosmos.RuntimeArtifact,
+    capture: *CountedCapture,
+) !*Root {
+    const host = launched.roots.storage().host;
+    const saved = try selectedCapsule(a, host, image, foreign);
+    defer a.free(saved);
+    const Noop = struct {
+        fn claim(
+            _: *anyopaque,
+            _: kosmos.Capsule.Reference,
+            _: kosmos.Capsule.Record,
+            _: kosmos.Capsule.Reference,
+        ) kosmos.Capsule.ClaimError!void {}
+    };
+    var ctx: u8 = 0;
+    const verifier: kosmos.Capsule.Verifier = .{ .context = &ctx, .claim = Noop.claim };
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(31) },
+        .revision = 1,
+    };
+    const root = try launched.roots.restore(
+        a,
+        @splat(31),
+        .of(image),
+        foreign,
+        saved,
+        verifier,
+        .{ .origin = 1, .control = .none, .quantum = 256, .cut_ready = true },
+        .{ .certified = owned },
+    );
+    errdefer root.destroy() catch |err| std.debug.panic("f1 err destroy: {s}", .{@errorName(err)});
+    errdefer root.end(.discard) catch |err| std.debug.panic("f1 err end: {s}", .{@errorName(err)});
+    for (0..cut_pumps_max) |_| {
+        if (try root.step(a)) |first| {
+            defer a.free(first.outcome);
+            break;
+        }
+    } else return error.UnfinishedTurn;
+    teardown_faults = .{ .err = error.Busy, .effect = .teardown, .times = 1 };
+    defer teardown_faults = .{};
+    try std.testing.expectError(
+        error.Busy,
+        root.complete(a, .{ .control = .resume_yield, .quantum = 256 }),
+    );
+    return root;
+}
+
+test "E6 F1a selected rehome swap reaped sibling survives root destroy before reaper drain" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f1a close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f1a detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const root = try reapedSelectedRoot(a, launched, &image, foreign, &capture);
+    try root.end(.discard);
+    try root.destroy();
+    try launched.roots.reaper().drain();
+}
+
+test "E6 F1b selected rehome swap reaped sibling releases handles after root realize" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f1b close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    const packaged = try launched.roots.retainRuntime();
+    defer releaseForTest(host, packaged);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f1b detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const root = try reapedSelectedRoot(a, launched, &image, foreign, &capture);
+    defer root.destroy() catch |err| std.debug.panic("f1b destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("f1b end: {s}", .{@errorName(err)});
+    const NoPub = struct {
+        fn publish(_: *anyopaque, _: []const u8, _: []const u8) kosmos.Capsule.SwitchDecision {
+            return .committed;
+        }
+    };
+    var ctx: u8 = 0;
+    const decision = try root.realize(packaged, .{
+        .execution = @splat(31),
+        .custody = @splat(31),
+        .publication = null,
+    }, .{ .context = &ctx, .publish = NoPub.publish });
+    try std.testing.expectEqual(.committed, decision);
+    try launched.roots.reaper().drain();
+}
+
+test "E6 F2 Driver.settle clears dropped attempt on base settling refusal" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f2 detach: {s}", .{@errorName(err)});
+    const saved = try openCapsuleFixture(a, host, &image);
+    defer a.free(saved.capsule);
+    defer a.free(saved.attempt.record);
+    const Noop = struct {
+        fn claim(
+            _: *anyopaque,
+            _: kosmos.Capsule.Reference,
+            _: kosmos.Capsule.Record,
+            _: kosmos.Capsule.Reference,
+        ) kosmos.Capsule.ClaimError!void {}
+    };
+    var ctx: u8 = 0;
+    const verifier: kosmos.Capsule.Verifier = .{ .context = &ctx, .claim = Noop.claim };
+    var capture: CountedCapture = .{};
+    const owned: Execution = .{ .certified = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(32) },
+        .revision = 1,
+    } };
+    const drop: Omission = .{
+        .pair = saved.attempt.pair,
+        .reason = .unpaired_drop,
+        .dropped = .{ .key = saved.attempt.key, .bytes = 1 },
+    };
+    const driver = try Driver.openCapsule(
+        a,
+        host.package(),
+        .of(&image),
+        null,
+        saved.capsule,
+        verifier,
+        1,
+        null,
+        drop,
+        owned,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f2 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f2 discard: {s}", .{@errorName(err)});
+    try std.testing.expect(driver.hasActiveAttempt());
+    kosmos_refusals = .{ .err = error.Capacity, .site = .pump, .times = 1 };
+    defer kosmos_refusals = .{};
+    const out = try driver.pumpCut(root_base_quantum);
+    try std.testing.expect(out == .refused);
+    try std.testing.expect(!driver.hasActiveAttempt());
+    try std.testing.expectEqual(null, driver.omission());
+}
+
+test "E6 F3 Driver.lose downgrades already-ending teardown to discard" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    teardown_faults = .{ .err = error.Busy, .effect = .teardown, .times = 1 };
+    defer teardown_faults = .{};
+    try std.testing.expectError(error.Busy, driver.retire());
+    try std.testing.expect(driver.ending());
+    teardown_faults = .{};
+    try driver.lose();
+    try driver.destroy();
+    try std.testing.expectEqual(.discard, teardown_faults.requested_teardown.?);
 }

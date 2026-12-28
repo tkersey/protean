@@ -109,23 +109,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try messageEvent(self, a, &value, .message_queued, saved);
             const admitted =
                 try receipt(self, a, .message, id, request, value, .queued, identity, null);
-            if (value.blocker == null) {
-                const stages = @import("request_stage.zig");
-                try stages.supersedeStale(
-                    self.namespace,
-                    self.certifier,
-                    .{ .task = task_id },
-                    value.revision,
-                    null,
-                );
-                if (value.controller_succession) |boot| try stages.supersedeStale(
-                    self.namespace,
-                    self.certifier,
-                    .of(.{ .task = task_id, .work = boot }, .boot),
-                    value.revision,
-                    null,
-                );
-            }
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try persist(self, a, value, previous, "task.message", .preserve);
             if (value.controller_succession != null) Scheduling.unpace(self, .{ .task = task_id });

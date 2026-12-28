@@ -14,12 +14,14 @@ const operation = task_types.operation;
 pub const Transition = union(enum) {
     durable: []const u8,
     root_cut,
+    root_terminal,
     capture,
     interpretation,
 
     fn finish(self: Transition, namespace: *@import("../namespace.zig").Namespace) !void {
         const label = switch (self) {
             .durable => |label| return namespace.commit(label),
+            .root_terminal => return namespace.commit("world.advance"),
             .root_cut => "world.advance",
             .capture => "effect.capture",
             .interpretation => "effect.interpret",
@@ -319,6 +321,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (ownership != .preserve) try ensureOwnershipCapacity(self, value.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len + scheduled.len);
             try store(self).putTask(successor, previous);
+            const stages = @import("request_stage.zig");
+            try stages.reconcileTask(self.namespace, self.certifier, successor);
+            if (self.certifier) |owner| {
+                if (transition == .root_terminal) {
+                    try stages.retireStopped(owner, successor.id, .terminal);
+                    try owner.close(successor.id);
+                } else try owner.pruneSelection(successor.id);
+            }
             try transition.finish(self.namespace);
             if (ownership != .preserve) claim(self, value.id);
             if (successor.schedule == .parked and

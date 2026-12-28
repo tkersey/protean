@@ -433,7 +433,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.outcome = published.outcome;
             try publishExecution(self, initial, &value);
             const terminal = endingOf(prepared) == .close;
-            try settleCertification(self, value, settled, terminal);
+            try settleCertification(self, value, settled);
             // Terminal state has no remaining guest cleanup. Its checkpoint
             // and outcome are now owned by the transaction, so release the
             // physical evaluator before materializing potentially much larger
@@ -454,6 +454,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             });
             const transition: @import("records.zig").Transition = switch (prepared) {
                 .requested, .progressed => .root_cut,
+                .completed, .failed, .cancelled => .root_terminal,
                 else => .{ .durable = "world.advance" },
             };
             try persistTransition(self, a, value, initial.revision, transition, .preserve, &.{});
@@ -493,7 +494,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             value: state.Task,
             settled: Settled,
-            terminal: bool,
         ) !void {
             const owner = self.certifier orelse return;
             try owner.settle(
@@ -503,10 +503,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 settled.source,
                 settled.held,
             );
-            if (terminal) {
-                try certification.request_stage.retireStopped(owner, value.id, .terminal);
-                try owner.close(value.id);
-            }
         }
         fn endingOf(outcome: anytype) task_types.Release {
             return switch (outcome) {

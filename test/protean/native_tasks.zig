@@ -17969,7 +17969,7 @@ fn s6bLives(fixture: *ControllerMicroprogressFixture) !S6bPositions {
         try store.begin();
         defer store.rollback();
         var floored = walk.row;
-        floored.floor = last.outer_revision;
+        floored.floor = last.outer_revision + 1;
         const RootOp = native.testing.state.RootOperation;
         try store.putTurnRecord(RootOp, "root_operation", floored.id, id, floored);
         try fixture.namespace.commit("test.s6b-floor");
@@ -21407,4 +21407,117 @@ fn queueHistory(tape: *ScheduleHistory.Tape, steps: u8) !void {
 
 test "round robin progresses shared yields and answered questions across restart" {
     try ScheduleHistory.check(queueHistory, .queue, 18, &.{ 810024, 810031, 41 });
+}
+
+test "T-m6 E6 F13 F15 F16 archive rejects equal floor, guest_cut, and unbound stamp" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const prior = try walk.at(lives.before[2]);
+    var equal_floor = try walk.at(lives.after.capsule);
+    equal_floor.origin = prior.revision;
+    const after_rec = try walk.record(lives.after.capsule);
+    try std.testing.expect(!try S6bWalk.Refusals.later(
+        walk.service,
+        walk.frame,
+        equal_floor,
+        after_rec,
+        prior,
+    ));
+    const store = &fixture.namespace.store;
+    const bytes = try store.object(walk.frame, lives.before[2], null);
+    var env = try contracts.decodeOwned(kosmos.Capsule.Envelope, walk.frame, bytes);
+    defer env.deinit();
+    env.value.record.kind = .guest_cut;
+    const guest_bytes = try contracts.encodeOwned(kosmos.Capsule.Envelope, walk.frame, env.value);
+    try store.begin();
+    defer store.rollback();
+    const guest_ref = try store.putObject(guest_bytes);
+    try fixture.namespace.commit("test.e6-f15-guest-cut");
+    var guest_at = prior;
+    guest_at.capsule = guest_ref;
+    var row = walk.row;
+    row.pending = null;
+    try std.testing.expectError(error.InvalidArchive, S6bWalk.Refusals.stampAdmitted(
+        walk.service,
+        walk.frame,
+        walk.parent,
+        .{ .root = &row },
+        null,
+        guest_at,
+    ));
+    var pending_row = walk.row;
+    pending_row.pending = lives.after;
+    try std.testing.expectError(error.InvalidArchive, S6bWalk.Refusals.stampAdmitted(
+        walk.service,
+        walk.frame,
+        walk.parent,
+        .{ .root = &pending_row },
+        null,
+        prior,
+    ));
+}
+
+test "T-m6 E6 F19 rootCut rejects forged bare cut.cancel=false on awaiting occurrence" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const id = (try service.submit(a, "e6-f19-root", 2)).receipt.task;
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try std.testing.expectEqual(.waiting, try service.pump(a));
+    try std.testing.expect((try service.task(a, id)).value.current_occurrence != null);
+    _ = try service.requestCancel(a, "e6-f19-cancel", id, "stop");
+    evaluator.refusals = .{ .cause = .producer, .times = 1 };
+    defer evaluator.refusals = .{};
+    for (0..4) |_| {
+        _ = try service.pump(a);
+        if (evaluator.refusals.fired != 0) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), evaluator.refusals.fired);
+    const store = &fixture.namespace.store;
+    const RootOp = native.testing.state.RootOperation;
+    var root = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expect(root.pending == null and root.cut != null and root.cut.?.cancel);
+    root.cut.?.cancel = false;
+    try store.begin();
+    defer store.rollback();
+    try store.putTurnRecord(RootOp, "root_operation", root.id, id, root);
+    var q = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest = e.body " ++
+            "WHERE e.task=? ORDER BY e.seq DESC LIMIT 1",
+        &.{.{ .blob = &id }},
+    );
+    defer q.deinit();
+    try std.testing.expectEqual(.row, try q.step());
+    const seq = try q.integer(0);
+    var ev = try contracts.decodeOwned(native.testing.state.Event, a, try q.bytes(1));
+    defer ev.deinit();
+    const pubs = try a.dupe(
+        native.testing.state.SubjectPublication,
+        ev.value.subject_publications.items,
+    );
+    for (pubs) |*item| {
+        if (item.* == .root) item.root.observation = try store.putObject(
+            try contracts.encodeOwned(RootOp, a, root),
+        );
+    }
+    ev.value.subject_publications = .{ .items = pubs };
+    const new_ev_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, ev.value),
+    );
+    var upd = try store.database.prepare(
+        "UPDATE events SET body=? WHERE task=? AND seq=?",
+        &.{ .{ .blob = &new_ev_ref.digest }, .{ .blob = &id }, .{ .integer = seq } },
+    );
+    defer upd.deinit();
+    _ = try upd.step();
+    try fixture.namespace.commit("test.e6-f19-tamper");
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, id));
 }

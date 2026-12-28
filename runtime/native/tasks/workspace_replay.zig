@@ -558,17 +558,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const blocked = validation.root_turn.hold != .open;
                     const blocks = try blocksAfter(blocked, after, moment);
                     validation.root_turn.hold = if (blocks) .fixed else .open;
-                    if (moment == .refusal and row.pending == null and parent.event_floor == 1 and
+                    if (moment == .refusal and row.pending == null and
                         validation.root_history.cancellation_requested)
                     {
                         if (row.execution_revision == 0 and !after.cancel)
                             return error.InvalidArchive;
                         if (row.execution_revision == parent.execution_revision and
-                            parent.current_occurrence == null and
+                            try rootBareCancelRequired(service, a, parent) and
                             after.cancel == parent.cancellation_applied)
                             return error.InvalidArchive;
                     }
                     validation.root_record = after;
+                }
+                fn rootBareCancelRequired(
+                    service: *Self,
+                    a: std.mem.Allocator,
+                    parent: state.Task,
+                ) !bool {
+                    const current = parent.current_occurrence orelse return true;
+                    var pending = try Records.read(service, a, .occurrence, current, parent.id);
+                    defer pending.deinit();
+                    return switch (pending.value.state) {
+                        .ready, .awaiting, .not_sent, .refused => true,
+                        else => false,
+                    };
                 }
                 fn observeRoot(
                     validation: *@This(),

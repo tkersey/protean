@@ -19932,6 +19932,7 @@ pub const ReconstructionCase = enum {
     boot_refused,
     boot_refused_deterministic,
     boot_refused_reopen,
+    boot_refused_stale_message,
     boot_resumed_ready,
     boot_refused_cancel,
     boot_retry_cancel,
@@ -25382,6 +25383,7 @@ fn bootRefusedCase(scenario: ReconstructionCase) bool {
         .boot_refused,
         .boot_refused_deterministic,
         .boot_refused_reopen,
+        .boot_refused_stale_message,
         .boot_resumed_ready,
         .boot_refused_cancel,
         .boot_retry_cancel,
@@ -25459,6 +25461,7 @@ fn checkBootRefusal(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !boo
     if (publicationCheck(.boot)) |inject| try checkBlockedBoot(fixture, frame, id, inject);
     switch (fixture.scenario) {
         .boot_refused_reopen => try reconstructionBootReopens(fixture, frame, id),
+        .boot_refused_stale_message => try reconstructionBootStaleMessage(fixture, frame, id),
         .boot_resumed_ready => try resumeReadyBoot(fixture, frame, id),
         .boot_refused_cancel => try reconstructionBootCancel(fixture, frame, id),
         .boot_refused_lift => try reconstructionBootLift(fixture, frame, id),
@@ -28956,6 +28959,7 @@ fn reconstructionFinished(fixture: anytype) !void {
         .boot_refused,
         .boot_refused_deterministic,
         .boot_refused_reopen,
+        .boot_refused_stale_message,
         .boot_resumed_ready,
         .boot_refused_cancel,
         .boot_retry_cancel,
@@ -37394,4 +37398,31 @@ fn checkResidualHoldAndStaleCancel(fixture: anytype) !void {
 
 test "T-m6 E5 C7 automatic residual cancel respects certification holds and stale refusal pauses" {
     try withContextOwner(checkResidualHoldAndStaleCancel);
+}
+
+fn reconstructionBootStaleMessage(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    try reconstructionBootReopens(fixture, frame, id);
+    const before = (try fixture.service.task(frame, fixture.task)).value;
+    _ = try fixture.service.message(
+        frame,
+        "e6-f12-msg",
+        fixture.task,
+        .{ .bytes = "stale-boot" },
+    );
+    const after_msg = (try fixture.service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(before.next_message + 1, after_msg.next_message);
+    const resumed = try fixture.service.resumeTask(
+        frame,
+        "e6-f12-resumed",
+        fixture.task,
+        after_msg.revision,
+    );
+    try std.testing.expectEqual(.resumed, resumed.receipt.disposition);
+    const awake = (try fixture.service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(.queued, awake.schedule);
+    try std.testing.expectEqual(null, awake.blocker);
+}
+
+test "T-m6 E6 F12 task.message unblocks task.resume on stale refused preparing boot" {
+    try reconstructionContinuity(null, .boot_refused_stale_message);
 }

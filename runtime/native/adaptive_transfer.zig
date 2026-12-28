@@ -101,7 +101,8 @@ pub const Grant = struct {
             if (!contracts.eql(ref.digest, slice.authorized_cursor) or
                 ref.bytes != slice.cursor_bytes) return error.InvalidTransfer;
         } else if (slice.cursor_bytes != 0) return error.InvalidTransfer;
-        if (selected.origin) |o| if (!contracts.eql(o.artifact, job.pair.artifact) or
+        if (selected.origin) |o| if (!contracts.eql(o.runtime, o.artifact) or
+            !contracts.eql(o.artifact, job.pair.artifact) or
             !contracts.eql(o.image, job.image)) return error.InvalidTransfer;
     }
 };

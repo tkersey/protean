@@ -1987,7 +1987,8 @@ pub const Owner = struct {
         const registered = try self.register(pair.artifact, source);
         if (value.needsPublication() and registered) return self.selectMandatory();
         const held = try self.currentHold(publisher.task);
-        if (!registered and !held) return .{ .omitted = .no_program_slot };
+        if (!registered and !held and value.probationary())
+            return .{ .omitted = .no_program_slot };
         if (held and value.probationary()) return self.selectMandatory();
         if (try self.adaptiveFor(publisher, pair, value.estimate, self.now())) |key|
             return .{ .selected = key };
@@ -2491,7 +2492,8 @@ pub const Owner = struct {
                 var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
                     return false;
                 defer row.deinit();
-                return row.value.phase == .preparing;
+                return row.value.phase == .preparing and
+                    row.value.next_message == task.next_message;
             },
             .residual => {
                 const T = state.ControllerResidual;
@@ -2537,7 +2539,8 @@ pub const Owner = struct {
                 var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
                     return false;
                 defer row.deinit();
-                return row.value.phase == .preparing;
+                return row.value.phase == .preparing and
+                    row.value.next_message == task.next_message;
             },
             .residual => {
                 const T = state.ControllerResidual;
@@ -2791,7 +2794,7 @@ pub const Owner = struct {
             const role = publisher.roleOf();
             if (try self.controllerSelection(subject, chosen.key, role)) return null;
             if (self.namespace.custody.get(chosen.key)) |resident| {
-                if (role != .work or resident != role) return null;
+                if (resident != role) return null;
             }
             if (role != .work and try self.workSelection(subject, chosen.key)) return null;
         }
@@ -2822,12 +2825,13 @@ pub const Owner = struct {
     }
 
     pub fn close(self: *Owner, task: state.TaskId) !void {
+        try self.namespace.store.writing();
         if (!(try self.budgetAuthority(task)).local()) return;
         var value = try self.freezeBalance(task);
-        try self.namespace.stageAccountEvict(task);
         value.closed = 1;
         try self.closeResidual(&value);
         try self.putLedger(value);
+        try self.namespace.stageAccountEvict(task);
     }
 
     fn closeResidual(self: *Owner, value: *Ledger) !void {
@@ -4492,14 +4496,14 @@ pub const Owner = struct {
             value.spent < job.charged) return error.CorruptState;
         const key = job.key;
         const settled = restrictedIncomplete(result.output, key);
-        const output: runner.Output = switch (settled) {
+        var output: runner.Output = switch (settled) {
             .verdict => |verdict| if (matchesAttempt(verdict, key, job.pair.toPair()))
                 settled
             else
                 .{ .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = .origin } } },
             .retry, .cursor => settled,
         };
-        const storage = try self.storeOutput(id, right, output);
+        const storage = try self.storeOutput(id, key, right, &output);
         const cost = sliceCost(job.charged, result, parent +| storage);
         const overrun = cost -| job.charged;
         value.spent -= job.charged - (cost - overrun);
@@ -4553,14 +4557,35 @@ pub const Owner = struct {
         return if (hung) @max(charged, observed) else observed;
     }
 
-    fn storeOutput(self: *Owner, id: []const u8, right: *Slice, output: runner.Output) !u64 {
+    fn storeOutput(
+        self: *Owner,
+        id: []const u8,
+        key: Key,
+        right: *Slice,
+        output: *runner.Output,
+    ) !u64 {
         const started = self.cpu();
         const store = &self.namespace.store;
-        switch (output) {
+        switch (output.*) {
             .cursor => |cursor| {
+                store.putSizedCertification(
+                    @backingInt(Kind.adaptive_cursor),
+                    id,
+                    cursor.bytes,
+                ) catch |err| switch (err) {
+                    error.RowTooLarge => {
+                        output.* = .{ .verdict = .{ .incomplete = .{
+                            .key = key.raw(),
+                            .reason = .capture,
+                        } } };
+                        for ([_]Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
+                            try store.deleteCertification(@backingInt(kind), id);
+                        return self.cpu() -| started;
+                    },
+                    else => return err,
+                };
                 right.authorized_cursor = cursor.digest;
                 right.cursor_bytes = cursor.bytes.len;
-                try store.putCertification(@backingInt(Kind.adaptive_cursor), id, cursor.bytes);
                 if (builtin.is_test) self.burnCpu(started, self.probe.cursor_cpu);
                 right.nanoseconds = runner.minimum_charge;
                 right.stalls = 0;
@@ -4576,7 +4601,7 @@ pub const Owner = struct {
                     try store.deleteCertification(@backingInt(kind), id);
             },
         }
-        if (output != .verdict) try self.put(.adaptive_slice, id, right.*);
+        if (output.* != .verdict) try self.put(.adaptive_slice, id, right.*);
         return self.cpu() -| started;
     }
 

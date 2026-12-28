@@ -89,12 +89,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (parked) value.schedule = .parked;
             try store(self).begin();
             defer store(self).rollback();
-            if (operation_value.diagnostic != null and self.certifier != null and
-                self.certifier.?.holds(value.id))
-                try @import("request_stage.zig").discardStaged(self.namespace, self.certifier, .{
-                    .task = value.id,
-                    .child = .{ .role = .boot, .work = operation_value.id },
-                });
             try store(self).putRecord(
                 state.ControllerSuccession,
                 "controller_succession",
@@ -658,14 +652,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             try requireCustody(self, a, value.id, null);
             try persist(self, a, value, latest.revision, "controller.boot-held", .preserve);
-            if (self.certifier) |owner| {
-                if (state.Blocker.certificationDecided(value.blocker)) {
-                    try store(self).begin();
-                    defer store(self).rollback();
-                    try owner.pruneSelection(value.id);
-                    try self.namespace.commit("controller.boot-held-prune");
-                }
-            }
             runnableRemove(self, value.id);
             return .waiting;
         }

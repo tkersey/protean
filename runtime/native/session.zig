@@ -102,6 +102,12 @@ pub fn Session(comptime Types: type) type {
             try jobs.wait(self.service.io, &self.mailbox, waitMilliseconds(duration));
         }
 
+        pub fn waitReplays(self: *Self, duration: std.Io.Duration) !void {
+            try self.barrier();
+            if (self.service.certifier) |owner| if (owner.verifier.completed() != null) return;
+            try jobs.wait(self.service.io, &self.mailbox, waitMilliseconds(duration));
+        }
+
         pub fn waitMilliseconds(duration: std.Io.Duration) c_int {
             const limit = @as(i96, std.math.maxInt(c_int)) * std.time.ns_per_ms;
             const nanoseconds = std.math.clamp(duration.nanoseconds, 0, limit);
