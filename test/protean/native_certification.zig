@@ -13040,6 +13040,233 @@ test "native_certification. T-M1 a held work releases its adaptive selection" {
     try tm1WorkSlot(.hold);
 }
 
+fn stageDeferredWork(
+    service: *OwnerService,
+    scratch: std.mem.Allocator,
+    task: [16]u8,
+    program: [32]u8,
+) !struct { work: [32]u8, key: certification.Key } {
+    const owner = service.certifier.?;
+    for (0..certification.probation + 2) |i| {
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        const name = try label(scratch, "f4-deferred", i);
+        const opened = try service.workspaceStart(scratch, name, task, program, &.{}, .{});
+        const id = opened.receipt.workspace.?;
+        const started: Started = .{ .task = task, .work = id };
+        const yielded = try s6cWork(service, scratch, started);
+        _ = try drain(service);
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        owner.hold = true;
+        owner.probe.replay_allocator = std.testing.failing_allocator;
+        defer owner.probe.replay_allocator = null;
+        try s6cPumpQuantum(service, scratch, yielded, 1048576);
+        owner.probe.replay_allocator = null;
+        owner.hold = false;
+        const held = try s6cWork(service, scratch, started);
+        if (held.blocker == .certification_deferred) {
+            if (try owner.selection(task)) |chosen| {
+                try std.testing.expectEqual(null, held.outer_operation);
+                return .{ .work = id, .key = chosen.key };
+            }
+        }
+        _ = try drain(service);
+    }
+    return error.NoAdaptiveSelection;
+}
+
+fn checkDecidedWorkReleasesSelection(park_deferred: bool) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(scratch, "f4-parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, scratch, task, true);
+    var work_id: [32]u8 = undefined;
+    var key: certification.Key = undefined;
+    if (park_deferred) {
+        const staged = try stageDeferredWork(&service, scratch, task, program);
+        work_id = staged.work;
+        key = staged.key;
+        const next = (try service.workspaceWork(scratch, task, work_id)).value;
+        _ = try service.workspaceControl(
+            scratch,
+            "f4-park-deferred",
+            task,
+            work_id,
+            next.execution_revision,
+            next.control_revision,
+            .park,
+        );
+    } else {
+        const parked = try tm1QuestionSlot(&service, scratch, task, program);
+        work_id = parked.work;
+        key = parked.attempt.key;
+        owner.hold = true;
+        owner.probe.verdict = incompleteComparison;
+        defer owner.probe.verdict = null;
+        try s6cPumpQuantum(&service, scratch, try parkedWork(&service, scratch, parked), 1048576);
+        owner.probe.verdict = null;
+        const next = (try service.workspaceWork(scratch, task, work_id)).value;
+        try std.testing.expectEqual(.certification_incomplete, next.blocker.?);
+    }
+    var stage = try certification.request_stage.load(scratch, &namespace.store, .{
+        .task = task,
+        .work = work_id,
+    }) orelse return error.MissingStagedEvidence;
+    defer stage.deinit();
+    try std.testing.expect(contracts.eql(stage.value.key, @as(?certification.Key, key)));
+    try namespace.barrier();
+    try std.testing.expect(!namespace.custody.contains(key));
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try std.testing.expect(!contracts.eql((try owner.ledger(task)).outstanding, key));
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try owner.close(task);
+    try namespace.commit("test.f4-close");
+    _ = try owner.work(.due);
+    const stats = try owner.statistics(scratch);
+    try std.testing.expectEqual(@as(u64, 0), stats.unreconciled_selections);
+    try std.testing.expectEqual(@as(u64, 0), stats.unreconciled_reserved_nanoseconds);
+    try service.validateWorkspace(scratch, task);
+}
+
+test "native_certification. decided and parked work stages release adaptive selections" {
+    try checkDecidedWorkReleasesSelection(false);
+    try checkDecidedWorkReleasesSelection(true);
+}
+
+fn putSyntheticStage(
+    owner: *certification.Owner,
+    publisher: certification.request_stage.Publisher,
+    key: certification.Key,
+    revision: u64,
+    control_revision: ?u64,
+) !void {
+    const store = &owner.namespace.store;
+    const a = owner.allocator;
+    const Stage = certification.request_stage.Stage;
+    const stage: Stage = .{
+        .task = publisher.task,
+        .work = if (publisher.child) |child| child.work else @splat(0),
+        .revision = revision,
+        .control = @splat(1),
+        .control_revision = control_revision,
+        .image = @splat(2),
+        .checkpoint = .{ .bytes = "cp" },
+        .outcome = .{ .bytes = "out" },
+        .trace = null,
+        .outer = null,
+        .guest_work = 1,
+        .segment = null,
+        .pair = .of(any_pair),
+        .key = key,
+        .record = .{ .bytes = "rec" },
+    };
+    const encoded = try contracts.encodeOwned(Stage, a, stage);
+    defer a.free(encoded);
+    const kind = @backingInt(certification.Kind.request_stage);
+    if (publisher.child) |child| {
+        const tag: u8 = switch (child.role) {
+            .work => 1,
+            .boot => 2,
+            .residual => 3,
+        };
+        const id = publisher.task ++ child.work ++ [1]u8{tag};
+        try store.putCertification(kind, &id, encoded);
+    } else try store.putCertification(kind, &publisher.task, encoded);
+}
+
+fn stageDeadResidual(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    key: certification.Key,
+) !void {
+    const a = owner.allocator;
+    const store = &owner.namespace.store;
+    try retainAlias(owner, subject, key, any_pair);
+    const T = native.testing.state.ControllerResidual;
+    const raw = (try store.recordBytes(a, "controller_residual", subject.work.?, subject.task)).?;
+    defer a.free(raw);
+    var row = try contracts.decodeOwned(T, a, raw);
+    defer row.deinit();
+    row.value.outer_operation = null;
+    row.value.schedule = .parked;
+    row.value.blocker = .certification_incomplete;
+    try store.putTurnRecord(T, "controller_residual", subject.work.?, subject.task, row.value);
+    try putSyntheticStage(
+        owner,
+        .of(subject, .residual),
+        key,
+        row.value.execution_revision,
+        row.value.control_revision,
+    );
+}
+
+fn checkDeadPublisherStage(role: enum { root, boot, residual }) !void {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("f4-roles"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&service, a, "f4-role", text("f4-role"));
+    const work_id: [32]u8 = @splat(7);
+    const subject: certification.Subject = .{
+        .task = task,
+        .work = if (role == .root) null else work_id,
+    };
+    const estimate = std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, estimate, owner.now()));
+    const key = (try reselect(owner, subject, any_pair, estimate)) orelse return error.NoSelection;
+    owner.certifier().release.?(owner.certifier().context, key);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    var current = try store.decodedTask(a, task);
+    defer current.deinit();
+    switch (role) {
+        .root => try putSyntheticStage(
+            owner,
+            .{ .task = task },
+            key,
+            current.value.execution_revision,
+            0,
+        ),
+        .boot => try putSyntheticStage(
+            owner,
+            .of(subject, .boot),
+            key,
+            current.value.execution_revision,
+            current.value.revision,
+        ),
+        .residual => try stageDeadResidual(owner, subject, key),
+    }
+    try owner.pruneSelection(task);
+    try ns.commit("test.f4-prune");
+    try std.testing.expectEqual(null, try owner.selection(task));
+    const stats = try owner.statistics(a);
+    try std.testing.expectEqual(@as(u64, 0), stats.unreconciled_selections);
+    try std.testing.expectEqual(@as(u64, 0), stats.unreconciled_reserved_nanoseconds);
+}
+
+test "native_certification. stale root boot and decided residual stages release selections" {
+    try checkDeadPublisherStage(.root);
+    try checkDeadPublisherStage(.boot);
+    try checkDeadPublisherStage(.residual);
+}
+
 test "native_certification. T-M1 a repeated Capacity records an adaptive work's dropped key" {
     try tm1WorkSlot(.capacity);
 }

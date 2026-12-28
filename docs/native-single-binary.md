@@ -992,8 +992,8 @@ operation keeps that starting revision across suspension and reopening.
 A fresh position without a capsule starts at the current revision floor
 (or one if the floor is absent). An unchanged position keeps its original
 start when the floor rises.
-If the position names a capsule, the provenance must also match and the
-guest revision must not decrease. Replaying earlier or equal slices keeps
+If the position names a capsule, the provenance must also match.
+Replaying earlier or equal slices keeps
 the count even when a restart raises the revision floor. A refused boot
 restarts from scratch, so each subsequent reopen counts until the boot
 ends. When cancellation replaces a recorded turn, it starts with its own

@@ -3499,6 +3499,123 @@ test "native_certification. remote cleanup waits on a decision and retries a def
     try std.testing.expectEqual(.requested, resumed.outcome);
 }
 
+fn inspectRemoteWork(
+    route: *Route,
+    task: [16]u8,
+    work_id: [32]u8,
+    op_id: []const u8,
+) !p.WorkState {
+    const support = @import("workspace_test_support.zig");
+    const a = route.fixture.arena.allocator();
+    const ctrl_bytes = try (try route.at(0)).service.placementControl(a, op_id, task, .{
+        .inspect = .{ .work = try support.workspaceRef(a, .work, work_id) },
+    });
+    const ctrl = (try Wire.decodeOwned(p.Signed(p.Control), a, ctrl_bytes)).value;
+    const rep_bytes = try (try route.at(1)).service.placementExecuteControl(a, "home", ctrl);
+    const report = (try Wire.decodeOwned(p.Signed(p.Report), a, rep_bytes)).value;
+    try (try route.at(0)).service.placementApplyReport(a, task, p.controlId(ctrl.value), report);
+    return report.value.work_state.?;
+}
+
+fn startMovedCancelledWork(route: *Route, task: [16]u8) !p.Signed(p.Control) {
+    const support = @import("workspace_test_support.zig");
+    const a = route.fixture.arena.allocator();
+    const service = &(try route.at(0)).service;
+    var builder = @import("horos").source.Builder.init(a);
+    defer builder.deinit();
+    const program = try @import("workspace_sources.zig").requestingDisposal(&builder);
+    const encoded = try native.source_records.encode(a, program);
+    const built = try service.workspaceCommand(a, "build-f1", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
+        } },
+    });
+    const id = try support.nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(a, "start-f1", task, id, &.{}, .{});
+    const work = (try service.workspaceWork(a, task, started.receipt.workspace.?)).value;
+    try std.testing.expectEqual(.yielded, work.outcome_kind);
+    try route.moveChild(0, 1, .{ .task = task, .work = work.id }, 1, 3);
+    const home = &(try route.at(0)).service;
+    const parent = (try home.task(a, task)).value;
+    _ = try home.resumeTask(a, "finish-f1", task, parent.revision);
+    try base.finish(home, route.fixture.parent, task);
+    route.peers[1].channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = "home" };
+    const bytes = try home.placementControl(a, "cancel-child-f1", task, .{ .cancel = .{
+        .expected = .{
+            .work = try support.workspaceRef(a, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .reason = .{ .bytes = "stop" },
+    } });
+    return (try Wire.decodeOwned(p.Signed(p.Control), a, bytes)).value;
+}
+
+test "native_certification. remote cleanup respects explicit-only delegation and park advance" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const stop = try startMovedCancelledWork(&route, task);
+    const work_id = stop.value.subject.work.?;
+    const deferred = try applyCleanup(&route, stop, .deferred);
+    try std.testing.expect(!deferred.explicitly_parked);
+    {
+        const remote = try route.at(1);
+        const before = (try remote.service.workspaceWork(a, task, work_id)).value;
+        _ = try remote.service.workspaceControl(
+            a,
+            "delegate-explicit-only",
+            task,
+            work_id,
+            before.execution_revision,
+            before.control_revision,
+            .{ .delegate = .{ .continuation = .explicit_only, .stop = .terminal } },
+        );
+    }
+    const delegated = try inspectRemoteWork(&route, task, work_id, "inspect-delegated");
+    try std.testing.expect(delegated.explicitly_parked);
+    try std.testing.expectEqual(null, try nextCleanup(&route, task));
+    _ = try (try route.at(0)).service.requestCancel(a, "cancel-parent-f1", task, "stop");
+    const cancel = (try nextCleanup(&route, task)) orelse return error.MissingCancellation;
+    const re_deferred = try applyCleanup(&route, cancel, .deferred);
+    try std.testing.expect(!re_deferred.explicitly_parked);
+    {
+        const remote = try route.at(1);
+        const after_cancel = (try remote.service.workspaceWork(a, task, work_id)).value;
+        _ = try remote.service.workspaceControl(
+            a,
+            "park-remote-f1",
+            task,
+            work_id,
+            after_cancel.execution_revision,
+            after_cancel.control_revision,
+            .park,
+        );
+        const parked = (try remote.service.workspaceWork(a, task, work_id)).value;
+        remote.owner().hold = true;
+        remote.owner().probe.replay_allocator = std.testing.failing_allocator;
+        _ = try remote.service.workspaceControl(
+            a,
+            "advance-after-park-f1",
+            task,
+            work_id,
+            parked.execution_revision,
+            parked.control_revision,
+            .advance,
+        );
+        remote.owner().probe.replay_allocator = null;
+    }
+    const advanced = try inspectRemoteWork(&route, task, work_id, "inspect-advanced");
+    try std.testing.expect(advanced.explicitly_parked);
+    try std.testing.expectEqual(null, try nextCleanup(&route, task));
+}
+
 var executor_defer_failures: u32 = 0;
 
 fn failExecutorRelease() anyerror!void {

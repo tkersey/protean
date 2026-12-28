@@ -551,6 +551,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const owned = try a.dupe(state.TaskId, self.owned.items);
             defer a.free(owned);
             for (owned) |id| {
+                var root_admitted = false;
                 if (try hasLocalCustody(self, a, id, null)) {
                     const operation_id = try std.fmt.allocPrint(a, "shutdown-{s}-{s}", .{
                         instance,
@@ -561,7 +562,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer self.owner_operation = prior_issuer;
                     const admitted = self.requestCancel(a, operation_id, id, reason) catch |err|
                         if (turn_verdict.isRefusal(err)) null else return err;
-                    if (admitted != null) continue;
+                    root_admitted = admitted != null;
                 }
                 const children = try workspaceIds(self, a, id);
                 defer a.free(children);
@@ -569,6 +570,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!try hasLocalCustody(self, a, id, work_id)) continue;
                     var child = try self.workspaceWork(a, id, work_id);
                     defer child.deinit();
+                    if (root_admitted and child.value.blocker != .publication_refused) continue;
                     if (try stopLocalWorkspaceObserver(self, a, child.value)) {
                         const updated = try self.workspaceWork(a, id, work_id);
                         child.deinit();

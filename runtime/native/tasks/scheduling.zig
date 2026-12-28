@@ -463,19 +463,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
-        fn residualScoped(
+        fn residualEventStops(
             self: *Self,
             a: std.mem.Allocator,
-            parent: state.Task,
-            residual: state.ControllerResidual,
-        ) !?turn_verdict.Scoped {
-            var row = residual;
-            const input: turn_verdict.Input = .{ .cancel_command = true };
-            const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
-            if (residual.blocker == .publication_refused and
-                turn_verdict.Verdict.plan(scoped, .refusal) == .blocks and
-                turn_verdict.Verdict.plan(scoped, .reopen) != .blocks) return null;
-            return scoped;
+            saved: state.Event,
+            id: state.Digest,
+            paused_transient: bool,
+        ) !bool {
+            if (paused_transient) {
+                for (saved.subject_publications.items) |item| {
+                    const published = item.residualOf() orelse continue;
+                    if (contracts.eql(published.value.id, id) and
+                        published.value.blocker == .publication_refused) return true;
+                }
+            }
+            const ref = saved.workspace_command orelse return false;
+            const bytes = try store(self).object(a, ref, null);
+            defer a.free(bytes);
+            var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
+            defer command.deinit();
+            if (command.value != .residual or (command.value.residual.command != .park and
+                command.value.residual.command != .cancel)) return false;
+            const items = saved.subject_publications.items;
+            if (items.len != 1) return error.CorruptState;
+            const published = items[0].residualOf() orelse return error.CorruptState;
+            return contracts.eql(published.value.id, id);
         }
         fn reconciledResidual(
             self: *Self,
@@ -507,7 +519,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !bool {
             const task_id = parent.id;
             const id = residual.id;
-            const scoped = try residualScoped(self, a, parent, residual) orelse return false;
+            var row = residual;
+            const input: turn_verdict.Input = .{ .cancel_command = true };
+            const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
+            const paused_transient = residual.blocker == .publication_refused and
+                turn_verdict.Verdict.plan(scoped, .refusal) == .blocks and
+                turn_verdict.Verdict.plan(scoped, .reopen) != .blocks;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? ORDER BY e.seq DESC",
@@ -528,18 +545,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (saved.value.kind == .reconciled and
                     contracts.eql(try reconciledResidual(self, a, saved.value, task_id), id))
                     return renewed;
-                const ref = saved.value.workspace_command orelse continue;
-                const bytes = try store(self).object(a, ref, null);
-                defer a.free(bytes);
-                var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
-                defer command.deinit();
-                if (command.value != .residual or (command.value.residual.command != .park and
-                    command.value.residual.command != .cancel))
-                    continue;
-                const items = saved.value.subject_publications.items;
-                if (items.len != 1) return error.CorruptState;
-                const published = items[0].residualOf() orelse return error.CorruptState;
-                if (contracts.eql(published.value.id, id)) return renewed;
+                if (try residualEventStops(self, a, saved.value, id, paused_transient))
+                    return renewed;
             }
             return renewed;
         }

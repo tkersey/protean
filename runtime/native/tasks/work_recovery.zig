@@ -450,16 +450,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 var event_value = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer event_value.deinit();
-                const concerns_child = for (event_value.value.workspace_publications.items) |item| {
-                    if (std.meta.eql(item.work, child.id)) break true;
-                } else false;
-                if (!concerns_child) continue;
+                const publication = for (event_value.value.workspace_publications.items) |item| {
+                    if (contracts.eql(item.work, child.id)) break item;
+                } else continue;
+                if (child.cancellation != null and
+                    state.Blocker.certificationDecided(publication.control.blocker))
+                    return true;
                 const ref = event_value.value.workspace_command orelse continue;
                 const bytes = try store(self).object(a, ref, null);
                 defer a.free(bytes);
                 var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
                 defer command.deinit();
-                if (command.value == .control) return command.value.control.command == .park;
+                if (command.value != .control) continue;
+                const issued = command.value.control.command;
+                if (issued == .park) return true;
+                if (issued == .delegate) return child.cancellation != null and
+                    issued.delegate.continuation == .explicit_only;
+                if (issued.isCancellation()) return false;
             }
             return false;
         }

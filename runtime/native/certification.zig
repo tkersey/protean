@@ -2442,6 +2442,11 @@ pub const Owner = struct {
         return false;
     }
 
+    fn residualTerminal(value: state.ControllerResidual) bool {
+        return value.outcome_kind == .completed or value.outcome_kind == .failed or
+            value.outcome_kind == .cancelled;
+    }
+
     fn stagedSelection(self: *Owner, publisher: request_stage.Publisher, key: Id) !bool {
         const store = &self.namespace.store;
         const stage = request_stage.loadFor(self.allocator, store, publisher) catch |err| {
@@ -2451,12 +2456,108 @@ pub const Owner = struct {
             const raw = try self.body(.adaptive_arrival, &publisher.task, self.allocator) orelse
                 return false;
             defer self.allocator.free(raw);
-            return contracts.eql(try decode(Id, raw), key);
+            if (!contracts.eql(try decode(Id, raw), key)) return false;
+            return self.markerLive(publisher);
         };
         var held = stage orelse return false;
         defer held.deinit();
         if (!contracts.eql(held.value.key, @as(?Id, key))) return false;
-        return !try self.fenced(held.value.pair.toPair());
+        if (try self.fenced(held.value.pair.toPair())) return false;
+        return self.stageLive(publisher, &held.value);
+    }
+
+    fn stageLive(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        stage: *const request_stage.Stage,
+    ) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        var root = store.decodedTask(a, publisher.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        const task = root.value;
+        const child = publisher.child orelse return !task.terminal() and
+            !state.Blocker.certificationDecided(task.blocker) and task.blocker != .denied and
+            !stage.stale(task.revision) and stage.revision == task.execution_revision;
+        switch (child.role) {
+            .boot => {
+                if (task.terminal() or state.Blocker.certificationDecided(task.blocker) or
+                    !contracts.eql(task.controller_succession, @as(?state.Digest, child.work)) or
+                    stage.stale(task.revision) or stage.revision != task.execution_revision)
+                    return false;
+                const T = state.ControllerSuccession;
+                const id = child.work;
+                var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return row.value.phase == .ready;
+            },
+            .residual => {
+                const T = state.ControllerResidual;
+                const id = child.work;
+                var row = try parkRecord(T, "controller_residual", store, a, id, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return !residualTerminal(row.value) and
+                    !state.Blocker.certification(row.value.blocker) and
+                    !stage.stale(row.value.control_revision) and
+                    stage.revision == row.value.execution_revision;
+            },
+            .work => {
+                const T = @import("workspace_state.zig").Work;
+                var row = try parkRecord(T, "workspace_work", store, a, child.work, task.id) orelse
+                    return stage.initial() and !task.terminal() and task.cancellation == null;
+                defer row.deinit();
+                return !row.value.terminal() and
+                    !state.Blocker.certificationDecided(row.value.blocker) and
+                    !stage.stale(row.value.control_revision) and
+                    stage.revision == row.value.execution_revision and
+                    (!task.terminal() or row.value.cancellation != null);
+            },
+        }
+    }
+
+    fn markerLive(self: *Owner, publisher: request_stage.Publisher) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        var root = store.decodedTask(a, publisher.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        const task = root.value;
+        const child = publisher.child orelse return !task.terminal() and
+            !state.Blocker.certificationDecided(task.blocker) and task.blocker != .denied;
+        switch (child.role) {
+            .boot => {
+                if (task.terminal() or state.Blocker.certificationDecided(task.blocker) or
+                    !contracts.eql(task.controller_succession, @as(?state.Digest, child.work)))
+                    return false;
+                const T = state.ControllerSuccession;
+                const id = child.work;
+                var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return row.value.phase == .ready;
+            },
+            .residual => {
+                if (task.terminal()) return false;
+                const T = state.ControllerResidual;
+                const id = child.work;
+                var row = try parkRecord(T, "controller_residual", store, a, id, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return !residualTerminal(row.value);
+            },
+            .work => {
+                const T = @import("workspace_state.zig").Work;
+                var row = try parkRecord(T, "workspace_work", store, a, child.work, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return !row.value.terminal() and
+                    !state.Blocker.certificationDecided(row.value.blocker) and
+                    (!task.terminal() or row.value.cancellation != null);
+            },
+        }
     }
 
     pub fn reconcileRemoteWork(
@@ -2648,6 +2749,11 @@ pub const Owner = struct {
         value.outstanding = .{};
         value.reserved = 0;
         try self.putLedger(value);
+    }
+
+    pub fn pruneSelection(self: *Owner, task: state.TaskId) !void {
+        const choice = try self.selection(task) orelse return;
+        if (!try self.live(task, choice)) try self.forfeit(task, choice.key);
     }
 
     fn offset(value: Ledger, window: LiveStream, estimate: u64) u64 {

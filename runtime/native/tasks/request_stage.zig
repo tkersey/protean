@@ -248,7 +248,7 @@ pub const Stage = struct {
         };
     }
 
-    fn initial(self: *const Stage) bool {
+    pub fn initial(self: *const Stage) bool {
         return self.revision == 0 and self.control_revision == null;
     }
 
@@ -478,13 +478,18 @@ pub fn supersedeWork(
         return supersedeStaged(owner.namespace, owner, publisher);
     const store = &owner.namespace.store;
     var saved = load(owner.allocator, store, subject) catch |err| switch (err) {
-        error.PrivateStageUnavailable => return,
+        error.PrivateStageUnavailable => {
+            try owner.pruneSelection(work.task);
+            return;
+        },
         else => return err,
     } orelse return;
     defer saved.deinit();
-    if (saved.value.control_revision == null) return;
-    saved.value.control_revision = null;
-    try saved.value.put(owner.allocator, store, publisher);
+    if (saved.value.control_revision != null) {
+        saved.value.control_revision = null;
+        try saved.value.put(owner.allocator, store, publisher);
+    }
+    try retireStaged(owner, subject, saved.value.key, null);
 }
 
 pub fn supersedeStale(

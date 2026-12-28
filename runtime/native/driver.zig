@@ -1189,7 +1189,7 @@ pub const Driver = opaque {
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        if (self.attemptOpen()) return error.GuestCutUnavailable;
+        if (self.hasActiveAttempt()) return error.GuestCutUnavailable;
         var next_program = try owner.program.retarget(owner.parent, selected);
         defer if (next_program) |prog| prog.destroyUnreferenced();
         try self.clearBeforeRealize();
@@ -1214,7 +1214,8 @@ pub const Driver = opaque {
                     next_program = null;
                     if (was_owned) previous.destroyUnreferenced();
                 }
-                if (owner.attempt != .dropped) owner.attempt = .none;
+                self.acceptPublication();
+                owner.attempt = .none;
             },
             .rejected => {},
             .uncertain => {
@@ -1233,11 +1234,12 @@ pub const Driver = opaque {
             .none, .unselected => {},
             .handed => try self.releaseHanded(),
             .dropped => |*held| {
+                std.debug.assert(!held.started);
                 if (held.held) {
                     try self.giveBack(held.key);
                     held.held = false;
                 }
-                if (!held.started) owner.attempt = .none;
+                owner.attempt = .none;
             },
             .armed => return error.GuestCutUnavailable,
         }
@@ -1341,6 +1343,7 @@ pub const Driver = opaque {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
         };
+        if (owner.advance == .advancing) owner.advance.advancing.before_publish = null;
         try self.clearReceipt();
         return .{ .ok = result };
     }
@@ -1660,8 +1663,6 @@ pub const Driver = opaque {
         if (owner.life != .live) return error.InvalidState;
         const segment = self.nextSegment(control, quantum);
         if (try self.arm()) |refused| return .{ .refused = refused };
-        if (owner.advance == .advancing and owner.advance.advancing.before_publish == null)
-            owner.advance.advancing.before_publish = try self.outerRevision();
         var published = switch (try self.call(publishCall, .{ output, control, quantum })) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
@@ -2005,7 +2006,7 @@ pub const Driver = opaque {
     }
     pub fn needsReopen(self: *Driver) bool {
         const owner = self.storage();
-        return owner.continuation_only and owner.advance == .ready;
+        return owner.continuation_only and !self.advancing();
     }
     pub fn progressPair(self: *Driver) !?Certification.Pair {
         const owner = self.storage();
@@ -2026,6 +2027,10 @@ pub const Driver = opaque {
     ) kosmos.Failure!kosmos.Publication {
         try injected(.publish);
         const owner = self.storage();
+        const rev = try owner.host().residentRevision(owner.resident);
+        const latched = owner.advance == .advancing and
+            owner.advance.advancing.before_publish == null;
+        if (latched) owner.advance.advancing.before_publish = rev;
         return owner.host().publish(
             owner.resident,
             .{ .encoded = output },
@@ -2034,7 +2039,11 @@ pub const Driver = opaque {
                 .quantum = quantum,
                 .checkpoint = .receipt,
             },
-        );
+        ) catch |err| {
+            if (latched and kosmos.Scope.code(err) == error.GuestCutUnavailable)
+                owner.advance.advancing.before_publish = null;
+            return err;
+        };
     }
     fn advanceCall(
         self: *Driver,
@@ -2120,11 +2129,15 @@ pub const Driver = opaque {
         };
         if (record) |bytes| {
             defer self.storage().parent.free(bytes);
-            if (self.advancing() and bytes.len != 0) {
-                self.recordDrop(armed, bytes.len);
-                try self.releaseDropped(armed);
-                return null;
-            }
+            if (bytes.len != 0) switch (recordBinding(bytes, armed.key, armed.pair)) {
+                .matched => if (self.advancing()) {
+                    self.recordDrop(armed, bytes.len);
+                    try self.releaseDropped(armed);
+                    return null;
+                },
+                .base => {},
+                .invalid => return error.InvalidState,
+            };
         }
         self.storage().attempt = .none;
         if (armed.slot)
@@ -2449,6 +2462,9 @@ pub const Driver = opaque {
     pub fn end(self: *Driver, requested: Teardown) !void {
         const teardown: Teardown = if (requested == .fenced_retire) .discard else requested;
         const owner = self.storage();
+        if (teardown == .retire and owner.life == .live and self.advancing() and
+            owner.capsule == null and owner.checkpoint == null and
+            owner.capsule_provenance == null) return error.GuestCutUnavailable;
         switch (owner.life) {
             .ended => return error.InvalidState,
             .live => self.mark(teardown),
@@ -2964,7 +2980,8 @@ pub const Root = opaque {
     }
     pub fn carryDropped(self: *Root, saved: Omission) !void {
         const owner = self.storage();
-        if (saved.dropped != null and try owner.driver.realization() != .core)
+        if (saved.dropped != null and owner.driver.storage().owned != null and
+            try owner.driver.realization() != .core)
             try self.prepareCoreRequest();
         return owner.driver.carryDropped(saved);
     }
@@ -3130,7 +3147,7 @@ pub const Root = opaque {
         const owner = self.storage();
         if (!owner.driver.live()) return error.InvalidState;
         if (owner.turn) |turn| if (turn.phase != .requested) return error.GuestCutUnavailable;
-        if (owner.driver.attemptOpen()) return error.GuestCutUnavailable;
+        if (owner.driver.hasActiveAttempt()) return error.GuestCutUnavailable;
         const identity = try owner.roots.host.artifactIdentity(selected);
         try self.prepareCoreRequest();
         var relay: Relay = .{ .publisher = publisher };
@@ -3178,7 +3195,7 @@ pub const Root = opaque {
         const previous = owner.driver;
         next.storage().fence = previous.storage().fence;
         const prev = previous.storage();
-        if (prev.origin_checkpoint) |o| next.storage().origin_checkpoint = o;
+        next.storage().origin_checkpoint = prev.origin_checkpoint;
         if (prev.handed_control) |c| next.storage().handed_control = c;
         owner.driver = next;
         owner.core_episode = core_episode;
@@ -3198,7 +3215,7 @@ pub const Root = opaque {
     }
     fn settle(self: *Root) !?Driver.Refused {
         const owner = self.storage();
-        if (try owner.driver.realization() == homeOf(owner)) {
+        if (try owner.driver.realization() == homeOf(owner) and !owner.driver.needsReopen()) {
             owner.core_episode = false;
             return null;
         }
@@ -3208,7 +3225,7 @@ pub const Root = opaque {
     }
     fn rehome(self: *Root) !?Driver.Refused {
         const owner = self.storage();
-        if (homeOf(owner) != .core) try owner.driver.clearStaleForHome();
+        try owner.driver.clearStaleForHome();
         const state = switch (try owner.driver.snapshot(owner.allocator)) {
             .ok => |value| value,
             .refused => |refused| return refused,
@@ -5627,4 +5644,297 @@ fn baseCapture(selection: BaseSelection, action: BaseAction) !void {
     const keys: u32 = @intFromBool(selection == .selected);
     try std.testing.expectEqual(keys, capture.surrendered);
     try std.testing.expectEqual(keys, capture.released);
+}
+
+test "E4 F5 Driver.realize committed resets published advance state" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f5 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    const driver = try Driver.open(
+        a,
+        launched.roots.host(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f5 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f5 discard: {s}", .{@errorName(err)});
+    const first = try driver.drive(a, .none, 256);
+    defer a.free(first.outcome);
+    try std.testing.expect(driver.storage().advance == .published);
+    const Commit = struct {
+        fn publish(
+            _: *anyopaque,
+            _: kosmos.Capsule.Binding,
+            _: []const u8,
+            _: []const u8,
+        ) kosmos.Capsule.SwitchDecision {
+            return .committed;
+        }
+    };
+    var dummy: u8 = 0;
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    try std.testing.expectEqual(.committed, try driver.realize(foreign, prov, .{
+        .context = &dummy,
+        .publish = Commit.publish,
+    }));
+    try std.testing.expect(driver.storage().advance == .ready);
+}
+
+test "E4 F6 Root.swap preserves null origin_checkpoint and reference carryDropped skips rebase" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    for ([_]Realization{ .core, .direct, .lockstep }) |mode| {
+        const launched = try launch(a, .of(&image), mode);
+        defer launched.close() catch |err| std.debug.panic("f6 close: {s}", .{@errorName(err)});
+        const root = try launched.roots.start(
+            a,
+            @splat(21),
+            .{ .initial_args = &.{ 1, 42 } },
+            .reference,
+        );
+        defer root.destroy() catch |err| std.debug.panic("f6 destroy: {s}", .{@errorName(err)});
+        defer root.end(.discard) catch |err|
+            std.debug.panic("f6 discard: {s}", .{@errorName(err)});
+        const prov: kosmos.Capsule.Provenance = .{
+            .execution = @splat(1),
+            .custody = @splat(2),
+            .publication = null,
+        };
+        const capsule = try root.parkCapsule(a, prov);
+        defer a.free(capsule);
+        try std.testing.expectEqual(null, root.storage().driver.storage().origin_checkpoint);
+        const turn = try root.complete(a, .{ .control = .none, .quantum = 256 });
+        defer a.free(turn.outcome);
+        try std.testing.expectEqual(null, turn.origin_checkpoint);
+    }
+    const launched = try launch(a, .of(&image), .direct);
+    defer launched.close() catch |err| std.debug.panic("f6b close: {s}", .{@errorName(err)});
+    const root = try launched.roots.start(
+        a,
+        @splat(22),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    defer root.destroy() catch |err| std.debug.panic("f6b destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("f6b discard: {s}", .{@errorName(err)});
+    try root.carryDropped(.{
+        .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+        .reason = .evidence_unavailable,
+        .dropped = .{ .key = .{ .issuer = 9, .sequence = 7 }, .bytes = 32 },
+    });
+    try std.testing.expect(!root.storage().core_episode);
+    try std.testing.expectEqual(.direct, try root.storage().driver.realization());
+}
+
+test "E4 F7 realize rejects started dropped attempt" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f7 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(23) },
+        .revision = 1,
+    };
+    const root = try launched.roots.start(
+        a,
+        @splat(23),
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = owned },
+    );
+    defer root.destroy() catch |err| std.debug.panic("f7 destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("f7 discard: {s}", .{@errorName(err)});
+    const pair: Certification.Pair = .{
+        .artifact = @splat(1),
+        .compiler = @splat(2),
+        .code = @splat(3),
+    };
+    const key: AttemptKey = .{ .issuer = 9, .sequence = 91 };
+    root.storage().driver.storage().attempt = .{ .dropped = .{
+        .pair = pair,
+        .key = key,
+        .started = true,
+        .bytes = 64,
+        .held = false,
+    } };
+    const Reject = struct {
+        fn publish(_: *anyopaque, _: []const u8, _: []const u8) kosmos.Capsule.SwitchDecision {
+            return .committed;
+        }
+        fn driverPublish(
+            _: *anyopaque,
+            _: kosmos.Capsule.Binding,
+            _: []const u8,
+            _: []const u8,
+        ) kosmos.Capsule.SwitchDecision {
+            return .committed;
+        }
+    };
+    var dummy: u8 = 0;
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(1),
+        .custody = @splat(2),
+        .publication = null,
+    };
+    try std.testing.expectError(error.GuestCutUnavailable, root.realize(foreign, prov, .{
+        .context = &dummy,
+        .publish = Reject.publish,
+    }));
+    try std.testing.expectError(
+        error.GuestCutUnavailable,
+        root.storage().driver.realize(foreign, prov, .{
+            .context = &dummy,
+            .publish = Reject.driverPublish,
+        }),
+    );
+}
+
+test "E4 F8 needsReopen and core settle rehome confined continuation" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f8 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f8 detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(24) },
+        .revision = 1,
+    };
+    const capsule = try parkedCapsule(a, launched.roots);
+    defer a.free(capsule);
+    var accepting: u8 = 0;
+    const root = try launched.roots.restore(
+        a,
+        @splat(24),
+        .of(&image),
+        null,
+        capsule,
+        .{ .context = &accepting, .claim = acceptClaim },
+        .{ .origin = 1, .control = .none, .quantum = 256, .cut_ready = true },
+        .{ .certified = owned },
+    );
+    defer root.destroy() catch |err| std.debug.panic("f8 destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("f8 discard: {s}", .{@errorName(err)});
+    try std.testing.expect(root.storage().driver.storage().continuation_only);
+    try std.testing.expect(!root.needsReopen());
+    for (0..cut_pumps_max) |_| {
+        if (try root.step(a)) |first| {
+            defer a.free(first.outcome);
+            break;
+        }
+    } else return error.UnfinishedTurn;
+    try std.testing.expect(root.needsReopen());
+    const second = try root.complete(a, .{ .control = .resume_yield, .quantum = 256 });
+    defer a.free(second.outcome);
+    try std.testing.expect(!root.storage().driver.storage().continuation_only);
+    try std.testing.expect(second.certified != null and second.certified.?.attempt != null);
+}
+
+test "E4 F9 retire in advancing without receipt preserves live driver" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f9 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f9 detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const driver = try Driver.open(
+        a,
+        launched.roots.host(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = .{
+            .certifier = capture.certifier(),
+            .subject = .{ .task = @splat(25) },
+            .revision = 1,
+        } },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f9 destroy: {s}", .{@errorName(err)});
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    const key = driver.custodyKey() orelse return error.MissingKey;
+    try std.testing.expectError(error.GuestCutUnavailable, driver.retire());
+    try std.testing.expect(driver.live());
+    try std.testing.expectEqual(key, driver.custodyKey().?);
+    try std.testing.expectEqual(@as(usize, 0), capture.surrendered);
+    try driver.discard();
+    try std.testing.expectEqual(@as(usize, 1), capture.surrendered);
+}
+
+test "E4 F10 clearSettled ignores base record and rejects invalid record" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f10 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(26) },
+        .revision = 1,
+    };
+    const driver = try Driver.startReference(
+        a,
+        launched.roots.storage().program,
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = owned },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f10 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f10 discard: {s}", .{@errorName(err)});
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f10 detach: {s}", .{@errorName(err)});
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    try std.testing.expect(!try (try driver.pumpCut(1)).value());
+    try std.testing.expect(driver.storage().attempt == .armed);
+    var armed = driver.storage().attempt.armed;
+    armed.settled = true;
+    driver.storage().attempt = .{ .armed = armed };
+    try std.testing.expectEqual(null, try driver.clearSettled(armed));
+    try std.testing.expect(driver.storage().attempt == .none);
+    try std.testing.expectEqual(@as(usize, 1), capture.surrendered);
+}
+
+test "E4 F11 premature publish keeps turnRevision exact after pump" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f11 close: {s}", .{@errorName(err)});
+    const driver = try Driver.open(
+        a,
+        launched.roots.host(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f11 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f11 discard: {s}", .{@errorName(err)});
+    _ = try (try driver.beginAdvance(.none, 256)).value();
+    const premature = try driver.publish(a, .none, 0);
+    try std.testing.expect(premature == .refused);
+    try std.testing.expectEqual(error.GuestCutUnavailable, premature.refused.cause());
+    try std.testing.expectEqual(null, driver.storage().advance.advancing.before_publish);
+    _ = try (try driver.pumpCut(1)).value();
+    try std.testing.expectEqual(null, driver.storage().advance.advancing.before_publish);
+    const rev = try driver.outerRevision();
+    const expected = rev - (driver.storage().advance.advancing.origin - 1);
+    try std.testing.expectEqual(expected, try driver.turnRevision());
 }

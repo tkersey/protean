@@ -231,8 +231,7 @@ pub fn under(stored: ?state.CutRecord, premise: state.Digest, voided: bool) stat
 
 pub fn follows(after: kosmos.Capsule.Record, before: kosmos.Capsule.Record) bool {
     return contracts.eql(after.provenance, before.provenance) and
-        after.outer_revision > before.outer_revision and
-        after.guest_revision >= before.guest_revision;
+        after.outer_revision > before.outer_revision;
 }
 
 pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutRecord {
@@ -2172,6 +2171,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
 
+        fn terminalParentRetry(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work_id: state.Digest,
+        ) !bool {
+            if (!parent.terminal()) return false;
+            const high = std.math.cast(i64, parent.event_high) orelse return error.InvalidArchive;
+            var query = try store(self).database.prepare(
+                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
+                &.{ .{ .blob = &parent.id }, .{ .integer = high } },
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                defer saved.deinit();
+                if (saved.value.kind == .cancellation_requested) return true;
+                if (saved.value.root_publication != null) return false;
+                for (saved.value.workspace_publications.items) |item| {
+                    if (contracts.eql(item.work, work_id) and
+                        item.control.blocker == .publication_refused) return false;
+                }
+            }
+            return false;
+        }
+
         pub fn cancelReadiness(
             self: *Self,
             a: std.mem.Allocator,
@@ -2184,7 +2210,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const verdict = Verdict.plan(scoped, .reopen);
             if (verdict == .blocks) return .blocked;
             if (value.blocker == .publication_refused and
-                Verdict.plan(scoped, .refusal) == .blocks) return .blocked;
+                Verdict.plan(scoped, .refusal) == .blocks and
+                !try terminalParentRetry(self, a, parent, value.id)) return .blocked;
             if (scoped.record.class != null and verdict != .abandons and Scheduling.waiting(
                 self,
                 .{ .task = value.task, .work = value.id },

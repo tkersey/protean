@@ -26471,6 +26471,8 @@ fn reconstructionRefusedResidual(fixture: anytype, frame: std.mem.Allocator) !vo
     const id = try refusedResidualTarget(fixture, frame) orelse return;
     if (publicationCheck(.residual)) |inject|
         return checkBlockedResidual(fixture, frame, id, inject);
+    if (publicationCheck(.residual_retry) != null)
+        return checkBlockedResidualCancelRetry(fixture, frame, id);
     if (fixture.scenario == .residual_retry_cancel)
         return cancelResidualRetry(fixture, frame, id);
     try checkDeterministicResidual(fixture, frame, id);
@@ -35094,6 +35096,10 @@ fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
         return checkBlockedPublication(service, a, blocked, inject, .retry);
     if (publicationCheck(.abandon)) |inject|
         return checkBlockedPublication(service, a, blocked, inject, .abandon);
+    if (publicationCheck(.shutdown_work) != null)
+        return checkShutdownWorkRetry(service, a, task, id);
+    if (publicationCheck(.terminal_work) != null)
+        return checkTerminalWorkRetry(service, a, task, id);
     _ = try service.requestCancel(a, "e4-t3-parent-cancel", task, "stop");
     for (0..16) |_| _ = try service.pump(a);
     const still_blocked = (try service.workspaceWork(a, task, id)).value;
@@ -35137,10 +35143,13 @@ fn delegateBlocked(service: anytype, a: std.mem.Allocator, blocked: native.works
 
 const PublicationCase = enum {
     residual,
+    residual_retry,
     boot,
     work,
     abandon,
     delegated,
+    shutdown_work,
+    terminal_work,
     floor,
     parked_retry,
     parked_suspension,
@@ -35160,11 +35169,13 @@ fn blockedPublicationCase(subject: PublicationCase, inject: bool) !void {
     publication_case = .{ .subject = subject, .inject = inject };
     defer publication_case = null;
     switch (subject) {
-        .residual => try reconstructionContinuity(null, .residual_refused),
+        .residual, .residual_retry => try reconstructionContinuity(null, .residual_refused),
         .boot => try reconstructionContinuity(null, .boot_refused),
         .work,
         .abandon,
         .delegated,
+        .shutdown_work,
+        .terminal_work,
         => try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock),
         .parked_retry => try withContextOwner(cancellingParkedRequestCutCountsAndPaces),
         .parked_suspension => try withContextOwner(parkedOrigin),
@@ -35193,6 +35204,91 @@ fn checkBlockedResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8, inje
     try std.testing.expect(row.cut.?.cancel and row.outer_operation == null);
     try checkBlockedPublication(fixture.service, a, row, inject, .retry);
     fixture.progress.residual_refused = true;
+}
+
+fn checkBlockedResidualCancelRetry(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 3 };
+    try s6cPumpResidual(fixture, a, id, 3);
+    const Residual = native.testing.state.ControllerResidual;
+    const blocked = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    try std.testing.expectEqual(@as(u32, 3), blocked.cut.?.refusals);
+    for (0..8) |_| _ = try fixture.service.pump(a);
+    const paused = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(.publication_refused, paused.blocker.?);
+    try std.testing.expectEqual(@as(u32, 3), paused.cut.?.refusals);
+    _ = try fixture.service.requestCancel(a, "f12b-retry-residual", fixture.task, "retry");
+    for (0..64) |_| {
+        _ = try fixture.service.pump(a);
+        const after = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+        if (after.execution_revision > blocked.execution_revision) {
+            try std.testing.expectEqual(null, after.blocker);
+            try std.testing.expectEqual(null, after.cut);
+            fixture.progress.residual_refused = true;
+            return;
+        }
+    }
+    return error.ResidualRetryStalled;
+}
+
+fn checkShutdownWorkRetry(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try awaitWorkRetry(service, blocked);
+    try service.cancelOwned(a, "f12c-shutdown", "stop");
+    for (0..64) |_| {
+        _ = try service.pump(a);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (after.execution_revision > blocked.execution_revision) {
+            try std.testing.expectEqual(null, after.blocker);
+            try std.testing.expectEqual(null, after.cut);
+            return service.validateWorkspace(a, task);
+        }
+    }
+    return error.ShutdownWorkRetryStalled;
+}
+
+fn checkTerminalWorkRetry(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.requestCancel(a, "f12c-term-parent", task, "stop");
+    for (0..32) |_| _ = try service.pump(a);
+    try std.testing.expect((try service.task(a, task)).value.terminal());
+    const still_blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, still_blocked.blocker.?);
+    try std.testing.expectEqual(@as(u32, 3), still_blocked.cut.?.refusals);
+    try awaitWorkRetry(service, still_blocked);
+    _ = try service.requestCancel(a, "f12c-term-retry", task, "retry");
+    for (0..64) |_| {
+        _ = try service.pump(a);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (after.execution_revision > blocked.execution_revision) {
+            try std.testing.expectEqual(null, after.blocker);
+            try std.testing.expectEqual(null, after.cut);
+            return service.validateWorkspace(a, task);
+        }
+    }
+    return error.TerminalWorkRetryStalled;
+}
+
+test "T-m6 task cancel retries controller residual blocked at third transient refusal" {
+    try blockedPublicationCase(.residual_retry, false);
+}
+
+test "T-m6 controller shutdown and terminal task cancel retry third-attempt work block" {
+    try blockedPublicationCase(.shutdown_work, false);
+    try blockedPublicationCase(.terminal_work, false);
 }
 
 fn checkParkedReply(

@@ -17965,6 +17965,15 @@ fn s6bLives(fixture: *ControllerMicroprogressFixture) !S6bPositions {
     service.roots.pace(1);
     var walk: S6bWalk = try .of(fixture, id);
     const last = try walk.record(lives.before[2]);
+    {
+        try store.begin();
+        defer store.rollback();
+        var floored = walk.row;
+        floored.floor = last.outer_revision;
+        const RootOp = native.testing.state.RootOperation;
+        try store.putTurnRecord(RootOp, "root_operation", floored.id, id, floored);
+        try fixture.namespace.commit("test.s6b-floor");
+    }
     try s6bBeginSlices(fixture, id);
     for (0..64) |_| {
         try std.testing.expectEqual(.progressed, try service.pump(frame));
@@ -18062,7 +18071,7 @@ test "T-m6 root a refusal after dropped progress keeps the progressed at and pas
     const z = try walk.record(lives.after.capsule);
     try std.testing.expect(S6bWalk.turns.follows(y, c));
     try std.testing.expect(z.guest_revision < c.guest_revision);
-    try std.testing.expect(!S6bWalk.turns.follows(z, y));
+    try std.testing.expect(S6bWalk.turns.follows(z, y));
     const last = try walk.refused(lives.before[1], 2);
     var capsule = lives.after;
     capsule.capsule = lives.before[2];
@@ -18084,6 +18093,7 @@ test "T-m6 root a refusal after dropped progress keeps the progressed at and pas
     try checkRefusalText(&walk, last, moved, after, &truncated, false);
     var stamped = after;
     stamped.at = try walk.at(lives.after.capsule);
+    stamped.at.?.origin = lives.after.origin;
     try std.testing.expectError(error.InvalidArchive, walk.admitted(last, stamped, false));
 }
 
@@ -18132,6 +18142,7 @@ test "T-m6 root a forged reset that names an unpublished earlier capsule is reje
         var reset = last;
         reset.reopens = 0;
         reset.at = try walk.at(named);
+        if (contracts.eql(named, lives.after.capsule)) reset.at.?.origin = lives.after.origin;
         try std.testing.expectError(error.InvalidArchive, walk.admitted(last, reset, false));
         try std.testing.expectError(error.InvalidArchive, walk.carried(last, reset));
         var refused = reset;
@@ -18166,6 +18177,43 @@ test "T-m6 root a lift after a later-lifetime capsule above the stamp passes the
         .at = last.at,
     };
     try std.testing.expectEqual(null, try walk.admitted(last, lifted, true));
+}
+
+test "T-m6 root a strictly later capsule on a restarted floored resident resets reopens" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    const service = &fixture.service;
+    const frame = fixture.frame;
+    var walk: S6bWalk = try .of(&fixture, lives.id);
+    const prior = try walk.record(lives.before[2]);
+    const last = try walk.refused(lives.before[2], 2);
+    service.roots.pace(1);
+    const rev = (try service.task(frame, lives.id)).value.revision;
+    _ = try service.resumeTask(frame, "f3-resume", lives.id, rev);
+    try s6bBeginSlices(&fixture, lives.id);
+    const started = (try rootRow(&fixture.namespace, frame, lives.id)).pending.?.origin;
+    const target = started + prior.outer_revision;
+    for (0..64) |_| {
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        const next = evaluator.rootDriver(service.residents.active.?.driver.root);
+        if (try next.outerRevision() > target) break;
+    } else return error.NoLaterCapsule;
+    try service.park(frame);
+    const later_op = (try rootRow(&fixture.namespace, frame, lives.id)).pending.?;
+    const later_rec = try walk.record(later_op.capsule);
+    try std.testing.expect(later_rec.guest_revision < prior.guest_revision);
+    try std.testing.expect(S6bWalk.turns.follows(later_rec, prior));
+    const moved = (try S6bWalk.Refusals.progressedAt(service, frame, last, later_op, null)).?;
+    try std.testing.expectEqual(0, moved.reopens);
+    var expected = try walk.at(later_op.capsule);
+    expected.origin = later_op.origin;
+    try std.testing.expect(contracts.eql(moved.at, @as(?S6bWalk.At, expected)));
+    try walk.carried(last, moved);
+    var after = moved;
+    after.refusals += 1;
+    try std.testing.expectEqual(.refusal, (try walk.admitted(last, after, false)).?);
 }
 
 test "T-m6 root a refused publication stamps the restart floor before the next turn" {

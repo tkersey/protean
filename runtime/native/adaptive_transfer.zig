@@ -161,6 +161,7 @@ pub fn freeze(owner: *cert.Owner, intent: placement.Intent) !?cert.Job {
     const task = intent.subject.task;
     if (!(try owner.budgetAuthority(task)).local()) return null;
     try owner.namespace.refusals.flush(owner.namespace);
+    try owner.pruneSelection(task);
     const a = owner.allocator;
     const store = &owner.namespace.store;
     var grant: Grant = .{ .transfer = intent.transfer, .ledger = try owner.freezeBalance(task) };
