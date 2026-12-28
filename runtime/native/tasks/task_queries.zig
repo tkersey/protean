@@ -34,6 +34,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceIds = Recovery.workspaceIds;
         const Admission = @import("admission.zig").Operations(Types, Self);
         const Cancellation = @import("cancellation.zig").Operations(Types, Self);
+        const Controller = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const RemoteWork = @import("remote_work.zig").Operations(Types, Self);
@@ -564,6 +565,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (turn_verdict.isRefusal(err)) null else return err;
                     root_admitted = admitted != null;
                 }
+                var parent = try self.task(a, id);
+                defer parent.deinit();
+                Controller.compatible(self, parent.value) catch |err| switch (err) {
+                    error.IncompatibleProfile => continue,
+                };
                 const children = try workspaceIds(self, a, id);
                 defer a.free(children);
                 for (children) |work_id| {
@@ -621,7 +627,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .cancel = .{ .bytes = reason } },
             ) catch |err| {
                 if (err == error.Overloaded) return false;
-                if (turn_verdict.isRefusal(err)) return true;
+                if (err == error.IncompatibleProfile or turn_verdict.isRefusal(err)) return true;
                 if (err == error.OperationConflict and try repeatedShutdown(
                     self,
                     a,

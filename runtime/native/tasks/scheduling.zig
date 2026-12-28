@@ -468,14 +468,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             saved: state.Event,
             id: state.Digest,
-            paused_transient: bool,
+            paused_refusal: bool,
         ) !bool {
-            if (paused_transient) {
-                for (saved.subject_publications.items) |item| {
-                    const published = item.residualOf() orelse continue;
-                    if (contracts.eql(published.value.id, id) and
-                        published.value.blocker == .publication_refused) return true;
-                }
+            for (saved.subject_publications.items) |item| {
+                const published = item.residualOf() orelse continue;
+                if (!contracts.eql(published.value.id, id)) continue;
+                if (state.Blocker.certification(published.value.blocker) or
+                    published.value.blocker == .denied) return true;
+                if (paused_refusal and published.value.blocker == .publication_refused)
+                    return true;
             }
             const ref = saved.workspace_command orelse return false;
             const bytes = try store(self).object(a, ref, null);
@@ -522,8 +523,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var row = residual;
             const input: turn_verdict.Input = .{ .cancel_command = true };
             const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
-            const paused_transient = residual.blocker == .publication_refused and
-                turn_verdict.Verdict.plan(scoped, .refusal) == .blocks and
+            const paused_refusal = residual.blocker == .publication_refused and
                 turn_verdict.Verdict.plan(scoped, .reopen) != .blocks;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
@@ -545,7 +545,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (saved.value.kind == .reconciled and
                     contracts.eql(try reconciledResidual(self, a, saved.value, task_id), id))
                     return renewed;
-                if (try residualEventStops(self, a, saved.value, id, paused_transient))
+                if (try residualEventStops(self, a, saved.value, id, paused_refusal))
                     return renewed;
             }
             return renewed;

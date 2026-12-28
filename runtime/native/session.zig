@@ -96,7 +96,9 @@ pub fn Session(comptime Types: type) type {
         pub fn idleWait(self: *Self, duration: std.Io.Duration) !void {
             try self.barrier();
             for (self.slots) |*slot| if (slot.ready()) return;
-            if (self.service.realizations.queued() != 0) return;
+            if (self.service.preparations.hasFinished()) return;
+            if (self.service.realizations.hasReady()) return;
+            if (self.service.certifier) |owner| if (owner.verifier.completed() != null) return;
             try jobs.wait(self.service.io, &self.mailbox, waitMilliseconds(duration));
         }
 

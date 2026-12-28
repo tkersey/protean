@@ -9315,6 +9315,33 @@ test "native_concurrency. a switch queued before session detach is delivered onc
     try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
 }
 
+test "native_certification. E5 C10 Session.idleWait wakes immediately for finished realization" {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const agent = try fixture.agent(0);
+    const before = try fixture.work(agent.base);
+    const command = try realizeCommand(a, before, agent.runtime);
+    const issuer: native.workspace.Subject = .{ .task = agent.base.task };
+    var session = try native.Session(OwnerTypes).init(service);
+    defer expectCleanup(session.deinit());
+    try std.testing.expectError(
+        error.PreparationPending,
+        realizeDeferred(service, a, issuer, "e5-c10-realize", command),
+    );
+    try awaitQueued(service, 1);
+    const job = try soleRealization(service);
+    try std.testing.expectEqual(.progressed, try session.advance(a));
+    try awaitJob(job);
+    try std.testing.expectEqual(.none, try session.collect(a, false));
+    const start = std.Io.Clock.awake.now(std.testing.io);
+    try session.idleWait(.fromSeconds(5));
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(std.testing.io));
+    try std.testing.expect(elapsed.toMilliseconds() < 4000);
+}
+
 test "native_concurrency. each direct pump commits one switch queued before detach" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
@@ -13244,13 +13271,16 @@ fn checkDeadPublisherStage(role: enum { root, boot, residual }) !void {
             current.value.execution_revision,
             0,
         ),
-        .boot => try putSyntheticStage(
-            owner,
-            .of(subject, .boot),
-            key,
-            current.value.execution_revision,
-            current.value.revision,
-        ),
+        .boot => {
+            try putBootSuccession(owner, task, work_id, .ready);
+            try putSyntheticStage(
+                owner,
+                .of(subject, .boot),
+                key,
+                current.value.execution_revision,
+                current.value.revision,
+            );
+        },
         .residual => try stageDeadResidual(owner, subject, key),
     }
     try owner.pruneSelection(task);
@@ -13261,10 +13291,222 @@ fn checkDeadPublisherStage(role: enum { root, boot, residual }) !void {
     try std.testing.expectEqual(@as(u64, 0), stats.unreconciled_reserved_nanoseconds);
 }
 
+fn putBootSuccession(
+    owner: *certification.Owner,
+    task: [16]u8,
+    id: [32]u8,
+    phase: @FieldType(native.testing.state.ControllerSuccession, "phase"),
+) !void {
+    const a = owner.allocator;
+    const store = &owner.namespace.store;
+    var root = try store.decodedTask(a, task);
+    defer root.deinit();
+    var value = root.value;
+    const prev = value.revision;
+    value.revision += 1;
+    value.controller_succession = id;
+    try store.putTask(value, prev);
+    const ref = try store.putObject("boot");
+    const SuccessionRow = native.testing.state.ControllerSuccession;
+    const row: SuccessionRow = .{
+        .id = id,
+        .task = task,
+        .command = ref,
+        .predecessor = @splat(1),
+        .handoff = @splat(2),
+        .checkpoint = value.checkpoint,
+        .outcome = ref,
+        .event_cut = value.event_high,
+        .next_message = 0,
+        .policy = value.profile,
+        .phase = phase,
+    };
+    if (try store.recordBytes(a, "controller_succession", id, task)) |existing| {
+        a.free(existing);
+        try store.putRecord(SuccessionRow, "controller_succession", id, task, row);
+    } else {
+        try store.createRecord(SuccessionRow, "controller_succession", id, task, row);
+    }
+}
+
 test "native_certification. stale root boot and decided residual stages release selections" {
     try checkDeadPublisherStage(.root);
     try checkDeadPublisherStage(.boot);
     try checkDeadPublisherStage(.residual);
+}
+
+test "native_certification. E5 C1 preparing boot stage and marker keep adaptive selection" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("e5-c1-boot"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&service, a, "e5-c1", text("e5-c1"));
+    const id: [32]u8 = @splat(11);
+    const subject: certification.Subject = .{ .task = task, .work = id };
+    const estimate = std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, estimate, owner.now()));
+    const key = (try reselect(owner, subject, any_pair, estimate)) orelse return error.NoSelection;
+    owner.certifier().release.?(owner.certifier().context, key);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    try putBootSuccession(owner, task, id, .preparing);
+    var cur = try store.decodedTask(a, task);
+    defer cur.deinit();
+    try putSyntheticStage(
+        owner,
+        .of(subject, .boot),
+        key,
+        cur.value.execution_revision,
+        cur.value.revision,
+    );
+    try owner.pruneSelection(task);
+    try std.testing.expect(contracts.eql((try owner.selection(task)).?.key, key));
+    const kind = @backingInt(certification.Kind.request_stage);
+    const addr = task ++ id ++ [1]u8{2};
+    try store.putCertification(kind, &addr, std.mem.asBytes(&key));
+    const arrival = @backingInt(certification.Kind.adaptive_arrival);
+    try store.putCertification(arrival, &task, std.mem.asBytes(&key));
+    try owner.pruneSelection(task);
+    try std.testing.expect(contracts.eql((try owner.selection(task)).?.key, key));
+    try putBootSuccession(owner, task, id, .ready);
+    try owner.pruneSelection(task);
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try ns.commit("test.e5-c1");
+}
+
+test "native_certification. E5 C4 supersedeWork detaches imported work marker key" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(scratch, "e5-c4-parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, scratch, task, true);
+    const staged = try stageDeferredWork(&service, scratch, task, program);
+    const subject: certification.Subject = .{ .task = task, .work = staged.work };
+    const publisher = certification.request_stage.Publisher.of(subject, .work);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    const addr = task ++ staged.work ++ [1]u8{1};
+    const stage_k = @backingInt(certification.Kind.request_stage);
+    const arrival_k = @backingInt(certification.Kind.adaptive_arrival);
+    try store.putCertification(stage_k, &addr, std.mem.asBytes(&staged.key));
+    try store.putCertification(arrival_k, &task, std.mem.asBytes(&staged.key));
+    try ns.commit("test.e5-c4-marker");
+    const next = (try service.workspaceWork(scratch, task, staged.work)).value;
+    _ = try service.workspaceControl(
+        scratch,
+        "e5-c4-park",
+        task,
+        staged.work,
+        next.execution_revision,
+        next.control_revision,
+        .park,
+    );
+    try ns.barrier();
+    try std.testing.expectEqual(null, try owner.selection(task));
+    const got = try certification.request_stage.stagedKey(scratch, store, publisher);
+    try std.testing.expectEqual(null, got);
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        certification.request_stage.loadFor(scratch, store, publisher),
+    );
+}
+
+test "native_certification. E5 C5 deferred workspaceStart keeps selection and base count" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(scratch, "e5-c5-parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, scratch, task, false);
+    for (0..certification.probation + 2) |i| {
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        const name = try label(scratch, "e5-c5-warm", i);
+        _ = try service.workspaceStart(scratch, name, task, program, &.{}, .{});
+        _ = try drain(&service);
+    }
+    const before_base = (try owner.statistics(scratch)).base_publications;
+    for (0..6) |i| {
+        owner.frozen = owner.now() + 1000 * slice_charge;
+        owner.hold = true;
+        owner.probe.replay_allocator = std.testing.failing_allocator;
+        defer owner.probe.replay_allocator = null;
+        const name = try label(scratch, "e5-c5-start", i);
+        const opened = try service.workspaceStart(scratch, name, task, program, &.{}, .{});
+        owner.probe.replay_allocator = null;
+        owner.hold = false;
+        const id = opened.receipt.workspace.?;
+        const work = (try service.workspaceWork(scratch, task, id)).value;
+        try std.testing.expectEqual(.certification_deferred, work.blocker.?);
+        try std.testing.expectEqual(
+            before_base,
+            (try owner.statistics(scratch)).base_publications,
+        );
+        if (try owner.selection(task)) |chosen| {
+            try std.testing.expect(contracts.eql(chosen.work, id));
+            try std.testing.expect(contracts.eql((try owner.ledger(task)).outstanding, chosen.key));
+            return;
+        }
+        _ = try drain(&service);
+    }
+    return error.NoAdaptiveSelection;
+}
+
+test "native_certification. E5 C6 service.park discards stale root stage for exportCheckpoint" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(scratch, "e5-c6-root", .{ 25, 5 })).receipt.task;
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    var cur = try store.decodedTask(scratch, task);
+    defer cur.deinit();
+    const key: certification.Key = .{ .origin = @splat(5), .issuer = 1, .sequence = 7 };
+    try putSyntheticStage(
+        owner,
+        .{ .task = task },
+        key,
+        cur.value.execution_revision,
+        cur.value.revision,
+    );
+    try ns.commit("test.e5-c6-stage");
+    try service.park(scratch);
+    const out_path = try std.fmt.allocPrint(scratch, "{s}.e5-c6.archive", .{owned.path});
+    _ = try service.exportCheckpoint(scratch, task, out_path);
 }
 
 test "native_certification. T-M1 a repeated Capacity records an adaptive work's dropped key" {
@@ -15706,7 +15948,7 @@ fn arrivingSelection(
     defer held.deinit();
     held.value.outer_operation = null;
     held.value.schedule = .parked;
-    held.value.blocker = .certification_incomplete;
+    held.value.blocker = .certification_deferred;
     try store.putTurnRecord(T, "controller_residual", work, task, held.value);
     var arriving_key = key;
     if (!related) arriving_key.sequence += 1;
@@ -15736,6 +15978,58 @@ fn arrivingSelection(
 test "native_certification. only a matching residual marker retains an arriving selection" {
     try reserveAlias(.related);
     try reserveAlias(.unrelated);
+}
+
+test "native_certification. E5 C2 residual marker keeps post-terminal and drops decided hold" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var ns = try native.Namespace.open(a, std.testing.io, try fixture.path("e5-c2-res"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    const task = try submit(&service, a, "e5-c2", text("e5-c2"));
+    const subject: certification.Subject = .{ .task = task, .work = @splat(0) };
+    const estimate = std.time.ns_per_ms;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, any_pair, estimate, owner.now()));
+    const key = (try reselect(owner, subject, any_pair, estimate)) orelse return error.NoSelection;
+    owner.certifier().release.?(owner.certifier().context, key);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    try retainAlias(owner, subject, key, any_pair);
+    const T = native.testing.state.ControllerResidual;
+    const raw = (try store.recordBytes(a, "controller_residual", subject.work.?, task)).?;
+    defer a.free(raw);
+    var held = try contracts.decodeOwned(T, a, raw);
+    defer held.deinit();
+    held.value.outer_operation = null;
+    held.value.schedule = .parked;
+    held.value.blocker = .certification_deferred;
+    try store.putTurnRecord(T, "controller_residual", subject.work.?, task, held.value);
+    const publisher = certification.request_stage.Publisher.of(subject, .residual);
+    try certification.request_stage.importParked(a, store, task, &.{
+        .{ .child = publisher.child, .key = key },
+    });
+    const arrival = @backingInt(certification.Kind.adaptive_arrival);
+    try store.putCertification(arrival, &task, std.mem.asBytes(&key));
+    var root = try store.decodedTask(a, task);
+    defer root.deinit();
+    var done = root.value;
+    const prev = done.revision;
+    done.revision += 1;
+    done.outcome_kind = .completed;
+    try store.putTask(done, prev);
+    try owner.pruneSelection(task);
+    try std.testing.expect(contracts.eql((try owner.selection(task)).?.key, key));
+    held.value.blocker = .certification_incomplete;
+    try store.putTurnRecord(T, "controller_residual", subject.work.?, task, held.value);
+    try owner.pruneSelection(task);
+    try std.testing.expectEqual(null, try owner.selection(task));
+    try ns.commit("test.e5-c2");
 }
 
 fn retainAlias(

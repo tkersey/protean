@@ -438,25 +438,54 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             lifecycle.observer_active = activeObserver(self, observed_work.value);
             return lifecycle;
         }
+        fn placementAttemptOpen(
+            self: *Self,
+            pending: ?state.OuterOperation,
+        ) !?@import("../certification.zig").Id {
+            const held = pending orelse return null;
+            const attempt = held.attempt orelse return null;
+            if (self.certifier) |owner| {
+                const pair: @import("../certification.zig").Pair = .{
+                    .artifact = attempt.artifact,
+                    .compiler = attempt.compiler,
+                    .code = attempt.code,
+                };
+                if (try owner.fenced(pair)) return null;
+            }
+            return attempt.key;
+        }
         fn placementObservedAttempt(
             self: *Self,
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
             work: @import("../workspace_state.zig").Work,
         ) !@import("../placement.zig").ObservedAttempt {
-            if (work.outer_operation) |pending| if (pending.attempt) |attempt|
-                return .{ .open = attempt.key };
-            if (work.guard) |guard| if (guard.reference_operation) |pending|
-                if (pending.attempt) |attempt|
-                    return .{ .open = attempt.key };
+            if (work.terminal()) return .none;
+            if (try placementAttemptOpen(self, work.outer_operation)) |key|
+                return .{ .open = key };
+            if (work.guard) |guard| {
+                if (try placementAttemptOpen(self, guard.reference_operation)) |k|
+                    return .{ .open = k };
+            }
+            if (state.Blocker.certificationDecided(work.blocker)) return .none;
             const stages = @import("request_stage.zig");
             const publisher = stages.Publisher.of(.{
                 .task = subject.task,
                 .work = subject.work,
             }, .work);
-            if (try stages.stagedKey(a, store(self), publisher)) |key|
-                return .{ .open = key };
-            return .none;
+            var saved = stages.loadFor(a, store(self), publisher) catch |err| {
+                if (err != error.PrivateStageUnavailable) return err;
+                if (try stages.stagedKey(a, store(self), publisher)) |key|
+                    return .{ .open = key };
+                return .none;
+            } orelse return .none;
+            defer saved.deinit();
+            const key = saved.value.key orelse return .none;
+            if (saved.value.stale(work.control_revision) or
+                saved.value.revision != work.execution_revision) return .none;
+            if (self.certifier) |owner| if (try owner.fenced(saved.value.pair.toPair()))
+                return .none;
+            return .{ .open = key };
         }
         fn placementCurrentWorkState(
             self: *Self,

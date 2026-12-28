@@ -2491,7 +2491,7 @@ pub const Owner = struct {
                 var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
                     return false;
                 defer row.deinit();
-                return row.value.phase == .ready;
+                return row.value.phase == .preparing;
             },
             .residual => {
                 const T = state.ControllerResidual;
@@ -2500,7 +2500,7 @@ pub const Owner = struct {
                     return false;
                 defer row.deinit();
                 return !residualTerminal(row.value) and
-                    !state.Blocker.certification(row.value.blocker) and
+                    !state.Blocker.certificationDecided(row.value.blocker) and
                     !stage.stale(row.value.control_revision) and
                     stage.revision == row.value.execution_revision;
             },
@@ -2537,16 +2537,16 @@ pub const Owner = struct {
                 var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
                     return false;
                 defer row.deinit();
-                return row.value.phase == .ready;
+                return row.value.phase == .preparing;
             },
             .residual => {
-                if (task.terminal()) return false;
                 const T = state.ControllerResidual;
                 const id = child.work;
                 var row = try parkRecord(T, "controller_residual", store, a, id, task.id) orelse
                     return false;
                 defer row.deinit();
-                return !residualTerminal(row.value);
+                return !residualTerminal(row.value) and
+                    !state.Blocker.certificationDecided(row.value.blocker);
             },
             .work => {
                 const T = @import("workspace_state.zig").Work;

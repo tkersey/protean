@@ -231,7 +231,8 @@ pub fn under(stored: ?state.CutRecord, premise: state.Digest, voided: bool) stat
 
 pub fn follows(after: kosmos.Capsule.Record, before: kosmos.Capsule.Record) bool {
     return contracts.eql(after.provenance, before.provenance) and
-        after.outer_revision > before.outer_revision;
+        after.outer_revision > before.outer_revision and
+        (after.guest_revision == before.guest_revision or after.guest_revision == 0);
 }
 
 pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutRecord {
@@ -1294,7 +1295,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const moved = record orelse return false;
             var prior = try position(self, a, held.capsule, held.revision);
             defer prior.deinit();
-            return follows(moved, prior.record().?);
+            const prior_rec = prior.record().?;
+            if (!follows(moved, prior_rec)) return false;
+            if (after.origin == held.origin)
+                return moved.guest_revision == prior_rec.guest_revision;
+            return after.origin >= held.revision and moved.guest_revision == 0;
         }
         pub fn stamp(
             self: *Self,

@@ -468,18 +468,26 @@ pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Pu
 }
 
 pub fn supersedeWork(
-    owner: *cert.Owner,
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
     work: @import("../workspace_state.zig").Work,
 ) !void {
-    if (!owner.holds(work.task)) return;
+    const held_owner = if (owner) |held| if (held.holds(work.task)) held else null else null;
     const subject: cert.Subject = .{ .task = work.task, .work = work.id };
     const publisher: Publisher = .of(subject, .work);
     if (!state.Blocker.certification(work.blocker))
-        return supersedeStaged(owner.namespace, owner, publisher);
-    const store = &owner.namespace.store;
-    var saved = load(owner.allocator, store, subject) catch |err| switch (err) {
+        return supersedeStaged(namespace, held_owner, publisher);
+    const store = &namespace.store;
+    const a = namespace.allocator;
+    var saved = load(a, store, subject) catch |err| switch (err) {
         error.PrivateStageUnavailable => {
-            try owner.pruneSelection(work.task);
+            const raw = try bytesFor(a, store, publisher) orelse return;
+            defer a.free(raw);
+            if (try rowKey(a, publisher, raw)) |key| {
+                const id = Address.of(publisher);
+                try store.putCertification(stage_kind, id.slice(), &.{});
+                if (held_owner) |held| try retireStaged(held, subject, key, null);
+            } else if (held_owner) |held| try held.pruneSelection(work.task);
             return;
         },
         else => return err,
@@ -487,9 +495,9 @@ pub fn supersedeWork(
     defer saved.deinit();
     if (saved.value.control_revision != null) {
         saved.value.control_revision = null;
-        try saved.value.put(owner.allocator, store, publisher);
+        try saved.value.put(a, store, publisher);
     }
-    try retireStaged(owner, subject, saved.value.key, null);
+    if (held_owner) |held| try retireStaged(held, subject, saved.value.key, null);
 }
 
 pub fn supersedeStale(

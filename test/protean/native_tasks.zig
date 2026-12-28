@@ -18139,15 +18139,21 @@ test "T-m6 root a forged reset that names an unpublished earlier capsule is reje
     var walk: S6bWalk = try .of(&fixture, lives.id);
     const last = try walk.refused(lives.before[2], 2);
     for ([_]native.testing.state.Reference{ lives.before[1], lives.after.capsule }) |named| {
-        var reset = last;
-        reset.reopens = 0;
-        reset.at = try walk.at(named);
-        if (contracts.eql(named, lives.after.capsule)) reset.at.?.origin = lives.after.origin;
-        try std.testing.expectError(error.InvalidArchive, walk.admitted(last, reset, false));
-        try std.testing.expectError(error.InvalidArchive, walk.carried(last, reset));
-        var refused = reset;
-        refused.refusals += 1;
-        try std.testing.expectError(error.InvalidArchive, walk.admitted(last, refused, false));
+        const origins = if (contracts.eql(named, lives.after.capsule))
+            [_]u64{ 1, 2, lives.after.origin }
+        else
+            [_]u64{ 1, 1, 1 };
+        for (origins) |origin| {
+            var reset = last;
+            reset.reopens = 0;
+            reset.at = try walk.at(named);
+            reset.at.?.origin = origin;
+            try std.testing.expectError(error.InvalidArchive, walk.admitted(last, reset, false));
+            try std.testing.expectError(error.InvalidArchive, walk.carried(last, reset));
+            var refused = reset;
+            refused.refusals += 1;
+            try std.testing.expectError(error.InvalidArchive, walk.admitted(last, refused, false));
+        }
     }
 }
 

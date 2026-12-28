@@ -5034,6 +5034,60 @@ fn jointHistory(tape: *History.Tape, steps: u8) !void {
     try std.testing.expect(try home.taskCleanupComplete(a, finished));
 }
 
+test "native_certification. E5 C3 remote observed_attempt ignores decided and parked work stages" {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const stop = try startMovedCancelledWork(&route, task);
+    const work_id = stop.value.subject.work.?;
+    const deferred = try applyCleanup(&route, stop, .deferred);
+    try std.testing.expect(!deferred.explicitly_parked);
+    const key: certification.Key = .{ .origin = @splat(9), .issuer = 1, .sequence = 42 };
+    const stage_k = @backingInt(certification.Kind.request_stage);
+    const addr = task ++ work_id ++ [1]u8{1};
+    {
+        const remote = try route.at(1);
+        const before = (try remote.service.workspaceWork(a, task, work_id)).value;
+        try remote.namespace.store.begin();
+        defer remote.namespace.store.rollback();
+        try remote.namespace.store.putCertification(stage_k, &addr, std.mem.asBytes(&key));
+        try remote.namespace.commit("test.e5-c3-marker");
+        _ = try remote.service.workspaceControl(
+            a,
+            "e5-c3-park",
+            task,
+            work_id,
+            before.execution_revision,
+            before.control_revision,
+            .park,
+        );
+    }
+    const parked = try inspectRemoteWork(&route, task, work_id, "e5-c3-inspect-parked");
+    try std.testing.expectEqual(.none, parked.observed_attempt);
+    {
+        const remote = try route.at(1);
+        var held = (try remote.service.workspaceWork(a, task, work_id)).value;
+        try remote.namespace.store.begin();
+        defer remote.namespace.store.rollback();
+        try remote.namespace.store.putCertification(stage_k, &addr, std.mem.asBytes(&key));
+        held.blocker = .certification_incomplete;
+        try remote.namespace.store.putTurnRecord(
+            native.workspace.Work,
+            "workspace_work",
+            work_id,
+            task,
+            held,
+        );
+        try remote.namespace.commit("test.e5-c3-decided");
+    }
+    const decided = try inspectRemoteWork(&route, task, work_id, "e5-c3-inspect-decided");
+    try std.testing.expectEqual(.none, decided.observed_attempt);
+}
+
 test "native_certification. generated child histories preserve custody through progress" {
     var tape = History.Tape.replay(&.{ 2, 0, 1, 0, 1 });
     errdefer tape.report();

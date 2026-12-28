@@ -589,6 +589,13 @@ pub const Preparations = struct {
         job.run();
     }
 
+    pub fn hasFinished(self: *const Preparations) bool {
+        for (self.running.items) |job| {
+            if (job.phase.load(.acquire) == .finished) return true;
+        }
+        return false;
+    }
+
     fn collect(self: *Preparations) !bool {
         var progressed = false;
         var index: usize = 0;

@@ -37225,3 +37225,173 @@ fn workspaceHistory(tape: *History.Tape, steps: u8) !void {
 test "workspace commands preserve cleanup across refusal and restart" {
     try History.check(workspaceHistory, .workspace, 12, &.{ 0xdecade, 1270 });
 }
+
+fn checkIncompatibleCancelOwned(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task1 = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const started = try service.workspaceStart(
+        a,
+        "e5-c9-child",
+        task1,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const child_id = started.receipt.workspace.?;
+    const task2 = (try service.submit(a, "e5-c9-second", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var child_row = (try service.workspaceWork(a, task1, child_id)).value;
+    child_row.blocker = .publication_refused;
+    const store = &fixture.namespace.store;
+    {
+        try store.begin();
+        defer store.rollback();
+        var row = try store.decodedTask(a, task1);
+        defer row.deinit();
+        var incompatible = row.value;
+        const prev = incompatible.revision;
+        incompatible.revision += 1;
+        incompatible.runtime_identity[0] ^= 0xff;
+        try store.putTask(incompatible, prev);
+        try store.putTurnRecord(
+            native.workspace.Work,
+            "workspace_work",
+            child_id,
+            task1,
+            child_row,
+        );
+        try fixture.namespace.commit("test.e5-c9-incompat");
+    }
+    try service.cancelOwned(a, "e5-c9-shutdown", "stop");
+    const after1 = (try service.task(a, task1)).value;
+    const after2 = (try service.task(a, task2)).value;
+    try std.testing.expectEqual(.incompatible_profile, after1.blocker.?);
+    try std.testing.expect(after2.cancellation != null);
+}
+
+test "T-m6 E5 C9 cancelOwned skips profile-incompatible local children and cancels sibling tasks" {
+    try withContextOwner(checkIncompatibleCancelOwned);
+}
+
+fn writeResidualEvent(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    row: native.testing.state.ControllerResidual,
+    create: bool,
+) !void {
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    if (create) {
+        try store.createRecord(
+            native.testing.state.ControllerResidual,
+            "controller_residual",
+            row.id,
+            task,
+            row,
+        );
+    } else {
+        try store.putTurnRecord(
+            native.testing.state.ControllerResidual,
+            "controller_residual",
+            row.id,
+            task,
+            row,
+        );
+    }
+    var parent = (try store.decodedTask(a, task)).value;
+    parent.revision += 1;
+    parent.event_high += 1;
+    const obs = native.testing.state.ControllerResidualObservation.from(row);
+    const pub_item: native.testing.state.SubjectPublication = .{ .residual = .{
+        .value = obs,
+        .occurrence = null,
+        .cut = row.cut,
+    } };
+    const data_bytes = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
+        std.fmt.bytesToHex(row.id, .lower),
+    });
+    const ev: native.testing.state.Event = .{
+        .kind = .workspace_progress,
+        .task = task,
+        .seq = parent.event_high,
+        .revision = parent.revision,
+        .data = .{ .bytes = data_bytes },
+        .subject_publications = .{ .items = &.{pub_item} },
+    };
+    try store.putEvent(ev);
+    try store.putTask(parent, parent.revision - 1);
+    try fixture.namespace.commit("test.e5-c7");
+}
+
+fn checkResidualHoldAndStaleCancel(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e5-c7-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    _ = try service.requestCancel(a, "e5-c7-cancel", task, "stop");
+    const store = &fixture.namespace.store;
+    const res_id: [32]u8 = @splat(0x7a);
+    const ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject("residual");
+        try fixture.namespace.commit("test.e5-c7-ref");
+        break :blk stored;
+    };
+    const Residual = native.testing.state.ControllerResidual;
+    var row: Residual = .{
+        .id = res_id,
+        .task = task,
+        .controller = @splat(1),
+        .succession = @splat(2),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .yielded,
+        .current_occurrence = null,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .cancellation_applied = true,
+        .blocker = .certification_mismatch,
+    };
+    try writeResidualEvent(fixture, a, task, row, true);
+    _ = try service.pump(a);
+    const held_bytes = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
+    const held = (try contracts.decodeOwned(Residual, a, held_bytes)).value;
+    try std.testing.expectEqual(.certification_mismatch, held.blocker.?);
+    try std.testing.expectEqual(@as(u64, 1), held.control_revision);
+    row.blocker = .publication_refused;
+    row.cut = .{
+        .premises = @splat(3),
+        .class = .transient,
+        .refusals = 3,
+        .cancel = false,
+    };
+    try writeResidualEvent(fixture, a, task, row, false);
+    _ = try service.pump(a);
+    const paused_bytes = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
+    const paused = (try contracts.decodeOwned(Residual, a, paused_bytes)).value;
+    try std.testing.expectEqual(.publication_refused, paused.blocker.?);
+    try std.testing.expectEqual(@as(u32, 3), paused.cut.?.refusals);
+    try std.testing.expectEqual(@as(u64, 1), paused.control_revision);
+}
+
+test "T-m6 E5 C7 automatic residual cancel respects certification holds and stale refusal pauses" {
+    try withContextOwner(checkResidualHoldAndStaleCancel);
+}

@@ -658,6 +658,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             try requireCustody(self, a, value.id, null);
             try persist(self, a, value, latest.revision, "controller.boot-held", .preserve);
+            if (self.certifier) |owner| {
+                if (state.Blocker.certificationDecided(value.blocker)) {
+                    try store(self).begin();
+                    defer store(self).rollback();
+                    try owner.pruneSelection(value.id);
+                    try self.namespace.commit("controller.boot-held-prune");
+                }
+            }
             runnableRemove(self, value.id);
             return .waiting;
         }

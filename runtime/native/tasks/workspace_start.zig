@@ -499,8 +499,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (blocker) |reason|
                 try stage.bindInitialCheckpoint(a, store(self), request, &saved, reason);
             defer if (saved.runtime_trace) |trace| a.free(trace.dependencies.items);
-            try Execution.workspaceCertify(self, saved, released);
-            try writeWorkspaceWork(self, &saved, .create);
+            try persistStartedWork(self, &saved, released, blocker);
             try createCustody(self, a, start.task_id, id);
             try workspaceStartRelated(self, start, parent, predecessor, id);
             return workspaceCommitStartedWork(
@@ -513,6 +512,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 saved,
                 request,
             );
+        }
+        fn persistStartedWork(
+            self: *Self,
+            saved: *workspace.Work,
+            released: cuts.Released,
+            blocker: ?state.Blocker,
+        ) !void {
+            if (blocker == null) try Execution.workspaceCertify(self, saved.*, released);
+            try writeWorkspaceWork(self, saved, .create);
+            if (state.Blocker.certificationDecided(blocker))
+                try stage.supersedeWork(self.namespace, self.certifier, saved.*);
         }
         fn workspaceStartRequest(
             a: std.mem.Allocator,

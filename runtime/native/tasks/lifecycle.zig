@@ -732,6 +732,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try store(self).begin();
                 defer store(self).rollback();
                 try event(self, &value, .parked, "{}");
+                try certification.request_stage.supersedeStale(
+                    self.namespace,
+                    self.certifier,
+                    .{ .task = value.id },
+                    value.revision,
+                    null,
+                );
+                if (value.controller_succession) |boot|
+                    try certification.request_stage.supersedeStale(
+                        self.namespace,
+                        self.certifier,
+                        .of(.{ .task = value.id, .work = boot }, .boot),
+                        value.revision,
+                        null,
+                    );
                 try persist(self, a, value, previous, "task.park", .preserve);
                 const Scheduling = @import("scheduling.zig").Operations(Types, Self);
                 Scheduling.removeRoot(self, id);

@@ -237,7 +237,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             const Row = workspace.Work;
             const a = self.allocator;
-            var prior: ?contracts.Decoded(Row) = if (self.certifier != null)
+            var prior: ?contracts.Decoded(Row) = if (self.certifier != null or mode != .refusal)
                 try Programs.retainedWorkspaceWork(self, a, work.task, work.id)
             else
                 null;
@@ -249,7 +249,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .hold => state.Blocker.certificationDecided(work.blocker),
                 .refusal => false,
             };
-            if (superseded) try certification.request_stage.supersedeWork(self.certifier.?, work);
+            if (superseded) try certification.request_stage.supersedeWork(
+                self.namespace,
+                self.certifier,
+                work,
+            );
+            const owner = self.certifier orelse return;
             const keys = certification.workAttempts;
             const before = keys(stored.value);
             const after = keys(work);
@@ -260,7 +265,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 &after,
             );
             const subject: certification.Subject = .{ .task = work.task, .work = work.id };
-            try self.certifier.?.retireDisplaced(subject, &before, &after);
+            try owner.retireDisplaced(subject, &before, &after);
         }
         pub fn publishObservation(
             self: *Self,

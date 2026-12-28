@@ -420,6 +420,12 @@ pub const Realizations = struct {
         return false;
     }
 
+    pub fn hasReady(self: *Realizations) bool {
+        if (self.queued() != 0) return true;
+        for (self.jobs) |slot| if (slot) |job| if (job.finished()) return true;
+        return false;
+    }
+
     pub fn blocks(self: *const Realizations, subject: workspace.Subject) bool {
         for (self.jobs) |slot| if (slot) |job| {
             if (job.finished()) continue;

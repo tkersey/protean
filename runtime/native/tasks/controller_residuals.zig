@@ -589,18 +589,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             if (value.execution_revision != execution) try Refusals.discardRequest(self, subject);
-            if (command == .dispose) {
-                const expected = rearmed.?.state.settled_reply.reply;
-                try Cleanup.answer(store(self), Publish, task_id, command.dispose, expected);
-            } else if (rearmed) |pending| {
-                if (!refused) try Cleanup.rearmResidual(
-                    store(self),
-                    Publish,
-                    id,
-                    pending.binding(task_id),
-                );
-            }
-            try ControllerState.putResidual(self, value);
+            try persistResidualControl(self, value, execution, command, rearmed, refused);
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -626,6 +615,34 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.execution_revision != execution) Scheduling.unpace(self, subject);
             if (value.schedule != .parked) Scheduling.claim(self, task_id);
             return admitted;
+        }
+        fn persistResidualControl(
+            self: *Self,
+            value: state.ControllerResidual,
+            execution: u64,
+            command: workspace.ResidualCommand,
+            rearmed: ?occurrence.Occurrence,
+            refused: bool,
+        ) !void {
+            if (command == .dispose) {
+                const expected = rearmed.?.state.settled_reply.reply;
+                try Cleanup.answer(store(self), Publish, value.task, command.dispose, expected);
+            } else if (rearmed) |pending| if (!refused) try Cleanup.rearmResidual(
+                store(self),
+                Publish,
+                value.id,
+                pending.binding(value.task),
+            );
+            try ControllerState.putResidual(self, value);
+            if (value.execution_revision == execution and
+                !state.Blocker.certification(value.blocker))
+                try @import("request_stage.zig").supersedeStale(
+                    self.namespace,
+                    self.certifier,
+                    .of(.{ .task = value.task, .work = value.id }, .residual),
+                    value.control_revision,
+                    null,
+                );
         }
         pub fn residualProvenance(
             value: state.ControllerResidual,
@@ -1178,6 +1195,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             try requireCustody(self, a, latest.id, null);
             try ControllerState.putResidual(self, residual);
+            if (self.certifier) |owner| if (state.Blocker.certificationDecided(residual.blocker))
+                try owner.pruneSelection(latest.id);
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, latest.revision, "controller.residual-held", .preserve);
             Scheduling.withdraw(self, .{ .task = latest.id, .residual = residual.id });
