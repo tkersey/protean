@@ -1047,10 +1047,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
         ) !bool {
             if (work.schedule != .parked) return true;
-            if (work.blocker != .certification_deferred or work.cancellation == null or
-                parent.cancellation == null or !try hasLocalCustody(self, a, parent.id, null))
+            if (work.blocker != .certification_deferred or
+                !try hasLocalCustody(self, a, parent.id, null))
                 return false;
-            return try Recovery.cancellationIntent(self, a, work, parent.event_high) == .retry;
+            if (work.cancellation != null and parent.cancellation != null and
+                try Recovery.cancellationIntent(self, a, work, parent.event_high) == .retry)
+                return true;
+            return Succession.deferredConversion(self, a, parent, work);
         }
         pub fn workspaceContinuation(value: workspace.Work) data.invocation.Control {
             if (value.cancellation != null and !value.cancellation_applied) return .{ .cancel = .{
@@ -2079,7 +2082,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = .parked;
             value.blocker = blocker;
             if (operation_id == null and command == null and blocker == .certification_deferred and
-                value.cancellation != null and contracts.eql(value, saved.value))
+                contracts.eql(value, saved.value) and
+                (value.cancellation != null or
+                    try Succession.deferredConversion(self, a, latest, value)))
             {
                 try requireCustody(self, a, value.task, value.id);
                 Scheduling.deferComparison(self, .{ .task = value.task, .work = value.id });

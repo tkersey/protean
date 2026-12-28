@@ -19938,6 +19938,7 @@ pub const ReconstructionCase = enum {
     boot_refused_lift,
     conversion_refused,
     conversion_refused_memory,
+    conversion_deferred,
     residual_outer,
     residual_refused,
     residual_refused_cancel,
@@ -20103,6 +20104,34 @@ test "WORK-C07 a refused conversion start fails its succession with the reason" 
 
 test "WORK-C07 a memory refusal at a conversion start never fails the host" {
     try reconstructionContinuity(null, .conversion_refused_memory);
+}
+
+test "WORK-C07 deferred certification on controller conversion retries lawfully" {
+    try History.check(conversionHistory, .conversion, 1, &.{ 2, 7, 22, 1, 5, 14, 15, 10, 3 });
+}
+
+fn conversionHistory(tape: *History.Tape, _: u8) !void {
+    const stage: ConversionDeferred.Stage = if (try tape.choose(2) == 0) .start else .yield;
+    const fault_err: anyerror = switch (try tape.choose(3)) {
+        0 => error.Busy,
+        1 => error.RegistryFull,
+        2 => error.OutOfMemory,
+        else => unreachable,
+    };
+    const action: ConversionDeferred.Action = switch (try tape.choose(7)) {
+        0 => .single,
+        1 => .repeat_paced,
+        2 => .reopen,
+        3 => .explicit_park,
+        4 => .cancel_deferred,
+        5 => .stale_message,
+        6 => .non_deferred_refusal,
+        else => unreachable,
+    };
+    ConversionDeferred.state = .{ .stage = stage, .fault = fault_err, .action = action };
+    defer ConversionDeferred.state = null;
+    try reconstructionContinuity(null, .conversion_deferred);
+    try std.testing.expect(ConversionDeferred.state.?.verified);
 }
 
 test "WORK-C07 a blocked boot resumes, counts reopens and reports its refusal" {
@@ -24638,6 +24667,7 @@ fn reconstructionExecution(fixture: anytype) !bool {
         if (try s6eBootCell(fixture, frame, &current)) return true;
         if (try reconstructionBootRefused(fixture, frame, &current)) return true;
         if (try reconstructionConversionRefused(fixture, frame, &current)) return true;
+        if (try reconstructionConversionDeferred(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
         try reconstructionProcessCrash(fixture, frame, &current);
@@ -25475,6 +25505,331 @@ fn reconstructionConversionRefused(
 fn expectDistinctReason(diagnostic: anytype) !void {
     try std.testing.expect(diagnostic.observation.bytes.len != 0);
     try std.testing.expect(!std.mem.eql(u8, diagnostic.code.bytes, diagnostic.observation.bytes));
+}
+
+const ConversionDeferred = struct {
+    const Stage = enum { start, yield };
+    const Action = enum {
+        single,
+        repeat_paced,
+        reopen,
+        explicit_park,
+        cancel_deferred,
+        stale_message,
+        non_deferred_refusal,
+    };
+    const Config = struct {
+        stage: Stage,
+        fault: anyerror,
+        action: Action,
+        injected: bool = false,
+        verified: bool = false,
+    };
+
+    var state: ?Config = null;
+    var remaining: u32 = 0;
+    var injected_err: anyerror = error.Busy;
+
+    fn failRelease() anyerror!void {
+        if (remaining == 0) return;
+        remaining -= 1;
+        return injected_err;
+    }
+
+    fn clearComparisonWait(service: anytype, task: [16]u8, work: [32]u8) ?*i96 {
+        const Subject = @TypeOf(service.runnable.items(.subject)[0]);
+        const subject: Subject = .{ .task = task, .work = work };
+        for (service.runnable.items(.subject), 0..) |item, index| {
+            if (contracts.eql(item, subject))
+                return &service.runnable.items(.comparison_after)[index];
+        }
+        return null;
+    }
+};
+
+const DeferredConversionWork = struct {
+    id: [32]u8,
+    execution_revision: u64,
+    control_revision: u64,
+    schedule: native.testing.state.Schedule,
+    blocker: ?native.testing.state.Blocker,
+};
+
+fn pumpUntilConversionDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: ?[32]u8,
+) !DeferredConversionWork {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    for (0..64) |_| {
+        _ = try fixture.service.pump(frame);
+        const op = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        const target = work_id orelse op.conversion_work orelse continue;
+        var work = try fixture.service.workspaceWork(frame, fixture.task, target);
+        defer work.deinit();
+        if (work.value.blocker == .certification_deferred) return .{
+            .id = work.value.id,
+            .execution_revision = work.value.execution_revision,
+            .control_revision = work.value.control_revision,
+            .schedule = work.value.schedule,
+            .blocker = work.value.blocker,
+        };
+    }
+    return error.ConversionNotDeferred;
+}
+
+fn checkConversionDeferredPaced(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    work_id: [32]u8,
+) !void {
+    const before_event = (try fixture.service.task(frame, fixture.task)).value.event_high;
+    _ = try fixture.service.pump(frame);
+    _ = try fixture.service.pump(frame);
+    try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    const after_event = (try fixture.service.task(frame, fixture.task)).value.event_high;
+    try std.testing.expectEqual(before_event, after_event);
+    try std.testing.expect(fixture.service.shutdownWaiting());
+    try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    const wait = ConversionDeferred.clearComparisonWait(
+        fixture.service,
+        fixture.task,
+        work_id,
+    ) orelse return error.MissingComparisonWait;
+    try std.testing.expect(wait.* > 0);
+    wait.* = 0;
+}
+
+fn checkForgedSpontaneousAfterPark(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    seq: u64,
+) !void {
+    var facts = try fixture.service.prepareWorkspaceValidation(fixture.task);
+    defer facts.deinit();
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &fixture.task }, .{ .integer = @intCast(seq) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    const Event = native.testing.state.Event;
+    var ev = (try contracts.decodeOwned(Event, frame, try events.bytes(0))).value;
+    ev.kind = .workspace_progress;
+    ev.workspace_command = null;
+    const encoded = try contracts.encodeOwned(Event, frame, ev);
+    const ref = try store.putObject(encoded);
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &ref.digest }, .{ .blob = &fixture.task }, .{ .integer = @intCast(seq) },
+    });
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture.service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(frame, fixture.task, .{
+        .digest = manifest,
+        .bytes = fixture.service.assets.manifest.len,
+    });
+    const validated = fixture.service.validateWorkspaceRecordsPrepared(
+        frame,
+        fixture.task,
+        index.records.items,
+        &facts,
+    );
+    try std.testing.expectError(error.InvalidArchive, validated);
+}
+
+fn checkConversionExplicitPark(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    deferred: DeferredConversionWork,
+) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "park-deferred-conversion",
+        fixture.task,
+        deferred.id,
+        deferred.execution_revision,
+        deferred.control_revision,
+        .park,
+    );
+    for (0..8) |_| try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    const still = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
+    try std.testing.expectEqual(.preparing, still.phase);
+    try std.testing.expectEqual(null, still.diagnostic);
+    const parked = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expectEqual(.certification_deferred, parked.blocker.?);
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "advance-parked-conversion",
+        fixture.task,
+        parked.id,
+        parked.execution_revision,
+        parked.control_revision,
+        .advance,
+    );
+    const advanced = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try checkForgedSpontaneousAfterPark(fixture, frame, advanced.event_watermark);
+}
+
+fn checkConversionTerminalOutcome(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    expected_phase: @FieldType(native.testing.state.ControllerSuccession, "phase"),
+    expected_code: []const u8,
+) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    for (0..256) |_| {
+        _ = try fixture.service.pump(frame);
+        const op = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (op.diagnostic != null) {
+            try std.testing.expectEqual(expected_phase, op.phase);
+            try std.testing.expectEqualStrings(expected_code, op.diagnostic.?.code.bytes);
+            try fixture.service.validateWorkspace(frame, fixture.task);
+            return;
+        }
+    }
+    return error.SuccessionDidNotFinish;
+}
+
+fn checkConversionNonDeferredRefusal(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: [32]u8,
+) !bool {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 3 };
+    for (0..64) |_| {
+        const Subject = @TypeOf(fixture.service.runnable.items(.subject)[0]);
+        const target: Subject = .{ .task = fixture.task, .work = work_id };
+        for (fixture.service.runnable.items(.subject), 0..) |item, index| {
+            if (contracts.eql(item, target)) fixture.service.runnable.items(.until)[index] = 0;
+        }
+        _ = try fixture.service.pump(frame);
+        var work = try fixture.service.workspaceWork(frame, fixture.task, work_id);
+        defer work.deinit();
+        if (work.value.blocker == .publication_refused) break;
+    } else return error.ConversionNotRefused;
+    refusals.* = .{};
+    try checkConversionTerminalOutcome(fixture, frame, id, .failed, "ControllerConversionBlocked");
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn checkConversionCancelDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work: native.workspace.Work,
+) !bool {
+    const owner = fixture.service.certifier.?;
+    ConversionDeferred.remaining = 1;
+    owner.probe.releasing = ConversionDeferred.failRelease;
+    defer owner.probe.releasing = null;
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "cancel-conversion-deferred",
+        fixture.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "Cancel conversion under deferral" } },
+    );
+    owner.probe.releasing = null;
+    try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, work.id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null);
+    try checkConversionTerminalOutcome(fixture, frame, id, .failed, "ControllerConversionCanceled");
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn reconstructionConversionDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    current: anytype,
+) !bool {
+    if (fixture.scenario != .conversion_deferred) return false;
+    const cfg = &(ConversionDeferred.state orelse return false);
+    if (cfg.injected) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const op = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
+    if (op.phase != .preparing) return false;
+    const need_work = cfg.stage == .yield or cfg.action == .cancel_deferred or
+        cfg.action == .non_deferred_refusal;
+    if (need_work) {
+        const wid = op.conversion_work orelse return false;
+        const work = (try fixture.service.workspaceWork(frame, fixture.task, wid)).value;
+        if (work.terminal()) return false;
+        cfg.injected = true;
+        ConversionDeferred.injected_err = cfg.fault;
+        if (cfg.action == .non_deferred_refusal)
+            return checkConversionNonDeferredRefusal(fixture, frame, id, wid);
+        if (cfg.action == .cancel_deferred)
+            return checkConversionCancelDeferred(fixture, frame, id, work);
+    } else {
+        if (op.conversion_work != null) return false;
+        cfg.injected = true;
+        ConversionDeferred.injected_err = cfg.fault;
+    }
+    return applyConversionDeferral(fixture, frame, id, op.conversion_work, cfg);
+}
+
+fn applyConversionDeferral(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: ?[32]u8,
+    cfg: *ConversionDeferred.Config,
+) !bool {
+    const deferred = blk: {
+        const owner = fixture.service.certifier.?;
+        ConversionDeferred.remaining = 1;
+        owner.probe.releasing = ConversionDeferred.failRelease;
+        defer owner.probe.releasing = null;
+        const held = try pumpUntilConversionDeferred(fixture, frame, id, work_id);
+        try std.testing.expectEqual(.parked, held.schedule);
+        try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+        try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+        if (cfg.action == .repeat_paced) {
+            ConversionDeferred.remaining = 1;
+            try checkConversionDeferredPaced(fixture, frame, held.id);
+        }
+        break :blk held;
+    };
+    if (cfg.action == .reopen) {
+        try reconstructionBootRestart(fixture, frame);
+        const task = (try fixture.service.task(frame, fixture.task)).value;
+        _ = try fixture.service.resumeTask(
+            frame,
+            "resume-deferred-conv",
+            fixture.task,
+            task.revision,
+        );
+    } else if (cfg.action == .explicit_park) {
+        try checkConversionExplicitPark(fixture, frame, id, deferred);
+    } else if (cfg.action == .stale_message) {
+        _ = try fixture.service.message(frame, "stale-during-deferred-conv", fixture.task, .{
+            .bytes = "Revise while conversion deferred",
+        });
+        try checkConversionTerminalOutcome(fixture, frame, id, .aborted, "StaleInstructions");
+        cfg.verified = true;
+        return true;
+    }
+    cfg.verified = true;
+    return false;
 }
 
 fn bootRefusal(fixture: anytype, frame: std.mem.Allocator, count: u32) !struct { i96, i96 } {
@@ -30686,6 +31041,12 @@ fn reconstructionPrograms(
                 try yieldingSuccessor(&b, module)
             else if (i == 0 and doubleYieldWait(scenario))
                 try yieldingSuccessor(&b, try yieldingSuccessor(&b, module))
+            else if (i == 1 and scenario == .conversion_deferred and
+                ConversionDeferred.state != null and
+                (ConversionDeferred.state.?.stage == .yield or
+                    ConversionDeferred.state.?.action == .cancel_deferred or
+                    ConversionDeferred.state.?.action == .non_deferred_refusal))
+                try yieldingSuccessor(&b, module)
             else
                 module,
         );

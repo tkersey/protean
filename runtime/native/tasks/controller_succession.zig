@@ -66,6 +66,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
+        const Recovery = @import("work_recovery.zig").Operations(Types, Self);
+        const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Control = @import("workspace_control.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
@@ -304,6 +306,107 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return .progressed;
         }
+        pub fn deferredConversion(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+        ) !bool {
+            if (work.blocker != .certification_deferred or work.current_occurrence != null or
+                work.terminal() or parent.cancellation != null or parent.terminal()) return false;
+            const id = parent.controller_succession orelse return false;
+            var saved = try record(
+                self,
+                state.ControllerSuccession,
+                a,
+                "controller_succession",
+                id,
+                parent.id,
+            );
+            defer saved.deinit();
+            const operation_value = saved.value;
+            if (operation_value.phase != .preparing or
+                !contracts.eql(operation_value.conversion_work, @as(?state.Digest, work.id)))
+                return false;
+            controllerCutCurrent(self, a, parent, operation_value) catch |err| switch (err) {
+                error.OutOfMemory,
+                error.StorageUnavailable,
+                error.CorruptState,
+                error.CorruptObject,
+                => return err,
+                else => return false,
+            };
+            return !try Recovery.workspaceExplicitlyParkedAt(self, a, work, parent.event_high);
+        }
+        pub fn deferredConversionAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+            watermark: u64,
+        ) !bool {
+            if (work.blocker != .certification_deferred or work.current_occurrence != null or
+                work.terminal()) return false;
+            if (try Access.workspaceStoppedAt(self, a, parent.id, watermark)) return false;
+            if (try Recovery.workspaceExplicitlyParkedAt(self, a, work, watermark)) return false;
+            var saved = try conversionSuccession(self, a, parent.id, work.id) orelse return false;
+            defer saved.deinit();
+            const operation_value = saved.value;
+            if (operation_value.phase == .rejected or operation_value.event_cut > watermark)
+                return false;
+            if (operation_value.activation_event) |at| if (watermark >= at) return false;
+            return successionCurrentAt(self, a, parent.id, operation_value.event_cut, watermark);
+        }
+        fn conversionSuccession(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            work_id: state.Digest,
+        ) !?contracts.Decoded(state.ControllerSuccession) {
+            var query = try store(self).database.prepare(
+                "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body WH" ++
+                    "ERE r.kind='controller_succession' AND r.task=?",
+                &.{.{ .blob = &task_id }},
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                var saved = try contracts.decodeOwned(
+                    state.ControllerSuccession,
+                    a,
+                    try query.bytes(0),
+                );
+                if (contracts.eql(saved.value.conversion_work, @as(?state.Digest, work_id)))
+                    return saved;
+                saved.deinit();
+            }
+            return null;
+        }
+        fn successionCurrentAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            event_cut: u64,
+            watermark: u64,
+        ) !bool {
+            const start = std.math.cast(i64, event_cut) orelse return error.InvalidArchive;
+            const end = std.math.cast(i64, watermark) orelse return error.InvalidArchive;
+            var query = try store(self).database.prepare(
+                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                    "ERE e.task=? AND e.seq>? AND e.seq<=? ORDER BY e.seq",
+                &.{ .{ .blob = &task_id }, .{ .integer = start }, .{ .integer = end } },
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                defer saved.deinit();
+                if (saved.value.root_publication != null) return false;
+                switch (saved.value.kind) {
+                    .message_queued, .controller => return false,
+                    else => {},
+                }
+            }
+            return true;
+        }
         fn pumpControllerConversion(
             self: *Self,
             a: std.mem.Allocator,
@@ -314,6 +417,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try self.workspaceWork(a, parent.id, operation_value.conversion_work.?);
             defer conversion.deinit();
             if (!conversion.value.terminal()) {
+                if (conversion.value.blocker == .certification_deferred and
+                    conversion.value.current_occurrence == null)
+                {
+                    if (try Recovery.workspaceExplicitlyParkedAt(
+                        self,
+                        a,
+                        conversion.value,
+                        parent.event_high,
+                    )) return .idle;
+                    const subject: workspace.Subject = .{
+                        .task = parent.id,
+                        .work = conversion.value.id,
+                    };
+                    if (self.runnable.find(subject, 0)) |index| {
+                        if (index < self.runnable.len) return .idle;
+                    }
+                    try Scheduling.subjectAdd(self, subject);
+                    return .progressed;
+                }
                 if (conversion.value.blocker != null or conversion.value.current_occurrence != null)
                     return controllerPreparationFailure(
                         self,

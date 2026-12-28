@@ -426,13 +426,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             child: workspace.Work,
         ) !bool {
+            return workspaceExplicitlyParkedAt(self, a, child, null);
+        }
+        pub fn workspaceExplicitlyParkedAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            child: workspace.Work,
+            watermark: ?u64,
+        ) !bool {
             if (child.schedule != .parked) return false;
             if (child.cancellation != null and state.Blocker.certificationDecided(child.blocker))
                 return true;
+            const limit: i64 = if (watermark) |seq|
+                std.math.cast(i64, seq) orelse return error.InvalidArchive
+            else
+                std.math.maxInt(i64);
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? ORDER BY e.seq DESC",
-                &.{.{ .blob = &child.task }},
+                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
+                &.{ .{ .blob = &child.task }, .{ .integer = limit } },
             );
             defer query.deinit();
             while (try query.step() == .row) {

@@ -76,6 +76,7 @@ pub const Family = enum {
     resumption,
     ping,
     membership,
+    conversion,
 };
 
 pub const Guest = enum {

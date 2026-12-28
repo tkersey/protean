@@ -34,6 +34,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
+        const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Refusals = turn_verdict.Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
@@ -181,15 +182,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const before = ctx.prior orelse return;
                     if (ctx.command != null or before.control.schedule != .parked) return;
                     const prior = ctx.initial.?.work;
-                    if (prior.blocker == .certification_deferred and prior.cancellation != null and
+                    if (prior.blocker == .certification_deferred and
                         ctx.event_value.kind == .workspace_progress and
                         ctx.item.control_revision == before.control_revision and
-                        try Recovery.cancellationIntent(
+                        ((prior.cancellation != null and try Recovery.cancellationIntent(
                             ctx.self,
                             ctx.a,
                             prior,
                             ctx.event_value.seq - 1,
-                        ) == .retry)
+                        ) == .retry) or try Succession.deferredConversionAt(
+                            ctx.self,
+                            ctx.a,
+                            ctx.parent,
+                            prior,
+                            ctx.event_value.seq - 1,
+                        )))
                     {
                         ctx.retrying_cleanup = true;
                         return;
