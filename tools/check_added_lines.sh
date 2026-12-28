@@ -11,8 +11,11 @@ fi
 base=$(git rev-parse --verify "$1^{tree}")
 head=$(git rev-parse --verify "$2^{commit}")
 
+checker=$(dirname -- "${BASH_SOURCE[0]}")/native/check_refusal.zig
+
 git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-context=0 -U2147483647 \
-    --text --no-textconv --no-color --no-ext-diff --no-renames "$base" "$head" -- ':(top)*.zig' | awk '
+    --text --no-textconv --no-color --no-ext-diff --no-renames "$base" "$head" -- ':(top)*.zig' |
+    zig run "$checker" -- --lex | awk '
     function trim(text) {
         sub(/^[ \t]+/, "", text)
         sub(/[ \t]+$/, "", text)
@@ -20,21 +23,6 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
     }
     function product(path) {
         return path ~ /^(runtime|src)\//
-    }
-    function lex(body, row,   source, token) {
-        while (match(body, /"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047|\/\/|\\\\/)) {
-            source = source substr(body, 1, RSTART - 1)
-            token = substr(body, RSTART, RLENGTH)
-            body = substr(body, RSTART + RLENGTH)
-            if (token == "//") {
-                comment[row] = body !~ /^ *(zig fmt: (on|off)|tiger: event-loop -- [^[:space:]].*)$/
-                return source
-            }
-            if (token == "\\\\") return source "_"
-            gsub(/./, "_", token)
-            source = source token
-        }
-        return source body
     }
     function append(kind, row) {
         if (code[row] ~ /^[ \t]*$/) return
@@ -219,6 +207,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         delete count
         delete added
     }
+    /^=/ { scan = substr($0, 2); scanned_row = NR + 1; next }
     /^diff --git / { flush(); header = 1; next }
     header && /^\+\+\+ / {
         path = substr($0, 5)
@@ -240,7 +229,13 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         side[row] = substr($0, 1, 1)
         sub(/\r$/, "", $0)
         text[row] = trim(substr($0, 2))
-        code[row] = lex(text[row], row)
+        code[row] = scanned_row == NR ? scan : text[row]
+        at = index(code[row], "//")
+        if (at) {
+            body = substr(code[row], at + 2)
+            comment[row] = body !~ /^ *(zig fmt: (on|off)|tiger: event-loop -- [^[:space:]].*)$/
+            code[row] = substr(code[row], 1, at - 1)
+        }
         if (side[row] != "+") append("-", row)
         if (side[row] != "-") {
             number[row] = line++
@@ -248,4 +243,4 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         }
     }
     END { flush() }
-' | zig run "$(dirname -- "${BASH_SOURCE[0]}")/native/check_refusal.zig"
+' | zig run "$checker"

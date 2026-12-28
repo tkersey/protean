@@ -170,11 +170,69 @@ fn refusal(a: Allocator, expression: []const u8) !bool {
     return false;
 }
 
+fn scanLine(a: Allocator, text: []const u8) ![]const u8 {
+    const source = try a.dupeSentinel(u8, text, 0);
+    var tokens = std.zig.Tokenizer.init(source);
+    while (tokens.index < source.len) {
+        const token = tokens.next();
+        const bytes = source[token.loc.start..token.loc.end];
+        switch (token.tag) {
+            .string_literal, .char_literal, .multiline_string_literal_line => @memset(bytes, '_'),
+            .identifier => {
+                if (bytes[0] != '@') continue;
+                const name = try std.zig.string_literal.parseAlloc(a, bytes[1..]);
+                if (std.zig.isValidId(name)) {
+                    @memset(bytes, ' ');
+                    @memcpy(bytes[1..][0..name.len], name);
+                } else {
+                    @memset(bytes, '_');
+                }
+            },
+            else => {},
+        }
+    }
+    return source;
+}
+
+fn lexDiff(gpa: Allocator, input: *std.Io.Reader, out: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var row = std.Io.Writer.Allocating.init(gpa);
+    defer row.deinit();
+    var eof = false;
+    while (!eof) {
+        row.clearRetainingCapacity();
+        _ = try input.streamDelimiterEnding(&row.writer, '\n');
+        eof = input.bufferedLen() == 0;
+        const line = row.written();
+        if (line.len > 0 and std.mem.findScalar(u8, " +-", line[0]) != null and
+            std.mem.findAny(u8, line, "\"'\\") != null)
+        {
+            const text = std.mem.trim(u8, line[1..], " \t\r");
+            const code = try scanLine(arena.allocator(), text);
+            try out.print("={s}\n", .{code});
+            _ = arena.reset(.retain_capacity);
+        }
+        try out.writeAll(line);
+        if (!eof) {
+            input.toss(1);
+            try out.writeByte('\n');
+        }
+    }
+    try out.flush();
+}
+
 pub fn main(init: std.process.Init) !void {
     var in_buffer: [4096]u8 = undefined;
     var out_buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(init.io, &in_buffer);
     var output = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+    if (args.next()) |arg| {
+        if (!std.mem.eql(u8, arg, "--lex") or args.next() != null) return error.UnexpectedArgument;
+        return lexDiff(init.gpa, &input.interface, &output.interface);
+    }
     const bytes = try input.interface.allocRemaining(init.arena.allocator(), .unlimited);
     var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
     var last: ?usize = null;

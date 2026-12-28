@@ -621,4 +621,58 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
+cat > runtime/native/quoted.zig <<'ZIG'
+(task.@"bl\x6fcker"
+) = .ready;
+_ = std.@"meta"
+    .@"eql"(a, b);
+row.@"cut" = null;
+ZIG
+git add runtime/native/quoted.zig
+git commit --quiet -m quoted
+cat > runtime/native/quoted.zig <<'ZIG'
+row.@"cut" = null;
+(task.@"bl\x6fcker"
+) = .@"publication_\u{72}efused";
+_ = std.@"meta"
+    .@"eql"(a, c);
+task.@"blocker" = .publication_refused;
+@"a//b".@"c\u{75}t" = null;
+task.scheduling.@"cut_cancel_refused" = false;
+return error
+    .@"Publication\x52efused";
+_ = @"std".meta.@"eql"(a, b);
+_ = @"error".PublicationRefused;
+_ = @"meta.eql"(a, b);
+_ = "task.@\"blocker\" = .publication_refused;";
+const data =
+    \\error.@"PublicationRefused"
+;
+if (row.@"cut" == null) return;
+_ = .{ .@"cut" = null };
+task.@"blocker" = if (before == .publication_refused) null else before;
+task.@"other_blocker" = .publication_refused;
+_ = @"other_meta".@"eql"(a, b);
+_ = @"a\x2f\x2fb";
+ZIG
+git commit --quiet -am quoted-change
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected=$(cat <<'REPORT'
+runtime/native/quoted.zig:2: added refusal writer: (task.@"bl\x6fcker"
+runtime/native/quoted.zig:4: added std.meta.eql: _ = std.@"meta"
+runtime/native/quoted.zig:6: added refusal writer: task.@"blocker" = .publication_refused;
+runtime/native/quoted.zig:7: added refusal writer: @"a//b".@"c\u{75}t" = null;
+runtime/native/quoted.zig:8: added refusal writer: task.scheduling.@"cut_cancel_refused" = false;
+runtime/native/quoted.zig:9: added PublicationRefused raiser: return error
+runtime/native/quoted.zig:11: added std.meta.eql: _ = @"std".meta.@"eql"(a, b);
+7 added lines break the added-lines rules.
+REPORT
+)
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh misclassified quoted identifiers (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+
 printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'
