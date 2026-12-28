@@ -74,6 +74,7 @@ pub const Family = enum {
     cuts,
     ordinary,
     resumption,
+    ping,
     membership,
 };
 

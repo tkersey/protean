@@ -5575,6 +5575,116 @@ fn reported(report: native.json.Value, name: []const u8) ![]const u8 {
     return native.json.text(native.json.get(report, name) orelse return error.MissingField);
 }
 
+fn importPingSamples(held: *VerifierFixture, max: u64) !void {
+    const state = native.testing.state;
+    const archive = native.testing.certification_archive;
+    const witness: state.ArchiveWitness = .{
+        .issuer = max,
+        .sequence = max,
+        .step = max,
+        .field = max,
+    };
+    var fences: [65]state.ArchiveFence = undefined;
+    var exposures: [65]state.ArchiveExposure = undefined;
+    for (&fences, &exposures, 0..) |*fence, *exposure, i| {
+        const n: u8 = @intCast(i);
+        fence.* = .{
+            .pair = .{ .artifact = @splat(n), .compiler = @splat(5), .code = @splat(6) },
+            .witness = witness,
+        };
+        exposure.* = .{
+            .work = @splat(n),
+            .pair = fence.pair,
+            .uses = max,
+            .fixed = .{ .first = max, .last = max, .count = max },
+            .suspect = true,
+            .witness = witness,
+        };
+    }
+    const facts: state.ArchiveCertification = .{
+        .hold = false,
+        .stages = .{ .items = &.{} },
+        .fences = .{ .items = &fences },
+        .exposures = .{ .items = &exposures },
+    };
+    try archive.validate(facts);
+    try archive.validateReplay(facts, null);
+    try held.namespace.store.begin();
+    defer held.namespace.store.rollback();
+    try archive.admitTransfer(held.service.certifier.?, @splat(9), facts, null, false);
+    try held.namespace.commit("test.ping-samples");
+}
+
+fn pingBatch(held: *VerifierFixture, count: usize, width: usize, wide: bool) !void {
+    const json = native.json;
+    var frame = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer frame.deinit();
+    const a = frame.allocator();
+    var client: native.client.Client(Types) = .{ .service = &held.service };
+    var connection: native.testing.Connection(Types) = .{
+        .application = &held.fixture.application,
+        .instance = "01234567890123456789012345678901",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .initialized = true,
+    };
+    var batch: json.Value = .{ .array = .init(a) };
+    for (0..count) |i| {
+        const id = try a.alloc(u8, width);
+        @memset(id, @intCast(i));
+        var call = json.object();
+        try json.put(a, &call, "id", json.string(id));
+        try json.put(a, &call, "jsonrpc", json.string("2.0"));
+        try json.put(a, &call, "method", json.string("ping"));
+        try json.put(a, &call, "params", json.object());
+        try batch.array.append(call);
+    }
+    held.service.scheduling.owner_step_ns_max = 357;
+    const encoded = (try connection.reply(a, batch)) orelse return error.MissingReply;
+    const decoded = try json.parse(a, encoded, .{});
+    const replies = decoded.value.array.items;
+    try std.testing.expectEqual(count, replies.len);
+    for (batch.array.items, replies, 0..) |call, reply, i| {
+        try std.testing.expectEqualStrings(try reported(call, "id"), try reported(reply, "id"));
+        const result = json.get(reply, "result") orelse return error.MissingResult;
+        const scheduling = json.get(result, "scheduling").?;
+        const peak = try reported(scheduling, "owner_step_ns_max");
+        try std.testing.expectEqualStrings(if (i == 0) "357" else "0", peak);
+        const report = json.get(result, "certification").?;
+        try std.testing.expectEqualStrings("65", try reported(report, "fenced"));
+        try std.testing.expectEqualStrings("65", try reported(report, "suspects"));
+        for ([_][]const u8{ "fences", "suspected" }) |key| {
+            const rows = json.get(report, key).?.array.items;
+            if (wide and count == 16) {
+                try std.testing.expect(rows.len > 0 and rows.len < 64);
+            } else try std.testing.expectEqual(64, rows.len);
+            for (rows, 0..) |row, j| {
+                const artifact: [32]u8 = @splat(@intCast(j));
+                const hex = std.fmt.bytesToHex(artifact, .lower);
+                try std.testing.expectEqualStrings(&hex, try reported(row, "artifact"));
+                const witness = json.get(row, "witness").?;
+                const expected = if (wide) "18446744073709551615" else "7";
+                try std.testing.expectEqualStrings(expected, try reported(witness, "field"));
+            }
+        }
+    }
+}
+
+fn pingHistory(tape: *History.Tape, steps: u8) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("ping-batch");
+    defer held.deinit();
+    const wide = try tape.choose(2) == 1;
+    try importPingSamples(&held, if (wide) std.math.maxInt(u64) else 7);
+    for (0..steps) |i| {
+        try pingBatch(&held, 16 - i % 2, 1 + try tape.choose(128), wide);
+    }
+}
+
+test "native_certification. generated ping batches preserve the measured sample prefixes" {
+    try History.check(pingHistory, .ping, 2, &.{ 0, 2 });
+}
+
 test "native_certification. ping counts the full history and samples in key order" {
     var held: VerifierFixture = undefined;
     try held.init("ping-history");

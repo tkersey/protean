@@ -86,6 +86,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const digest = @import("store.zig").digest;
     pub const durability = @import("durability.zig");
     pub const digest_observation = @import("protean_content").observation;
+    pub const certification_archive = @import("certification_archive.zig");
     pub const archive = @import("archive.zig");
     pub const placement_transport = @import("placement_transport.zig");
     pub const evaluator = @import("protean_evaluator");

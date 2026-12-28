@@ -394,6 +394,13 @@ pub fn Connection(comptime Types: type) type {
                 .call => |request| try self.call(a, request),
             };
         }
+        pub fn reply(self: *@This(), a: std.mem.Allocator, value: json.Value) !?[]u8 {
+            const response = try self.frame(a, value) orelse return null;
+            return json.frame(a, response) catch |err| {
+                if (err != error.Capacity or response != .array) return err;
+                return try fitPingBatch(a, value.array.items, self.limits, response);
+            };
+        }
         fn frame(self: *@This(), a: std.mem.Allocator, value: json.Value) !?json.Value {
             if (self.client) |client| client.batch = value == .array;
             if (value != .array) return self.member(a, value, false);
@@ -411,6 +418,51 @@ pub fn Connection(comptime Types: type) type {
         }
     };
 }
+const PingSample = struct {
+    items: *[]json.Value,
+    full: []json.Value,
+
+    fn limit(samples: []const PingSample, count: usize) void {
+        for (samples) |sample| sample.items.* = sample.full[0..@min(count, sample.full.len)];
+    }
+};
+
+fn fitPingBatch(
+    a: std.mem.Allocator,
+    requests: []const json.Value,
+    limits: protocol.Limits,
+    response: json.Value,
+) ![]u8 {
+    var samples: std.ArrayList(PingSample) = .empty;
+    defer samples.deinit(a);
+    var index: usize = 0;
+    for (requests) |request| {
+        const admitted = protocol.admit(request, limits, true);
+        if (admitted == .notification) continue;
+        const reply = response.array.items[index];
+        index += 1;
+        if (admitted != .call or admitted.call.method != .ping) continue;
+        const result = json.get(reply, "result") orelse continue;
+        const report = json.get(result, "certification") orelse continue;
+        for ([_][]const u8{ "fences", "suspected" }) |name| {
+            const items = &report.object.getPtr(name).?.array.items;
+            try samples.append(a, .{ .items = items, .full = items.* });
+        }
+    }
+    std.debug.assert(index == response.array.items.len);
+    if (samples.items.len == 0) return error.Capacity;
+
+    var low: usize = 0;
+    var high: usize = certification.report_limit;
+    while (high - low > 1) {
+        const mid = low + (high - low) / 2;
+        PingSample.limit(samples.items, mid);
+        if (try json.fits(a, response, .{})) low = mid else high = mid;
+    }
+    PingSample.limit(samples.items, low);
+    return json.frame(a, response);
+}
+
 fn failureRecovery(kind: protocol.Kind) []const u8 {
     // Projection/encoding can fail after an admission has committed. Capacity
     // or internal failure is therefore not proof that a new operation is safe.
@@ -1895,8 +1947,7 @@ pub fn HostLoop(comptime Types: type) type {
                 break :blk true;
             };
             if (admitted) {
-                if (try self.connection.frame(frame, value)) |response| {
-                    const encoded = try json.frame(frame, response);
+                if (try self.connection.reply(frame, value)) |encoded| {
                     try self.transport.enqueue(encoded, ids, self.connection.client != null);
                 }
                 self.transport.consumed();
