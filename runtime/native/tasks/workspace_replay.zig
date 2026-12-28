@@ -563,10 +563,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     {
                         if (row.execution_revision == 0 and !after.cancel)
                             return error.InvalidArchive;
-                        if (row.execution_revision == parent.execution_revision and
-                            try rootBareCancelRequired(service, a, parent) and
-                            after.cancel == parent.cancellation_applied)
-                            return error.InvalidArchive;
+                        if (row.execution_revision == parent.execution_revision) {
+                            const expected = !parent.cancellation_applied and
+                                try rootBareCancelRequired(service, a, parent);
+                            if (after.cancel != expected) return error.InvalidArchive;
+                        }
                     }
                     validation.root_record = after;
                 }

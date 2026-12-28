@@ -21521,3 +21521,138 @@ test "T-m6 E6 F19 rootCut rejects forged bare cut.cancel=false on awaiting occur
     try fixture.namespace.commit("test.e6-f19-tamper");
     try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, id));
 }
+
+test "T-m6 E7 F12 validateAbandonedRoot rejects non-zero reply quantum with null cut" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const lives = try s6bLives(&fixture);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const store = &fixture.namespace.store;
+    const id = lives.id;
+    const State = native.testing.state;
+    const Occ = native.testing.occurrence.Occurrence;
+    const Control = @import("horos_data").invocation.Control;
+    var parent = (try service.task(a, id)).value;
+    var root = try rootRow(&fixture.namespace, a, id);
+    const occ_id: [32]u8 = @splat(0x7c);
+    const ctl_bytes = try contracts.encodeOwned(Control, a, .resume_yield);
+    {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject("reply");
+        const occ_bytes = try contracts.encodeOwned(Occ, a, .{
+            .id = occ_id,
+            .task = id,
+            .request = @splat(1),
+            .request_object = stored,
+            .state = .{ .settled_reply = .{ .attempt = @splat(2), .reply = stored.digest } },
+        });
+        const occ_ref = try store.putObject(occ_bytes);
+        try store.database.run("INSERT INTO records VALUES('occurrence',?,?,?)", &.{
+            .{ .blob = &occ_id }, .{ .blob = &id }, .{ .blob = &occ_ref.digest },
+        });
+        parent.revision += 1;
+        parent.current_occurrence = occ_id;
+        parent.cancellation = .{ .bytes = "stop" };
+        parent.cancellation_applied = false;
+        try store.putTask(parent, parent.revision - 1);
+        root.cut = null;
+        root.pending = lives.after;
+        root.pending.?.guest_quantum = 1;
+        root.pending.?.control = try store.putObject(ctl_bytes);
+        try store.putTurnRecord(State.RootOperation, "root_operation", root.id, id, root);
+        try fixture.namespace.commit("test.e7-f12-seed");
+    }
+    const Controller = native.testing.controller_state.Operations(
+        FairTypes,
+        native.tasks.Service(FairTypes),
+    );
+    try std.testing.expectError(
+        error.InvalidArchive,
+        Controller.validateAbandonedRoot(service, a, parent),
+    );
+    {
+        try store.begin();
+        defer store.rollback();
+        root.cut = .{ .premises = @splat(5), .class = null };
+        try store.putTurnRecord(State.RootOperation, "root_operation", root.id, id, root);
+        try fixture.namespace.commit("test.e7-f12-null-class");
+    }
+    try std.testing.expectError(
+        error.InvalidArchive,
+        Controller.validateAbandonedRoot(service, a, parent),
+    );
+}
+
+test "T-m6 E7 F14 rootCut rejects forged bare cut.cancel=true on settled reply" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const id = (try service.submit(a, "e7-f14-root", 2)).receipt.task;
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try std.testing.expectEqual(.waiting, try service.pump(a));
+    var pending = (try service.pendingQuestion(a, id)).?;
+    defer pending.deinit();
+    _ = try service.respond(
+        a,
+        "e7-f14-ans",
+        id,
+        pending.value.id,
+        pending.value.revision,
+        pending.value.request_digest,
+        "fair.answer.v1",
+        .{ .number_string = "42" },
+    );
+    _ = try service.requestCancel(a, "e7-f14-cancel", id, "stop");
+    evaluator.refusals = .{ .cause = .producer, .times = 1 };
+    defer evaluator.refusals = .{};
+    for (0..4) |_| {
+        _ = try service.pump(a);
+        if (evaluator.refusals.fired != 0) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), evaluator.refusals.fired);
+    try service.validateWorkspace(a, id);
+    const store = &fixture.namespace.store;
+    const RootOp = native.testing.state.RootOperation;
+    var root = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expect(root.pending == null and root.cut != null and !root.cut.?.cancel);
+    root.cut.?.cancel = true;
+    try store.begin();
+    defer store.rollback();
+    try store.putTurnRecord(RootOp, "root_operation", root.id, id, root);
+    var q = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest = e.body " ++
+            "WHERE e.task=? ORDER BY e.seq DESC LIMIT 1",
+        &.{.{ .blob = &id }},
+    );
+    defer q.deinit();
+    try std.testing.expectEqual(.row, try q.step());
+    const seq = try q.integer(0);
+    var ev = try contracts.decodeOwned(native.testing.state.Event, a, try q.bytes(1));
+    defer ev.deinit();
+    const pubs = try a.dupe(
+        native.testing.state.SubjectPublication,
+        ev.value.subject_publications.items,
+    );
+    for (pubs) |*item| {
+        if (item.* == .root) item.root.observation = try store.putObject(
+            try contracts.encodeOwned(RootOp, a, root),
+        );
+    }
+    ev.value.subject_publications = .{ .items = pubs };
+    const new_ev_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, ev.value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &new_ev_ref.digest }, .{ .blob = &id }, .{ .integer = seq },
+    });
+    try fixture.namespace.commit("test.e7-f14-tamper");
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, id));
+}

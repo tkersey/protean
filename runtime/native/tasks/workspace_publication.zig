@@ -1,5 +1,6 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
+const evaluator = @import("protean_evaluator");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
@@ -409,6 +410,75 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer pending.deinit();
             if (pending.value.state != .ready) return error.UnsettledOccurrence;
         }
+        fn delegationDigest(
+            self: *Self,
+            domain: []const u8,
+            task_id: state.TaskId,
+            operation_id: []const u8,
+            request: state.Digest,
+        ) state.Digest {
+            const DelegationIdentity = struct {
+                domain: []const u8,
+                namespace: state.Digest,
+                task: state.TaskId,
+                operation: []const u8,
+                request: state.Digest,
+            };
+            return evaluator.recordDigest(DelegationIdentity, .{
+                .domain = domain,
+                .namespace = self.namespace.identity,
+                .task = task_id,
+                .operation = operation_id,
+                .request = request,
+            });
+        }
+
+        fn delegationRecord(
+            self: *Self,
+            operation_id: []const u8,
+            task_id: state.TaskId,
+            authorized: workspace.Authorized,
+            parent: state.Task,
+            original: occurrence.Occurrence,
+            target: workspace.Work,
+            port: workspace.Port,
+            port_ref: state.Reference,
+            request: state.Digest,
+            kind: instrument.Kind,
+            inputs: []const state.Reference,
+            context_ref: ?state.Reference,
+        ) !workspace.Delegation {
+            const selection = authorized.command.work.delegate;
+            return .{
+                .id = delegationDigest(
+                    self,
+                    "protean.delegation/1",
+                    task_id,
+                    operation_id,
+                    request,
+                ),
+                .task = task_id,
+                .parent_occurrence = parent.current_occurrence.?,
+                .parent_request = original.request_object,
+                .work = target.id,
+                .instrument = delegationDigest(
+                    self,
+                    "protean.delegation-instrument/1",
+                    task_id,
+                    operation_id,
+                    request,
+                ),
+                .program = port.program,
+                .port = port_ref,
+                .control_revision = try std.math.add(u64, target.control_revision, 1),
+                .selection = selection.interpretation,
+                .model = authorized.model,
+                .snapshot = if (kind == .snapshot) authorized.snapshot else null,
+                .inputs = .{ .items = inputs },
+                .context = context_ref,
+            };
+        }
+
         fn publishWorkspaceDelegation(
             self: *Self,
             a: std.mem.Allocator,
@@ -423,8 +493,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
         ) !Admission {
             const selection = authorized.command.work.delegate;
-            const parent_occurrence = parent.current_occurrence.?;
-            const target_id = target.id;
             const kind: instrument.Kind =
                 if (selection.interpretation == .model) .model else .snapshot;
             if (kind == .model and (authorized.model == null or !self.profile.authority.inference))
@@ -445,26 +513,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             const program = try publishDelegationProgram(self, a, task_id, parent, kind, built);
-            var id: state.Digest = undefined;
-            var instrument_id: state.Digest = undefined;
-            try self.io.randomSecure(&id);
-            try self.io.randomSecure(&instrument_id);
-            const record_value: workspace.Delegation = .{
-                .id = id,
-                .task = task_id,
-                .parent_occurrence = parent_occurrence,
-                .parent_request = original.request_object,
-                .work = target_id,
-                .instrument = instrument_id,
-                .program = port.program,
-                .port = port_ref,
-                .control_revision = try std.math.add(u64, target.control_revision, 1),
-                .selection = selection.interpretation,
-                .model = authorized.model,
-                .snapshot = if (kind == .snapshot) authorized.snapshot else null,
-                .inputs = .{ .items = inputs },
-                .context = context_ref,
-            };
+            const record_value = try delegationRecord(
+                self,
+                operation_id,
+                task_id,
+                authorized,
+                parent,
+                original,
+                target,
+                port,
+                port_ref,
+                request,
+                kind,
+                inputs,
+                context_ref,
+            );
             return startDelegatedInstrument(
                 self,
                 a,

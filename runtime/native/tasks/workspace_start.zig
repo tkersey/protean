@@ -695,6 +695,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial_basis: stage.Basis,
             blocker: ?state.Blocker,
         ) !cuts.Decision {
+            const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
+            const work = stage.Publisher.of(subject, .work);
             try Lifecycle.displaceFor(self, a, parent, .retire);
             const restored = switch (try restartForInitialCut(
                 self,
@@ -711,8 +713,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication.* = restored;
             var basis = initial_basis;
             basis.foundation = blocker != null;
-            const subject: evaluator.Subject = .{ .task = start.task_id, .work = id };
-            const work = stage.Publisher.of(subject, .work);
             const decision =
                 try cuts.begin(Types, self, a, work, null, publication.*, false, basis, null);
             if (decision == .refused) {
@@ -723,7 +723,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return Refusals.refuseRequest(self, refused);
             }
-            if (decision != .release) return error.InvalidInitialCheckpoint;
+            if (decision != .release) {
+                try stage.discardFor(self.namespace, self.certifier, work);
+                return error.InvalidInitialCheckpoint;
+            }
             return decision;
         }
         const WorkIdentity = struct {

@@ -3207,7 +3207,7 @@ fn moveDeferred(case: DeferredCase) !void {
         return expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, null);
     }
     if (case == .staged) {
-        try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, source);
+        try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, null);
         return retryUnavailable(&destination, a, before, case.staged);
     }
     try base.expectDeferredAt(before, 1);
@@ -3457,6 +3457,10 @@ test "native_certification. a moved cleanup cannot retry comparison from a marke
         const bytes = try remote.service.placementExecuteControl(a, "home", command);
         const report = (try Wire.decodeOwned(p.Signed(p.Report), a, bytes)).value;
         try std.testing.expectEqual(.observed, report.value.reply.disposition);
+        const observed = report.value.work_state.?.observed_attempt;
+        if (i == 0) {
+            try std.testing.expectEqual(p.ObservedAttempt{ .open = key.? }, observed);
+        } else try std.testing.expectEqual(p.ObservedAttempt.none, observed);
         const controller = try route.at(0);
         try controller.service.placementApplyReport(a, task, p.controlId(command.value), report);
     }
@@ -3466,7 +3470,11 @@ test "native_certification. a moved cleanup cannot retry comparison from a marke
     const stopped = (try remote.service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.certification_incomplete, stopped.blocker.?);
     try std.testing.expectEqual(held.execution_revision, stopped.execution_revision);
-    try std.testing.expectEqual(key, try stage.stagedKey(a, &remote.namespace.store, publisher));
+    try std.testing.expectEqual(null, try stage.stagedKey(a, &remote.namespace.store, publisher));
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        stage.load(a, &remote.namespace.store, .{ .task = task, .work = id }),
+    );
     try remote.service.validateWorkspace(a, task);
 }
 

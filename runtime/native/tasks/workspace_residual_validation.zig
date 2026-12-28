@@ -720,7 +720,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         before.occurrence.?.state == .refused and
                         try Cleanup.protectedAt(store(ctx.self), before.value, before.occurrence.?);
                     ctx.expected.schedule = if (command == .park or refused) .parked else .queued;
-                    ctx.expected.blocker =
+                    ctx.expected.blocker = if (abandoned)
+                        null
+                    else
                         Residuals.controlledBlocker(before.value.blocker, command, refused);
                     if (!std.meta.eql(ctx.expected, ctx.value)) return error.InvalidArchive;
                     try ctx.commandOccurrence(before, command);
@@ -988,6 +990,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.outcome_kind = ctx.value.outcome_kind;
                         ctx.expected.current_occurrence = ctx.value.current_occurrence;
                         ctx.expected.cancellation_applied = true;
+                        ctx.expected.blocker = null;
                         ctx.expected.schedule = if (ctx.value.outcome_kind == .completed or
                             ctx.value.outcome_kind == .failed or
                             ctx.value.outcome_kind == .cancelled) .parked else .queued;

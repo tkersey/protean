@@ -1387,12 +1387,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             evidence.proof.value.id,
                         );
                         defer attempt.deinit();
-                        if (attempt.value.operation != .workspace_build or !std.meta.eql(
-                            attempt.value.request,
-                            evidence.saved.request_object,
-                        )) return error.InvalidArchive;
-                        if (captured != null)
+                        if (attempt.value.operation != .workspace_build or
+                            !same(&attempt.value.occurrence, &evidence.saved.id) or
+                            !contracts.eql(attempt.value.request, evidence.saved.request_object))
+                            return error.InvalidArchive;
+                        if (captured != null) {
                             try requireArchiveRecord(evidence.proof.records, .capture, attempt_id);
+                            var raw_capture = try Records.read(
+                                evidence.proof.service,
+                                evidence.temporary,
+                                .capture,
+                                attempt_id,
+                                evidence.proof.value.id,
+                            );
+                            defer raw_capture.deinit();
+                            if (!same(&raw_capture.value.occurrence, &evidence.saved.id) or
+                                (evidence.saved.state == .captured and
+                                    raw_capture.value.projection != null))
+                                return error.InvalidArchive;
+                        }
                         return;
                     }
                     try evidence.workspaceReply(entry, acquired.?, reply_value.?);

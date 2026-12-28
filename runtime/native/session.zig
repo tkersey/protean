@@ -116,7 +116,8 @@ pub fn Session(comptime Types: type) type {
 
         pub fn verifying(self: *const Self) bool {
             const owner = self.service.certifier orelse return false;
-            return owner.verifier.running();
+            for (owner.verifier.active()) |slot| if (slot != null) return true;
+            return false;
         }
 
         pub fn collect(self: *Self, frame: std.mem.Allocator, cancel: bool) !Completion {

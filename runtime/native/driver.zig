@@ -771,7 +771,8 @@ pub const Program = opaque {
         return .{ .prepared = self.reference(), .image = self.storage().image };
     }
     pub fn close(self: *Program) !void {
-        if (self.storage().residents != 0) return error.UnfinishedSession;
+        const owner = self.storage();
+        if (owner.residents != 0 or owner.refs != 0) return error.UnfinishedSession;
         try self.releaseHandles();
         self.freeStorage();
     }
@@ -2756,7 +2757,8 @@ pub const Roots = opaque {
             try kosmos.Diagnostics.census(owner.host),
             owner.program.census(),
         )) return error.HandlesOutstanding;
-        if (owner.program.storage().residents != 0) return error.UnfinishedSession;
+        const program = owner.program.storage();
+        if (program.residents != 0 or program.refs != 0) return error.UnfinishedSession;
         try owner.program.releaseHandles();
         try owner.host.destroy();
         owner.program.freeStorage();
@@ -6436,4 +6438,28 @@ test "E6 F3 Driver.lose downgrades already-ending teardown to discard" {
     try driver.lose();
     try driver.destroy();
     try std.testing.expectEqual(.discard, teardown_faults.requested_teardown.?);
+}
+
+test "E7 F1 Program.close and Roots.close reject ended drivers awaiting destroy" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const program = try Program.open(a, host.package(), .of(&image), .core);
+    const driver = try Driver.start(a, program, .{ .initial_args = &.{ 1, 42 } }, .reference);
+    try driver.discard();
+    try std.testing.expectError(error.UnfinishedSession, program.close());
+    try driver.destroy();
+    try program.close();
+    const launched = try launch(a, .of(&image), .core);
+    const root = try launched.roots.start(
+        a,
+        @splat(0x71),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    try root.end(.discard);
+    try std.testing.expectError(error.UnfinishedSession, launched.close());
+    try root.destroy();
+    try launched.close();
 }

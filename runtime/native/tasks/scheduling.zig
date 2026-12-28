@@ -53,6 +53,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
+        const Waits = @import("workspace_waits.zig").Operations(Types, Self);
         fn runnableAdd(self: *Self, id: state.TaskId) !void {
             return subjectAdd(self, .{ .task = id });
         }
@@ -438,6 +439,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 if (residual.schedule != .parked) {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
+                } else if (parent.schedule == .parked and
+                    residual.blocker == .waiting_workspace and
+                    residual.cancellation_applied and
+                    residual.current_occurrence != null and
+                    try Waits.workspaceWaitReadyAt(
+                        self,
+                        a,
+                        parent,
+                        residual.current_occurrence.?,
+                        .all,
+                    ))
+                {
+                    if (try wakeWaitingResidual(self, a, parent)) return true;
                 } else if (parent.cancellation != null and
                     try residualCancellationPending(self, a, parent, residual))
                 {
@@ -462,6 +476,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
             }
             return false;
+        }
+        fn wakeWaitingResidual(self: *Self, a: std.mem.Allocator, parent: state.Task) !bool {
+            try store(self).begin();
+            defer store(self).rollback();
+            var latest = try store(self).decodedTask(a, parent.id);
+            defer latest.deinit();
+            if (latest.value.revision != parent.revision) return false;
+            if (!try hasLocalCustody(self, a, parent.id, null)) return false;
+            compatible(self, latest.value) catch return false;
+            var value = latest.value;
+            value.revision = try std.math.add(u64, value.revision, 1);
+            try Records.persist(
+                self,
+                a,
+                value,
+                latest.value.revision,
+                "controller.residual-wake",
+                .preserve,
+            );
+            return true;
         }
         fn residualEventStops(
             self: *Self,
@@ -524,6 +558,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const input: turn_verdict.Input = .{ .cancel_command = true };
             const scoped = try Refusals.current(self, a, parent, .{ .residual = &row }, input);
             const paused_refusal = residual.blocker == .publication_refused and
+                scoped.lift() == null and
                 turn_verdict.Verdict.plan(scoped, .reopen) != .blocks;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++

@@ -37426,3 +37426,222 @@ fn reconstructionBootStaleMessage(fixture: anytype, frame: std.mem.Allocator, id
 test "T-m6 E6 F12 task.message unblocks task.resume on stale refused preparing boot" {
     try reconstructionContinuity(null, .boot_refused_stale_message);
 }
+
+fn checkDeterministicDelegationIdentity(fixture: anytype) !void {
+    const service = fixture.service;
+    const ns_id = fixture.namespace.identity;
+    const task: [16]u8 = @splat(0x75);
+    const req: [32]u8 = @splat(0x57);
+    const DelegationId = struct {
+        domain: []const u8,
+        namespace: [32]u8,
+        task: [16]u8,
+        operation: []const u8,
+        request: [32]u8,
+    };
+    const first = native.testing.evaluator.recordDigest(DelegationId, .{
+        .domain = "protean.delegation-instrument/1",
+        .namespace = ns_id,
+        .task = task,
+        .operation = "op-e7-f5",
+        .request = req,
+    });
+    const second = native.testing.evaluator.recordDigest(DelegationId, .{
+        .domain = "protean.delegation-instrument/1",
+        .namespace = ns_id,
+        .task = task,
+        .operation = "op-e7-f5",
+        .request = req,
+    });
+    const delegation = native.testing.evaluator.recordDigest(DelegationId, .{
+        .domain = "protean.delegation/1",
+        .namespace = ns_id,
+        .task = task,
+        .operation = "op-e7-f5",
+        .request = req,
+    });
+    try std.testing.expect(contracts.eql(first, second));
+    try std.testing.expect(!contracts.eql(first, delegation));
+    _ = service;
+}
+
+test "WORK-C07 E7 F5 delegation identity is deterministic and domain-separated" {
+    try withContextOwner(checkDeterministicDelegationIdentity);
+}
+
+fn checkWorkspaceEvidenceTamper(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile = profile;
+    }
+    const task = owned.validated.task;
+    try service.completeWork(a, owned.held, .not_sent);
+    const store = &fixture.namespace.store;
+    const attempt_id = owned.held.attempt;
+    const Attempt = native.testing.state.Attempt;
+    var saved = (try contracts.decodeOwned(
+        Attempt,
+        a,
+        (try store.recordBytes(a, "attempt", attempt_id, task)).?,
+    )).value;
+    const orig_occ = saved.occurrence;
+    saved.occurrence[0] ^= 0xff;
+    {
+        try store.begin();
+        defer store.rollback();
+        const ref = try store.putObject(try contracts.encodeOwned(Attempt, a, saved));
+        try store.database.run(
+            "UPDATE records SET body=? WHERE kind='attempt' AND id=? AND task=?",
+            &.{ .{ .blob = &ref.digest }, .{ .blob = &attempt_id }, .{ .blob = &task } },
+        );
+        try fixture.namespace.commit("test.e7-f13-tamper-attempt");
+    }
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, task));
+    saved.occurrence = orig_occ;
+    {
+        try store.begin();
+        defer store.rollback();
+        const ref = try store.putObject(try contracts.encodeOwned(Attempt, a, saved));
+        try store.database.run(
+            "UPDATE records SET body=? WHERE kind='attempt' AND id=? AND task=?",
+            &.{ .{ .blob = &ref.digest }, .{ .blob = &attempt_id }, .{ .blob = &task } },
+        );
+        try fixture.namespace.commit("test.e7-f13-restore-attempt");
+    }
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E7 F13 workspaceEvidence rejects mismatched attempt occurrence" {
+    try withContextOwner(checkWorkspaceEvidenceTamper);
+}
+
+fn checkResidualCancelLift(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e7-f16-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    _ = try service.requestCancel(a, "e7-f16-cancel", task, "stop");
+    const store = &fixture.namespace.store;
+    const res_id: [32]u8 = @splat(0x7f);
+    const ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject("residual-lift");
+        try fixture.namespace.commit("test.e7-f16-ref");
+        break :blk stored;
+    };
+    const Residual = native.testing.state.ControllerResidual;
+    const row: Residual = .{
+        .id = res_id,
+        .task = task,
+        .controller = @splat(1),
+        .succession = @splat(2),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .yielded,
+        .current_occurrence = null,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .cancellation_applied = false,
+        .blocker = .publication_refused,
+        .cut = .{
+            .premises = @splat(9),
+            .class = .transient,
+            .refusals = 3,
+            .cancel = true,
+        },
+    };
+    try writeResidualEvent(fixture, a, task, row, true);
+    _ = try service.pump(a);
+    const after_bytes = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
+    const after = (try contracts.decodeOwned(Residual, a, after_bytes)).value;
+    try std.testing.expectEqual(@as(u64, 2), after.control_revision);
+    try std.testing.expectEqual(.queued, after.schedule);
+    try std.testing.expectEqual(null, after.blocker);
+}
+
+test "WORK-C07 E7 F16 residualCancellationPending retries paused residual when premises lift" {
+    try withContextOwner(checkResidualCancelLift);
+}
+
+fn checkParkedRootWakesWaitingResidual(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const task = (try service.submit(a, "e7-f18-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const res_id: [32]u8 = @splat(0x78);
+    const wait_id: [32]u8 = @splat(0x87);
+    const ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject("e7-f18-wait");
+        const occ_bytes = try contracts.encodeOwned(native.testing.occurrence.Occurrence, a, .{
+            .id = wait_id,
+            .task = task,
+            .request = @splat(7),
+            .request_object = stored,
+            .residual = res_id,
+            .state = .ready,
+        });
+        const occ_ref = try store.putObject(occ_bytes);
+        try store.database.run("INSERT INTO records VALUES('occurrence',?,?,?)", &.{
+            .{ .blob = &wait_id }, .{ .blob = &task }, .{ .blob = &occ_ref.digest },
+        });
+        try store.createRecord(native.workspace.Wait, "workspace_wait", wait_id, task, .{
+            .id = wait_id,
+            .task = task,
+            .request = stored,
+            .selection = .{ .works = .{ .items = &.{} }, .after = 0 },
+        });
+        var root = try store.decodedTask(a, task);
+        defer root.deinit();
+        var parked = root.value;
+        parked.revision += 1;
+        parked.schedule = .parked;
+        parked.blocker = .publication_refused;
+        const msg_id: [32]u8 = @splat(0xaa);
+        parked.messages = .{ .items = &.{msg_id} };
+        try store.putTask(parked, root.value.revision);
+        try fixture.namespace.commit("test.e7-f18-seed");
+        break :blk stored;
+    };
+    const Residual = native.testing.state.ControllerResidual;
+    try writeResidualEvent(fixture, a, task, .{
+        .id = res_id,
+        .task = task,
+        .controller = @splat(1),
+        .succession = @splat(2),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .requested,
+        .current_occurrence = wait_id,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .cancellation_applied = true,
+        .blocker = .waiting_workspace,
+    }, true);
+    try service.park(a);
+    try service.owned.append(service.allocator, task);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    const bytes = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
+    const awake = (try contracts.decodeOwned(Residual, a, bytes)).value;
+    try std.testing.expectEqual(.queued, awake.schedule);
+    try std.testing.expectEqual(null, awake.blocker);
+}
+
+test "WORK-C09 E7 F18 parked root unowned message wakes waiting residual via pump" {
+    try withContextOwner(checkParkedRootWakesWaitingResidual);
+}

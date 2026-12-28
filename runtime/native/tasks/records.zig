@@ -321,13 +321,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (ownership != .preserve) try ensureOwnershipCapacity(self, value.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, wake.items.len + scheduled.len);
             try store(self).putTask(successor, previous);
-            const stages = @import("request_stage.zig");
-            try stages.reconcileTask(self.namespace, self.certifier, successor);
-            if (self.certifier) |owner| {
-                if (transition == .root_terminal) {
-                    try stages.retireStopped(owner, successor.id, .terminal);
-                    try owner.close(successor.id);
-                } else try owner.pruneSelection(successor.id);
+            const importing = transition == .durable and
+                std.mem.eql(u8, transition.durable, "checkpoint.import");
+            if (!importing) {
+                const stages = @import("request_stage.zig");
+                try stages.reconcileTask(self.namespace, self.certifier, successor);
+                if (self.certifier) |owner| {
+                    if (transition == .root_terminal) {
+                        try stages.retireStopped(owner, successor.id, .terminal);
+                        try owner.close(successor.id);
+                    } else try owner.pruneSelection(successor.id);
+                }
             }
             try transition.finish(self.namespace);
             if (ownership != .preserve) claim(self, value.id);

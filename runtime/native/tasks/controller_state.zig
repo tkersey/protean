@@ -485,11 +485,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (row.pending) |pending| {
                 if (try turn_verdict.pendingCancel(store(self), a, pending) == delivering)
                     return error.InvalidArchive;
+                if (delivering and pending.guest_quantum != 0) return error.InvalidArchive;
             }
             if (row.cut) |held| {
                 if (held.class != null and held.cancel == delivering) return error.InvalidArchive;
-                if (held.class != null and delivering and row.pending != null and
-                    row.pending.?.guest_quantum != 0) return error.InvalidArchive;
             }
         }
         pub fn validateControllerOperation(

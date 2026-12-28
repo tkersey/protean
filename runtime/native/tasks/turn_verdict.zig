@@ -657,6 +657,8 @@ pub fn apply(
         .residual => |row| if (blocks) {
             row.blocker = .publication_refused;
             row.schedule = .parked;
+        } else if (moment == .refusal) {
+            row.blocker = null;
         },
         .work => |row| {
             if (command == .request_cut and state.Blocker.certification(row.blocker)) return;
@@ -940,7 +942,7 @@ const Staged = struct {
     settling: ?evaluator.Settling,
     role: certification.request_stage.Role = .work,
     origin: ?certification.ReservedOrigin = null,
-    lapsed: bool = false,
+    release_stage: bool = false,
 
     const none: Staged = .{ .settlement = null, .settling = null };
 
@@ -1967,10 +1969,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (retire) settle(turn, value.settlement, request);
             var task = parent;
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
-            const prior_hold = heldTurn(turn);
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
             var settled = staged;
-            settled.lapsed = prior_hold and !heldTurn(turn);
+            settled.release_stage = !heldTurn(turn) and switch (turn) {
+                .work => |row| row.schedule == .parked,
+                .residual, .root, .succession => true,
+            };
             return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
         }
 
@@ -2048,7 +2052,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.certifier,
                     stagePublisher(turn, task.id),
                 ),
-            } else if (v == .blocks or staged.lapsed)
+            } else if (v == .blocks or staged.release_stage)
                 try releaseRequest(self, turn, task.id)
             else if (moment == .refusal and !heldTurn(turn)) try stages.supersedeStale(
                 self.namespace,
@@ -2174,6 +2178,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
         ) !?contracts.Decoded(state.ControllerSuccession) {
+            if (value.cancellation != null) return null;
             const id = value.controller_succession orelse return null;
             const Succession = state.ControllerSuccession;
             var saved =

@@ -378,13 +378,53 @@ fn checkSubject(value: *const Stage, publisher: Publisher) !void {
 }
 
 pub fn isMarker(raw: []const u8) bool {
-    return raw.len == 0 or raw.len == @sizeOf(cert.Id);
+    return raw.len == 0 or raw.len == 1 or raw.len == @sizeOf(cert.Id) or
+        raw.len == @sizeOf(cert.Id) + 1;
+}
+
+fn decidedTag(blocker: state.Blocker) ?u8 {
+    return switch (blocker) {
+        .certification_incomplete => 1,
+        .certification_mismatch => 2,
+        .certification_suspect => 3,
+        else => null,
+    };
+}
+
+fn decidedFromTag(tag: u8) !state.Blocker {
+    return switch (tag) {
+        1 => .certification_incomplete,
+        2 => .certification_mismatch,
+        3 => .certification_suspect,
+        else => error.CorruptState,
+    };
+}
+
+fn markerBlockerOf(raw: []const u8) !?state.Blocker {
+    if (raw.len == 1) return try decidedFromTag(raw[0]);
+    if (raw.len == @sizeOf(cert.Id) + 1) return try decidedFromTag(raw[@sizeOf(cert.Id)]);
+    return null;
+}
+
+pub fn markerBlocker(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    publisher: Publisher,
+) !?state.Blocker {
+    const raw = try bytesFor(a, store, publisher) orelse return null;
+    defer a.free(raw);
+    return markerBlockerOf(raw);
 }
 
 fn rowKey(a: std.mem.Allocator, publisher: Publisher, raw: []const u8) !?cert.Id {
     if (raw.len == 0) return null;
-    if (raw.len == @sizeOf(cert.Id)) {
-        const key = std.mem.bytesToValue(cert.Id, raw);
+    if (raw.len == 1) {
+        _ = try decidedFromTag(raw[0]);
+        return null;
+    }
+    if (raw.len == @sizeOf(cert.Id) or raw.len == @sizeOf(cert.Id) + 1) {
+        if (raw.len == @sizeOf(cert.Id) + 1) _ = try decidedFromTag(raw[@sizeOf(cert.Id)]);
+        const key = std.mem.bytesToValue(cert.Id, raw[0..@sizeOf(cert.Id)]);
         if (key.issuer == 0 or key.empty()) return error.CorruptState;
         return key;
     }
@@ -461,6 +501,11 @@ pub fn discardStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Publ
     if (owner) |held| try retireStaged(held, publisher.subject(), prior, null);
 }
 
+fn detachedMarker(raw: []const u8) []const u8 {
+    const key_len = @sizeOf(cert.Id);
+    return if (raw.len == key_len + 1) raw[key_len .. key_len + 1] else &.{};
+}
+
 fn detachMarker(
     namespace: *Namespace,
     owner: ?*cert.Owner,
@@ -471,7 +516,7 @@ fn detachMarker(
     const store = &namespace.store;
     if (try rowKey(a, publisher, raw)) |key| {
         const id = Address.of(publisher);
-        try store.putCertification(stage_kind, id.slice(), &.{});
+        try store.putCertification(stage_kind, id.slice(), detachedMarker(raw));
         if (owner) |held| try retireStaged(held, publisher.subject(), key, null);
     } else if (owner) |held| try held.pruneSelection(publisher.task);
 }
@@ -483,6 +528,30 @@ pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Pu
     try discardStaged(namespace, owner, publisher);
 }
 
+pub fn supersedeHeld(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    publisher: Publisher,
+    blocker: ?state.Blocker,
+) !void {
+    if (!state.Blocker.certification(blocker))
+        return supersedeStaged(namespace, owner, publisher);
+    const store = &namespace.store;
+    const a = namespace.allocator;
+    const raw = try bytesFor(a, store, publisher) orelse return;
+    defer a.free(raw);
+    if (isMarker(raw)) return detachMarker(namespace, owner, publisher, raw);
+    var saved = try contracts.decodeOwned(Stage, a, raw);
+    defer saved.deinit();
+    try checkSubject(&saved.value, publisher);
+    const prior = saved.value.key;
+    if (saved.value.control_revision != null) {
+        saved.value.control_revision = null;
+        try saved.value.put(a, store, publisher);
+    }
+    if (owner) |held| try retireStaged(held, publisher.subject(), prior, null);
+}
+
 pub fn supersedeWork(
     namespace: *Namespace,
     owner: ?*cert.Owner,
@@ -491,24 +560,7 @@ pub fn supersedeWork(
     const subject: cert.Subject = .{ .task = work.task, .work = work.id };
     const publisher: Publisher = .of(subject, .work);
     if (work.terminal()) return discardStaged(namespace, owner, publisher);
-    if (!state.Blocker.certification(work.blocker))
-        return supersedeStaged(namespace, owner, publisher);
-    const store = &namespace.store;
-    const a = namespace.allocator;
-    var saved = load(a, store, subject) catch |err| switch (err) {
-        error.PrivateStageUnavailable => {
-            const raw = try bytesFor(a, store, publisher) orelse return;
-            defer a.free(raw);
-            return detachMarker(namespace, owner, publisher, raw);
-        },
-        else => return err,
-    } orelse return;
-    defer saved.deinit();
-    if (saved.value.control_revision != null) {
-        saved.value.control_revision = null;
-        try saved.value.put(a, store, publisher);
-    }
-    if (owner) |held| try retireStaged(held, subject, saved.value.key, null);
+    return supersedeHeld(namespace, owner, publisher, work.blocker);
 }
 
 pub fn supersedeStale(
@@ -564,18 +616,25 @@ fn reconcileRootStage(
         try discardStaged(namespace, owner, publisher);
 }
 
-fn bootPreparing(
+pub fn bootCurrent(
     a: std.mem.Allocator,
     store: *storage.Store,
-    task: state.TaskId,
+    task: state.Task,
     id: state.Digest,
-    next_message: u64,
 ) !bool {
-    const raw = try store.recordBytes(a, "controller_succession", id, task) orelse return false;
+    if (task.terminal() or task.cancellation != null or
+        !contracts.eql(task.controller_succession, @as(?state.Digest, id))) return false;
+    const raw = try store.recordBytes(a, "controller_succession", id, task.id) orelse return false;
     defer a.free(raw);
     var decoded = try contracts.decodeOwned(state.ControllerSuccession, a, raw);
     defer decoded.deinit();
-    return decoded.value.phase == .preparing and decoded.value.next_message == next_message;
+    const row = decoded.value;
+    return row.phase == .preparing and
+        row.next_message == task.next_message and
+        contracts.eql(@as(?state.Digest, row.predecessor), task.controller) and
+        contracts.eql(@as(?state.Digest, row.handoff), task.current_occurrence) and
+        contracts.eql(row.checkpoint, task.checkpoint) and
+        contracts.eql(row.policy, task.profile);
 }
 
 fn reconcileBootStages(
@@ -598,16 +657,18 @@ fn reconcileBootStages(
         if (publisher.roleOf() == .boot) try boots.append(a, publisher.child.?.work);
     }
     for (boots.items) |boot_id| {
-        if (try parkedBoot(a, store, task.id, boot_id)) continue;
+        if (try parkedBootBlocker(a, store, task.id, boot_id) != null) continue;
         const publisher: Publisher = .{
             .task = task.id,
             .child = .{ .work = boot_id, .role = .boot },
         };
         const raw = try bytesFor(a, store, publisher) orelse continue;
         defer a.free(raw);
-        const active = !task.terminal() and
-            contracts.eql(task.controller_succession, @as(?state.Digest, boot_id)) and
-            try bootPreparing(a, store, task.id, boot_id, task.next_message);
+        if (task.blocker == .incompatible_profile) {
+            if (isMarker(raw)) try detachMarker(namespace, owner, publisher, raw);
+            continue;
+        }
+        const active = try bootCurrent(a, store, task, boot_id);
         if (isMarker(raw)) {
             if (!active)
                 try discardStaged(namespace, owner, publisher)
@@ -644,7 +705,7 @@ pub fn settleKey(
         const saved = try rowKey(a, publisher, raw) orelse return;
         if (!contracts.eql(saved, key)) return;
         const id = Address.of(publisher);
-        return store.putCertification(stage_kind, id.slice(), &.{});
+        return store.putCertification(stage_kind, id.slice(), detachedMarker(raw));
     }
     var saved = try contracts.decodeBorrowed(Stage, a, raw);
     defer saved.deinit();
@@ -782,10 +843,14 @@ fn replaceOuter(store: *storage.Store, publisher: Publisher, outer: ?Outer) !voi
         try store.deleteCertification(outer_kind, id.slice());
 }
 
-fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !bool {
+fn parkedRootBlocker(
+    a: std.mem.Allocator,
+    store: *storage.Store,
+    task: state.TaskId,
+) !?state.Blocker {
     var root = try store.decodedTask(a, task);
     defer root.deinit();
-    if (root.value.schedule != .parked or root.value.blocker != .denied) return false;
+    if (root.value.schedule != .parked or root.value.blocker != .denied) return null;
     var query = try store.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON e.body=o.digest " ++
             "WHERE e.task=? ORDER BY e.seq DESC",
@@ -798,23 +863,27 @@ fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !
         var row = try contracts.decodeBorrowed(state.Event, a, try query.bytes(0));
         defer row.deinit();
         const event = &row.value;
-        if (event.root_publication != null or event.kind == .resumed) return false;
+        if (event.root_publication != null or event.kind == .resumed) return null;
         if (event.kind == .blocked) switch (try event.block(a)) {
-            .root => return rootHeld(event.data.bytes),
+            .root => return rootHoldBlocker(event.data.bytes),
             .refusal => {
                 const detail = storage.digest(event.data.bytes);
-                if (!ChildBlock.matches(child, event.revision, detail)) return false;
+                if (!ChildBlock.matches(child, event.revision, detail)) return null;
             },
             .cleanup => |cleanup| {
                 const id = cleanup.residual;
                 const body = try store.recordBytes(a, "controller_residual", id, task) orelse
-                    return false;
+                    return null;
                 a.free(body);
             },
         };
         child = try ChildBlock.read(a, store, event.*);
     }
-    return false;
+    return null;
+}
+
+fn parkedRoot(a: std.mem.Allocator, store: *storage.Store, task: state.TaskId) !bool {
+    return (try parkedRootBlocker(a, store, task)) != null;
 }
 
 pub fn rootHoldReason(blocker: state.Blocker) []const u8 {
@@ -825,28 +894,28 @@ pub fn rootHoldReason(blocker: state.Blocker) []const u8 {
     };
 }
 
-fn rootHeld(detail: []const u8) bool {
+fn rootHoldBlocker(detail: []const u8) ?state.Blocker {
     const holds = [_]state.Blocker{
         .certification_incomplete, .certification_mismatch, .certification_suspect,
     };
     inline for (holds) |blocker| {
         const expected = "{\"reason\":\"" ++ comptime rootHoldReason(blocker) ++ "\"}";
-        if (std.mem.eql(u8, detail, expected)) return true;
+        if (std.mem.eql(u8, detail, expected)) return blocker;
     }
-    return false;
+    return null;
 }
 
-fn parkedBoot(
+fn parkedBootBlocker(
     a: std.mem.Allocator,
     store: *storage.Store,
     task: state.TaskId,
     id: state.Digest,
-) !bool {
+) !?state.Blocker {
     var root = try store.decodedTask(a, task);
     defer root.deinit();
     if (root.value.schedule != .parked or !state.Blocker.certification(root.value.blocker) or
-        !contracts.eql(root.value.controller_succession, @as(?state.Digest, id))) return false;
-    return bootPreparing(a, store, task, id, root.value.next_message);
+        !try bootCurrent(a, store, root.value, id)) return null;
+    return root.value.blocker;
 }
 
 pub fn currentRevision(
@@ -874,32 +943,80 @@ pub fn currentRevision(
     return if (root.execution_revision == revision) root.revision else null;
 }
 
-fn parked(
+const HeldPublisher = struct {
+    blocker: state.Blocker,
+    execution_revision: u64,
+    control_revision: ?u64,
+};
+
+fn parkedChild(
     a: std.mem.Allocator,
     store: *storage.Store,
     task: state.TaskId,
     id: state.Digest,
     comptime name: []const u8,
-) !bool {
-    const raw = try store.recordBytes(a, name, id, task) orelse return false;
+) !?HeldPublisher {
+    const raw = try store.recordBytes(a, name, id, task) orelse return null;
     defer a.free(raw);
     var decoded = try contracts.decodeOwned(storage.Record(name), a, raw);
     defer decoded.deinit();
-    return decoded.value.schedule == .parked and state.Blocker.certification(decoded.value.blocker);
+    if (decoded.value.schedule != .parked or
+        !state.Blocker.certification(decoded.value.blocker)) return null;
+    return .{
+        .blocker = decoded.value.blocker.?,
+        .execution_revision = decoded.value.execution_revision,
+        .control_revision = decoded.value.control_revision,
+    };
 }
 
 fn publisherHeld(
     a: std.mem.Allocator,
     store: *storage.Store,
     publisher: Publisher,
-) !bool {
+) !?HeldPublisher {
     const task = publisher.task;
-    const child = publisher.child orelse return parkedRoot(a, store, task);
-    return switch (child.role) {
-        .work => parked(a, store, task, child.work, "workspace_work"),
-        .residual => parked(a, store, task, child.work, "controller_residual"),
-        .boot => parkedBoot(a, store, task, child.work),
+    const child = publisher.child orelse {
+        const blocker = try parkedRootBlocker(a, store, task) orelse return null;
+        var root = try store.decodedTask(a, task);
+        defer root.deinit();
+        return .{
+            .blocker = blocker,
+            .execution_revision = root.value.execution_revision,
+            .control_revision = null,
+        };
     };
+    return switch (child.role) {
+        .work => parkedChild(a, store, task, child.work, "workspace_work"),
+        .residual => parkedChild(a, store, task, child.work, "controller_residual"),
+        .boot => blk: {
+            const blocker = try parkedBootBlocker(a, store, task, child.work) orelse
+                break :blk null;
+            var root = try store.decodedTask(a, task);
+            defer root.deinit();
+            break :blk .{
+                .blocker = blocker,
+                .execution_revision = root.value.execution_revision,
+                .control_revision = null,
+            };
+        },
+    };
+}
+
+fn exportedKey(
+    a: std.mem.Allocator,
+    publisher: Publisher,
+    held: HeldPublisher,
+    raw: []const u8,
+) !?cert.Id {
+    if (isMarker(raw)) return rowKey(a, publisher, raw);
+    var decoded = try contracts.decodeBorrowed(Stage, a, raw);
+    defer decoded.deinit();
+    try checkSubject(&decoded.value, publisher);
+    if (decoded.value.revision != held.execution_revision) return null;
+    if (held.control_revision) |control| {
+        if (decoded.value.stale(control)) return null;
+    }
+    return decoded.value.key;
 }
 
 pub fn parkedStages(
@@ -916,10 +1033,11 @@ pub fn parkedStages(
     defer query.deinit();
     while (try query.step() == .row) {
         const publisher = try publisherOf(try query.bytes(0));
-        if (!try publisherHeld(a, store, publisher)) return error.UnsettledOccurrence;
+        const held = try publisherHeld(a, store, publisher) orelse
+            return error.UnsettledOccurrence;
         try stages.append(a, .{
             .child = publisher.child,
-            .key = try rowKey(a, publisher, try query.bytes(1)),
+            .key = try exportedKey(a, publisher, held, try query.bytes(1)),
         });
     }
     return stages.toOwnedSlice(a);
@@ -938,7 +1056,9 @@ pub fn importParked(
     var previous: ?Address = null;
     var keys: std.AutoHashMapUnmanaged(cert.Id, void) = .empty;
     defer keys.deinit(a);
-    for (stages) |stage| {
+    var blockers = try a.alloc(state.Blocker, stages.len);
+    defer a.free(blockers);
+    for (stages, 0..) |stage, i| {
         const publisher: Publisher = .{ .task = task, .child = stage.child };
         const id = Address.of(publisher);
         if (previous) |prior| {
@@ -948,13 +1068,26 @@ pub fn importParked(
             if (key.issuer == 0 or key.empty()) return error.InvalidArchive;
             if ((try keys.getOrPut(a, key)).found_existing) return error.InvalidArchive;
         }
-        if (!try publisherHeld(a, store, publisher)) return error.InvalidArchive;
+        const held = try publisherHeld(a, store, publisher) orelse return error.InvalidArchive;
+        blockers[i] = held.blocker;
         previous = id;
     }
-    for (stages) |stage| {
+    for (stages, 0..) |stage, i| {
         const publisher: Publisher = .{ .task = task, .child = stage.child };
         const id = Address.of(publisher);
-        const marker: []const u8 = if (stage.key) |*key| std.mem.asBytes(key) else &.{};
+        const tag = decidedTag(blockers[i]);
+        var buf: [@sizeOf(cert.Id) + 1]u8 = undefined;
+        const marker: []const u8 = if (stage.key) |*key| blk: {
+            @memcpy(buf[0..@sizeOf(cert.Id)], std.mem.asBytes(key));
+            if (tag) |t| {
+                buf[@sizeOf(cert.Id)] = t;
+                break :blk &buf;
+            }
+            break :blk buf[0..@sizeOf(cert.Id)];
+        } else if (tag) |t| blk: {
+            buf[0] = t;
+            break :blk buf[0..1];
+        } else &.{};
         try store.putCertification(stage_kind, id.slice(), marker);
         try replaceOuter(store, publisher, null);
     }

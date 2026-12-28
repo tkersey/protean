@@ -2051,6 +2051,22 @@ pub fn HostLoop(comptime Types: type) type {
             if (step != .idle) self.progressed = true;
             return step == .idle;
         }
+        fn collectShutdownVerifications(self: *@This()) void {
+            const slot = self.worker orelse return;
+            if (!slot.verifying()) return;
+            if (self.pump_failed or slot.service.namespace.store.fenced) {
+                slot.stop();
+                return;
+            }
+            const settled = slot.service.collectVerifications() catch |err| {
+                _ = reportFailure(err);
+                self.pump_failed = true;
+                self.code = if (err == error.Denied) 2 else 74;
+                slot.stop();
+                return;
+            };
+            if (settled.progressed or settled.yield_adaptive) self.progressed = true;
+        }
         pub fn shutdown(
             self: *@This(),
             frame: std.mem.Allocator,
@@ -2058,6 +2074,8 @@ pub fn HostLoop(comptime Types: type) type {
             mode: Shutdown,
         ) !?u8 {
             if (self.shutdown_at) |start| {
+                if (self.parked or mode == .park or self.pump_failed)
+                    self.collectShutdownVerifications();
                 if (time - start >= self.connection.limits.output_stall_ms) {
                     // A joined worker is the only ordinary path to releasing the
                     // lock. At the hard deadline process exit terminates all native
@@ -2080,6 +2098,8 @@ pub fn HostLoop(comptime Types: type) type {
                 }
                 if (self.parked) {
                     std.debug.assert(self.worker == null or !self.worker.?.busy());
+                    const replaying = if (self.worker) |slot| slot.verifying() else false;
+                    if (replaying) return null;
                     if (!self.closed_notice and
                         self.writable and
                         self.connection.initialized and
@@ -2094,9 +2114,8 @@ pub fn HostLoop(comptime Types: type) type {
                             mode,
                             self.code,
                         );
+                        if (self.closed_notice) self.progressed = true;
                     }
-                    const replaying = if (self.worker) |slot| slot.verifying() else false;
-                    if (replaying) return null;
                     if (!self.writable or self.transport.count == 0) return self.code;
                 }
             }

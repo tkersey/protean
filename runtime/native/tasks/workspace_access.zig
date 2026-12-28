@@ -404,6 +404,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) workspace.ControlObservation {
             var after = before;
             after.policy = policy;
+            if (state.Blocker.certification(before.blocker)) {
+                after.schedule = .parked;
+                return after;
+            }
             if (guard) |binding| if (binding.disposition == .diverged) {
                 after.schedule = .parked;
                 return after;

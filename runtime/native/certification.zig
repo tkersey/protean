@@ -1458,7 +1458,7 @@ pub const RequestHolds = struct {
 
     pub fn comparingRoot(self: *const RequestHolds, task: state.TaskId) bool {
         const held = self.stages.getPtr(.{ .task = task }) orelse return false;
-        return held.started;
+        return held.started or held.waiting;
     }
 
     pub fn finish(self: *RequestHolds, accepted: bool) void {
@@ -2483,17 +2483,10 @@ pub const Owner = struct {
             !stage.stale(task.revision) and stage.revision == task.execution_revision;
         switch (child.role) {
             .boot => {
-                if (task.terminal() or state.Blocker.certificationDecided(task.blocker) or
-                    !contracts.eql(task.controller_succession, @as(?state.Digest, child.work)) or
+                if (state.Blocker.certificationDecided(task.blocker) or
                     stage.stale(task.revision) or stage.revision != task.execution_revision)
                     return false;
-                const T = state.ControllerSuccession;
-                const id = child.work;
-                var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
-                    return false;
-                defer row.deinit();
-                return row.value.phase == .preparing and
-                    row.value.next_message == task.next_message;
+                return request_stage.bootCurrent(a, store, task, child.work);
             },
             .residual => {
                 const T = state.ControllerResidual;
@@ -2531,16 +2524,8 @@ pub const Owner = struct {
             !state.Blocker.certificationDecided(task.blocker) and task.blocker != .denied;
         switch (child.role) {
             .boot => {
-                if (task.terminal() or state.Blocker.certificationDecided(task.blocker) or
-                    !contracts.eql(task.controller_succession, @as(?state.Digest, child.work)))
-                    return false;
-                const T = state.ControllerSuccession;
-                const id = child.work;
-                var row = try parkRecord(T, "controller_succession", store, a, id, task.id) orelse
-                    return false;
-                defer row.deinit();
-                return row.value.phase == .preparing and
-                    row.value.next_message == task.next_message;
+                if (state.Blocker.certificationDecided(task.blocker)) return false;
+                return request_stage.bootCurrent(a, store, task, child.work);
             },
             .residual => {
                 const T = state.ControllerResidual;
@@ -2754,9 +2739,48 @@ pub const Owner = struct {
         try self.putLedger(value);
     }
 
+    fn carriedArrival(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        const raw = try self.body(.adaptive_arrival, &task, self.allocator) orelse return false;
+        defer self.allocator.free(raw);
+        if (!contracts.eql(try decode(Id, raw), chosen.key)) return false;
+        const store = &self.namespace.store;
+        var root = store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        if (root.value.terminal()) return false;
+        const subject: Subject = .{
+            .task = task,
+            .work = if (chosen.has_work != 0) chosen.work else null,
+        };
+        if (subject.work == null)
+            return root.value.blocker != .denied and !try store.root_stages.contains(store, task);
+        for ([_]request_stage.Role{ .work, .boot, .residual }) |role| {
+            if (try request_stage.bytesFor(self.allocator, store, .of(subject, role))) |bytes| {
+                self.allocator.free(bytes);
+                return false;
+            }
+        }
+        const a = self.allocator;
+        const item = subject.work.?;
+        const Work = @import("workspace_state.zig").Work;
+        if (try parkRecord(Work, "workspace_work", store, a, item, task)) |w| {
+            var held = w;
+            defer held.deinit();
+            if (held.value.terminal()) return false;
+        }
+        const Res = state.ControllerResidual;
+        if (try parkRecord(Res, "controller_residual", store, a, item, task)) |r| {
+            var held = r;
+            defer held.deinit();
+            if (residualTerminal(held.value)) return false;
+        }
+        return true;
+    }
+
     pub fn pruneSelection(self: *Owner, task: state.TaskId) !void {
         const choice = try self.selection(task) orelse return;
-        if (!try self.live(task, choice)) try self.forfeit(task, choice.key);
+        if (try self.live(task, choice) or try self.carriedArrival(task, choice)) return;
+        try self.forfeit(task, choice.key);
     }
 
     fn offset(value: Ledger, window: LiveStream, estimate: u64) u64 {
@@ -4507,9 +4531,13 @@ pub const Owner = struct {
         const cost = sliceCost(job.charged, result, parent +| storage);
         const overrun = cost -| job.charged;
         value.spent -= job.charged - (cost - overrun);
-        const covered = @min(overrun, value.available());
+        const from_reserved = @min(overrun, value.reserved);
+        value.reserved -= from_reserved;
+        value.spent += from_reserved;
+        const remaining = overrun - from_reserved;
+        const covered = @min(remaining, value.available());
         value.spent += covered;
-        value.overrun +|= overrun - covered;
+        value.overrun +|= remaining - covered;
         job.spent +|= cost;
         job.charged = 0;
         job.phase = .pending;
@@ -4937,4 +4965,27 @@ fn decode(comptime T: type, bytes: []const u8) !T {
 fn free(a: std.mem.Allocator, rows: []const []u8) void {
     for (rows) |row| a.free(row);
     a.free(rows);
+}
+
+test "E7 F4 RequestHolds.comparingRoot blocks children while root waits for verifier" {
+    const a = std.testing.allocator;
+    var holds: RequestHolds = .{};
+    defer holds.deinit(a);
+    const task: state.TaskId = @splat(0x74);
+    try std.testing.expect(!holds.comparingRoot(task));
+    const held = try holds.reserve(a, .{
+        .publisher = .{ .task = task },
+        .key = .{ .origin = @splat(1), .issuer = 1, .sequence = 1 },
+        .pair = .{ .artifact = @splat(3), .compiler = @splat(4), .code = @splat(5) },
+        .record = @splat(6),
+        .binding = .{ .digest = @splat(2), .revision = 1 },
+    });
+    try std.testing.expect(!holds.comparingRoot(task));
+    held.waiting = true;
+    try std.testing.expect(holds.comparingRoot(task));
+    held.waiting = false;
+    held.started = true;
+    try std.testing.expect(holds.comparingRoot(task));
+    held.started = false;
+    try std.testing.expect(!holds.comparingRoot(task));
 }

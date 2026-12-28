@@ -166,6 +166,7 @@ pub const Released = struct {
     live: ?certification.Certified,
     comparison: ?certification.Held = null,
     decided: Decided = .{},
+    fresh_stage: bool = false,
 
     fn init(publication: Driver.Publication) Released {
         return .{ .publication = publication, .live = publication.certified };
@@ -321,6 +322,35 @@ fn captureOuter(
     }
 }
 
+fn recoverPrepared(
+    service: anytype,
+    a: std.mem.Allocator,
+    owner: *certification.Owner,
+    publisher: stage.Publisher,
+    cut: *Released,
+    basis: stage.Basis,
+    source: evaluator.Source,
+    requested: bool,
+) !?Staging {
+    const saved = cut.recovered.?;
+    const subject = publisher.subject();
+    const store = &service.namespace.store;
+    if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
+    if (store.batch != null) try owner.namespace.barrier();
+    if (requested) if (try captureOuter(service, a, subject, cut)) |why|
+        return .{ .refused = why };
+    if (!requested or !try saved.value.recover(
+        store,
+        publisher,
+        basis,
+        source.image.digest,
+        &cut.publication,
+        &cut.outer,
+    )) return .{ .hold = .certification_incomplete };
+    cut.publication.certified = saved.value.certified(cut.publication.certified);
+    return null;
+}
+
 fn prepare(
     service: anytype,
     a: std.mem.Allocator,
@@ -353,23 +383,23 @@ fn prepare(
     }
     const decided = state.Blocker.certificationDecided(basis.blocker);
     const work = publisher.child != null and publisher.roleOf() == .work;
-    if (missing) return .{ .hold = if (decided) basis.blocker.? else .certification_incomplete };
+    if (missing) {
+        const held = try stage.markerBlocker(a, store, publisher);
+        return .{ .hold = held orelse if (decided) basis.blocker.? else .certification_incomplete };
+    }
     var staged = cut.recovered != null or stale;
     if (service.certifier) |owner| if (!basis.foundation) {
-        if (cut.recovered) |saved| {
-            if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
-            if (store.batch != null) try owner.namespace.barrier();
-            if (requested) if (try captureOuter(service, a, subject, cut)) |why|
-                return .{ .refused = why };
-            if (!requested or !try saved.value.recover(
-                store,
+        if (cut.recovered != null) {
+            if (try recoverPrepared(
+                service,
+                a,
+                owner,
                 publisher,
+                cut,
                 basis,
-                source.image.digest,
-                &cut.publication,
-                &cut.outer,
-            )) return .{ .hold = .certification_incomplete };
-            cut.publication.certified = saved.value.certified(cut.publication.certified);
+                source,
+                requested,
+            )) |res| return res;
         } else if (!stale and decided and !work) {
             return .{ .hold = basis.blocker.? };
         } else if (eligible and requested and cut.publication.certified != null and
@@ -381,6 +411,7 @@ fn prepare(
                 return err;
             };
             if (@import("builtin").is_test) if (owner.probe.staged) |interrupt| try interrupt();
+            cut.fresh_stage = true;
             staged = true;
         } else if (stale) {
             try stage.discardFor(owner.namespace, owner, publisher);

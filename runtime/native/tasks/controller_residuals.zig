@@ -457,11 +457,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn controlledBlocker(
             prior: ?state.Blocker,
-            command: workspace.ResidualCommand,
+            _: workspace.ResidualCommand,
             refused: bool,
         ) ?state.Blocker {
             if (refused) return .unavailable_environment;
-            return if (command == .park and state.Blocker.certification(prior)) prior else null;
+            return if (state.Blocker.certification(prior)) prior else null;
         }
         fn rearmControllerResidual(
             self: *Self,
@@ -634,15 +634,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.binding(value.task),
             );
             try ControllerState.putResidual(self, value);
-            if (value.execution_revision == execution and
-                !state.Blocker.certification(value.blocker))
-                try @import("request_stage.zig").supersedeStale(
-                    self.namespace,
-                    self.certifier,
-                    .of(.{ .task = value.task, .work = value.id }, .residual),
-                    value.control_revision,
-                    null,
+            if (value.execution_revision == execution) {
+                const stages = @import("request_stage.zig");
+                const publisher = stages.Publisher.of(
+                    .{ .task = value.task, .work = value.id },
+                    .residual,
                 );
+                if (state.Blocker.certification(value.blocker))
+                    try stages.supersedeHeld(
+                        self.namespace,
+                        self.certifier,
+                        publisher,
+                        value.blocker,
+                    )
+                else
+                    try stages.supersedeStale(
+                        self.namespace,
+                        self.certifier,
+                        publisher,
+                        value.control_revision,
+                        null,
+                    );
+            }
         }
         pub fn residualProvenance(
             value: state.ControllerResidual,
@@ -916,10 +929,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, parent.id, null);
             var saved = try Records.read(self, a, .controller_residual, id, parent.id);
             defer saved.deinit();
-            const residual = saved.value;
+            var residual = saved.value;
             if (!residual.cancellation_applied or residual.schedule == .parked or
                 !contracts.eql(residual.current_occurrence, pending.id))
                 return error.StaleOccurrence;
+            residual.blocker = null;
+            try ControllerState.putResidual(self, residual);
             const reply = try db.putObject(bytes);
             _ = try db.settle(Publish, pending.binding(parent.id), .immediate, .{
                 .attempt = attempt,
@@ -1195,8 +1210,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             try requireCustody(self, a, latest.id, null);
             try ControllerState.putResidual(self, residual);
-            if (self.certifier) |owner| if (state.Blocker.certificationDecided(residual.blocker))
-                try owner.pruneSelection(latest.id);
+            if (state.Blocker.certificationDecided(residual.blocker))
+                try @import("request_stage.zig").supersedeHeld(
+                    self.namespace,
+                    self.certifier,
+                    .of(.{ .task = latest.id, .work = residual.id }, .residual),
+                    residual.blocker,
+                );
             try residualProgressEvent(self, a, &value, residual);
             try persist(self, a, value, latest.revision, "controller.residual-held", .preserve);
             Scheduling.withdraw(self, .{ .task = latest.id, .residual = residual.id });

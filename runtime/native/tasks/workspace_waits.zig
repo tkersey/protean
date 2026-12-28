@@ -150,7 +150,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try residualProgressEvent(self, a, parent, residual.value);
             }
         }
-        fn workspaceWaitReadyAt(
+        pub fn workspaceWaitReadyAt(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,

@@ -1322,6 +1322,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             sliced: bool,
             command: ?workspace.PublicationCommand,
         ) state.Schedule {
+            if (state.Blocker.certification(value.blocker)) return .parked;
             const pumped = if (command) |issued| issued == .pump else false;
             return if (value.cancellation != null or
                 value.policy.continuation == .owner_scheduled or
@@ -2211,6 +2212,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             issued: GuardOperation,
         ) !Stepped {
             store(self).rollback();
+            if (released.fresh_stage) {
+                const stages = @import("request_stage.zig");
+                const publisher = stages.Publisher.of(
+                    .{ .task = initial.task, .work = initial.id },
+                    .work,
+                );
+                try stages.discardFor(self.namespace, self.certifier, publisher);
+            }
             const refused = released.reject(self.residents.active.?.driver.work, why);
             return refuseWork(self, a, initial, refused, control, issued);
         }

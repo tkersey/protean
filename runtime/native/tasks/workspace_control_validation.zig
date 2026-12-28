@@ -141,6 +141,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return ctx.sliced_work.?;
                 }
                 fn suspension(ctx: *@This()) !state.Schedule {
+                    if (state.Blocker.certification(ctx.expected.blocker)) return .parked;
                     if (ctx.expected.cancellation != null or
                         ctx.expected.policy.continuation == .owner_scheduled) return .queued;
                     const pumped = if (ctx.command) |issued| issued == .pump else false;
@@ -716,7 +717,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.execution_revision != before.execution_revision or
                         ctx.item.control_revision -| before.control_revision != 1 or
                         ctx.actual.delivery != .settled_reply) return error.InvalidArchive;
-                    ctx.expected.schedule = if (before.control.blocker == .publication_refused)
+                    ctx.expected.schedule = if (before.control.blocker == .publication_refused or
+                        state.Blocker.certification(before.control.blocker))
                         .parked
                     else
                         .queued;
@@ -821,8 +823,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else if (ctx.guarded_progress) {
                         if (ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        ctx.expected.schedule =
-                            guardSchedule(ctx.item.guard.?, ctx.expected.policy);
+                        if (ctx.expected.blocker == .publication_refused)
+                            ctx.expected.blocker = null;
+                        ctx.expected.schedule = guardSchedule(
+                            ctx.item.guard.?,
+                            ctx.expected.policy,
+                            ctx.expected.blocker,
+                        );
                     } else if (before.outer_operation == null and
                         try trialControlReady(
                             ctx.self,
@@ -901,8 +908,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        ctx.expected.schedule =
-                            guardSchedule(ctx.item.guard.?, ctx.expected.policy);
+                        if (ctx.expected.blocker == .publication_refused)
+                            ctx.expected.blocker = null;
+                        ctx.expected.schedule = guardSchedule(
+                            ctx.item.guard.?,
+                            ctx.expected.policy,
+                            ctx.expected.blocker,
+                        );
                     } else if (ctx.item.outer_operation != null and
                         ctx.item.control_revision == before.control_revision and
                         (before.outer_operation != null or try ctx.sliced()))
@@ -1199,8 +1211,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        ctx.expected.schedule =
-                            guardSchedule(ctx.item.guard.?, ctx.expected.policy);
+                        if (ctx.expected.blocker == .publication_refused)
+                            ctx.expected.blocker = null;
+                        ctx.expected.schedule = guardSchedule(
+                            ctx.item.guard.?,
+                            ctx.expected.policy,
+                            ctx.expected.blocker,
+                        );
                     } else if (!advanced and before.outer_operation == null and
                         try trialControlReady(
                             ctx.self,

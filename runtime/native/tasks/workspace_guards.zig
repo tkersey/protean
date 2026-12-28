@@ -320,9 +320,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return next.revision > before.revision and
                 item.execution_revision == prior.execution_revision;
         }
-        pub fn guardSchedule(guard: workspace.Guard, policy: workspace.RunPolicy) state.Schedule {
+        pub fn guardSchedule(
+            guard: workspace.Guard,
+            policy: workspace.RunPolicy,
+            blocker: ?state.Blocker,
+        ) state.Schedule {
             return if (guard.disposition == .diverged or guard.failure != null or
-                policy.continuation == .explicit_only) .parked else .queued;
+                policy.continuation == .explicit_only or
+                state.Blocker.certification(blocker)) .parked else .queued;
         }
         pub fn agreedGuard(guard: workspace.Guard) !workspace.Guard {
             std.debug.assert(guard.candidate_segment != null);
@@ -757,8 +762,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guard.revision = try std.math.add(u64, guard.revision, 1);
             work.event_watermark = try std.math.add(u64, parent.event_high, 1);
             if (work.blocker == .publication_refused) work.blocker = null;
-            work.schedule = if (guard.disposition == .diverged or guard.failure != null or
-                work.policy.continuation == .explicit_only) .parked else .queued;
+            work.schedule = guardSchedule(guard.*, work.policy, work.blocker);
             try store(self).begin();
             defer store(self).rollback();
             if (retained.candidate) |bytes| guard.continuation =
