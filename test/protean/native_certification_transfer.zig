@@ -3049,7 +3049,14 @@ const StageRetry = struct {
     count: u8,
 };
 
-const DeferredCase = union(enum) { start, request, staged: StageRetry, suspended, refused_cut };
+const DeferredCase = union(enum) {
+    start,
+    request,
+    staged: StageRetry,
+    suspended,
+    refused_cut,
+    refused_cancel,
+};
 
 fn suspendStaged(fixture: *base.DeferredQuestion) ![32]u8 {
     const a = fixture.arena.allocator();
@@ -3116,7 +3123,7 @@ fn deferredWork(fixture: *base.DeferredQuestion, case: DeferredCase) ![32]u8 {
     }
     const requested = try fixture.start("start-request");
     try base.expectPublishedAt(try fixture.work(requested), 1);
-    if (case == .staged) {
+    if (case == .staged or case == .refused_cancel) {
         const owner = fixture.service.certifier.?;
         owner.hold = true;
         owner.probe.verdict = incompleteStaged;
@@ -3204,8 +3211,11 @@ fn moveDeferred(case: DeferredCase) !void {
         try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, child));
         if (case == .suspended) try refuseMovedStage(&destination, a, before, source.?);
         try destination.validateWorkspace(a, fixture.task);
-        return expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, null);
+        try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, null);
+        if (case == .suspended) try abandonMovedTurn(&destination, a, before);
+        return;
     }
+    if (case == .refused_cancel) return refuseMovedCancel(&destination, a, before);
     if (case == .staged) {
         try expectMarkerReport(&destination, a, &placed, subject, decision.value.epoch, null);
         return retryUnavailable(&destination, a, before, case.staged);
@@ -3232,6 +3242,63 @@ test "native_certification. refused suspended cut keeps a stage without an open 
 
 test "native_certification. refused moved pump closes its key and keeps the marker" {
     try moveDeferred(.suspended);
+}
+
+fn abandonMovedTurn(service: anytype, a: std.mem.Allocator, prior: native.workspace.Work) !void {
+    const work = (try service.workspaceWork(a, prior.task, prior.id)).value;
+    try std.testing.expectEqual(.publication_refused, work.blocker);
+    const stage = certification.request_stage;
+    const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+    const store = &service.namespace.store;
+    try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, subject));
+    _ = try service.workspaceControl(
+        a,
+        "abandon-moved",
+        work.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const after = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(work.execution_revision + 1, after.execution_revision);
+    try std.testing.expect(after.cancellation != null);
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expectEqual(null, try stage.load(a, store, subject));
+    try stage.requireParked(a, store, work.task);
+    try service.validateWorkspace(a, work.task);
+}
+
+test "native_certification. a refused cancellation cannot consume a moved request" {
+    try moveDeferred(.refused_cancel);
+}
+
+fn refuseMovedCancel(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
+    const stage = certification.request_stage;
+    const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+    const store = &service.namespace.store;
+    try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, subject));
+    const probe = native.evaluator.refusals();
+    defer probe.* = .{};
+    probe.* = .{ .cause = .undecodable, .times = 1 };
+    _ = service.workspaceControl(
+        a,
+        "cancel-moved",
+        work.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    ) catch |err| if (err != error.PublicationRefused) return err;
+    try std.testing.expectEqual(1, probe.fired);
+    const refused = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(work.execution_revision, refused.execution_revision);
+    try std.testing.expectEqual(.publication_refused, refused.blocker);
+    try std.testing.expectEqual(1, refused.cut.?.refusals);
+    try std.testing.expectError(error.PrivateStageUnavailable, stage.load(a, store, subject));
+    const parked = stage.requireParked(a, store, work.task);
+    try std.testing.expectError(error.UnsettledOccurrence, parked);
+    try service.validateWorkspace(a, work.task);
 }
 
 test "native_certification. moved unavailable stage stays held after repeated refusals" {

@@ -190,7 +190,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cut = switch (gated) {
                 .release => |released| released,
                 .restart => return restartRoot(self, a, initial, root, ending),
-                .retry => return retryRoot(self, a, root, ending),
+                .retry => {
+                    try releaseRoot(self, a, root, ending);
+                    return Scheduling.retryComparison(self, .{ .task = initial.id });
+                },
                 .hold => |b| return rejectRoot(self, a, initial, root, control, ending, denial(b)),
                 .refused => |cut_refused| {
                     var refused = cut_refused;
@@ -510,16 +513,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => .retire,
             };
         }
-        fn retryRoot(
+        fn releaseRoot(
             self: *Self,
             a: std.mem.Allocator,
             root: *evaluator.Root,
             ending: task_types.Release,
-        ) !Step {
+        ) !void {
             std.debug.assert(self.residents.active.?.driver.root == root);
             std.debug.assert(self.residents.active.?.root_control == null);
             try release(self, a, ending);
-            return .progressed;
         }
         fn restartRoot(
             self: *Self,
@@ -528,7 +530,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             root: *evaluator.Root,
             ending: task_types.Release,
         ) !Step {
-            _ = try retryRoot(self, a, root, ending);
+            try releaseRoot(self, a, root, ending);
             var saved = try Controller.rootOperation(self, a, initial) orelse return .progressed;
             defer saved.deinit();
             if (saved.value.pending == null) return .progressed;
@@ -545,9 +547,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             reason: []const u8,
         ) !Step {
             store(self).rollback();
-            std.debug.assert(self.residents.active.?.driver.root == root);
-            std.debug.assert(self.residents.active.?.root_control == null);
-            try release(self, a, ending);
+            try releaseRoot(self, a, root, ending);
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.blocker = .denied;

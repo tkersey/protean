@@ -5695,6 +5695,56 @@ test "native_certification. generated ping batches preserve the measured sample 
     try History.check(pingHistory, .ping, 2, &.{ 0, 2 });
 }
 
+fn expectReportedRatio(actual: u64, scaled: u128, denominator: u128) !void {
+    if (denominator == 0) return std.testing.expectEqual(0, actual);
+    const lower = try std.math.mul(u128, actual, denominator);
+    try std.testing.expect(lower <= scaled);
+    if (actual != std.math.maxInt(u64)) try std.testing.expect(scaled - lower < denominator);
+}
+
+test "native_certification. operator rates keep full precision until division" {
+    var held: VerifierFixture = undefined;
+    try held.init("operator-rates");
+    defer held.deinit();
+    const owner = held.service.certifier.?;
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const limit = std.math.maxInt(u64);
+    const edges = [_]u64{
+        0,               1,                         3,
+        limit / 1000,    limit / 1000 + 1,          limit / 100,
+        limit / 100 + 1, 1_000_000_000_000_000_000, limit,
+    };
+    const pair_kind = @backingInt(certification.Kind.pair);
+    const report_kind = @backingInt(certification.Kind.report);
+    const ledger_kind = @backingInt(certification.Kind.ledger);
+    for (edges) |n| {
+        const pair: certification.PairState = .{
+            .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+            .ordinal = n,
+            .publications = n,
+        };
+        const id = std.mem.asBytes(&pair.pair);
+        try store.putCertification(pair_kind, id, std.mem.asBytes(&pair));
+        for (edges) |d| {
+            const report: certification.Report = .{ .base_publications = d };
+            const ledger: certification.Ledger = .{
+                .task = @splat(1),
+                .earned = d,
+                .spent = @min(n, d),
+                .overrun = n -| d,
+            };
+            try store.putCertification(report_kind, "report", std.mem.asBytes(&report));
+            try store.putCertification(ledger_kind, &ledger.task, std.mem.asBytes(&ledger));
+            const stats = try owner.statistics(std.testing.allocator);
+            const wide: u128 = n;
+            try expectReportedRatio(stats.t_share_permille, wide * 1000, wide + d);
+            try expectReportedRatio(stats.adaptive_rate_permille, wide * 100, d);
+        }
+    }
+}
+
 test "native_certification. ping counts the full history and samples in key order" {
     var held: VerifierFixture = undefined;
     try held.init("ping-history");
@@ -6785,7 +6835,12 @@ fn stageQuestion(owned: *Owned, a: std.mem.Allocator) !StagedQuestion {
     return interruptInitialRequest(owned, a, false);
 }
 
-fn interruptInitialRequest(owned: *Owned, a: std.mem.Allocator, fund: bool) !StagedQuestion {
+fn failInitialRequest(
+    owned: *Owned,
+    a: std.mem.Allocator,
+    fund: bool,
+    comptime failure: enum { interrupt, unwind },
+) !struct { task: [16]u8, program: [32]u8, sealed: native.Namespace.Sealed } {
     var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
     defer expectCleanup(namespace.close());
     var service = try owned.service(&namespace);
@@ -6804,11 +6859,44 @@ fn interruptInitialRequest(owned: *Owned, a: std.mem.Allocator, fund: bool) !Sta
         try std.testing.expect((try owner.ledger(task)).eligible != 0);
         owner.frozen = owner.now() + 100 * std.time.ns_per_s;
     }
-    owner.probe.staged = failDrive;
+    const Hook = struct {
+        var active: ?*native.Namespace = null;
+        var sealed: ?native.Namespace.Sealed = null;
+
+        fn afterSave() anyerror!void {
+            const space = active.?;
+            sealed = try space.sealedHead();
+            {
+                const kind = @backingInt(certification.Kind.request_stage);
+                var rows = try space.store.certificationRows(kind);
+                defer rows.deinit();
+                try std.testing.expect(try rows.step() == .row);
+                try std.testing.expect(try rows.step() == .done);
+            }
+            if (failure == .interrupt) space.store.fence();
+            return error.InjectedOwnerFailure;
+        }
+    };
+    Hook.active = &namespace;
+    defer Hook.active = null;
+    defer Hook.sealed = null;
+    owner.probe.staged = Hook.afterSave;
     try std.testing.expectError(
         error.InjectedOwnerFailure,
         service.workspaceStart(a, "staged-question", task, program, &.{}, .{}),
     );
+    return .{
+        .task = task,
+        .program = program,
+        .sealed = Hook.sealed orelse return error.MissingStagedEvidence,
+    };
+}
+
+fn interruptInitialRequest(owned: *Owned, a: std.mem.Allocator, fund: bool) !StagedQuestion {
+    const saved = try failInitialRequest(owned, a, fund, .interrupt);
+    var namespace = try native.Namespace.openExisting(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    try std.testing.expectEqual(saved.sealed, try namespace.sealedHead());
     const kind = @backingInt(certification.Kind.request_stage);
     const rows = try namespace.store.certifications(a, kind);
     try std.testing.expectEqual(@as(usize, 1), rows.len);
@@ -6817,7 +6905,25 @@ fn interruptInitialRequest(owned: *Owned, a: std.mem.Allocator, fund: bool) !Sta
     try std.testing.expect(stage.value.record.bytes.len != 0);
     try std.testing.expect(stage.value.outcome.bytes.len != 0);
     try std.testing.expect(stage.value.checkpoint.bytes.len != 0);
-    return .{ .task = task, .program = program, .key = key };
+    return .{ .task = saved.task, .program = saved.program, .key = key };
+}
+
+test "native_certification. a start that unwinds after staging removes its private request" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const saved = try failInitialRequest(&owned, a, false, .unwind);
+    var namespace = try native.Namespace.openExisting(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    const current = try namespace.sealedHead();
+    try std.testing.expect(current.head.generation > saved.sealed.head.generation);
+    const kind = @backingInt(certification.Kind.request_stage);
+    try std.testing.expectEqual(0, (try namespace.store.certifications(a, kind)).len);
+    try certification.request_stage.requireParked(a, &namespace.store, saved.task);
 }
 
 var compared_key: ?certification.Id = null;
@@ -7996,6 +8102,105 @@ var staged_saves: u32 = 0;
 
 fn countStagedSave() !void {
     staged_saves += 1;
+}
+
+fn suspendFirstReply(fixture: *DeferredQuestion) !native.workspace.Work {
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const task = fixture.task;
+    var builder = horos.source.Builder.init(a);
+    defer builder.deinit();
+    const module = try workspace_sources.alternatives(&builder, true);
+    const encoded = try native.source_records.encode(a, module);
+    const built = try service.workspaceCommand(a, "reply-program", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{
+                .{ .effect = 0, .class = .observation },
+                .{ .effect = 1, .class = .alternative },
+            } },
+        } },
+    });
+    const program = try workspace_support.nativeIdentity(built.program.?);
+    const input = try contracts.encodeOwned(u64, a, 100);
+    const started = try service.workspaceStart(a, "reply-work", task, program, input, .{});
+    const id = started.receipt.workspace.?;
+    const work = try fixture.work(id);
+    const bytes = try fixture.namespace.store.object(a, work.current_port.?, null);
+    const port = (try contracts.decodeOwned(native.workspace.Port, a, bytes)).value;
+    const ref = workspace_support.workspaceRef;
+    _ = try service.workspaceInteract(a, "reply-answer", task, .{
+        .expected = .{
+            .work = try ref(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .port = try ref(a, .port, port.id),
+        .generation = port.generation,
+        .command = .{ .resume_value = .{ .inline_json = .{
+            .schema = try ref(a, .schema, port.interface.argument.digest),
+            .json_text = .{ .bytes = "{}" },
+        } } },
+    });
+    try requestPump(service, a, "reply-slice", try fixture.work(id), 1);
+    const suspended = try fixture.work(id);
+    try std.testing.expect(suspended.outer_operation.?.guest_quantum > 0);
+    return suspended;
+}
+
+test "native_certification. a deferred request reuses the suspended reply after cancellation" {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const owner = fixture.service.certifier.?;
+    owner.hold = true;
+    _ = try drain(&fixture.service);
+    const before = try suspendFirstReply(&fixture);
+    staged_saves = 0;
+    owner.probe.staged = countStagedSave;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    _ = try fixture.service.workspaceControl(
+        a,
+        "cancel-reply",
+        before.task,
+        before.id,
+        before.execution_revision,
+        before.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    owner.probe.replay_allocator = null;
+    const held = try fixture.work(before.id);
+    try expectDeferredAt(held, before.execution_revision);
+    try std.testing.expect(held.cancellation != null and !held.cancellation_applied);
+    try std.testing.expectEqualDeep(before.outer_operation, held.outer_operation);
+    try std.testing.expectEqual(1, staged_saves);
+    const stages = certification.request_stage;
+    const subject: certification.Subject = .{ .task = held.task, .work = held.id };
+    const store = &fixture.namespace.store;
+    var saved = try stages.load(a, store, subject) orelse return error.MissingStagedEvidence;
+    defer saved.deinit();
+    const pending = held.outer_operation.?;
+    try std.testing.expectEqual(pending.guest_quantum, saved.value.segment.?.quantum);
+    const raw = try store.object(a, pending.control, null);
+    const control = (try contracts.decodeOwned(horos.data.invocation.Control, a, raw)).value;
+    try std.testing.expect(control == .reply);
+    const publisher = stages.Publisher.of(subject, .work);
+    var fresh = held;
+    fresh.outer_operation = null;
+    try std.testing.expect(saved.value.superseded(publisher, .forWork(fresh, control)));
+    observeComparison(owner);
+    const after = try fixture.advance(held.id, "retry-reply");
+    try expectPublishedAt(after, held.execution_revision + 1);
+    try std.testing.expectEqual(held.control_revision, after.control_revision);
+    try std.testing.expectEqual(.requested, after.outcome_kind);
+    try std.testing.expect(after.current_occurrence != null);
+    try std.testing.expect(!contracts.eql(held.current_occurrence, after.current_occurrence));
+    try std.testing.expectEqual(saved.value.key.?, compared_key.?);
+    try std.testing.expectEqual(1, staged_saves);
+    try fixture.expectSettled();
+    try fixture.service.validateWorkspace(a, held.task);
 }
 
 test "native_certification. R16.2 cold reopened suspended work matches staged segment" {
@@ -10325,6 +10530,57 @@ test "native_certification. a staged verdict survives a deferred foreground rele
 
 test "native_certification. a failed foreground replay contributes its own charge" {
     try retryForegroundHold(true, false, false, false);
+}
+
+test "native_certification. a paced comparison keeps priority and accrued cost" {
+    var held: FairVerifier = undefined;
+    try held.init("paced-comparison", true);
+    defer held.deinit();
+    const service = &held.service;
+    const owner = service.certifier.?;
+    const a = held.fixture.arena.allocator();
+    const task = try submit(service, a, "question", @as(u32, 2));
+    const id = try startYieldingWork(service, a, task);
+    owner.probe.cost = 17;
+    try finishRetry(&held, task);
+    const queue = service.runnable;
+    const root: native.workspace.Subject = .{ .task = task };
+    const index = queue.find(root, 0).?;
+    try std.testing.expectEqual(0, queue.items(.comparison_after)[index]);
+    const key = try stagedRootKey(a, &held.namespace, task);
+    const before = (try service.workspaceWork(a, task, id)).value.execution_revision;
+    owner.verifier.attach(null);
+    defer owner.verifier.attach(held.session.mailbox);
+    owner.probe.cost = 29;
+    for (0..2) |_| {
+        var failed = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        owner.probe.replay_allocator = failed.allocator();
+        defer owner.probe.replay_allocator = null;
+        const start = std.Io.Clock.awake.now(service.io).nanoseconds;
+        try pumpOnce(service, a);
+        try std.testing.expect(failed.has_induced_failure);
+        try std.testing.expect(!service.verifying(root));
+        const current = queue.find(root, 0).?;
+        try std.testing.expect(queue.items(.comparison_after)[current] > start);
+        queue.items(.comparison_after)[current] = std.math.maxInt(i96);
+        queue.cursor = queue.find(.{ .task = task, .work = id }, 0).?;
+        try std.testing.expectEqual(.idle, try service.pump(a));
+        try std.testing.expect(service.shutdownWaiting());
+        const child = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(before, child.execution_revision);
+        try std.testing.expectEqual(key, try stagedRootKey(a, &held.namespace, task));
+        queue.items(.comparison_after)[queue.find(root, 0).?] = 0;
+    }
+    owner.probe.cost = 41;
+    try pumpOnce(service, a);
+    try std.testing.expect((try service.task(a, task)).value.current_occurrence != null);
+    try std.testing.expectEqual(17 + 2 * 29 + 41, (try owner.statistics(a)).hold_nanoseconds);
+    for (0..8) |_| {
+        try pumpOnce(service, a);
+        const child = (try service.workspaceWork(a, task, id)).value;
+        if (child.execution_revision > before) return;
+    }
+    return error.MissingScheduledProgress;
 }
 
 fn retryForegroundHold(fail: bool, defer_release: bool, replace: bool, reattach: bool) !void {
@@ -18543,6 +18799,103 @@ test "native_certification. E7 F8 deferred work retry preserves RequestStage on 
     defer if (saved) |*s| s.deinit();
     try std.testing.expect(saved != null);
     try std.testing.expect(contracts.eql(saved.?.value.key, @as(?certification.Key, staged.key)));
+}
+
+test "native_certification. a refused explicit pump retires the old hold and replays" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = try std.fmt.allocPrint(a, "{s}.bundle", .{owned.path});
+    {
+        var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+        defer expectCleanup(ns.close());
+        var service = try owned.service(&ns);
+        defer expectCleanup(service.close(parent));
+        const task = (try service.submit(a, "held-parent", .{ 25, 5 })).receipt.task;
+        const program = try workspaceQuestion(&service, a, task, true);
+        const staged = try stageDeferredWork(&service, a, task, program);
+        const before = (try service.workspaceWork(a, task, staged.work)).value;
+        try std.testing.expectEqual(.certification_deferred, before.blocker);
+        try std.testing.expectEqual(.explicit_only, before.policy.continuation);
+        try refuseExplicitPump(&service, a, before);
+        _ = try service.exportCheckpoint(a, task, path);
+        const after = (try service.workspaceWork(a, task, staged.work)).value;
+        try std.testing.expectEqual(null, after.blocker);
+        try std.testing.expectEqual(null, try certification.request_stage.load(a, &ns.store, .{
+            .task = task,
+            .work = staged.work,
+        }));
+        for (1..9) |count| {
+            const current = (try service.task(a, task)).value;
+            _ = try service.resumeTask(a, try label(a, "reopen", count), task, current.revision);
+            const row = (try service.workspaceWork(a, task, staged.work)).value;
+            try std.testing.expectEqual(.parked, row.schedule);
+            try std.testing.expectEqual(count, row.cut.?.reopens);
+            try std.testing.expectEqual(count == 8, row.blocker == .publication_refused);
+        }
+        try service.validateWorkspace(a, task);
+    }
+    const target = try std.fmt.allocPrint(a, "{s}.destination", .{owned.path});
+    var dest = try native.Namespace.open(parent, std.testing.io, target);
+    defer expectCleanup(dest.close());
+    var imported = try owned.service(&dest);
+    defer expectCleanup(imported.close(parent));
+    _ = try imported.importCheckpoint(a, "retry-import", path);
+}
+
+fn refuseExplicitPump(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+) !void {
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    try s6cPumpQuantum(service, a, work, 1048576);
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const row = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(.parked, row.schedule);
+    try std.testing.expectEqual(work.control_revision + 1, row.control_revision);
+    try std.testing.expectEqual(work.execution_revision, row.execution_revision);
+    try std.testing.expectEqual(1, row.cut.?.refusals);
+}
+
+test "native_certification. a refused retry of an interrupted pump keeps the matching attempt" {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const work = (try interruptObservedPump(&owned, a)).source;
+    var ns = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(owned.parent));
+    const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+    const publisher = certification.request_stage.Publisher.of(subject, .work);
+    const key = try certification.request_stage.stagedKey(a, &ns.store, publisher);
+    try std.testing.expect(key != null);
+    try refuseExplicitPump(&service, a, work);
+    const after = (try service.workspaceWork(a, work.task, work.id)).value;
+    const kept = try certification.request_stage.stagedKey(a, &ns.store, publisher);
+    try std.testing.expectEqual(key, kept);
+    observeComparison(service.certifier.?);
+    try waitForWork(&service, after);
+    _ = try service.workspaceControl(
+        a,
+        "retry",
+        after.task,
+        after.id,
+        after.execution_revision,
+        after.control_revision,
+        .advance,
+    );
+    try std.testing.expectEqual(key, compared_key);
+    try service.validateWorkspace(a, work.task);
 }
 
 test "native_certification. E7 F9 explicit_only work.pump discards stage on transient refusal" {

@@ -5044,8 +5044,8 @@ pub const Owner = struct {
         const retained = result.evidence_retained_bytes;
         result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
         result.base_publications = reported.base_publications;
-        const total = result.publications +| result.base_publications;
-        result.t_share_permille = if (total == 0) 0 else result.publications *| 1000 / total;
+        const total = @as(u128, result.publications) + result.base_publications;
+        result.t_share_permille = scaledRatio(result.publications, total, 1000);
         try self.rights(&result);
         const list = if (samples) |out| &out.suspects else null;
         result.suspects = try self.suspectRows(a, list, report_limit);
@@ -5081,13 +5081,21 @@ pub const Owner = struct {
             result.unreconciled_reserved_nanoseconds +|= value.reserved;
             result.overrun_nanoseconds +|= value.overrun;
         }
-        const earned = result.adaptive_earned_nanoseconds;
-        if (earned != 0) result.adaptive_rate_permille =
-            result.adaptive_spent_nanoseconds *| sampling_permille / earned;
+        result.adaptive_rate_permille = scaledRatio(
+            result.adaptive_spent_nanoseconds,
+            result.adaptive_earned_nanoseconds,
+            sampling_permille,
+        );
         result.unreconciled_selections = try self.count(.adaptive_selection);
         result.escrowed_rights = try self.count(.adaptive_transfer);
     }
 };
+
+fn scaledRatio(numerator: u64, denominator: u128, scale: u64) u64 {
+    if (denominator == 0) return 0;
+    const quotient = @as(u128, numerator) * scale / denominator;
+    return @intCast(@min(quotient, std.math.maxInt(u64)));
+}
 
 fn divCeil(numerator: u64, denominator: u64) u64 {
     std.debug.assert(denominator != 0);

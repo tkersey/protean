@@ -1184,7 +1184,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Lifecycle.displaceFor(self, a, &latest, .retire);
             if (decision == .retry) {
                 _ = try residualResident(self, a, &latest, initial);
-                return .progressed;
+                return Scheduling.retryComparison(self, .{
+                    .task = latest.id,
+                    .residual = initial.id,
+                });
             }
             var residual = initial;
             residual.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);

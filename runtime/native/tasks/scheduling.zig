@@ -248,6 +248,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (index < queue.len) queue.items(.comparison_after)[index] = deadline;
             }
         }
+        pub fn retryComparison(self: *Self, subject: workspace.Subject) Step {
+            if (self.session_attached and !self.verifying(subject)) deferComparison(self, subject);
+            return .progressed;
+        }
         fn automaticWait(self: *Self, index: usize) bool {
             const deadline = self.runnable.items(.comparison_after)[index];
             return (deadline != 0 and now(self) < deadline) or waitingAt(self, index);
@@ -302,21 +306,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const index = self.runnable.find(job.issuer, 0) orelse return true;
                 if (index >= self.runnable.len) return true;
                 if (self.runnable.items(.policy_denied)[index]) continue;
-                if (blockedAt(self, index) or self.verifying(job.issuer)) continue;
+                if (blockedAt(self, index, .advance) or self.verifying(job.issuer)) continue;
                 if ((job.issuer.work != null or job.issuer.residual != null) and
                     store(self).request_holds.comparingRoot(job.issuer.task)) continue;
                 return true;
             }
             return false;
         }
-        fn blockedAt(self: *Self, index: usize) bool {
+        fn blockedAt(self: *Self, index: usize, check: enum { advance, priority }) bool {
             const id = self.runnable.items(.subject)[index];
             if (self.preparations.blocks(id) or self.realizations.blocks(id)) return true;
             if (id.work == null and self.namespace.services.freezePriority(id.task, .controller))
                 return true;
             if (self.shutdown_pending.count() != 0 and self.shutdown_pending.contains(id))
                 return true;
-            if (!automaticWait(self, index)) return false;
+            const delayed = switch (check) {
+                .advance => automaticWait(self, index),
+                .priority => waitingAt(self, index),
+            };
+            if (!delayed) return false;
             if (self.shutdown_cancel_requested) self.scheduling.shutdown_rescan = true;
             return true;
         }
@@ -324,7 +332,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, id);
             defer parent.deinit();
             if (parent.value.cancellation != null) return true;
-            requireRuntimePolicy(self, a, id, parent.value.controller_runtime) catch |err|
+            const runtime = if (parent.value.controller_succession) |active| boot: {
+                var saved = try Records.read(self, a, .controller_succession, active, id);
+                defer saved.deinit();
+                if (saved.value.phase == .preparing) {
+                    const work = saved.value.conversion_work orelse return true;
+                    var conversion = try self.workspaceWork(a, id, work);
+                    defer conversion.deinit();
+                    if (conversion.value.outcome_kind != .completed) return true;
+                } else if (saved.value.phase != .ready) return error.CorruptState;
+                break :boot try Controller.successionRuntime(self, a, saved.value);
+            } else parent.value.controller_runtime;
+            requireRuntimePolicy(self, a, id, runtime) catch |err|
                 return if (err == error.SemanticPolicyDenied) false else err;
             return true;
         }
@@ -340,7 +359,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (index >= queue.len) continue;
                 const denied = queue.items(.policy_denied)[index];
                 if (queue == self.runnable) {
-                    if (blockedAt(self, index)) continue;
+                    if (blockedAt(self, index, .priority)) continue;
                     if (!denied or try rootAllowed(self, a, root.task)) return true;
                 } else if (!denied and queue.items(.until)[index] == 0) return true;
             }
@@ -370,7 +389,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const id = self.runnable.items(.subject)[index];
                 self.runnable.cursor += 1;
                 if (self.runnable.cursor == self.runnable.len) self.runnable.cursor = 0;
-                if (blockedAt(self, index) or self.verifying(id)) continue;
+                if (blockedAt(self, index, .advance) or self.verifying(id)) continue;
                 if (try rootHasPriority(self, a, id)) continue;
                 if (self.runnable.items(.authored_wait)[index]) |expected| {
                     var parent = try self.task(a, id.task);
@@ -489,7 +508,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 if (held) return false;
                 if (queue == self.runnable) {
-                    if (!visited_all or self.verifying(root) or blockedAt(self, index))
+                    if (!visited_all or self.verifying(root) or blockedAt(self, index, .advance))
                         return false;
                 } else if (queue.items(.until)[index] == 0) return false;
             }

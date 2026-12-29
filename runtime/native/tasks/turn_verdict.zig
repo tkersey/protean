@@ -638,7 +638,7 @@ pub fn retryWork(row: anytype, command: ?std.meta.Tag(workspace.PublicationComma
     const parked_pump = command == .pump and row.schedule == .parked and
         row.cancellation == null and row.policy.continuation == .explicit_only;
     const preserve = command == .request_cut or parked_pump;
-    if (!preserve or row.blocker == .publication_refused) row.blocker = null;
+    if (!preserve or state.Blocker.held(row.blocker)) row.blocker = null;
     if (!preserve) row.schedule = .queued;
 }
 
@@ -1990,7 +1990,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
             var settled = staged;
             settled.release_stage = !heldTurn(turn) and switch (turn) {
-                inline .work, .residual => |row| row.schedule == .parked,
+                .work => |row| row.schedule == .parked and command.kind() != .pump,
+                .residual => |row| row.schedule == .parked,
                 .root, .succession => true,
             };
             return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);

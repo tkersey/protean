@@ -254,12 +254,11 @@ pub fn beginCut(
     decided: *Decided,
 ) !Decision {
     const store = &service.namespace.store;
-    const eligible = decided.cause == null;
     const requested = if (decided.outcome) |held| held.value == .requested else false;
     var cut = Released.init(publication);
     defer cut.deinit();
-    const prepared = if (basis) |b|
-        prepare(service, a, publisher, &cut, b, source, requested, eligible) catch |err| {
+    const prepared = if (decided.cause != null) Staging.absent else if (basis) |b|
+        prepare(service, a, publisher, &cut, b, source, requested) catch |err| {
             if (certification.deferrable(err)) return .retry;
             return err;
         }
@@ -359,7 +358,6 @@ fn prepare(
     basis: stage.Basis,
     source: evaluator.Source,
     requested: bool,
-    eligible: bool,
 ) !Staging {
     const subject = publisher.subject();
     const store = &service.namespace.store;
@@ -402,7 +400,7 @@ fn prepare(
             )) |res| return res;
         } else if (!stale and decided and !work) {
             return .{ .hold = basis.blocker.? };
-        } else if (eligible and requested and cut.publication.certified != null and
+        } else if (requested and cut.publication.certified != null and
             try owner.currentHold(subject.task))
         {
             if (try captureOuter(service, a, subject, cut)) |why| return .{ .refused = why };

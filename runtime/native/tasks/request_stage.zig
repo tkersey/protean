@@ -14,20 +14,22 @@ pub const Basis = struct {
     blocker: ?state.Blocker = null,
     cancel: bool = false,
     foundation: bool = false,
-    cancelling_reply: bool = false,
+    cancelling_reply_quantum: ?u64 = null,
 
     pub fn forWork(
         work: @import("../workspace_state.zig").Work,
         control: @import("horos_data").invocation.Control,
     ) Basis {
+        const cancelling_reply = control == .reply and work.cancellation != null and
+            !work.cancellation_applied;
+        const quantum = if (work.outer_operation) |pending| pending.guest_quantum else 0;
         return .{
             .revision = work.execution_revision,
             .control = evaluator.recordDigest(@import("horos_data").invocation.Control, control),
             .control_revision = work.control_revision,
             .blocker = work.blocker,
             .cancel = control == .cancel or work.cancellation_applied,
-            .cancelling_reply = control == .reply and work.cancellation != null and
-                !work.cancellation_applied,
+            .cancelling_reply_quantum = if (cancelling_reply) quantum else null,
         };
     }
 };
@@ -261,9 +263,9 @@ pub const Stage = struct {
         if (publisher.child == null or publisher.roleOf() != .work)
             return state.Blocker.certification(basis.blocker);
         if (!contracts.eql(self.control, basis.control)) return true;
-        if (basis.cancelling_reply) {
+        if (basis.cancelling_reply_quantum) |quantum| {
             const segment = self.segment orelse return true;
-            return segment.quantum != 0;
+            return segment.quantum != quantum;
         }
         return false;
     }

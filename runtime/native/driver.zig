@@ -1189,7 +1189,7 @@ pub const Driver = opaque {
     ) !kosmos.Capsule.SwitchDecision {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        if (self.hasActiveAttempt()) return error.GuestCutUnavailable;
+        if (self.advancing() or self.hasActiveAttempt()) return error.GuestCutUnavailable;
         var next_program = try owner.program.retarget(owner.parent, selected);
         defer if (next_program) |prog| prog.destroyUnreferenced();
         try self.clearBeforeRealize();
@@ -1202,7 +1202,6 @@ pub const Driver = opaque {
             .committed => {
                 self.freeReceipt();
                 self.clearDeferred();
-                owner.continuation_only = false;
                 owner.producer = switched.producer;
                 owner.segment_origin = null;
                 if (next_program) |prog| {
@@ -1324,7 +1323,7 @@ pub const Driver = opaque {
         guest_quantum: u64,
     ) !Outcome(void) {
         const owner = self.storage();
-        if (owner.life != .live) return error.InvalidState;
+        if (owner.life != .live or self.advancing()) return error.InvalidState;
         const baseline = @max(1, try self.checkpointFloor());
         if (try self.arm()) |refused| return .{ .refused = refused };
         switch (try self.call(advanceCall, .{ control, guest_quantum })) {
@@ -6100,6 +6099,14 @@ fn selectedCapsule(
 }
 
 test "E5 C12 selected restored root rehomes out of base confinement on turn 2" {
+    try expectRestoredTurn(null);
+}
+
+test "a switch after a confined turn preserves reopening on the selected and packaged runtime" {
+    for (std.enums.values(Origin)) |target| try expectRestoredTurn(target);
+}
+
+fn expectRestoredTurn(target: ?Origin) !void {
     const a = std.testing.allocator;
     const image = try yieldingImage();
     const launched = try launch(a, .of(&image), .core);
@@ -6112,16 +6119,8 @@ test "E5 C12 selected restored root rehomes out of base confinement on turn 2" {
         std.debug.panic("c12 detach: {s}", .{@errorName(err)});
     const saved = try selectedCapsule(a, host, &image, foreign);
     defer a.free(saved);
-    const Noop = struct {
-        fn claim(
-            _: *anyopaque,
-            _: kosmos.Capsule.Reference,
-            _: kosmos.Capsule.Record,
-            _: kosmos.Capsule.Reference,
-        ) kosmos.Capsule.ClaimError!void {}
-    };
     var ctx: u8 = 0;
-    const verifier: kosmos.Capsule.Verifier = .{ .context = &ctx, .claim = Noop.claim };
+    const verifier: kosmos.Capsule.Verifier = .{ .context = &ctx, .claim = acceptClaim };
     var capture: CountedCapture = .{};
     const owned: Owned = .{
         .certifier = capture.certifier(),
@@ -6149,10 +6148,31 @@ test "E5 C12 selected restored root rehomes out of base confinement on turn 2" {
         }
     } else return error.UnfinishedTurn;
     try std.testing.expect(root.needsReopen());
+    if (target) |origin| {
+        const runtime = switch (origin) {
+            .selected => foreign,
+            .program => try launched.roots.retainRuntime(),
+        };
+        defer if (origin == .program) releaseForTest(host, runtime);
+        var recorded: Recorded = .{};
+        const decision = try root.realize(runtime, .{
+            .execution = @splat(27),
+            .custody = @splat(27),
+            .publication = null,
+        }, recorded.publisher());
+        try std.testing.expectEqual(.committed, decision);
+        try std.testing.expectEqual(origin, root.storage().origin);
+        try std.testing.expect(!try root.storage().driver.rewritten());
+    }
+    const reopen = root.needsReopen();
     const second = try root.complete(a, .{ .control = .resume_yield, .quantum = 256 });
     defer a.free(second.outcome);
+    try std.testing.expect(try root.storage().driver.rewritten());
+    try std.testing.expect(reopen);
     try std.testing.expect(!root.storage().driver.storage().continuation_only);
     try std.testing.expect(second.certified != null and second.certified.?.attempt != null);
+    const executed = (try root.storage().driver.description()).pair orelse return error.NoPair;
+    try std.testing.expectEqual(executed, second.certified.?.attempt.?.pair);
 }
 
 test "E5 C13 retainOperation and retainTurn return Outcome.refused on executing_pair Busy" {
@@ -6635,6 +6655,85 @@ test "E9 F3 Driver.retainOperation rejects ready and published_advance without m
     a.free(published.outcome);
     try std.testing.expectError(error.InvalidState, driver.retainOperation(a, prov));
     try std.testing.expectEqual(null, driver.storage().capsule);
+}
+
+test "a duplicate begin preserves the original capture through publication" {
+    try expectUninterruptedTurn(.begin);
+}
+
+test "a runtime switch cannot replace a pending turn or its omission before publication" {
+    try expectUninterruptedTurn(.realize);
+}
+
+fn expectUninterruptedTurn(action: enum { begin, realize }) !void {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err| std.debug.panic("detach {s}", .{@errorName(err)});
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    var capture: CountedCapture = .{};
+    var certifier = capture.certifier();
+    if (action == .realize) certifier.select = BaseSelection.omit;
+    const driver = try Driver.open(a, host.package(), .of(&image), .{
+        .initial_args = &.{ 1, 42 },
+    }, .{ .certified = .{
+        .certifier = certifier,
+        .subject = .{ .task = @splat(32) },
+        .revision = 1,
+    } });
+    defer driver.destroy() catch |err| std.debug.panic("destroy {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("discard {s}", .{@errorName(err)});
+    var recorded: Recorded = .{};
+    var relay: Relay = .{ .publisher = recorded.publisher() };
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(32),
+        .custody = @splat(32),
+        .publication = null,
+    };
+    try (try driver.beginAdvance(.none, 256)).value(driver);
+    const key = driver.custodyKey();
+    const missing = driver.omission();
+    for ([_]bool{ false, true }) |at_cut| {
+        if (at_cut) {
+            for (0..cut_pumps_max) |_| {
+                if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
+            } else return error.UnfinishedTurn;
+        }
+        const revision = try driver.outerRevision();
+        switch (action) {
+            .begin => if (driver.beginAdvance(.none, 1)) |overlap| {
+                try overlap.value(driver);
+                return error.OverlappingAdvance;
+            } else |err| try std.testing.expectEqual(error.InvalidState, err),
+            .realize => try std.testing.expectError(
+                error.GuestCutUnavailable,
+                driver.realize(foreign, prov, relay.owner()),
+            ),
+        }
+        try std.testing.expect(driver.advancing());
+        try std.testing.expectEqual(revision, try driver.outerRevision());
+        try std.testing.expectEqual(key, driver.custodyKey());
+        try std.testing.expectEqual(missing, driver.omission());
+    }
+    try std.testing.expectEqual(0, recorded.decisions);
+    try std.testing.expectEqual(0, capture.surrendered);
+    const result = try driver.drive(a, .none, 0);
+    defer a.free(result.outcome);
+    const proof = result.certified orelse return error.MissingCertification;
+    switch (action) {
+        .begin => {
+            const armed = key orelse return error.CaptureNotArmed;
+            const held = proof.attempt orelse return error.MissingCertification;
+            try std.testing.expectEqual(armed, held.key);
+        },
+        .realize => {
+            try std.testing.expectEqual(null, proof.attempt);
+            try std.testing.expectEqual(.no_program_slot, proof.missing);
+        },
+    }
 }
 
 test "E8 F14c endOrReap and Reaper.push guard duplicate teardown on ending driver" {

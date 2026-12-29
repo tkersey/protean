@@ -19899,6 +19899,7 @@ pub const ReconstructionCase = enum {
     residual_request_retry,
     traced_residual_retry,
     denied_controller,
+    denied_boot,
     unknown_trial,
     placed_unknown_trial,
     unknown_exit,
@@ -20047,6 +20048,10 @@ test "WORK-C07 traced cleanup retries the request after an earlier residual publ
 
 test "WORK-C07 a denied controller with a verdict lets its child run until policy returns" {
     try reconstructionContinuity(null, .denied_controller);
+}
+
+test "WORK-C07 a denied successor with a boot verdict lets its child run until policy returns" {
+    try reconstructionContinuity(null, .denied_boot);
 }
 
 test "WORK-C07 equal IDs preserve the deferred residual across a new work start" {
@@ -22824,7 +22829,7 @@ test "WORK-C09 a second identical cleanup request keeps the predecessor active" 
 
 fn adoptionDuringExit(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .adopt_body, .adopt_boot, .adopt_denied_offer => true,
+        .adopt_body, .adopt_boot, .denied_boot, .adopt_denied_offer => true,
         .adopt_unsent_failed, .adopt_ready_failed, .adopt_unsent, .adopt_ready => true,
         .adopt_handoff, .adopt_handoff_reopen, .adopt_handoff_again, .adopt_handoff_full => true,
         else => false,
@@ -22948,7 +22953,9 @@ fn beginAdoption(
     const environment = owner.source_owner.*.registry.*.environment.*;
     const a = environment.scratch.*;
     const scenario = environment.scenario.*;
-    const code = if (scenario == .adopt_boot or
+    const code = if (scenario == .denied_boot)
+        try tracedControllerRuntime(service, owner, a)
+    else if (scenario == .adopt_boot or
         (environment.guest != null and environment.guest.?.authored()))
         try authoredSuccessor(service, owner, a, .usual)
     else
@@ -23001,7 +23008,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     const rearm = scenario == .adopt_ready_failed or scenario == .adopt_ready or
         (guest != null and guest.?.rearm);
     const body = scenario == .adopt_body or scenario == .adopt_denied_offer or
-        scenario == .adopt_boot;
+        scenario == .adopt_boot or scenario == .denied_boot;
     const first = try adoptionHandoff(service, a, task, !body);
     const by_model = scenario == .adopt_handoff or scenario == .adopt_handoff_reopen or
         scenario == .adopt_handoff_again or scenario == .adopt_handoff_full;
@@ -23021,6 +23028,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
         return refusedRootCancellation(fixture, open, owner, before, pending);
     const params = try reconstructionOperatorCommand(fixture, a, command);
     if (scenario == .adopt_boot) try restartAuthoredBoot(fixture, open, owner);
+    if (scenario == .denied_boot) try deniedBoot(fixture);
     const current = if (guest) |g| try g.resumeAdoption(fixture, open, owner, pending) else pending;
     const op = try finishControllerPreparation(fixture, a);
     try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
@@ -23056,13 +23064,13 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
         try RetiredCleanup.run(fixture, open, owner, after, op, command);
 }
 
-fn restartAuthoredBoot(f: anytype, open: *bool, owner: anytype) !void {
+fn convertedController(f: anytype) !native.testing.state.ControllerSuccession {
     const service = f.service;
     const a = f.scratch;
     const id = (try service.task(a, f.task)).value.controller_succession.?;
     const Succession = native.testing.state.ControllerSuccession;
     const kind = "controller_succession";
-    const initial = for (0..256) |_| {
+    for (0..256) |_| {
         const op = try reconstructionRecord(Succession, f, a, kind, id);
         try std.testing.expect(op.phase == .preparing and op.boot == null);
         if (op.conversion_work) |conversion| {
@@ -23070,11 +23078,21 @@ fn restartAuthoredBoot(f: anytype, open: *bool, owner: anytype) !void {
             defer work.deinit();
             if (work.value.terminal()) {
                 try std.testing.expectEqual(.completed, work.value.outcome_kind);
-                break op;
+                return op;
             }
         }
         try std.testing.expect(try service.pump(a) != .work);
-    } else return error.MissingControllerConversion;
+    }
+    return error.MissingControllerConversion;
+}
+
+fn restartAuthoredBoot(f: anytype, open: *bool, owner: anytype) !void {
+    const service = f.service;
+    const a = f.scratch;
+    const initial = try convertedController(f);
+    const id = initial.id;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
     const calls = native.evaluator.kosmosCalls();
     for (0..2) |pass| {
         const before = (try service.task(a, f.task)).value;
@@ -31326,6 +31344,24 @@ fn reconstructionStartChild(
     return child_id;
 }
 
+fn tracedControllerRuntime(
+    service: anytype,
+    owner: anytype,
+    a: std.mem.Allocator,
+) ![]u8 {
+    const code = try kosmos.Compiler.compile(a, null, .{ .hooks = .{
+        .control = true,
+        .storage = true,
+    } });
+    const approved = owner.source_owner.*.approved;
+    approved.*[0] = native.testing.digest(code);
+    service.profile.semantic_construction = .{
+        .roots = approved,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    return code;
+}
+
 fn selectTracedController(
     owner: anytype,
     initial: native.testing.state.Task,
@@ -31333,23 +31369,13 @@ fn selectTracedController(
 ) !void {
     const service = &owner.service.*;
     const a = owner.scratch.*;
-    const code = try kosmos.Compiler.compile(a, null, .{ .hooks = .{
-        .control = true,
-        .storage = true,
-    } });
-    const identity = native.testing.digest(code);
-    const approved = owner.source_owner.*.approved;
-    approved.*[0] = identity;
-    service.profile.semantic_construction = .{
-        .roots = approved,
-        .checkers = &.{kosmos.Compiler.checker_identity},
-    };
+    const code = try tracedControllerRuntime(service, owner, a);
     const selection = try service.workspaceInstallRoot(
         a,
         initial.id,
         binding.program,
         code,
-        identity,
+        native.testing.digest(code),
     );
     const runtime = try workspaceRef(a, .runtime, selection.digest);
     _ = try service.workspaceRealizeController(a, "select-traced", initial.id, .{
@@ -31360,6 +31386,46 @@ fn selectTracedController(
         } },
         .runtime = .{ .selected = runtime },
     });
+}
+
+fn deniedBoot(fixture: anytype) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = fixture.task;
+    const conversion = try convertedController(fixture);
+    try std.testing.expectEqual(null, (try service.task(a, task)).value.controller_runtime);
+    const child = try support.startYieldingWork(service, a, task);
+    const cert = service.certifier.?;
+    cert.hold = true;
+    cert.probe.releasing = deferRelease;
+    deferred_releases = 1;
+    defer {
+        cert.probe.releasing = null;
+        deferred_releases = 0;
+    }
+    const queue = service.runnable;
+    const holds = &service.namespace.store.request_holds;
+    const publisher = StagePublisher.of(.{ .task = task, .work = conversion.id }, .boot);
+    for (0..256) |_| {
+        queue.cursor = queue.find(.{ .task = task }, 0).?;
+        try std.testing.expect(try service.pump(a) != .work);
+        if (holds.stages.contains(publisher)) break;
+    } else return error.UnsealedControllerBoot;
+    try std.testing.expectEqual(0, deferred_releases);
+    try std.testing.expect(holds.stages.get(publisher).?.verdict != null);
+    const prior = (try service.workspaceWork(a, task, child)).value.execution_revision;
+    const policy = service.profile.semantic_construction.?;
+    defer service.profile.semantic_construction = policy;
+    service.profile.semantic_construction = null;
+    queue.cursor = queue.find(.{ .task = task, .work = child }, 0).?;
+    for (0..8) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        if ((try service.workspaceWork(a, task, child)).value.execution_revision > prior) break;
+    } else return error.ChildDidNotProgress;
+    const active = (try service.task(a, task)).value;
+    try std.testing.expectEqual(conversion.id, active.controller_succession.?);
+    try std.testing.expectEqual(null, active.controller_runtime);
+    try std.testing.expect(queue.items(.policy_denied)[queue.find(.{ .task = task }, 0).?]);
 }
 
 fn deniedController(owner: anytype, task: [16]u8) !void {

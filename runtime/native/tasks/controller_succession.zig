@@ -549,6 +549,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .release => |cut| cut,
                 .restart, .retry => {
                     try retire(self, a);
+                    if (decision == .retry)
+                        return Scheduling.retryComparison(self, .{ .task = parent.id });
                     return .progressed;
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
