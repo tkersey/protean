@@ -292,7 +292,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 result = try pumpRunnable(self, a);
                 if (result != .idle and result != .waiting) return result;
             }
-            return if (try wakeWaitingResiduals(self, a)) .progressed else result;
+            return if (try wakeWaitingResiduals(self, a, result == .idle)) .progressed else result;
+        }
+        pub fn hasConsumableRealization(self: *Self) bool {
+            if (self.realizations.queued() != 0) return true;
+            for (self.realizations.jobs) |slot| {
+                const job = slot orelse continue;
+                if (!job.finished()) continue;
+                const index = self.runnable.find(job.issuer, 0) orelse return true;
+                if (index >= self.runnable.len) return true;
+                if (self.runnable.items(.policy_denied)[index]) continue;
+                if (blockedAt(self, index) or self.verifying(job.issuer)) continue;
+                if ((job.issuer.work != null or job.issuer.residual != null) and
+                    store(self).request_holds.comparingRoot(job.issuer.task)) continue;
+                return true;
+            }
+            return false;
         }
         fn blockedAt(self: *Self, index: usize) bool {
             const id = self.runnable.items(.subject)[index];
@@ -313,10 +328,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return if (err == error.SemanticPolicyDenied) false else err;
             return true;
         }
-        fn rootHasPriority(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !bool {
-            if (subject.work == null and subject.residual == null) return false;
-            if (!store(self).request_holds.comparingRoot(subject.task)) return false;
-            const root: workspace.Subject = .{ .task = subject.task };
+        fn rootHoldsChildren(self: *Self, a: std.mem.Allocator, task_id: state.TaskId) !bool {
+            if (!store(self).request_holds.comparingRoot(task_id)) return false;
+            const root: workspace.Subject = .{ .task = task_id };
             const services = &self.namespace.services;
             if (services.freezePriority(root.task, .controller)) return false;
             var next = services.first;
@@ -332,8 +346,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
+        fn rootHasPriority(self: *Self, a: std.mem.Allocator, subject: workspace.Subject) !bool {
+            if (subject.work == null and subject.residual == null) return false;
+            return rootHoldsChildren(self, a, subject.task);
+        }
         fn reclaimRealizations(self: *Self, a: std.mem.Allocator) !void {
-            if (self.realizations.vacant()) return;
             for (self.realizations.jobs) |slot| {
                 const job = slot orelse continue;
                 if (!job.finished() or try Realization.realizationPending(self, a, job)) continue;
@@ -423,9 +440,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var parent = try self.task(a, id);
                 defer parent.deinit();
                 compatible(self, parent.value) catch continue;
-                if (try settleWorkspaceOne(self, a, parent.value, controller)) return true;
+                if (!try rootHoldsChildren(self, a, id)) {
+                    if (try settleWorkspaceOne(self, a, parent.value, controller)) return true;
+                    if (controller and
+                        try settleControllerResiduals(self, a, parent.value)) return true;
+                }
                 if (!controller) continue;
-                if (try settleControllerResiduals(self, a, parent.value)) return true;
                 if (try rootCleanupRunnable(self, a, parent.value)) try runnableAdd(self, id);
                 if (parent.value.terminal() and
                     try self.taskCleanupComplete(a, parent.value)) unclaim(self, id);
@@ -443,22 +463,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const current = residual.current_occurrence orelse return false;
             return Waits.workspaceWaitReadyAt(self, a, parent, current, .all);
         }
-        fn rootIdleForResidualWait(self: *Self, parent: state.Task) bool {
-            if (parent.schedule == .parked or parent.schedule == .active or
-                parent.blocker != null) return true;
+        fn rootIdleForResidualWait(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            visited_all: bool,
+        ) !bool {
+            const db = store(self);
+            const held = db.request_holds.comparingRoot(parent.id) or
+                try db.root_stages.contains(db, parent.id);
             const root: workspace.Subject = .{ .task = parent.id };
-            const index = self.runnable.find(root, 0) orelse return true;
-            if (index >= self.runnable.len) return true;
-            if (self.runnable.items(.policy_denied)[index]) return true;
-            return !self.verifying(root) and !blockedAt(self, index);
+            if (!held and (parent.schedule == .parked or parent.blocker != null or
+                self.namespace.services.find(root) != null)) return true;
+            var denied = false;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                const index = queue.find(root, 0) orelse continue;
+                if (index >= queue.len) continue;
+                if (queue.items(.policy_denied)[index] and
+                    (queue != self.runnable or !try rootAllowed(self, a, parent.id)))
+                {
+                    denied = true;
+                    continue;
+                }
+                if (held) return false;
+                if (queue == self.runnable) {
+                    if (!visited_all or self.verifying(root) or blockedAt(self, index))
+                        return false;
+                } else if (queue.items(.until)[index] == 0) return false;
+            }
+            return !held or denied;
         }
-        fn wakeWaitingResiduals(self: *Self, a: std.mem.Allocator) !bool {
+        fn wakeWaitingResiduals(
+            self: *Self,
+            a: std.mem.Allocator,
+            visited_all: bool,
+        ) !bool {
             for (self.owned.items) |id| {
                 if (!try hasLocalCustody(self, a, id, null)) continue;
                 var parent = try self.task(a, id);
                 defer parent.deinit();
                 compatible(self, parent.value) catch continue;
-                if (!rootIdleForResidualWait(self, parent.value)) continue;
                 const ids = try controllerResidualIds(self, a, id);
                 defer a.free(ids);
                 for (ids) |residual_id| {
@@ -468,6 +514,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (residual.outcome_kind == .completed or residual.outcome_kind == .failed or
                         residual.outcome_kind == .cancelled) continue;
                     if (!try readyWaitingResidual(self, a, parent.value, residual)) continue;
+                    if (!try rootIdleForResidualWait(self, a, parent.value, visited_all)) break;
                     if (try wakeWaitingResidual(self, a, parent.value)) return true;
                 }
             }
@@ -485,7 +532,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     continue;
                 if (residual.schedule != .parked) {
                     try subjectAdd(self, .{ .task = parent.id, .residual = id });
-                } else if ((parent.schedule == .parked or parent.schedule == .active) and
+                } else if (parent.schedule == .parked and
                     try readyWaitingResidual(self, a, parent, residual))
                 {
                     if (try wakeWaitingResidual(self, a, parent)) return true;

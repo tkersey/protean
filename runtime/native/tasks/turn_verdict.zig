@@ -151,7 +151,7 @@ pub fn responseRefusal(
                 return .ordinary;
             const count_then = if (prior.cut) |held| held.refusals else 0;
             if (reply_count > count_then) return .retained;
-            if (client_count > count_then) return .client;
+            if (client_count > count_then and count_then == 0) return .client;
             if (prior.cancellation == null or !hasResponse(item.control.delivery)) return .ordinary;
             if (prior.outer_operation) |pending|
                 return if (pending.guest_quantum == 0) .retained else .ordinary;
@@ -638,7 +638,7 @@ pub fn retryWork(row: anytype, command: ?std.meta.Tag(workspace.PublicationComma
     const parked_pump = command == .pump and row.schedule == .parked and
         row.cancellation == null and row.policy.continuation == .explicit_only;
     const preserve = command == .request_cut or parked_pump;
-    if (!preserve or state.Blocker.held(row.blocker)) row.blocker = null;
+    if (!preserve or row.blocker == .publication_refused) row.blocker = null;
     if (!preserve) row.schedule = .queued;
 }
 
@@ -1715,6 +1715,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return error.Overloaded;
         }
+        pub fn checkAdmissible(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            turn: Turn,
+            input: Input,
+        ) !void {
+            const scoped = try current(self, a, parent, turn, input);
+            if (scoped.lift() != null) return;
+            if (Verdict.plan(scoped, .reopen) == .blocks) return raise(self, scoped, scoped.record);
+        }
         pub fn admit(
             self: *Self,
             a: std.mem.Allocator,
@@ -1958,10 +1969,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 prior.facts.cancelling = false;
                 prior.facts.ordinary_reply = false;
             }
-            const prior_cancel = request and pending_turn == null and
-                prior.record.class != null and prior.record.cancel;
-            const v, var record = Verdict.refusal(prior, value, if (prior_cancel) true else cancel);
-            if (prior_cancel and v == .blocks) record.cancel = false;
+            const refused_cancel = if (request and pending_turn == null)
+                prior.record.class != null and prior.record.cancel
+            else
+                cancel;
+            const v, var record = Verdict.refusal(prior, value, refused_cancel);
             if (record.class == .transient and record.pair == null)
                 record.pair = try livePair(self, pending_turn);
             if (turn != .succession) record.at = if (pending_turn) |pending|
@@ -2053,7 +2065,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const stages = certification.request_stage;
             if (v == .abandons) switch (turn) {
                 .root => {},
-                .succession, .work, .residual => try stages.supersedeStaged(
+                .succession, .work, .residual => try stages.discardStaged(
                     self.namespace,
                     self.certifier,
                     stagePublisher(turn, task.id),
@@ -2097,7 +2109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
 
         pub fn discardRequest(self: *Self, subject: workspace.Subject) !void {
-            try certification.request_stage.supersedeStaged(
+            try certification.request_stage.discardStaged(
                 self.namespace,
                 self.certifier,
                 publisherFor(subject),
@@ -2199,13 +2211,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
 
-        fn terminalParentRetry(
+        fn parentCancelRetry(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             work_id: state.Digest,
         ) !bool {
-            if (!parent.terminal()) return false;
+            if (parent.cancellation == null) return false;
             const high = std.math.cast(i64, parent.event_high) orelse return error.InvalidArchive;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
@@ -2213,11 +2225,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 &.{ .{ .blob = &parent.id }, .{ .integer = high } },
             );
             defer query.deinit();
+            var cancel_after_block = false;
+            var saw_root_pub = false;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested) return true;
-                if (saved.value.root_publication != null) return false;
+                if (saved.value.kind == .cancellation_requested) {
+                    if (cancel_after_block) return true;
+                    if (parent.terminal() and !saw_root_pub) return true;
+                    cancel_after_block = true;
+                    continue;
+                }
+                if (cancel_after_block) continue;
+                if (saved.value.root_publication != null) saw_root_pub = true;
                 for (saved.value.workspace_publications.items) |item| {
                     if (contracts.eql(item.work, work_id) and
                         item.control.blocker == .publication_refused) return false;
@@ -2239,7 +2259,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (verdict == .blocks) return .blocked;
             if (value.blocker == .publication_refused and
                 Verdict.plan(scoped, .refusal) == .blocks and
-                !try terminalParentRetry(self, a, parent, value.id)) return .blocked;
+                !try parentCancelRetry(self, a, parent, value.id)) return .blocked;
             if (scoped.record.class != null and verdict != .abandons and Scheduling.waiting(
                 self,
                 .{ .task = value.task, .work = value.id },

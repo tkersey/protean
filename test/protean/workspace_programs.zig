@@ -5347,10 +5347,10 @@ fn expectSpinRefused(service: anytype, a: std.mem.Allocator, authored: []const u
     defer support.expectCleanup(driver.destroy());
     for (0..2) |_|
         try std.testing.expectError(error.Limit, driver.drive(a, .none, std.math.maxInt(u64)));
-    _ = try (try driver.beginAdvance(.none, std.math.maxInt(u64))).value();
+    _ = try (try driver.beginAdvance(.none, std.math.maxInt(u64))).value(driver);
     for (0..4) |_| {
         const pumped = try driver.pump(native.evaluator.root_base_quantum);
-        try std.testing.expect(try pumped.value() == .suspended);
+        try std.testing.expect(try pumped.value(driver) == .suspended);
     }
     try driver.discard();
 }
@@ -37749,11 +37749,11 @@ test "WORK-C09 E8 F11 queued awaiting root wakes waiting residual via pump" {
     try withContextOwner(checkQueuedAwaitingRootWakesResidual);
 }
 
-fn checkResidualAbandonAndMarker(fixture: anytype) !void {
+fn checkResidualAbandonDeletesMarker(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const store = &fixture.namespace.store;
-    const task = (try service.submit(a, "e8-f3-task", .{ .program = .{ .describe = .{
+    const task = (try service.submit(a, "e9-f8-task", .{ .program = .{ .describe = .{
         .section = .runtimes,
         .page = .{},
     } } })).receipt.task;
@@ -37763,8 +37763,8 @@ fn checkResidualAbandonAndMarker(fixture: anytype) !void {
     const ref = blk: {
         try store.begin();
         defer store.rollback();
-        const stored = try store.putObject("e8-f3-body");
-        try fixture.namespace.commit("test.e8-f3-ref");
+        const stored = try store.putObject("e9-f8-body");
+        try fixture.namespace.commit("test.e9-f8-ref");
         break :blk stored;
     };
     const Residual = native.testing.state.ControllerResidual;
@@ -37792,26 +37792,24 @@ fn checkResidualAbandonAndMarker(fixture: anytype) !void {
             .child = pub_res.child,
             .key = key,
         }});
+        var root = (try service.task(a, task)).value;
+        try native.testing.turn_verdict.abandon(&root, .{ .residual = &row }, null);
+        try store.putTurnRecord(Residual, "controller_residual", res_id, task, row);
         const Verdicts = native.testing.turn_verdict.Operations(
             ContextTypes,
             @TypeOf(service.*),
         );
         try Verdicts.discardRequest(service, .{ .task = task, .residual = res_id });
-        try fixture.namespace.commit("test.e8-f12-abandon");
+        try fixture.namespace.commit("test.e9-f8-abandon");
     }
-    try std.testing.expectEqual(null, try RequestStages.stagedKey(a, store, pub_res));
-    try std.testing.expectEqual(
-        .certification_mismatch,
-        (try RequestStages.markerBlocker(a, store, pub_res)).?,
-    );
-    var root = (try service.task(a, task)).value;
-    try native.testing.turn_verdict.abandon(&root, .{ .residual = &row }, null);
     try std.testing.expectEqual(null, row.blocker);
     try std.testing.expectEqual(@as(u64, 3), row.execution_revision);
+    try std.testing.expect(!try RequestStages.present(store, pub_res));
+    try RequestStages.requireParked(a, store, task);
 }
 
-test "WORK-C07 E8 F3 F12 residual abandon clears cert blocker and preserves imported marker" {
-    try withContextOwner(checkResidualAbandonAndMarker);
+test "WORK-C07 E9 F8 abandon deletes imported residual marker so requireParked succeeds" {
+    try withContextOwner(checkResidualAbandonDeletesMarker);
 }
 
 fn putLocalResidualStage(
@@ -37844,14 +37842,14 @@ fn putLocalResidualStage(
     try store.begin();
     defer store.rollback();
     try store.putCertification(stage_kind, &addr, raw);
-    try fixture.namespace.commit("test.e8-f5-stage");
+    try fixture.namespace.commit("test.e9-f9-stage");
 }
 
-fn checkResidualAdvanceClearsLocalStage(fixture: anytype) !void {
+fn checkResidualAdvanceClearsDecidedHoldAndStage(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const store = &fixture.namespace.store;
-    const task = (try service.submit(a, "e8-f5-task", .{ .program = .{ .describe = .{
+    const task = (try service.submit(a, "e9-f9-task", .{ .program = .{ .describe = .{
         .section = .runtimes,
         .page = .{},
     } } })).receipt.task;
@@ -37860,8 +37858,8 @@ fn checkResidualAdvanceClearsLocalStage(fixture: anytype) !void {
     const ref = blk: {
         try store.begin();
         defer store.rollback();
-        const stored = try store.putObject("e8-f5-body");
-        try fixture.namespace.commit("test.e8-f5-ref");
+        const stored = try store.putObject("e9-f9-body");
+        try fixture.namespace.commit("test.e9-f9-ref");
         break :blk stored;
     };
     const Residual = native.testing.state.ControllerResidual;
@@ -37882,7 +37880,7 @@ fn checkResidualAdvanceClearsLocalStage(fixture: anytype) !void {
         .blocker = .certification_incomplete,
     }, true);
     try putLocalResidualStage(fixture, a, task, res_id);
-    _ = try service.workspaceCommand(a, "e8-f5-adv", task, .{
+    _ = try service.workspaceCommand(a, "e9-f9-adv", task, .{
         .work = .{ .advance = .{
             .work = try workspaceRef(a, .residual, res_id),
             .execution_revision = 2,
@@ -37892,32 +37890,32 @@ fn checkResidualAdvanceClearsLocalStage(fixture: anytype) !void {
     const bytes = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
     const after = (try contracts.decodeOwned(Residual, a, bytes)).value;
     try std.testing.expectEqual(.queued, after.schedule);
-    try std.testing.expectEqual(.certification_incomplete, after.blocker.?);
+    try std.testing.expectEqual(null, after.blocker);
     try std.testing.expect(!try RequestStages.present(store, pub_res));
     try RequestStages.requireParked(a, store, task);
 }
 
-test "WORK-C07 E8 F5 residual advance on decided hold discards local stage for export" {
-    try withContextOwner(checkResidualAdvanceClearsLocalStage);
+test "WORK-C07 E9 F9 residual advance clears decided hold and local stage" {
+    try withContextOwner(checkResidualAdvanceClearsDecidedHoldAndStage);
 }
 
-fn checkRequestCutDoesNotWedgeCancel(fixture: anytype) !void {
+fn checkRequestCutPreservesCancelAndLimit(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const task = (try service.submit(a, "e8-f13-task", .{ .program = .{ .describe = .{
+    const task = (try service.submit(a, "e9-f10-task", .{ .program = .{ .describe = .{
         .section = .runtimes,
         .page = .{},
     } } })).receipt.task;
     var child = source.Builder.init(a);
     defer child.deinit();
     const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
-    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e8-f13-work");
+    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e9-f10-work");
     const faults = native.evaluator.kosmosRefusals();
     defer faults.* = .{};
     faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
     _ = try service.workspaceControl(
         a,
-        "e8-f13-cancel-1",
+        "e9-f10-cancel-1",
         task,
         started.id,
         started.execution_revision,
@@ -37929,7 +37927,7 @@ fn checkRequestCutDoesNotWedgeCancel(fixture: anytype) !void {
     try std.testing.expect(after_transient.cut.?.cancel);
     try awaitWorkRetry(service, after_transient);
     faults.* = .{ .err = error.Capacity, .site = .capsule, .times = 1 };
-    const cut_reply = try service.workspaceCommand(a, "e8-f13-cut", task, .{
+    const cut_reply = try service.workspaceCommand(a, "e9-f10-cut", task, .{
         .work = .{ .request_cut = .{
             .expected = .{
                 .work = try workspaceRef(a, .work, started.id),
@@ -37942,22 +37940,377 @@ fn checkRequestCutDoesNotWedgeCancel(fixture: anytype) !void {
     try std.testing.expectEqual(.rejected, cut_reply.disposition);
     const blocked = (try service.workspaceWork(a, task, started.id)).value;
     try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
-    try std.testing.expect(!blocked.cut.?.cancel);
+    try std.testing.expect(blocked.cut.?.cancel);
     faults.* = .{};
-    _ = try service.workspaceControl(
-        a,
-        "e8-f13-cancel-2",
-        task,
-        started.id,
-        blocked.execution_revision,
-        blocked.control_revision,
-        .{ .cancel = .{ .bytes = "stop" } },
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.workspaceControl(
+            a,
+            "e9-f10-cancel-2",
+            task,
+            started.id,
+            blocked.execution_revision,
+            blocked.control_revision,
+            .{ .cancel = .{ .bytes = "stop" } },
+        ),
     );
-    const done = (try service.workspaceWork(a, task, started.id)).value;
-    try std.testing.expect(done.execution_revision > blocked.execution_revision);
     try service.validateWorkspace(a, task);
 }
 
-test "WORK-C07 E8 F13 request_cut refusal after transient cancel refusal does not wedge cancel" {
-    try withContextOwner(checkRequestCutDoesNotWedgeCancel);
+test "WORK-C07 E9 F10 blocking request_cut over cancel preserves cancel and refuses reset" {
+    try withContextOwner(checkRequestCutPreservesCancelAndLimit);
+}
+
+fn checkActiveComparingRootBlocksResidualWake(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const task = (try service.submit(a, "e9-f7-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const res_id: [32]u8 = @splat(0x97);
+    const wait_id: [32]u8 = @splat(0x98);
+    const ask_id: [32]u8 = @splat(0x99);
+    const ref = try seedWaitingFixture(fixture, a, task, res_id, wait_id, ask_id);
+    const Residual = native.testing.state.ControllerResidual;
+    try writeResidualEvent(fixture, a, task, .{
+        .id = res_id,
+        .task = task,
+        .controller = @splat(1),
+        .succession = @splat(2),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .requested,
+        .current_occurrence = wait_id,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .cancellation_applied = true,
+        .blocker = .waiting_workspace,
+    }, true);
+    {
+        try store.begin();
+        defer store.rollback();
+        var cur = try store.decodedTask(a, task);
+        defer cur.deinit();
+        var active = cur.value;
+        active.revision += 1;
+        active.schedule = .active;
+        try store.putTask(active, cur.value.revision);
+        try fixture.namespace.commit("test.e9-f7-active");
+    }
+    const key: native.certification.Key = .{ .origin = @splat(9), .issuer = 1, .sequence = 7 };
+    const before_rev = (try service.task(a, task)).value.revision;
+    service.runnable.remove(.{ .task = task });
+    try store.request_holds.stages.put(store.allocator, .{ .task = task }, .{
+        .key = key,
+        .binding = .{ .digest = @splat(2), .revision = before_rev },
+        .started = true,
+    });
+    defer _ = store.request_holds.stages.remove(.{ .task = task });
+    try std.testing.expectEqual(.idle, try service.pump(a));
+    try std.testing.expectEqual(before_rev, (try service.task(a, task)).value.revision);
+    const bytes = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
+    const still_parked = (try contracts.decodeOwned(Residual, a, bytes)).value;
+    try std.testing.expectEqual(.parked, still_parked.schedule);
+    try std.testing.expectEqual(.waiting_workspace, still_parked.blocker.?);
+    try std.testing.expect(store.request_holds.stages.remove(.{ .task = task }));
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    const resumed = (try store.recordBytes(a, "controller_residual", res_id, task)).?;
+    const awake = (try contracts.decodeOwned(Residual, a, resumed)).value;
+    try std.testing.expectEqual(.queued, awake.schedule);
+    try std.testing.expectEqual(null, awake.blocker);
+}
+
+test "WORK-C09 E9 F7 active root under comparing hold does not wake waiting residual" {
+    try withContextOwner(checkActiveComparingRootBlocksResidualWake);
+}
+
+fn checkInvalidControlDoesNotCommitLift(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f13-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var child = source.Builder.init(a);
+    defer child.deinit();
+    const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
+    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e9-f13-work");
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "e9-f13-adv",
+        task,
+        started.id,
+        started.execution_revision,
+        started.control_revision,
+        .advance,
+    );
+    faults.* = .{};
+    const blocked = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const pair = blocked.cut.?.pair orelse return error.MissingCutPair;
+    try fixture.namespace.store.begin();
+    errdefer fixture.namespace.store.rollback();
+    try service.certifier.?.importFence(.{
+        .artifact = pair.artifact,
+        .compiler = pair.compiler,
+        .code = pair.code,
+    }, .{ .issuer = 9, .sequence = 13, .step = 1, .field = 1 });
+    try fixture.namespace.commit("test.e9-f13-fence");
+    const before_rev = (try service.task(a, task)).value.revision;
+    try std.testing.expectError(
+        error.InvalidUtf8,
+        service.workspaceControl(
+            a,
+            "e9-f13-bad-reason",
+            task,
+            started.id,
+            blocked.execution_revision,
+            blocked.control_revision,
+            .{ .cancel = .{ .bytes = &[_]u8{0xff} } },
+        ),
+    );
+    try std.testing.expectEqual(before_rev, (try service.task(a, task)).value.revision);
+    const still = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, still.blocker.?);
+}
+
+test "WORK-C07 E9 F13 invalid work control rejects before committing refusal lift" {
+    try withContextOwner(checkInvalidControlDoesNotCommitLift);
+}
+
+fn checkNonTerminalParentCancelRetriesPausedWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f11-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var child = source.Builder.init(a);
+    defer child.deinit();
+    const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
+    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e9-f11-work");
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try controlWork(
+        service,
+        a,
+        task,
+        started.id,
+        .{ .cancel = .{ .bytes = "stop" } },
+        "e9-f11-cancel-1",
+    );
+    for (1..3) |attempt| {
+        const cur = (try service.workspaceWork(a, task, started.id)).value;
+        try awaitWorkRetry(service, cur);
+        faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        const op = try std.fmt.allocPrint(a, "e9-f11-adv-{d}", .{attempt + 1});
+        try controlWork(service, a, task, started.id, .advance, op);
+    }
+    faults.* = .{};
+    const blocked = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    _ = try service.requestCancel(a, "e9-f11-parent-cancel-1", task, "stop");
+    const parent1 = (try service.task(a, task)).value;
+    try std.testing.expect(!parent1.terminal());
+    const Verdicts = native.testing.turn_verdict.Operations(ContextTypes, @TypeOf(service.*));
+    var work_copy = blocked;
+    try std.testing.expectEqual(
+        .blocked,
+        try Verdicts.cancelReadiness(service, a, parent1, &work_copy),
+    );
+    _ = try service.requestCancel(a, "e9-f11-parent-cancel-2", task, "retry");
+    const parent2 = (try service.task(a, task)).value;
+    try std.testing.expect(!parent2.terminal());
+    work_copy = blocked;
+    try std.testing.expectEqual(
+        .ready,
+        try Verdicts.cancelReadiness(service, a, parent2, &work_copy),
+    );
+}
+
+test "WORK-C07 E9 F11 fresh task.cancel unblocks 3rd cancel pause on non-terminal parent" {
+    try withContextOwner(checkNonTerminalParentCancelRetriesPausedWork);
+}
+
+fn checkRetainedReplyNotResetByRequestCut(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const task = (try service.submit(a, "e9-f10b-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const work_id: [32]u8 = @splat(0x9a);
+    const occ_id: [32]u8 = @splat(0x9b);
+    const ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject("e9-f10b-body");
+        try fixture.namespace.commit("test.e9-f10b-ref");
+        break :blk stored;
+    };
+    const exp: contracts.workspace.Expected = .{
+        .work = .{ .kind = .work, .id = .{ .bytes = "w" } },
+        .execution_revision = 2,
+        .control_revision = 1,
+    };
+    const cut_cmd = try contracts.encodeOwned(
+        native.workspace.PublicationCommand,
+        a,
+        .{ .request_cut = .{ .expected = exp, .level = .guest_cut } },
+    );
+    const cmd_ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject(cut_cmd);
+        try fixture.namespace.commit("test.e9-f10b-cmd");
+        break :blk stored;
+    };
+    const occ: native.testing.occurrence.Occurrence = .{
+        .id = occ_id,
+        .task = task,
+        .work = work_id,
+        .request = @splat(1),
+        .request_object = ref,
+        .state = .{ .settled_reply = .{
+            .attempt = @splat(2),
+            .reply = ref.digest,
+        } },
+    };
+    var work: native.workspace.Work = .{
+        .id = work_id,
+        .task = task,
+        .program = @splat(4),
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .requested,
+        .current_occurrence = occ_id,
+        .cancellation = .{ .bytes = "stop" },
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .queued,
+        .policy = .{},
+        .event_watermark = 1,
+    };
+    try appendResponseCutEvent(fixture, a, task, &work, occ, null, null);
+    work.cut = .{ .premises = @splat(5), .class = .transient, .refusals = 1 };
+    try appendResponseCutEvent(fixture, a, task, &work, occ, null, null);
+    work.cut = .{ .premises = @splat(5), .class = .transient, .refusals = 2 };
+    try appendResponseCutEvent(fixture, a, task, &work, occ, cmd_ref, null);
+    const kind = try native.testing.turn_verdict.responseRefusal(store, a, work, .settled_reply);
+    try std.testing.expectEqual(.retained, kind);
+}
+
+fn appendResponseCutEvent(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work: *native.workspace.Work,
+    occ: native.testing.occurrence.Occurrence,
+    command: ?native.testing.state.Reference,
+    blocker: ?native.testing.state.Blocker,
+) !void {
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var parent = (try store.decodedTask(a, task)).value;
+    parent.revision += 1;
+    parent.event_high += 1;
+    work.blocker = blocker;
+    work.event_watermark = parent.event_high;
+    const obs_bytes = try contracts.encodeOwned(native.workspace.WorkObservation, a, .{
+        .work = work.*,
+        .occurrence = occ,
+    });
+    const obs_ref = try store.putObject(obs_bytes);
+    const pub_item: native.testing.state.WorkPublication = .{
+        .work = work.id,
+        .execution_revision = work.execution_revision,
+        .control_revision = work.control_revision,
+        .observation = obs_ref.digest,
+        .control = native.workspace.ControlObservation.from(.{
+            .work = work.*,
+            .occurrence = occ,
+        }),
+    };
+    const ev_data = try std.fmt.allocPrint(
+        a,
+        "{{\"workspace_id\":\"{s}\"}}",
+        .{std.fmt.bytesToHex(work.id, .lower)},
+    );
+    try store.putEvent(.{
+        .kind = .workspace_progress,
+        .task = task,
+        .seq = parent.event_high,
+        .revision = parent.revision,
+        .data = .{ .bytes = ev_data },
+        .workspace_command = command,
+        .workspace_publications = .{ .items = &.{pub_item} },
+    });
+    try store.putTask(parent, parent.revision - 1);
+    try fixture.namespace.commit("test.e9-f10b-ev");
+}
+
+test "WORK-C07 E9 F10b responseRefusal stays retained when request_cut follows reply refusal" {
+    try withContextOwner(checkRetainedReplyNotResetByRequestCut);
+}
+
+fn checkHasConsumableRealizationSkipsBlockedIssuer(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f14-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const subject: native.workspace.Subject = .{ .task = task };
+    try service.runnable.ensureUnusedCapacity(service.allocator, 1);
+    const index = service.runnable.find(subject, 0) orelse blk: {
+        try service.runnable.append(service.allocator, .{ .subject = subject });
+        break :blk service.runnable.len - 1;
+    };
+    const job = try a.create(native.testing.realization.Job);
+    job.* = .{
+        .probe = service.realizations.probe,
+        .owner = service.realizations,
+        .io = service.io,
+        .order = .{
+            .kind = .controller,
+            .operation = "",
+            .owner_issued = false,
+            .task = task,
+            .request = @splat(0),
+            .command = "",
+        },
+        .ticket = @splat(0x9e),
+        .key = @splat(0x9f),
+        .issuer = subject,
+        .target = subject,
+        .input = undefined,
+    };
+    job.phase.store(.finished, .release);
+    service.realizations.jobs[0] = job;
+    defer {
+        service.realizations.jobs[0] = null;
+        a.destroy(job);
+    }
+    service.runnable.rows.items(.until)[index] = std.math.maxInt(i64);
+    try std.testing.expect(!service.hasConsumableRealization());
+    service.runnable.rows.items(.until)[index] = 0;
+    service.runnable.rows.items(.policy_denied)[index] = true;
+    try std.testing.expect(!service.hasConsumableRealization());
+    service.runnable.rows.items(.policy_denied)[index] = false;
+    try std.testing.expect(service.hasConsumableRealization());
+}
+
+test "WORK-C07 E9 F14 hasConsumableRealization skips paced issuer to prevent idleWait spin" {
+    try withContextOwner(checkHasConsumableRealizationSkipsBlockedIssuer);
 }

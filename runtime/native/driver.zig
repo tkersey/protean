@@ -478,31 +478,15 @@ fn kosmosCall(comptime site: []const u8) void {
     if (comptime watching) @field(kosmos_calls, site) += 1;
 }
 pub const Settlement = Refusal;
-const Settler = opaque {
-    fn from(target: *Driver) *Settler {
-        return @ptrCast(target);
-    }
-    fn driver(self: *Settler) *Driver {
-        return @ptrCast(self);
-    }
-};
 pub fn Outcome(comptime T: type) type {
     return union(enum) {
         ok: T,
         refused: Driver.Refused,
 
-        pub fn value(self: @This()) !T {
+        pub fn value(self: @This(), owner: anytype) !T {
             return switch (self) {
                 .ok => |held| held,
-                .refused => |refused| if (refused.settler) |owner|
-                    owner.driver().failed(refused)
-                else blk: {
-                    std.debug.assert(refused.settlement == null);
-                    break :blk switch (refused.origin) {
-                        .kosmos => |origin| kosmos.Scope.reraise(origin.err, origin.reason),
-                        .cut => refused.cause(),
-                    };
-                },
+                .refused => |refused| owner.failed(refused),
             };
         }
     };
@@ -1084,8 +1068,8 @@ pub const Driver = opaque {
     }
     fn turnOrigin(self: *Driver) !u64 {
         return switch (self.storage().advance) {
-            .advancing, .published_advance => |begun| begun.origin,
-            .ready, .published => error.InvalidState,
+            .advancing => |begun| begun.origin,
+            .ready, .published, .published_advance => error.InvalidState,
         };
     }
     fn checkpointFloor(self: *Driver) !u64 {
@@ -1484,6 +1468,7 @@ pub const Driver = opaque {
         a: std.mem.Allocator,
         provenance: kosmos.Capsule.Provenance,
     ) !Outcome(Retained) {
+        const started = try self.turnOrigin();
         const capsule = switch (try self.retainCapsule(provenance)) {
             .ok => |bytes| bytes,
             .refused => |why| return .{ .refused = why },
@@ -1493,7 +1478,6 @@ pub const Driver = opaque {
             .refused => |why| return .{ .refused = why },
         };
         errdefer a.free(code);
-        const started = try self.turnOrigin();
         const copied = switch (try self.copyAttempt(a)) {
             .ok => |attempt| attempt,
             .refused => |why| {
@@ -1637,7 +1621,6 @@ pub const Driver = opaque {
         },
         pair: ?Certification.Pair = null,
         settlement: ?Settlement = null,
-        settler: ?*Settler = null,
 
         pub fn cause(self: Refused) anyerror {
             return switch (self.origin) {
@@ -1924,7 +1907,6 @@ pub const Driver = opaque {
             .origin = .{ .kosmos = .{ .err = origin.failure, .reason = origin.reason } },
             .pair = pair,
             .settlement = settlement,
-            .settler = if (settlement != null) Settler.from(self) else null,
         };
     }
     fn executingPair(self: *Driver, origin: *kosmos.Resolved) !?Certification.Pair {
@@ -2125,22 +2107,47 @@ pub const Driver = opaque {
         return owner.program.source();
     }
     pub fn failed(self: *Driver, value: Refused) anyerror {
+        const owner = self.storage();
         if (value.settlement) |held| switch (held) {
             .captured => |captured| {
-                self.storage().parent.free(captured.record);
+                owner.parent.free(captured.record);
                 if (captured.slot)
                     self.releaseSlot(captured.key)
                 else
-                    self.surrenderHeld(captured.pair, captured.key) catch |err| return err;
+                    self.settleSurrender(captured.pair, captured.key) catch |err| return err;
             },
-            .missing => |omitted| if (omitted.dropped != null and self.storage().attempt == .none) {
-                self.storage().attempt = .of(omitted);
+            .missing => |omitted| if (omitted.dropped != null and owner.life == .live and
+                owner.attempt == .none)
+            {
+                owner.attempt = .of(omitted);
             },
         };
         return switch (value.origin) {
             .kosmos => |origin| kosmos.Scope.reraise(origin.err, origin.reason),
             .cut => value.cause(),
         };
+    }
+    fn settleSurrender(self: *Driver, pair: Certification.Pair, key: AttemptKey) !void {
+        const owner = self.storage();
+        switch (owner.life) {
+            .live => return self.surrenderHeld(pair, key),
+            .ending => |*held| {
+                std.debug.assert(held.key == null);
+                held.key = key;
+                try self.giveBack(key);
+                held.key = null;
+            },
+            .ended => {
+                owner.life = .{ .ending = .{
+                    .teardown = .discard,
+                    .key = key,
+                    .program = false,
+                    .resident = false,
+                } };
+                try self.giveBack(key);
+                owner.life = .ended;
+            },
+        }
     }
     pub fn settling(self: *Driver) ?Settling {
         const owner = self.storage();
@@ -3022,16 +3029,7 @@ pub const Root = opaque {
     }
     pub fn completed(self: *Root, output: std.mem.Allocator, turn: Request) !Stepped {
         try self.begin(turn);
-        errdefer self.abortUnstartedTurn();
-        const stepped_value = try self.drive(output, std.math.maxInt(u64)) orelse
-            return error.UnfinishedTurn;
-        if (stepped_value == .refused) self.abortUnstartedTurn();
-        return stepped_value;
-    }
-    fn abortUnstartedTurn(self: *Root) void {
-        const owner = self.storage();
-        const current = owner.turn orelse return;
-        if (current.phase == .requested and !owner.driver.advancing()) self.endTurn();
+        return try self.drive(output, std.math.maxInt(u64)) orelse error.UnfinishedTurn;
     }
     fn turnedOrFailed(self: *Root, stepped_value: Stepped) !Turned {
         return switch (stepped_value) {
@@ -4327,7 +4325,7 @@ test "a take that runs out of memory drops the capture and its omission settles 
         std.debug.panic("taken driver discard failed: {s}", .{@errorName(err)});
     };
     driver.watch(roots, @splat(4));
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     const armed = switch (driver.storage().attempt) {
         .armed => |held| held,
         else => return error.CaptureNotArmed,
@@ -4398,9 +4396,9 @@ test "a read that fails after a publication leaves the handed key with that publ
         std.debug.panic("handed driver discard failed: {s}", .{@errorName(err)});
     };
     driver.watch(roots, @splat(4));
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     for (0..cut_pumps_max) |_| {
-        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
     } else return error.UnfinishedTurn;
     const published = try driver.drive(a, .none, 0);
     defer a.free(published.outcome);
@@ -4454,9 +4452,9 @@ test "T-B23 a first publish OutOfMemory never reaches the verdict under an exhau
         std.debug.panic("exhausted driver discard failed: {s}", .{@errorName(err)});
     };
     driver.watch(roots, @splat(4));
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     for (0..cut_pumps_max) |_| {
-        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
     } else return error.UnfinishedTurn;
     try std.testing.expect(driver.attemptOpen());
     var frame = std.heap.ArenaAllocator.init(a);
@@ -4617,16 +4615,16 @@ fn parkedCapsule(a: std.mem.Allocator, roots: *Roots) ![]u8 {
         std.debug.panic("parked driver discard failed: {s}", .{@errorName(err)});
     };
     driver.watch(roots.storage(), @splat(9));
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     for (0..cut_pumps_max) |_| {
-        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
     } else return error.UnfinishedTurn;
     const provenance: kosmos.Capsule.Provenance = .{
         .execution = @splat(1),
         .custody = @splat(2),
         .publication = null,
     };
-    const receipt = try (try driver.publishCapsule(a, .outer_execution, provenance)).value();
+    const receipt = try (try driver.publishCapsule(a, .outer_execution, provenance)).value(driver);
     return receipt.capsule;
 }
 
@@ -4843,9 +4841,9 @@ fn expectLostDriver(a: std.mem.Allocator, launched: Launched) !void {
         std.debug.panic("lost driver destruction failed: {s}", .{@errorName(err)});
     };
     driver.watch(roots, @splat(6));
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     for (0..cut_pumps_max) |_| {
-        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
     } else return error.UnfinishedTurn;
     try loseAttempt(a, driver);
     try std.testing.expectError(error.OutOfMemory, driver.drive(a, .none, 0));
@@ -4926,9 +4924,9 @@ fn heldDropDriver(
         driver.destroy() catch |err| std.debug.panic("r13.4 err destroy: {s}", .{@errorName(err)});
     }
     if (started) {
-        _ = try (try driver.beginAdvance(.none, 256)).value();
+        _ = try (try driver.beginAdvance(.none, 256)).value(driver);
         for (0..cut_pumps_max) |_| {
-            if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+            if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
         } else return error.UnfinishedTurn;
     }
     capture.refusal = error.OutOfMemory;
@@ -5006,14 +5004,15 @@ fn openCapsuleFixture(a: std.mem.Allocator, host: *kosmos.Host, image: []const u
     );
     defer driver.destroy() catch |err| std.debug.panic("fix destroy: {s}", .{@errorName(err)});
     defer driver.discard() catch |err| std.debug.panic("fix discard: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     const prov: kosmos.Capsule.Provenance = .{
         .execution = @splat(1),
         .custody = @splat(2),
         .publication = null,
     };
-    const bytes = try (try driver.retainCapsule(prov)).value();
-    const copied = (try (try driver.copyAttempt(a)).value()) orelse return error.MissingAttempt;
+    const bytes = try (try driver.retainCapsule(prov)).value(driver);
+    const copied = (try (try driver.copyAttempt(a)).value(driver)) orelse
+        return error.MissingAttempt;
     errdefer a.free(copied.record);
     return .{ .capsule = try a.dupe(u8, bytes), .attempt = copied };
 }
@@ -5491,7 +5490,7 @@ test "E4 driver settled attempt drains through callScoped and arm while advancin
     const cleared = try driver.copyAttempt(a);
     try std.testing.expect(cleared == .ok and cleared.ok == null);
     try std.testing.expect(driver.storage().attempt == .none);
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     try std.testing.expect(driver.advancing());
     const armed = driver.storage().attempt.armed;
     var runs: u32 = 0;
@@ -5581,7 +5580,7 @@ fn beginAfterSelection(driver: *Driver, host: *kosmos.Host) !void {
     try Certification.attach(host, 9);
     const control: data.invocation.Control = .none;
     const quantum: u64 = 256;
-    _ = try (try driver.call(Driver.advanceCall, .{ control, quantum })).value();
+    _ = try (try driver.call(Driver.advanceCall, .{ control, quantum })).value(driver);
     driver.storage().advance = .{ .advancing = .{ .origin = origin, .baseline = baseline } };
     driver.storage().segment_origin.?.begun = .{
         .control = recordDigest(data.invocation.Control, control),
@@ -5612,14 +5611,14 @@ test "an unplanned pair survives suspension and refusal after a base publication
     defer driver.destroy() catch |err| std.debug.panic("destroy {s}", .{@errorName(err)});
     defer driver.discard() catch |err| std.debug.panic("discard {s}", .{@errorName(err)});
     try beginAfterSelection(driver, host);
-    try std.testing.expect(!try (try driver.pumpCut(1)).value());
+    try std.testing.expect(!try (try driver.pumpCut(1)).value(driver));
     const pair = (try driver.description()).pair orelse return error.MissingPair;
     try std.testing.expectEqual(pair, try driver.progressPair());
     const saved = try (try driver.retainOperation(a, .{
         .execution = @splat(1),
         .custody = @splat(2),
         .publication = null,
-    })).value();
+    })).value(driver);
     defer saved.deinit(a);
     const missing = saved.omission() orelse return error.MissingOmission;
     try std.testing.expectEqual(pair, missing.pair);
@@ -5644,7 +5643,7 @@ test "an unplanned pair survives suspension and refusal after a base publication
     try Certification.attach(host, 9);
     try std.testing.expect(!try resumed.rewritten());
     for (0..cut_pumps_max) |_| {
-        if (try (try resumed.pumpCut(root_base_quantum)).value()) break;
+        if (try (try resumed.pumpCut(root_base_quantum)).value(resumed)) break;
     } else return error.UnfinishedTurn;
     const result = try resumed.drive(a, .none, 0);
     defer a.free(result.outcome);
@@ -5739,13 +5738,13 @@ fn baseCapture(selection: BaseSelection, action: BaseAction) !void {
         defer a.free(published.outcome);
         try std.testing.expectEqual(null, published.certified);
     } else {
-        _ = try (try driver.beginAdvance(.none, 256)).value();
+        _ = try (try driver.beginAdvance(.none, 256)).value(driver);
         try std.testing.expect(!try driver.rewritten());
         const saved = try (try driver.retainOperation(a, .{
             .execution = @splat(1),
             .custody = @splat(2),
             .publication = null,
-        })).value();
+        })).value(driver);
         defer saved.deinit(a);
         if (saved.attempt()) |copy| {
             try std.testing.expect(matchAttemptRecord(copy.record, copy.key, copy.pair));
@@ -5981,7 +5980,7 @@ test "E4 F9 retire in advancing without receipt preserves live driver" {
         } },
     );
     defer driver.destroy() catch |err| std.debug.panic("f9 destroy: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     const key = driver.custodyKey() orelse return error.MissingKey;
     try std.testing.expectError(error.GuestCutUnavailable, driver.retire());
     try std.testing.expect(driver.live());
@@ -6014,8 +6013,8 @@ test "E4 F10 clearSettled ignores base record and rejects invalid record" {
     try Certification.attach(host, 9);
     defer Certification.detach(host) catch |err|
         std.debug.panic("f10 detach: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
-    try std.testing.expect(!try (try driver.pumpCut(1)).value());
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
+    try std.testing.expect(!try (try driver.pumpCut(1)).value(driver));
     try std.testing.expect(driver.storage().attempt == .armed);
     var armed = driver.storage().attempt.armed;
     armed.settled = true;
@@ -6039,12 +6038,12 @@ test "E4 F11 premature publish keeps turnRevision exact after pump" {
     );
     defer driver.destroy() catch |err| std.debug.panic("f11 destroy: {s}", .{@errorName(err)});
     defer driver.discard() catch |err| std.debug.panic("f11 discard: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     const premature = try driver.publish(a, .none, 0);
     try std.testing.expect(premature == .refused);
     try std.testing.expectEqual(error.GuestCutUnavailable, premature.refused.cause());
     try std.testing.expectEqual(null, driver.storage().advance.advancing.before_publish);
-    _ = try (try driver.pumpCut(1)).value();
+    _ = try (try driver.pumpCut(1)).value(driver);
     try std.testing.expectEqual(null, driver.storage().advance.advancing.before_publish);
     const rev = try driver.outerRevision();
     const expected = rev - (driver.storage().advance.advancing.origin - 1);
@@ -6064,7 +6063,7 @@ test "E5 C11 endOrReap preserves live advancing driver on GuestCutUnavailable" {
         .reference,
     );
     defer driver.destroy() catch |err| std.debug.panic("c11 destroy: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     var reaper: Reaper = .{};
     try std.testing.expectError(error.GuestCutUnavailable, endOrReap(driver, .retire, &reaper));
     try std.testing.expect(driver.live());
@@ -6088,15 +6087,15 @@ fn selectedCapsule(
     );
     defer driver.destroy() catch |err| std.debug.panic("sel destroy: {s}", .{@errorName(err)});
     defer driver.discard() catch |err| std.debug.panic("sel discard: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     for (0..cut_pumps_max) |_| {
-        if (try (try driver.pumpCut(root_base_quantum)).value()) break;
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
     } else return error.UnfinishedTurn;
     const bytes = try (try driver.retainCapsule(.{
         .execution = @splat(27),
         .custody = @splat(27),
         .publication = null,
-    })).value();
+    })).value(driver);
     return a.dupe(u8, bytes);
 }
 
@@ -6182,7 +6181,7 @@ test "E5 C13 retainOperation and retainTurn return Outcome.refused on executing_
         .custody = @splat(28),
         .publication = null,
     };
-    _ = try (try root.storage().driver.beginAdvance(.none, 256)).value();
+    _ = try (try root.storage().driver.beginAdvance(.none, 256)).value(root.storage().driver);
     root.storage().turn.?.phase = .advancing;
     try Certification.attach(host, 9);
     defer Certification.detach(host) catch |err|
@@ -6245,7 +6244,7 @@ test "E5 C14 openCapsule recovers on retry after transient adopt Busy" {
     try std.testing.expect(first == .refused);
     try std.testing.expectEqual(error.Busy, first.refused.cause());
     for (0..cut_pumps_max) |_| {
-        if (try (try reopened.pumpCut(root_base_quantum)).value()) break;
+        if (try (try reopened.pumpCut(root_base_quantum)).value(reopened)) break;
     } else return error.UnfinishedTurn;
     const second = try reopened.publish(a, .none, 0);
     try std.testing.expect(second == .published);
@@ -6487,19 +6486,19 @@ test "E7 F1 Program.close and Roots.close reject ended drivers awaiting destroy"
     try launched.close();
 }
 
-test "E8 F14a Root.complete clears unstarted turn on refusal so Root remains reusable" {
+test "E9 F1 Root.complete preserves requested turn on refusal for retainTurn and step" {
     const a = std.testing.allocator;
     const image = try yieldingImage();
     const launched = try launch(a, .of(&image), .core);
-    defer launched.close() catch |err| std.debug.panic("f14a close: {s}", .{@errorName(err)});
+    defer launched.close() catch |err| std.debug.panic("e9f1 close: {s}", .{@errorName(err)});
     const root = try launched.roots.start(
         a,
         @splat(0x81),
         .{ .initial_args = &.{ 1, 42 } },
         .reference,
     );
-    defer root.destroy() catch |err| std.debug.panic("f14a destroy: {s}", .{@errorName(err)});
-    defer root.end(.discard) catch |err| std.debug.panic("f14a end: {s}", .{@errorName(err)});
+    defer root.destroy() catch |err| std.debug.panic("e9f1 destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err| std.debug.panic("e9f1 end: {s}", .{@errorName(err)});
     kosmos_refusals = .{ .err = error.Busy, .site = .publish, .times = 1 };
     defer kosmos_refusals = .{};
     try std.testing.expectError(
@@ -6507,7 +6506,21 @@ test "E8 F14a Root.complete clears unstarted turn on refusal so Root remains reu
         root.complete(a, .{ .control = .none, .quantum = 256 }),
     );
     try std.testing.expect(root.live());
-    const next = try root.complete(a, .{ .control = .none, .quantum = 256 });
+    try std.testing.expectError(
+        error.InvalidState,
+        root.begin(.{ .control = .none, .quantum = 1 }),
+    );
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(0x81),
+        .custody = @splat(0x82),
+        .publication = null,
+    };
+    const retained = try (try root.retainTurn(a, prov)).value(root);
+    defer retained.deinit(a);
+    try std.testing.expectEqual(256, retained.quantum);
+    const stepped = (try root.step(a)) orelse return error.UnfinishedTurn;
+    a.free(stepped.outcome);
+    const next = try root.complete(a, .{ .control = .resume_yield, .quantum = 256 });
     a.free(next.outcome);
 }
 
@@ -6534,14 +6547,94 @@ test "E8 F14b Outcome.value settles certified settling refusal cleanly" {
     );
     defer driver.destroy() catch |err| std.debug.panic("f14b destroy: {s}", .{@errorName(err)});
     defer driver.discard() catch |err| std.debug.panic("f14b discard: {s}", .{@errorName(err)});
-    _ = try (try driver.beginAdvance(.none, 256)).value();
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
     kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
     defer kosmos_refusals = .{};
     try std.testing.expectError(
         error.InvalidInput,
-        (try driver.pumpCut(root_base_quantum)).value(),
+        (try driver.pumpCut(root_base_quantum)).value(driver),
     );
     try std.testing.expectEqual(@as(u32, 1), capture.surrendered);
+}
+
+test "E9 F2 Driver.failed retains key custody on surrender failure after discard" {
+    try settleAfterDiscard(false);
+    try settleAfterDiscard(true);
+}
+
+fn settleAfterDiscard(interrupted: bool) !void {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("e9f2 detach: {s}", .{@errorName(err)});
+    var capture: CountedCapture = .{};
+    const owned: Owned = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(0x83) },
+        .revision = 1,
+    };
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = owned },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("e9f2 destroy: {s}", .{@errorName(err)});
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
+    kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    defer kosmos_refusals = .{};
+    const refused = (try driver.pumpCut(root_base_quantum)).refused;
+    const key = refused.settlement.?.captured.key;
+    defer teardown_faults = .{};
+    if (interrupted) {
+        teardown_faults = .{ .times = 1 };
+        try std.testing.expectError(error.Busy, driver.discard());
+    } else try driver.discard();
+    capture.refusal = error.OutOfMemory;
+    try std.testing.expectEqual(error.OutOfMemory, driver.failed(refused));
+    try std.testing.expectEqual(key, driver.custodyKey().?);
+    try std.testing.expectEqual(0, capture.released);
+    capture.refusal = null;
+    try driver.discard();
+    try std.testing.expectEqual(null, driver.custodyKey());
+    try std.testing.expectEqual(@as(u32, 2), capture.surrendered);
+    try std.testing.expectEqual(1, capture.released);
+    try std.testing.expectEqual(key, capture.released_key.?);
+}
+
+test "E9 F3 Driver.retainOperation rejects ready and published_advance without mutation" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("e9f3 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("e9f3 discard: {s}", .{@errorName(err)});
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(0x84),
+        .custody = @splat(0x85),
+        .publication = null,
+    };
+    try std.testing.expectError(error.InvalidState, driver.retainOperation(a, prov));
+    try std.testing.expectEqual(null, driver.storage().capsule);
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
+    for (0..cut_pumps_max) |_| {
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
+    } else return error.UnfinishedTurn;
+    const published = try driver.drive(a, .none, 0);
+    a.free(published.outcome);
+    try std.testing.expectError(error.InvalidState, driver.retainOperation(a, prov));
+    try std.testing.expectEqual(null, driver.storage().capsule);
 }
 
 test "E8 F14c endOrReap and Reaper.push guard duplicate teardown on ending driver" {

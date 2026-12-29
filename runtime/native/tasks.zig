@@ -919,6 +919,10 @@ pub fn Service(comptime Types: type) type {
             const domain = @import("tasks/workspace_realization.zig").Operations(Types, Self);
             return domain.serveRealizations(self, a);
         }
+        pub fn hasConsumableRealization(self: *Self) bool {
+            const domain = @import("tasks/scheduling.zig").Operations(Types, Self);
+            return domain.hasConsumableRealization(self);
+        }
         pub fn workspaceProgram(
             self: *Self,
             a: std.mem.Allocator,

@@ -442,19 +442,64 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             ) orelse error.InvalidState;
         }
+        fn validateControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            command: workspace.Command,
+            publication_command: workspace.PublicationCommand,
+        ) !void {
+            if (command != .park and !command.isCancellation() and
+                workspaceParentStopped(self, parent)) return error.InvalidState;
+            switch (command) {
+                .cancel => |reason| try task_types.validReason(reason),
+                .cancel_unknown => |disposition| {
+                    if (!contracts.eql(initial.current_occurrence, disposition.occurrence))
+                        return error.StaleOccurrence;
+                    const reason = disposition.reason;
+                    if (reason.bytes.len > 256 or !std.unicode.utf8ValidateSlice(reason.bytes))
+                        return error.InvalidParams;
+                    var pending = try Records.read(
+                        self,
+                        a,
+                        .occurrence,
+                        disposition.occurrence,
+                        initial.task,
+                    );
+                    defer pending.deinit();
+                    const prior: workspace.WorkObservation = .{
+                        .work = initial,
+                        .occurrence = pending.value,
+                    };
+                    if (!try Execution.authorizesUnknown(
+                        self,
+                        a,
+                        prior,
+                        publication_command,
+                        null,
+                    )) return error.StaleOccurrence;
+                },
+                else => {},
+            }
+        }
         fn admitControl(
             self: *Self,
             a: std.mem.Allocator,
             parent: *state.Task,
             value: *workspace.Work,
             command: workspace.Command,
+            publication_command: workspace.PublicationCommand,
         ) !@import("turn_verdict.zig").Verdict {
             if (command == .park) return .runs;
             const cancel = command.isCancellation();
-            const verdict = try Refusals.admit(self, a, parent, .{ .work = value }, .{
+            const input: @import("turn_verdict.zig").Input = .{
                 .cancel_command = cancel,
                 .cancel_unknown = command == .cancel_unknown,
-            });
+            };
+            try Refusals.checkAdmissible(self, a, parent.*, .{ .work = value }, input);
+            try validateControl(self, a, parent.*, value.*, command, publication_command);
+            const verdict = try Refusals.admit(self, a, parent, .{ .work = value }, input);
             if (command == .advance or (cancel and verdict != .abandons))
                 try Refusals.requireWorkReady(self, value);
             return verdict;
@@ -496,9 +541,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (command == .cancel_unknown) return error.TerminalTask;
                 return error.InvalidState;
             }
-            const verdict = try admitControl(self, a, &parent.value, &value, command);
-            if (command != .park and !command.isCancellation() and
-                workspaceParentStopped(self, parent.value)) return error.InvalidState;
+            const verdict =
+                try admitControl(self, a, &parent.value, &value, command, publication_command);
             const admitted = if (command == .cancel_unknown) try cancelUnknownChild(
                 self,
                 a,

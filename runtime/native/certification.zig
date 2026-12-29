@@ -1456,9 +1456,24 @@ pub const RequestHolds = struct {
         }
     }
 
+    pub fn retireTaskControl(self: *RequestHolds, a: std.mem.Allocator, task: state.TaskId) !void {
+        var subjects = self.stages.keyIterator();
+        while (subjects.next()) |subject| {
+            if (!contracts.eql(subject.task, task)) continue;
+            if (subject.child == null or subject.child.?.role == .boot)
+                try self.retired.append(a, subject.*);
+        }
+    }
+
     pub fn comparingRoot(self: *const RequestHolds, task: state.TaskId) bool {
-        const held = self.stages.getPtr(.{ .task = task }) orelse return false;
-        return held.started or held.waiting;
+        var entries = self.stages.iterator();
+        while (entries.next()) |entry| {
+            const subject = entry.key_ptr.*;
+            if (!contracts.eql(subject.task, task)) continue;
+            if (subject.child != null and subject.child.?.role != .boot) continue;
+            if (entry.value_ptr.started or entry.value_ptr.waiting) return true;
+        }
+        return false;
     }
 
     pub fn finish(self: *RequestHolds, accepted: bool) void {
@@ -1472,8 +1487,9 @@ pub const RequestHolds = struct {
         const held = self.stages.getPtr(pending.publisher) orelse return null;
         if (!contracts.eql(held.key, pending.key) or
             !contracts.eql(held.binding.digest, pending.binding.digest)) return null;
-        if (pending.publisher.child == null and
-            held.binding.revision != pending.binding.revision) return null;
+        const control_bound =
+            pending.publisher.child == null or pending.publisher.child.?.role == .boot;
+        if (control_bound and held.binding.revision != pending.binding.revision) return null;
         return held;
     }
 
@@ -2548,6 +2564,23 @@ pub const Owner = struct {
         }
     }
 
+    fn carriedRemoteWork(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        item: @import("workspace_state.zig").Work,
+    ) !bool {
+        if (item.terminal() or state.Blocker.certificationDecided(item.blocker)) return false;
+        if (!try self.carriedArrivalMatch(subject.task, key)) return false;
+        if (try self.childKeyBacked(subject, key)) return false;
+        const store = &self.namespace.store;
+        if (try request_stage.present(store, .of(subject, .work))) return false;
+        var root = store.decodedTask(self.allocator, subject.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return !root.value.terminal() or item.cancellation != null;
+    }
+
     pub fn reconcileRemoteWork(
         self: *Owner,
         subject: Subject,
@@ -2558,6 +2591,7 @@ pub const Owner = struct {
         if (!chosen.forSubject(subject)) return;
         if (self.namespace.custody.contains(chosen.key)) return;
         if (try self.controllerSelection(subject, chosen.key, null)) return;
+        if (try self.siblingCarriedArrival(subject, chosen.key, .work)) return;
         const publisher = request_stage.Publisher.of(subject, .work);
         const store = &self.namespace.store;
         const Work = @import("workspace_state.zig").Work;
@@ -2578,7 +2612,9 @@ pub const Owner = struct {
         const local = try self.opens(held.value.outer_operation, chosen.key) or
             (guard != null and try self.opens(guard.?.reference_operation, chosen.key)) or
             try self.stagedSelection(publisher, chosen.key);
-        if (!local or !remoteHoldsSelection(observed, held.value.execution_revision, chosen.key))
+        const held_here = local or try self.carriedRemoteWork(subject, chosen.key, held.value);
+        const remote_ok = remoteHoldsSelection(observed, held.value.execution_revision, chosen.key);
+        if (!held_here or !remote_ok)
             try self.forfeit(subject.task, chosen.key);
     }
 
@@ -2712,7 +2748,7 @@ pub const Owner = struct {
 
     fn reclaimClosedTask(self: *Owner, task: state.TaskId) !bool {
         const chosen = (try self.selection(task)) orelse return true;
-        if (try self.live(task, chosen)) return false;
+        if (try self.selectionLive(task, chosen)) return false;
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
@@ -2877,9 +2913,13 @@ pub const Owner = struct {
         return self.carriedChildArrival(root.value, subject, chosen.key, null);
     }
 
+    fn selectionLive(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        return try self.live(task, chosen) or try self.carriedArrival(task, chosen);
+    }
+
     pub fn pruneSelection(self: *Owner, task: state.TaskId) !void {
         const choice = try self.selection(task) orelse return;
-        if (try self.live(task, choice) or try self.carriedArrival(task, choice)) return;
+        if (try self.selectionLive(task, choice)) return;
         try self.forfeit(task, choice.key);
     }
 
@@ -2965,7 +3005,7 @@ pub const Owner = struct {
         const id = std.mem.asBytes(&value.outstanding);
         if (try self.selection(value.task)) |chosen| {
             if (!contracts.eql(chosen.key, value.outstanding)) return error.CorruptState;
-            if (try self.live(value.task, chosen)) return;
+            if (try self.selectionLive(value.task, chosen)) return;
             try self.dropSelection(value.task);
             value.outstanding = .{};
             value.reserved = 0;

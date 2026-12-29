@@ -25,7 +25,7 @@ pub const Basis = struct {
             .control = evaluator.recordDigest(@import("horos_data").invocation.Control, control),
             .control_revision = work.control_revision,
             .blocker = work.blocker,
-            .cancel = control == .cancel,
+            .cancel = control == .cancel or work.cancellation_applied,
             .cancelling_reply = control == .reply and work.cancellation != null and
                 !work.cancellation_applied,
         };

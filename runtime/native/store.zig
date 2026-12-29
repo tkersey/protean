@@ -2314,7 +2314,7 @@ pub const Store = struct {
                 },
             );
             if (try self.database.changes() != 1) return error.StaleRevision;
-            try self.request_holds.retire(self.allocator, .{ .task = task.id }, null);
+            try self.request_holds.retireTaskControl(self.allocator, task.id);
         } else {
             if (task.revision != 1) return error.StaleRevision;
             try self.database.run("INSERT INTO tasks VALUES(?,?,?,?)", &.{ .{

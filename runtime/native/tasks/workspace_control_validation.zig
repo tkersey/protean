@@ -1037,14 +1037,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return try turn_verdict.pendingCancel(store(ctx.self), ctx.a, turn);
                 }
 
-                fn refusedCancel(
-                    ctx: *@This(),
-                    prior: ?state.CutRecord,
-                    after: state.CutRecord,
-                ) !bool {
+                fn refusedCancel(ctx: *@This(), prior: ?state.CutRecord) !bool {
                     if (ctx.requestedCut()) {
                         if (try ctx.priorCancel()) |cancel| return cancel;
-                        if (ctx.blocks(after, .refusal)) return false;
                         const previous = prior orelse return false;
                         return previous.class != null and previous.cancel;
                     }
@@ -1088,7 +1083,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         const stamp = try Refusals.stampTurn(ctx.self, ctx.a, base, pending);
                         if (!contracts.eql(stamp, after.at)) return false;
                     }
-                    const cancel = try ctx.refusedCancel(prior, after);
+                    const cancel = try ctx.refusedCancel(prior);
                     if (!ctx.requestedCut() and cancel and !after.cancel) return false;
                     const moment = Refusals.cutPublished(
                         ctx.self,

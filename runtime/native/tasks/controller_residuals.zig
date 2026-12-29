@@ -438,11 +438,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.TerminalTask;
             const turn: turn_verdict.Turn = .{ .residual = &value };
             const input: turn_verdict.Input = .{ .cancel_command = command == .cancel };
+            if (command != .park)
+                try Refusals.checkAdmissible(self, a, parent.value, turn, input);
+            const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             const verdict: turn_verdict.Verdict = if (command == .park)
                 .runs
             else
                 try Refusals.admit(self, a, &parent.value, turn, input);
-            const rearmed = try rearmControllerResidual(self, a, task_id, value, command);
             return commitResidualControl(
                 self,
                 a,
@@ -461,8 +463,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             refused: bool,
         ) ?state.Blocker {
             if (refused) return .unavailable_environment;
-            if (command == .park) return if (state.Blocker.certification(prior)) prior else null;
-            return if (state.Blocker.certificationDecided(prior)) prior else null;
+            return if (command == .park and state.Blocker.certification(prior)) prior else null;
         }
         fn rearmControllerResidual(
             self: *Self,
@@ -1277,7 +1278,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control = evaluator.recordDigest(data.invocation.Control, control),
                 .control_revision = residual.control_revision,
                 .blocker = residual.blocker,
-                .cancel = control == .cancel,
+                .cancel = control == .cancel or residual.cancellation_applied,
             }, cuts.cancellationAfter(residual, control));
             defer decision.deinit();
             defer store(self).rollback();

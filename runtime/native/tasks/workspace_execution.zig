@@ -1091,11 +1091,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try Programs.runtimeWorkFor(self, a, task_id, command.expected, .pump);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
+            try Refusals.checkAdmissible(self, a, parent.value, .{ .work = &work.value }, .{});
+            if (workspaceParentStopped(self, parent.value) and
+                work.value.cancellation == null) return error.InvalidState;
             const verdict =
                 try Refusals.admit(self, a, &parent.value, .{ .work = &work.value }, .{});
             try Refusals.requireWorkReady(self, &work.value);
-            if (workspaceParentStopped(self, parent.value) and
-                work.value.cancellation == null) return error.InvalidState;
             if (verdict == .abandons) {
                 try observerAdvanceAllowed(self, a, work.value);
                 return Refusals.abandonWork(

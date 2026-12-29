@@ -600,7 +600,7 @@ const Run = struct {
             .runtime => {
                 const outcome = root.runtimeBytes(self.a) catch |err|
                     return t.text(self.a, index, @errorName(err));
-                const bytes = outcome.value() catch |err|
+                const bytes = outcome.value(root) catch |err|
                     return t.text(self.a, index, @errorName(err));
                 try t.note(self.a, index, "runtime", bytes);
             },
@@ -966,7 +966,7 @@ fn retainedTurn(
     a: std.mem.Allocator,
     retained: kosmos.Capsule.Provenance,
 ) anyerror!evaluator.Suspension {
-    return (try root.retainTurn(a, retained)).value();
+    return (try root.retainTurn(a, retained)).value(root);
 }
 
 fn finished(root: *evaluator.Root, output: std.mem.Allocator) anyerror!evaluator.Turned {

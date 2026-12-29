@@ -153,7 +153,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .revision = initial.execution_revision,
                 .control = evaluator.recordDigest(data.invocation.Control, control),
                 .control_revision = initial.revision,
-                .cancel = control == .cancel,
+                .cancel = control == .cancel or initial.cancellation_applied,
             } else null, try root.source(), decided);
         }
         fn finishRoot(

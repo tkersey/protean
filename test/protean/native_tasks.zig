@@ -13951,7 +13951,7 @@ test "replay teardown discards an active lane without allocating" {
             .reference,
         );
         lane.driver = driver;
-        _ = try (try driver.beginAdvance(.none, 256)).value();
+        _ = try (try driver.beginAdvance(.none, 256)).value(driver);
         memory.limit = 0;
     }
     try std.testing.expect(!memory.failed);
@@ -13997,7 +13997,7 @@ fn executorOutward(a: std.mem.Allocator, selected: evaluator.Realization) !Execu
     }, .reference);
     defer retireOutward(realized);
     _ = try completedOutward(a, realized, .{ .control = .none, .quantum = 0 });
-    result.runtime = outwardDigest(try (try realized.runtimeBytes(a)).value());
+    result.runtime = outwardDigest(try (try realized.runtimeBytes(a)).value(realized));
     var publication: OutwardPublication = .{};
     result.decision = try realized.realize(runtime, outward_provenance, .{
         .context = &publication,
@@ -14041,7 +14041,7 @@ fn retainedOutward(
     defer retireOutward(root);
     result.admitted = try completedOutward(a, root, .{ .control = .none, .quantum = 0 });
     try root.begin(.{ .control = .none, .quantum = 256 });
-    const suspension = try (try root.retainTurn(a, outward_provenance)).value();
+    const suspension = try (try root.retainTurn(a, outward_provenance)).value(root);
     defer suspension.deinit(a);
     result.retained = try outwardCapsule(a, suspension.capsule);
     try std.testing.expectEqual(result.retained.record.outer_revision, try root.outerRevision());
@@ -14053,12 +14053,12 @@ fn retainedOutward(
         root,
         a,
         outward_provenance,
-    )).value();
+    )).value(root);
     defer retained.deinit(a);
     try std.testing.expectEqualSlices(u8, capsule, retained.capsule);
     try std.testing.expectEqualDeep(suspension.attempt, retained.attempt());
     try std.testing.expectEqualDeep(suspension.omission, retained.omission());
-    const runtime = try (try root.runtimeBytes(a)).value();
+    const runtime = try (try root.runtimeBytes(a)).value(root);
     defer a.free(runtime);
     try std.testing.expectEqualSlices(u8, runtime, retained.code);
     return capsule;
@@ -14473,7 +14473,7 @@ pub fn handTurn(
             .digest = saved.value.checkpoint.digest,
             .bytes = saved.value.checkpoint.bytes,
         },
-    })).value();
+    })).value(root);
     defer suspension.deinit(service.allocator);
     service.residents.active = .{
         .task = id,
@@ -17889,7 +17889,7 @@ fn s6bBeginSlices(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
         );
         service.residents.active.?.root_quantum = request.quantum;
     }
-    const turn = try (try root.retainTurn(service.allocator, s6bProvenance(task))).value();
+    const turn = try (try root.retainTurn(service.allocator, s6bProvenance(task))).value(root);
     defer turn.deinit(service.allocator);
 }
 
@@ -17949,14 +17949,14 @@ fn s6bLives(fixture: *ControllerMicroprogressFixture) !S6bPositions {
     const task = (try service.task(frame, id)).value;
     try std.testing.expectEqual(1, task.execution_revision);
     const driver = evaluator.rootDriver(service.residents.active.?.driver.root);
-    try (try driver.beginAdvance(.none, native.testing.root_turns.guest_quantum)).value();
+    try (try driver.beginAdvance(.none, native.testing.root_turns.guest_quantum)).value(driver);
     var lives: S6bPositions = .{ .id = id, .before = undefined, .after = undefined };
     const store = &fixture.namespace.store;
     try store.begin();
     defer store.rollback();
     for (&lives.before) |*reference| {
-        try std.testing.expect(!try (try driver.pumpCut(1)).value());
-        const bytes = try (try driver.retainCapsule(s6bProvenance(task))).value();
+        try std.testing.expect(!try (try driver.pumpCut(1)).value(driver));
+        const bytes = try (try driver.retainCapsule(s6bProvenance(task))).value(driver);
         reference.* = try store.putObject(bytes);
     }
     try fixture.namespace.commit("test.retained-capsules");
