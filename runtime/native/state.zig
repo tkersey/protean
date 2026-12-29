@@ -225,6 +225,11 @@ pub const OuterOperation = struct {
     omission: ?@import("protean_evaluator").Omission = null,
     pair: ?CutPair = null,
 
+    pub fn droppedOmission(self: *const OuterOperation) ?@import("protean_evaluator").Omission {
+        const held = self.omission orelse return null;
+        return held.carried();
+    }
+
     pub fn resumeOmission(self: *const OuterOperation) ?@import("protean_evaluator").Omission {
         if (self.omission) |missing| return missing;
         if (self.attempt != null) return null;

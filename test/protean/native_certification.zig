@@ -6132,14 +6132,18 @@ test "a fence committed by import, then the fenced pair is armed or reopened" {
     var frame = std.heap.ArenaAllocator.init(parent);
     defer frame.deinit();
     const checkpoint = try admittedCheckpoint(&service, frame.allocator());
-    const pair = (try drivenPair(&service, &fixture, checkpoint, .parked)) orelse
-        return error.MissingPair;
     const owner = service.certifier.?;
+    const prepared = service.roots.source().prepared;
+    const pair = (try Certification.planned(service.recordingHost(), prepared)) orelse
+        return error.MissingPair;
     try namespace.store.begin();
     try owner.importFence(pair, .{});
     try namespace.commit("certification.test-fence");
     const prior = try owner.pairState(pair);
-    try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, .parked));
+    try std.testing.expectEqual(
+        null,
+        try Certification.planned(service.recordingHost(), prepared),
+    );
     const execution = service.execution(.{ .task = @splat(11) }, 1);
     try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, execution));
     const published = try owner.pairState(pair);
@@ -12801,7 +12805,7 @@ test "native_certification. a failed end resumes at its private host's release" 
     defer fixture.deinit();
     const input = try protean.contracts.encodeOwned(Types.Input, a, text("failed-private"));
     defer a.free(input);
-    const host = try native.kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 1 });
+    const host = try native.kosmos.Host.create(a, .{ .prepared = 2, .resident = 1, .runtime = 1 });
     var owned = true;
     defer if (owned) expectCleanup(host.destroy());
     const driver = try evaluator.Driver.openSelected(
@@ -12810,7 +12814,7 @@ test "native_certification. a failed end resumes at its private host's release" 
         fixture.application.image,
         .{ .initial_args = input },
         null,
-        .parked,
+        .reference,
     );
     defer expectCleanup(driver.destroy());
     driver.own(.{ .host = host });

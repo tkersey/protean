@@ -262,7 +262,7 @@ pub fn refused(record: state.CutRecord, value: Refused, cancel: bool) state.CutR
     }
     if (value.pair) |pair| {
         next.pair = pairOf(pair);
-    } else if (value.settles()) next.pair = null;
+    } else if (value.origin == .cut or value.settles()) next.pair = null;
     return next;
 }
 
@@ -828,6 +828,7 @@ const CutCommand = struct {
     command: ?workspace.PublicationCommand = null,
     work: ?workspace.Work = null,
     execution: ?certification.request_stage.Basis = null,
+    dropped: ?evaluator.Omission = null,
 
     fn kind(self: CutCommand) ?std.meta.Tag(workspace.PublicationCommand) {
         return std.meta.activeTag(self.command orelse return null);
@@ -1838,9 +1839,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
             value: Refused,
             cancel: bool,
+            dropped: ?evaluator.Omission,
         ) !void {
             work.control_revision = initial.control_revision;
             work.cancellation = initial.cancellation;
+            const prev_floor = work.floor;
             work.floor = maxFloor(work.floor, initial.floor);
             if (work.cancellation != null) {
                 work.floor = try floorGuard(self, a, work.floor, work.guard);
@@ -1849,15 +1852,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (initial.outer_operation == null and work.outer_operation != null) {
                 const superseded_cancel =
                     cancel and !try pendingCancel(store(self), a, work.outer_operation.?);
-                if (superseded_cancel or !keepDropped(work.outer_operation, value))
+                if (superseded_cancel or value.settlement != null) {
                     retireOuter(work);
+                } else if (work.outer_operation.?.droppedOmission() == null) {
+                    if (dropped) |saved| {
+                        work.outer_operation.?.attempt = null;
+                        work.outer_operation.?.omission = saved;
+                        work.floor = prev_floor;
+                    } else retireOuter(work);
+                }
             }
             if (work.guard) |*guard| if (initial.guard) |restarted| {
-                if (restarted.reference_operation == null and guard.reference_operation != null and
-                    !keepDropped(guard.reference_operation, value))
-                {
-                    guard.reference_operation = null;
-                    guard.revision += 1;
+                if (restarted.reference_operation == null and guard.reference_operation != null) {
+                    if (value.settlement != null) {
+                        guard.reference_operation = null;
+                        guard.revision += 1;
+                    } else if (guard.reference_operation.?.droppedOmission() == null) {
+                        if (dropped) |saved| {
+                            guard.reference_operation.?.attempt = null;
+                            guard.reference_operation.?.omission = saved;
+                            work.floor = prev_floor;
+                        } else {
+                            guard.reference_operation = null;
+                            guard.revision += 1;
+                        }
+                    }
                 }
             };
         }
@@ -1902,7 +1921,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer saved.deinit();
                 const work = &saved.value;
                 if (command.work) |initial|
-                    try syncWorkRefusal(self, a, work, initial, value, cancel);
+                    try syncWorkRefusal(self, a, work, initial, value, cancel, command.dropped);
                 const turn: Turn = .{ .work = work };
                 const effective = try effectiveCancel(store(self), a, work.*, cancel);
                 return refuse(self, a, task, turn, value, effective, staged, command, revision_now);

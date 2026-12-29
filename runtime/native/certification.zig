@@ -2429,6 +2429,18 @@ pub const Owner = struct {
         return self.workSelection(subject, key);
     }
 
+    fn workLive(
+        self: *Owner,
+        task: state.TaskId,
+        item: @import("workspace_state.zig").Work,
+    ) !bool {
+        if (item.terminal() or state.Blocker.certificationDecided(item.blocker)) return false;
+        var root = self.namespace.store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return !root.value.terminal() or item.cancellation != null;
+    }
+
     fn workSelection(self: *Owner, subject: Subject, key: Id) !bool {
         const store = &self.namespace.store;
         const a = self.allocator;
@@ -2439,6 +2451,7 @@ pub const Owner = struct {
         var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse
             return self.stagedSelection(publisher, key);
         defer held.deinit();
+        if (!try self.workLive(task, held.value)) return false;
         const guard = held.value.guard;
         if (!try self.opens(held.value.outer_operation, key) and
             !(guard != null and try self.opens(guard.?.reference_operation, key)) and
@@ -2634,6 +2647,10 @@ pub const Owner = struct {
             return;
         };
         defer held.deinit();
+        if (!try self.workLive(subject.task, held.value)) {
+            try self.forfeit(subject.task, chosen.key);
+            return;
+        }
         const guard = held.value.guard;
         const local = try self.opens(held.value.outer_operation, chosen.key) or
             (guard != null and try self.opens(guard.?.reference_operation, chosen.key)) or
@@ -4758,6 +4775,25 @@ pub const Owner = struct {
         return if (hung) @max(charged, observed) else observed;
     }
 
+    fn deleteAdaptive(self: *Owner, id: []const u8) !void {
+        const store = &self.namespace.store;
+        for ([_]Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
+            try store.deleteCertification(@backingInt(kind), id);
+    }
+
+    fn closeAdaptiveIncomplete(
+        self: *Owner,
+        id: []const u8,
+        key: Key,
+        output: *runner.Output,
+    ) !void {
+        output.* = .{ .verdict = .{ .incomplete = .{
+            .key = key.raw(),
+            .reason = .capture,
+        } } };
+        try self.deleteAdaptive(id);
+    }
+
     fn storeOutput(
         self: *Owner,
         id: []const u8,
@@ -4775,12 +4811,7 @@ pub const Owner = struct {
                     cursor.bytes,
                 ) catch |err| switch (err) {
                     error.RowTooLarge => {
-                        output.* = .{ .verdict = .{ .incomplete = .{
-                            .key = key.raw(),
-                            .reason = .capture,
-                        } } };
-                        for ([_]Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
-                            try store.deleteCertification(@backingInt(kind), id);
+                        try self.closeAdaptiveIncomplete(id, key, output);
                         return self.cpu() -| started;
                     },
                     else => return err,
@@ -4794,13 +4825,13 @@ pub const Owner = struct {
             .retry => |reason| switch (reason) {
                 .operational, .restricted => {},
                 .hung => right.stalls +|= 1,
-                .exhausted => right.nanoseconds = std.math.mul(u64, right.nanoseconds, 2) catch
-                    runner.maximum_charge,
+                .exhausted => if (right.nanoseconds >= runner.maximum_charge) {
+                    try self.closeAdaptiveIncomplete(id, key, output);
+                } else {
+                    right.nanoseconds = @min(runner.maximum_charge, right.nanoseconds *| 2);
+                },
             },
-            .verdict => {
-                for ([_]Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
-                    try store.deleteCertification(@backingInt(kind), id);
-            },
+            .verdict => try self.deleteAdaptive(id),
         }
         if (output.* != .verdict) try self.put(.adaptive_slice, id, right.*);
         return self.cpu() -| started;

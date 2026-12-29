@@ -5347,3 +5347,348 @@ test "native_certification. E6 F6 service.park preserves frozen placement custod
     try std.testing.expectEqual(before_task.schedule, after_task.schedule);
     try std.testing.expectEqualDeep(intent.cut, after_cut);
 }
+
+const ExhaustCpuClock = struct {
+    var ticks: i96 = 0;
+    var step: i96 = 0;
+
+    fn now(_: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .cpu_thread) return clock.now(std.testing.io);
+        ticks += step;
+        return .{ .nanoseconds = ticks };
+    }
+};
+
+fn expectOversizedGrantRejected(a: std.mem.Allocator, cap: u64) !void {
+    const runner = native.testing.certification_runner;
+    const oversized = cap + std.time.ns_per_s / 2;
+    try std.testing.expectEqual(cap, runner.maximum_charge);
+    try std.testing.expect(runner.validCharge(cap));
+    try std.testing.expect(!runner.validCharge(oversized));
+    const key: certification.Id = .{ .issuer = 3, .sequence = 4 };
+    const task: [16]u8 = @splat(2);
+    var grant: native.testing.archive.Grant = .{
+        .transfer = @splat(1),
+        .ledger = .{
+            .task = task,
+            .earned = cap,
+            .outstanding = key,
+            .eligible = 1,
+            .selections = 1,
+        },
+        .selected = .{
+            .job = .{
+                .key = key,
+                .pair = std.mem.zeroes(certification.Code),
+                .task = task,
+                .has_work = 0,
+                .work = @splat(0),
+                .image = @splat(0),
+                .ordinal = 1,
+                .revision = 0,
+                .obligation = .adaptive,
+                .outcome = .publication,
+                .estimate = 1,
+                .runs = 1,
+                .bytes = 0,
+            },
+            .slice = .{ .task = task, .key = key, .number = 1, .nanoseconds = cap },
+            .evidence = null,
+            .cursor = null,
+            .origin = null,
+        },
+    };
+    const valid_wire = try grant.encode(a);
+    defer a.free(valid_wire);
+    try std.testing.expectEqualDeep(grant, try native.testing.archive.Grant.decode(a, valid_wire));
+    grant.selected.?.slice.nanoseconds = oversized;
+    try std.testing.expectError(error.InvalidTransfer, grant.validate());
+    const bad_wire = try Wire.encodeOwned(native.testing.archive.Grant, a, grant);
+    defer a.free(bad_wire);
+    try std.testing.expectError(
+        error.InvalidTransfer,
+        native.testing.archive.Grant.decode(a, bad_wire),
+    );
+}
+
+fn seedCappedAdaptive(
+    site: *Site,
+    parent: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    initial_charge: u64,
+    cap: u64,
+) !certification.Job {
+    const task = try base.submit(&site.service, parent, "e16-f1", base.text("e16-f1"));
+    _ = try base.drain(&site.service);
+    const owner = site.owner();
+    const pair = try eligibleRoot(site);
+    const subject: certification.Subject = .{ .task = task };
+    owner.frozen = std.time.ns_per_s;
+    try std.testing.expectEqual(null, try owner.adaptive(subject, pair, 10, owner.now()));
+    owner.frozen = owner.now() + 20 * std.time.ns_per_s;
+    const key = try owner.adaptive(subject, pair, 10, owner.now()) orelse
+        return error.NoSelection;
+    const record = try base.armedRecord(arena, owner, site.service.roots.source(), key);
+    const store = &site.namespace.store;
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.settle(subject, 1, .{
+            .pair = pair,
+            .attempt = .{ .key = key, .pair = pair, .record = record },
+        }, site.service.roots.source(), null);
+        try site.namespace.commit("test.e16-f1-settle");
+    }
+    owner.certifier().release.?(owner.certifier().context, key);
+    const job = try base.onlyJob(owner);
+    const cursor_body = "cursor";
+    var cursor_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(cursor_body, &cursor_digest, .{});
+    var right = try owner.slice(job);
+    right.nanoseconds = initial_charge;
+    right.authorized_cursor = cursor_digest;
+    right.cursor_bytes = cursor_body.len;
+    var balance = try owner.ledger(task);
+    balance.earned = 30 * cap;
+    balance.reserved = 10 * cap;
+    const id = std.mem.asBytes(&job.key);
+    try store.begin();
+    defer store.rollback();
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_slice),
+        id,
+        std.mem.asBytes(&right),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_cursor),
+        id,
+        cursor_body,
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.ledger),
+        &task,
+        std.mem.asBytes(&balance),
+    );
+    try site.namespace.commit("test.e16-f1-seed");
+    return job;
+}
+
+test "native_certification. E16 F1 oversized grants reject and capped exhaustion closes" {
+    const parent = std.testing.allocator;
+    const runner = native.testing.certification_runner;
+    const cap: u64 = 100_000_000 * std.time.ns_per_s + runner.accounting_margin;
+    try expectOversizedGrantRejected(parent, cap);
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, "e16-f1", false);
+    defer site.close(&fixture);
+    const near_cap = cap - std.time.ns_per_s;
+    const job = try seedCappedAdaptive(&site, parent, fixture.arena.allocator(), near_cap, cap);
+    const owner = site.owner();
+    const before_pair = try owner.pairState(job.pair.toPair());
+    const saved_io = owner.io;
+    var table = saved_io.vtable.*;
+    table.now = ExhaustCpuClock.now;
+    ExhaustCpuClock.ticks = 0;
+    ExhaustCpuClock.step = cap;
+    owner.io.vtable = &table;
+    defer {
+        owner.io = saved_io;
+        ExhaustCpuClock.ticks = 0;
+        ExhaustCpuClock.step = 0;
+    }
+    try std.testing.expect(try site.service.certify());
+    const after_double = try owner.slice(try base.onlyJob(owner));
+    try std.testing.expectEqual(cap, after_double.nanoseconds);
+    const mid = try owner.ledger(job.task);
+    try std.testing.expectEqual(job.key, mid.outstanding);
+    try std.testing.expect(mid.reserved > 0);
+    try std.testing.expect(try site.service.certify());
+    const jobs = try owner.jobs(parent);
+    defer parent.free(jobs);
+    try std.testing.expectEqual(@as(usize, 0), jobs.len);
+    const done = try owner.ledger(job.task);
+    try std.testing.expect(done.outstanding.empty());
+    try std.testing.expectEqual(@as(u64, 0), done.reserved);
+    const done_pair = try owner.pairState(job.pair.toPair());
+    try std.testing.expectEqual(before_pair.incomplete + 1, done_pair.incomplete);
+    const id = std.mem.asBytes(&job.key);
+    for ([_]certification.Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind| {
+        if (try site.namespace.store.certification(parent, @backingInt(kind), id)) |bytes| {
+            parent.free(bytes);
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+fn selectWorkKey(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    estimate: u64,
+) !certification.Key {
+    for (0..8) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        if (try owner.adaptive(subject, any_pair, estimate, owner.now())) |key| {
+            owner.certifier().release.?(owner.certifier().context, key);
+            return key;
+        }
+    }
+    return error.NoSelection;
+}
+
+fn openWorkRow(
+    task: [16]u8,
+    id: [32]u8,
+    ref: native.testing.state.Reference,
+    key: certification.Key,
+    cancellation: ?native.testing.state.Reason,
+) native.workspace.Work {
+    return .{
+        .id = id,
+        .task = task,
+        .program = @splat(1),
+        .outer_operation = .{
+            .capsule = ref,
+            .dependencies = .{ .items = &.{} },
+            .control = ref,
+            .guest_quantum = 1,
+            .attempt = .{
+                .key = key,
+                .artifact = any_pair.artifact,
+                .compiler = any_pair.compiler,
+                .code = any_pair.code,
+                .record = ref,
+            },
+        },
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .yielded,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .policy = .{},
+        .cancellation = cancellation,
+        .event_watermark = 1,
+    };
+}
+
+fn expectForfeitedSelection(owner: *certification.Owner, task: [16]u8) !void {
+    try std.testing.expectEqual(null, try owner.selection(task));
+    const balance = try owner.ledger(task);
+    try std.testing.expect(balance.outstanding.empty());
+    try std.testing.expectEqual(@as(u64, 0), balance.reserved);
+}
+
+fn expectHeldSelection(
+    owner: *certification.Owner,
+    task: [16]u8,
+    key: certification.Key,
+    estimate: u64,
+) !void {
+    try std.testing.expectEqual(key, (try owner.selection(task)).?.key);
+    const balance = try owner.ledger(task);
+    try std.testing.expectEqual(key, balance.outstanding);
+    try std.testing.expectEqual(estimate, balance.reserved);
+}
+
+fn remoteOpenState(key: certification.Key, cancellation: ?native.testing.state.Reason) p.WorkState {
+    return .{
+        .observed_at = 1,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .outcome = .yielded,
+        .cleanup_complete = false,
+        .cancellation = cancellation,
+        .observed_attempt = .{ .open = key },
+    };
+}
+
+fn completeTaskRecord(site: *Site, a: std.mem.Allocator, task: [16]u8) !void {
+    const store = &site.namespace.store;
+    var root = try store.decodedTask(a, task);
+    defer root.deinit();
+    var done = root.value;
+    const prev = done.revision;
+    done.revision += 1;
+    done.outcome_kind = .completed;
+    try store.putTask(done, prev);
+}
+
+fn replaceOpenWork(
+    site: *Site,
+    task: [16]u8,
+    work_id: [32]u8,
+    ref: native.testing.state.Reference,
+    key: certification.Key,
+    cancellation: ?native.testing.state.Reason,
+) !void {
+    try site.namespace.store.putTurnRecord(
+        native.workspace.Work,
+        "workspace_work",
+        work_id,
+        task,
+        openWorkRow(task, work_id, ref, key, cancellation),
+    );
+}
+
+test "native_certification. E16 F4 terminal task forfeits non-cancelled work selection" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, "e16-f4", false);
+    defer site.close(&fixture);
+    const owner = site.owner();
+    const store = &site.namespace.store;
+    owner.frozen = owner.now();
+    const task = try base.submit(&site.service, parent, "e16-f4", base.text("e16-f4"));
+    const work_id: [32]u8 = @splat(0xe4);
+    const subject: certification.Subject = .{ .task = task, .work = work_id };
+    const estimate = std.time.ns_per_ms;
+    const k1 = try selectWorkKey(owner, subject, estimate);
+    try expectHeldSelection(owner, task, k1, estimate);
+    var ref: native.testing.state.Reference = undefined;
+    {
+        try store.begin();
+        defer store.rollback();
+        ref = try store.putObject("e16-f4-work");
+        try store.createRecord(
+            native.workspace.Work,
+            "workspace_work",
+            work_id,
+            task,
+            openWorkRow(task, work_id, ref, k1, null),
+        );
+        try owner.pruneSelection(task);
+        try expectHeldSelection(owner, task, k1, estimate);
+        try completeTaskRecord(&site, parent, task);
+        try owner.pruneSelection(task);
+        try expectForfeitedSelection(owner, task);
+        try site.namespace.commit("test.e16-f4-parked");
+    }
+    const k2 = try selectWorkKey(owner, subject, estimate);
+    try expectHeldSelection(owner, task, k2, estimate);
+    {
+        try store.begin();
+        defer store.rollback();
+        try replaceOpenWork(&site, task, work_id, ref, k2, null);
+        try owner.reconcileRemoteWork(subject, remoteOpenState(k2, null));
+        try expectForfeitedSelection(owner, task);
+        try site.namespace.commit("test.e16-f4-remote");
+    }
+    const k3 = try selectWorkKey(owner, subject, estimate);
+    try expectHeldSelection(owner, task, k3, estimate);
+    const reason: native.testing.state.Reason = .{ .bytes = "stop" };
+    try store.begin();
+    defer store.rollback();
+    try replaceOpenWork(&site, task, work_id, ref, k3, reason);
+    try owner.pruneSelection(task);
+    try expectHeldSelection(owner, task, k3, estimate);
+    try owner.reconcileRemoteWork(subject, remoteOpenState(k3, reason));
+    try expectHeldSelection(owner, task, k3, estimate);
+    try site.namespace.commit("test.e16-f4-cancelled");
+}

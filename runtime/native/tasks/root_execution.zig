@@ -187,9 +187,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var gated = try gateRoot(self, a, initial, root, publication, &decided, control);
             defer gated.deinit();
             defer store(self).rollback();
+            const dropped = if (publication.certified) |held| held.droppedOmission() else null;
             const cut = switch (gated) {
                 .release => |released| released,
-                .restart => return restartRoot(self, a, initial, root, ending),
+                .restart => return restartRoot(self, a, initial, root, control, ending, dropped),
                 .retry => {
                     try releaseRoot(self, a, root, ending);
                     return Scheduling.retryComparison(self, .{ .task = initial.id });
@@ -536,13 +537,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             initial: state.Task,
             root: *evaluator.Root,
+            control: data.invocation.Control,
             ending: task_types.Release,
+            live_dropped: ?evaluator.Omission,
         ) !Step {
+            const quantum = self.residents.active.?.root_quantum;
             try releaseRoot(self, a, root, ending);
-            var saved = try Controller.rootOperation(self, a, initial) orelse return .progressed;
-            defer saved.deinit();
-            if (saved.value.pending == null) return .progressed;
-            _ = try Lifecycle.restartRetained(self, a, initial, saved.value);
+            var saved = try Controller.rootOperation(self, a, initial);
+            defer if (saved) |*held| held.deinit();
+            if (saved) |held| if (held.value.pending != null) {
+                _ = try Lifecycle.restartRetained(self, a, initial, held.value, live_dropped);
+                return .progressed;
+            };
+            if (live_dropped) |report| {
+                const floor = if (saved) |held| held.value.floor orelse 0 else 0;
+                _ = try Lifecycle.restartLiveDrop(
+                    self,
+                    a,
+                    initial,
+                    control,
+                    quantum,
+                    floor,
+                    report,
+                );
+            }
             return .progressed;
         }
         fn rejectRoot(

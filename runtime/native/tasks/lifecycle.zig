@@ -525,7 +525,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             const operation = saved.value.pending orelse return null;
             if (!try Refusals.fencedOperation(self, operation)) return null;
-            return try restartRetained(self, a, value, saved.value);
+            return try restartRetained(self, a, value, saved.value, null);
         }
         fn reusableRoot(active: task_types.Active, value: state.Task) bool {
             return active.subject == .root and same(&active.task, &value.id) and
@@ -627,11 +627,73 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const owner = self.certifier orelse return null;
             return try owner.reopen(a, open);
         }
+        fn persistRootRestart(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            row: state.RootOperation,
+            pending: ?state.OuterOperation,
+            floor: ?u64,
+        ) !void {
+            try store(self).begin();
+            defer store(self).rollback();
+            try Controller.putRootOperation(self, a, .{
+                .id = Controller.rootIdentity(value.id),
+                .task = value.id,
+                .execution_revision = value.execution_revision,
+                .pending = pending,
+                .cut = row.cut,
+                .floor = floor,
+            });
+            try self.namespace.commit("controller.outer-restart");
+        }
+        fn startRestartedRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            control: data.invocation.Control,
+            quantum: u64,
+            floor: u64,
+            dropped: ?evaluator.Omission,
+        ) !*evaluator.Root {
+            const checkpoint = try store(self).object(a, value.checkpoint, null);
+            defer a.free(checkpoint);
+            const root = try rootResident(self, a, value, .{ .state = checkpoint }, floor);
+            install(self, .{
+                .task = value.id,
+                .execution_revision = value.execution_revision,
+                .realization_revision = value.realization_revision,
+                .driver = .{ .root = root },
+            });
+            errdefer endActive(self, .discard) catch self.namespace.fence();
+            if (dropped) |report| try root.carryDropped(report);
+            try root.begin(.{ .control = control, .quantum = quantum });
+            return root;
+        }
+        pub fn restartLiveDrop(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            control: data.invocation.Control,
+            quantum: u64,
+            floor: u64,
+            report: evaluator.Omission,
+        ) !*evaluator.Root {
+            std.debug.assert(self.residents.active == null);
+            const root_control =
+                try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
+            errdefer self.allocator.free(root_control);
+            const root = try startRestartedRoot(self, a, value, control, quantum, floor, report);
+            self.residents.active.?.root_control = root_control;
+            self.residents.active.?.root_quantum = quantum;
+            return root;
+        }
         pub fn restartRetained(
             self: *Self,
             a: std.mem.Allocator,
             value: state.Task,
             row: state.RootOperation,
+            live_dropped: ?evaluator.Omission,
         ) !*evaluator.Root {
             std.debug.assert(self.residents.active == null);
             const operation = row.pending orelse return error.CorruptState;
@@ -642,37 +704,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer self.allocator.free(root_control);
             var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
             defer control.deinit();
-            const dropped = if (operation.omission) |report|
-                if (report.dropped != null) report else null
-            else
-                null;
+            const persisted = operation.droppedOmission();
+            const dropped = live_dropped orelse persisted;
             const keep_control = row.cut != null and
                 try Refusals.cancellationTakesOver(self, a, value, control.value, operation);
             if (dropped == null and !keep_control) {
-                try store(self).begin();
-                defer store(self).rollback();
-                try Controller.putRootOperation(self, a, .{
-                    .id = Controller.rootIdentity(value.id),
-                    .task = value.id,
-                    .execution_revision = value.execution_revision,
-                    .pending = null,
-                    .cut = row.cut,
-                    .floor = floor,
-                });
-                try self.namespace.commit("controller.outer-restart");
+                try persistRootRestart(self, a, value, row, null, floor);
+            } else if (dropped != null and persisted == null) {
+                var updated = operation;
+                updated.attempt = null;
+                updated.omission = dropped;
+                try persistRootRestart(self, a, value, row, updated, row.floor);
             }
-            const checkpoint = try store(self).object(a, value.checkpoint, null);
-            defer a.free(checkpoint);
-            const root = try rootResident(self, a, value, .{ .state = checkpoint }, floor orelse 0);
-            install(self, .{
-                .task = value.id,
-                .execution_revision = value.execution_revision,
-                .realization_revision = value.realization_revision,
-                .driver = .{ .root = root },
-            });
-            errdefer endActive(self, .discard) catch self.namespace.fence();
-            if (dropped) |report| try root.carryDropped(report);
-            try root.begin(.{ .control = control.value, .quantum = operation.guest_quantum });
+            const root = try startRestartedRoot(
+                self,
+                a,
+                value,
+                control.value,
+                operation.guest_quantum,
+                floor orelse 0,
+                dropped,
+            );
             self.residents.active.?.root_control = root_control;
             self.residents.active.?.root_quantum = operation.guest_quantum;
             return root;

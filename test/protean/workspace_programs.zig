@@ -5342,7 +5342,7 @@ fn expectSpinRefused(service: anytype, a: std.mem.Allocator, authored: []const u
         .of(image),
         .{ .initial_args = input },
         runtime,
-        .parked,
+        .reference,
     );
     defer support.expectCleanup(driver.destroy());
     for (0..2) |_|
@@ -38934,4 +38934,381 @@ fn checkHasConsumableRealizationSkipsBlockedIssuer(fixture: anytype) !void {
 
 test "WORK-C07 E9 F14 hasConsumableRealization skips paced issuer to prevent idleWait spin" {
     try withContextOwner(checkHasConsumableRealizationSkipsBlockedIssuer);
+}
+
+const E16WorkOmitted = struct {
+    rows: usize = 0,
+    bytes: u64 = 0,
+    outcome: ?native.certification.Outcome = null,
+    key: ?native.certification.Key = null,
+    pair: ?native.certification.Pair = null,
+};
+
+fn e16WorkOmitted(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+) !E16WorkOmitted {
+    var found: E16WorkOmitted = .{};
+    const kind = @backingInt(native.certification.Kind.overflow);
+    for (try service.namespace.store.certifications(a, kind)) |raw| {
+        const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+        if (!contracts.eql(row.task, task) or row.has_work == 0 or
+            !contracts.eql(row.work, work_id)) continue;
+        try std.testing.expect(row.bytes > 0);
+        found.rows += 1;
+        found.bytes = row.bytes;
+        found.outcome = row.outcome;
+        found.key = row.key;
+        found.pair = row.pair.toPair();
+    }
+    return found;
+}
+
+fn e16RewriteAttemptBytes(
+    a: std.mem.Allocator,
+    store: anytype,
+    attempt: *native.testing.state.OpenAttempt,
+    compiler: [32]u8,
+) !native.certification.Pair {
+    const raw = try store.object(a, attempt.record, null);
+    defer a.free(raw);
+    const copy = try a.dupe(u8, raw);
+    defer a.free(copy);
+    var reader: data.wire.Reader = .{ .input = copy };
+    const len = try reader.natural();
+    _ = try reader.take(len);
+    _ = try reader.fixed(u64);
+    _ = try reader.fixed(u64);
+    _ = try reader.take(32);
+    try std.testing.expectEqual(@as(u64, 1), try reader.natural());
+    _ = try reader.take(32);
+    const off = reader.position;
+    try std.testing.expectEqualSlices(u8, &attempt.compiler, copy[off..][0..32]);
+    @memcpy(copy[off..][0..32], &compiler);
+    attempt.compiler = compiler;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try std.testing.expect(native.evaluator.matchAttemptRecord(copy, attempt.key, pair));
+    attempt.record = try store.putObject(copy);
+    return pair;
+}
+
+fn e16UpdateReceiptObs(
+    a: std.mem.Allocator,
+    store: anytype,
+    task: [16]u8,
+    revision: u64,
+    obs_ref: native.testing.state.Reference,
+) !void {
+    var ops = try store.database.prepare(
+        "SELECT p.id, o.body FROM operations p JOIN objects o ON o.digest = p.receipt " ++
+            "WHERE p.task=?",
+        &.{.{ .blob = &task }},
+    );
+    defer ops.deinit();
+    while (try ops.step() == .row) {
+        var receipt = (try contracts.decodeOwned(
+            native.testing.state.Receipt,
+            a,
+            try ops.bytes(1),
+        )).value;
+        if (receipt.revision != revision) continue;
+        receipt.workspace_observation = obs_ref;
+        const next_ref = try store.putObject(
+            try contracts.encodeOwned(native.testing.state.Receipt, a, receipt),
+        );
+        try store.database.run("UPDATE operations SET receipt=? WHERE id=?", &.{
+            .{ .blob = &next_ref.digest }, .{ .text = try ops.bytes(0) },
+        });
+    }
+}
+
+fn e16RewriteWorkAttempt(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    compiler: [32]u8,
+) !native.certification.Pair {
+    var work = (try service.workspaceWork(a, task, id)).value;
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const attempt = if (work.outer_operation != null)
+        &work.outer_operation.?.attempt.?
+    else
+        &work.guard.?.reference_operation.?.attempt.?;
+    const pair = try e16RewriteAttemptBytes(a, store, attempt, compiler);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, task, work);
+    var q = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest = e.body " ++
+            "WHERE e.task=? ORDER BY e.seq DESC LIMIT 1",
+        &.{.{ .blob = &task }},
+    );
+    defer q.deinit();
+    try std.testing.expectEqual(.row, try q.step());
+    const seq = try q.integer(0);
+    var ev = try contracts.decodeOwned(native.testing.state.Event, a, try q.bytes(1));
+    defer ev.deinit();
+    const pubs = try a.dupe(
+        native.testing.state.WorkPublication,
+        ev.value.workspace_publications.items,
+    );
+    var new_obs: ?native.testing.state.Reference = null;
+    for (pubs) |*item| {
+        if (!contracts.eql(item.work, id)) continue;
+        const obs_ref = try store.objectReference(item.observation, null);
+        var obs = try contracts.decodeOwned(
+            native.workspace.WorkObservation,
+            a,
+            try store.object(a, obs_ref, null),
+        );
+        defer obs.deinit();
+        obs.value.work = work;
+        const written = try store.putObject(
+            try contracts.encodeOwned(native.workspace.WorkObservation, a, obs.value),
+        );
+        item.observation = written.digest;
+        item.guard = work.guard;
+        new_obs = written;
+    }
+    ev.value.workspace_publications = .{ .items = pubs };
+    const ev_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, ev.value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &ev_ref.digest }, .{ .blob = &task }, .{ .integer = seq },
+    });
+    if (new_obs) |obs_ref| try e16UpdateReceiptObs(a, store, task, ev.value.revision, obs_ref);
+    try service.namespace.commit("test.e16-work-pair");
+    return pair;
+}
+
+fn e16SetupSpinRequestWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    guarded: bool,
+) !struct { task: [16]u8, id: [32]u8 } {
+    const task = (try service.submit(a, "e16-f2-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const encoded = try native.source_records.encode(a, try spinRequest(&builder));
+    const built = try service.workspaceCommand(a, "e16-f2-prog", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    const program = try nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(
+        a,
+        "e16-f2-work",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 40),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    const id = started.receipt.workspace.?;
+    if (!guarded) return .{ .task = task, .id = id };
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        program,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const own = try workspaceRef(a, .runtime, binding.digest);
+    try guardCandidate(service, a, task, id, own, "e16-f2-guard");
+    for (0..16) |i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        if (work.guard.?.candidate_segment != null) break;
+        const op = try std.fmt.allocPrint(a, "e16-c-{d}", .{i});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+    } else return error.UnfinishedWork;
+    return .{ .task = task, .id = id };
+}
+
+fn e16AssertWorkLiveDropSettled(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    guarded: bool,
+    before_rev: u64,
+    armed_key: native.certification.Key,
+    pair1: native.certification.Pair,
+) !void {
+    var current = (try service.workspaceWork(a, task, id)).value;
+    if (current.execution_revision == before_rev) {
+        const mid_op = (if (guarded)
+            current.guard.?.reference_operation
+        else
+            current.outer_operation) orelse return error.MissingPendingTurn;
+        try std.testing.expectEqual(null, mid_op.attempt);
+        const mid_drop = (mid_op.omission orelse return error.MissingOmission).dropped orelse
+            return error.MissingDroppedReport;
+        try std.testing.expectEqualDeep(armed_key, mid_drop.key);
+        for (0..16) |step| {
+            const op = try std.fmt.allocPrint(a, "e16-fin-{d}", .{step});
+            try pumpQuantum(service, a, task, id, op, 1048576);
+            current = (try service.workspaceWork(a, task, id)).value;
+            if (current.execution_revision > before_rev) break;
+        }
+    }
+    try std.testing.expectEqual(before_rev + 1, current.execution_revision);
+    try std.testing.expectEqual(.requested, current.outcome_kind);
+    if (guarded) {
+        try std.testing.expectEqual(null, current.guard.?.reference_operation);
+        try std.testing.expectEqual(.agreed, current.guard.?.disposition);
+    } else try std.testing.expectEqual(null, current.outer_operation);
+    const omitted = try e16WorkOmitted(service, a, task, id);
+    try std.testing.expectEqual(@as(usize, 1), omitted.rows);
+    try std.testing.expectEqual(.publication, omitted.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, omitted.key.?);
+    try std.testing.expect(!contracts.eql(pair1, omitted.pair.?));
+    try support.expectKeyLinearity(service, a);
+    try service.validateWorkspace(a, task);
+}
+
+fn e16RunLiveDropWorkRestart(fixture: anytype, guarded: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const seeded = try e16SetupSpinRequestWork(service, a, guarded);
+    const task = seeded.task;
+    const id = seeded.id;
+    try std.testing.expect(!try service.certifier.?.currentHold(task));
+    try pumpQuantum(service, a, task, id, "e16-park", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const before_op = if (guarded)
+        before.guard.?.reference_operation.?
+    else
+        before.outer_operation.?;
+    const armed_key = before_op.attempt.?.key;
+    try std.testing.expectEqual(null, before_op.omission);
+    const pair1 = try e16RewriteWorkAttempt(service, a, task, id, @splat(0x5c));
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    GuardRestartFence.owner = service.certifier.?;
+    GuardRestartFence.pair = pair1;
+    GuardRestartFence.fired = false;
+    GuardRestartFence.site = .none;
+    service.certifier.?.probe.releasing = GuardRestartFence.fence;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        GuardRestartFence.owner = null;
+        GuardRestartFence.pair = null;
+    }
+    try pumpQuantum(service, a, task, id, "e16-go", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), fault.fired);
+    try std.testing.expect(GuardRestartFence.fired);
+    fault.* = .{};
+    try e16AssertWorkLiveDropSettled(
+        service,
+        a,
+        task,
+        id,
+        guarded,
+        before.execution_revision,
+        armed_key,
+        pair1,
+    );
+}
+
+fn e16UnguardedLiveDropRestart(fixture: anytype) !void {
+    try e16RunLiveDropWorkRestart(fixture, false);
+}
+
+fn e16GuardedLiveDropRestart(fixture: anytype) !void {
+    try e16RunLiveDropWorkRestart(fixture, true);
+}
+
+test "workspace commands E16 F2 live drop after restore survives work and guard gate restart" {
+    try withContextOwner(e16UnguardedLiveDropRestart);
+    try withContextOwner(e16GuardedLiveDropRestart);
+}
+
+fn e16AutomaticWorkLiveDropSuspend(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const Service = @TypeOf(service.*);
+    const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const seeded = try e16SetupSpinRequestWork(service, a, false);
+    const task = seeded.task;
+    const id = seeded.id;
+    try pumpQuantum(service, a, task, id, "e16-f3-park", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const armed_key = before.outer_operation.?.attempt.?.key;
+    try std.testing.expectEqual(null, before.outer_operation.?.omission);
+    const pair1 = try e16RewriteWorkAttempt(service, a, task, id, @splat(0x5c));
+    try Lifecycle.endActive(service, .discard);
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
+    try std.testing.expectEqual(@as(u32, 1), fault.fired);
+    fault.* = .{};
+    try std.testing.expect(!holdsTurn(service, task, id));
+    const mid = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(before.execution_revision, mid.execution_revision);
+    const pending = mid.outer_operation orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, pending.attempt);
+    const dropped = (pending.omission orelse return error.MissingOmission).dropped orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, dropped.key);
+    try std.testing.expect(dropped.bytes > 0);
+    {
+        try service.namespace.store.begin();
+        errdefer service.namespace.store.rollback();
+        try service.certifier.?.importFence(pair1, .{});
+        try service.namespace.commit("test.e16-f3-work-fence");
+    }
+    var final = mid;
+    for (0..64) |_| {
+        _ = try Execution.pumpWorkspace(service, a, task, id);
+        final = (try service.workspaceWork(a, task, id)).value;
+        if (final.execution_revision > before.execution_revision) break;
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(.requested, final.outcome_kind);
+    try std.testing.expectEqual(null, final.outer_operation);
+    const omitted = try e16WorkOmitted(service, a, task, id);
+    try std.testing.expectEqual(@as(usize, 1), omitted.rows);
+    try std.testing.expectEqual(.publication, omitted.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, omitted.key.?);
+    try std.testing.expectEqual(dropped.bytes, omitted.bytes);
+    try std.testing.expect(!contracts.eql(pair1, omitted.pair.?));
+    try support.expectKeyLinearity(service, a);
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands E16 F3 automatic sliced work live drop on suspend survives fence" {
+    try withContextOwner(e16AutomaticWorkLiveDropSuspend);
 }

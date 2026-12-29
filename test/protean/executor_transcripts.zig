@@ -2252,3 +2252,174 @@ test "executor transcripts agree on carried drops at maximal floors" {
         }
     }
 }
+
+const CountedMaxFloorCertifier = struct {
+    next: u64 = 1,
+    surrendered: u32 = 0,
+    released: u32 = 0,
+
+    fn certifier(self: *CountedMaxFloorCertifier) evaluator.Certifier {
+        return .{
+            .context = self,
+            .select = select,
+            .surrender = surrender,
+            .release = releaseKey,
+        };
+    }
+    fn of(context: *anyopaque) *CountedMaxFloorCertifier {
+        return @ptrCast(@alignCast(context));
+    }
+    fn select(
+        context: *anyopaque,
+        _: evaluator.Subject,
+        _: evaluator.Certification.Pair,
+        _: evaluator.Source,
+    ) anyerror!evaluator.CaptureSelection {
+        const self = of(context);
+        const seq = self.next;
+        self.next += 1;
+        return .{ .selected = .{ .issuer = 9, .sequence = seq } };
+    }
+    fn surrender(context: *anyopaque, _: evaluator.Subject, _: evaluator.AttemptKey) anyerror!void {
+        of(context).surrendered += 1;
+    }
+    fn releaseKey(context: *anyopaque, _: evaluator.AttemptKey) void {
+        of(context).released += 1;
+    }
+};
+
+fn runMaxFloorCarryPark(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    form: evaluator.Realization,
+    checkpoint: []const u8,
+    use_step: bool,
+) !MaxFloorOutcome {
+    const launched = try evaluator.launch(a, .of(&yielding_image), form);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    const host = launched.roots.host();
+    try kosmos.Diagnostics.Certification.attach(host, 9);
+    defer kosmos.Diagnostics.Certification.detach(host) catch |err| @panic(@errorName(err));
+    var cert: CountedMaxFloorCertifier = .{};
+    const execution: evaluator.Execution = .{ .certified = .{
+        .certifier = cert.certifier(),
+        .subject = .{ .task = @splat(16) },
+        .revision = 1,
+    } };
+    const root = try launched.roots.startFloored(
+        a,
+        @splat(16),
+        .{ .state = checkpoint },
+        execution,
+        std.math.maxInt(u64),
+    );
+    defer discardFlooredRoot(root);
+    const saved: evaluator.Omission = .{
+        .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+        .reason = .evidence_unavailable,
+        .dropped = .{ .key = .{ .issuer = 9, .sequence = 7 }, .bytes = 32 },
+    };
+    try root.carryDropped(saved);
+    _ = try root.parkCapsule(scratch, provenance);
+    const done = if (use_step) blk: {
+        try root.begin(req(.resume_yield, 256).value());
+        break :blk try finished(root, scratch);
+    } else try root.complete(scratch, req(.resume_yield, 256).value());
+    const certified = done.certified orelse return error.MissingCertification;
+    try std.testing.expectEqual(saved.dropped, certified.dropped);
+    try std.testing.expectEqual(null, certified.attempt);
+    const outcome = try maxFloorOutcome(scratch, root, done);
+    const next = try root.complete(scratch, req(.none, 0).value());
+    if (next.certified) |again| try std.testing.expectEqual(null, again.dropped);
+    try std.testing.expectEqual(form, try launched.witness.rootRealization(root));
+    try std.testing.expect(!launched.witness.coreEpisode(root));
+    return outcome;
+}
+
+test "executor transcripts agree on E16 F6 carried drops across parkCapsule at maximal floors" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const checkpoint = try yieldedCheckpoint(a, scratch);
+    for ([_]bool{ false, true }) |use_step| {
+        const want = try runMaxFloorCarryPark(a, scratch, forms[0], checkpoint, use_step);
+        for (forms[1..]) |form| {
+            const have = try runMaxFloorCarryPark(a, scratch, form, checkpoint, use_step);
+            try expectSameMaxFloor(want, have);
+        }
+    }
+}
+
+const RetainFailKind = enum { advance_busy, limit_take_busy };
+
+fn runMaxFloorFailedRetain(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    form: evaluator.Realization,
+    checkpoint: []const u8,
+    kind: RetainFailKind,
+) !MaxFloorOutcome {
+    const launched = try evaluator.launch(a, .of(&yielding_image), form);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    const host = launched.roots.host();
+    try kosmos.Diagnostics.Certification.attach(host, 9);
+    defer kosmos.Diagnostics.Certification.detach(host) catch |err| @panic(@errorName(err));
+    var cert: CountedMaxFloorCertifier = .{};
+    const execution: evaluator.Execution = .{ .certified = .{
+        .certifier = cert.certifier(),
+        .subject = .{ .task = @splat(17) },
+        .revision = 1,
+    } };
+    const root = try launched.roots.startFloored(
+        a,
+        @splat(17),
+        .{ .state = checkpoint },
+        execution,
+        std.math.maxInt(u64),
+    );
+    defer discardFlooredRoot(root);
+    try root.begin(req(.resume_yield, 256).value());
+    evaluator.kosmos_refusals = .{
+        .err = error.Busy,
+        .site = switch (kind) {
+            .advance_busy => .advance,
+            .limit_take_busy => .take,
+        },
+        .times = 1,
+    };
+    defer evaluator.kosmos_refusals = .{};
+    try std.testing.expectError(error.Busy, retainedTurn(root, scratch, provenance));
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(root.attemptOpen());
+    evaluator.kosmos_refusals = .{};
+    const done = try finished(root, scratch);
+    try std.testing.expectEqual(form, try launched.witness.rootRealization(root));
+    try std.testing.expect(!launched.witness.coreEpisode(root));
+    if (form != .core) {
+        try std.testing.expectEqual(@as(u32, 1), cert.surrendered);
+        try std.testing.expectEqual(@as(u32, 1), cert.released);
+        try std.testing.expectEqual(null, done.certified);
+    } else {
+        const certified = done.certified orelse return error.MissingCertification;
+        try std.testing.expect(certified.attempt != null);
+        const expected_surrenders: u32 = if (kind == .limit_take_busy) 1 else 0;
+        try std.testing.expectEqual(expected_surrenders, cert.surrendered);
+    }
+    return maxFloorOutcome(scratch, root, done);
+}
+
+test "executor transcripts agree on E16 F9 home recovery after failed retainTurn at max floors" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const checkpoint = try yieldedCheckpoint(a, scratch);
+    for (std.enums.values(RetainFailKind)) |kind| {
+        const want = try runMaxFloorFailedRetain(a, scratch, forms[0], checkpoint, kind);
+        for (forms[1..]) |form| {
+            const have = try runMaxFloorFailedRetain(a, scratch, form, checkpoint, kind);
+            try expectSameMaxFloor(want, have);
+        }
+    }
+}

@@ -203,11 +203,13 @@ pub fn matchAttemptRecord(
     return recordBinding(record, key, pair) == .matched;
 }
 
+const RecordBinding = union(enum) { invalid, base, matched, other: Certification.Pair };
+
 fn recordBinding(
     record: []const u8,
     key: AttemptKey,
     pair: Certification.Pair,
-) enum { invalid, base, matched } {
+) RecordBinding {
     var reader: data.wire.Reader = .{ .input = record };
     const contract_len = reader.natural() catch return .invalid;
     const contract = reader.take(contract_len) catch return .invalid;
@@ -223,10 +225,14 @@ fn recordBinding(
     const pair_artifact = reader.take(32) catch return .invalid;
     const pair_compiler = reader.take(32) catch return .invalid;
     const pair_code = reader.take(32) catch return .invalid;
-    if (std.mem.eql(u8, pair_artifact, &pair.artifact) and
-        std.mem.eql(u8, pair_compiler, &pair.compiler) and
+    if (!std.mem.eql(u8, pair_artifact, &pair.artifact)) return .invalid;
+    if (std.mem.eql(u8, pair_compiler, &pair.compiler) and
         std.mem.eql(u8, pair_code, &pair.code)) return .matched;
-    return .invalid;
+    return .{ .other = .{
+        .artifact = pair_artifact[0..32].*,
+        .compiler = pair_compiler[0..32].*,
+        .code = pair_code[0..32].*,
+    } };
 }
 
 pub const Attempt = struct {
@@ -247,6 +253,10 @@ pub const Omission = struct {
     pair: Certification.Pair,
     reason: MissingCapture,
     dropped: ?Dropped = null,
+
+    pub fn carried(self: Omission) ?Omission {
+        return if (self.dropped != null) self else null;
+    }
 };
 pub const KeyEvent = enum { arm, hand, drop, settle, surrender };
 const KeyObserver = *const fn (AttemptKey, KeyEvent) void;
@@ -287,6 +297,11 @@ pub const Certified = struct {
     pub fn evidence(self: Certified) ?Attempt {
         std.debug.assert(self.attempt == null or self.contingent == null);
         return self.attempt orelse self.contingent;
+    }
+
+    pub fn droppedOmission(self: Certified) ?Omission {
+        const lost = self.dropped orelse return null;
+        return .{ .pair = self.pair, .reason = self.missing, .dropped = lost };
     }
 
     fn refusal(self: Certified) Refusal {
@@ -373,12 +388,22 @@ const Armed = struct {
     contingent: bool = false,
     settled: bool = false,
 
-    fn capture(self: Armed, a: std.mem.Allocator, record: []u8) !?Attempt {
+    fn capture(
+        self: Armed,
+        a: std.mem.Allocator,
+        record: []u8,
+        downgrade: ?Certification.Pair,
+    ) !?Attempt {
         switch (recordBinding(record, self.key, self.pair)) {
             .matched => return .{ .key = self.key, .pair = self.pair, .record = record },
             .base => {
                 a.free(record);
                 return null;
+            },
+            .other => |actual| {
+                a.free(record);
+                if (downgrade) |expected| if (contracts.eql(actual, expected)) return null;
+                return error.InvalidState;
             },
             .invalid => {
                 a.free(record);
@@ -597,6 +622,8 @@ const Storage = struct {
     origin_checkpoint: ?kosmos.Capsule.Reference = null,
     handed_control: ?[32]u8 = null,
     continuation_only: bool = false,
+    parked: bool = false,
+    floored_resident: bool = false,
     advance: union(enum) {
         ready: u64,
         advancing: TurnStart,
@@ -1017,6 +1044,7 @@ pub const Driver = opaque {
             .program = program,
             .resident = resident,
             .continuation_only = confined,
+            .parked = execution == .parked,
             .checkpoint = null,
             .capsule = null,
             .capsule_provenance = provenance,
@@ -1354,18 +1382,24 @@ pub const Driver = opaque {
         guest_quantum: u64,
     ) !Outcome(void) {
         const owner = self.storage();
-        if (owner.life != .live or self.advancing()) return error.InvalidState;
+        if (owner.life != .live or owner.parked or self.advancing()) return error.InvalidState;
         const baseline = @max(1, try self.checkpointFloor());
         if (try self.arm()) |refused| return .{ .refused = refused };
         switch (try self.call(advanceCall, .{ control, guest_quantum })) {
             .ok => {},
             .refused => |refused| return .{ .refused = refused },
         }
+        errdefer self.fenceResident();
+        const executed = if (owner.owned != null) try self.readExecutingPair() else null;
         const origin_revision = try std.math.sub(u64, try self.outerRevision(), 1);
         if (origin_revision < baseline) return error.Overflow;
         const prior = try self.detachReceipt();
         defer prior.free(owner.parent);
-        owner.advance = .{ .advancing = .{ .origin = origin_revision, .baseline = baseline } };
+        owner.advance = .{ .advancing = .{
+            .origin = origin_revision,
+            .baseline = baseline,
+            .prior = executed,
+        } };
         const control_digest = recordDigest(data.invocation.Control, control);
         owner.handed_control = control_digest;
         if (owner.segment_origin) |*origin| origin.begun = .{
@@ -1378,7 +1412,7 @@ pub const Driver = opaque {
 
     pub fn pump(self: *Driver, base_quantum: u64) !Outcome(kosmos.Pump) {
         const owner = self.storage();
-        if (owner.life != .live) return error.InvalidState;
+        if (owner.life != .live or owner.parked) return error.InvalidState;
         const result = switch (try self.call(pumpCall, .{base_quantum})) {
             .ok => |value| value,
             .refused => |refused| return .{ .refused = refused },
@@ -1445,7 +1479,7 @@ pub const Driver = opaque {
             provenance,
         );
     }
-    fn copyCall(self: *Driver, output: std.mem.Allocator) kosmos.Failure!?[]u8 {
+    fn copyCall(self: *Driver, output: std.mem.Allocator) kosmos.Failure!?Taken {
         const owner = self.storage();
         const armed = switch (owner.attempt) {
             .armed => |value| value,
@@ -1454,17 +1488,33 @@ pub const Driver = opaque {
         if (armed.settled) return error.InvalidState;
         try injected(.copy);
         kosmosCall("copy_record");
-        return Certification.copyRecord(owner.host(), owner.resident, output, armed.key.raw());
+        const host = owner.host();
+        const record = (try Certification.copyRecord(
+            host,
+            owner.resident,
+            output,
+            armed.key.raw(),
+        )) orelse return null;
+        errdefer output.free(record);
+        const executing = try Certification.executing(host, owner.resident);
+        const current = self.priorPair() orelse executing;
+        const downgrade: ?Certification.Pair = if (current != null and
+            !contracts.eql(current.?, armed.pair) and
+            try Certification.fenced(host, armed.pair))
+            current
+        else
+            null;
+        return .{ .record = record, .downgrade = downgrade };
     }
     pub fn copyAttempt(self: *Driver, output: std.mem.Allocator) !Outcome(?Attempt) {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
-        const record = switch (try self.call(copyCall, .{output})) {
+        const taken = switch (try self.call(copyCall, .{output})) {
             .ok => |value| value orelse return .{ .ok = null },
             .refused => |refused| return .{ .refused = refused },
         };
         const armed = owner.attempt.armed;
-        return .{ .ok = try armed.capture(output, record) };
+        return .{ .ok = try armed.capture(output, taken.record, taken.downgrade) };
     }
     pub const Retained = struct {
         capsule: []const u8,
@@ -1556,6 +1606,7 @@ pub const Driver = opaque {
         execution: Execution,
         floor: u64,
     ) !*Driver {
+        if (execution == .parked) return error.InvalidInput;
         const prepared = try program.executable(execution);
         return startPrepared(a, program, prepared, instance, execution.owned(), floor, true);
     }
@@ -1566,6 +1617,7 @@ pub const Driver = opaque {
         execution: Execution,
         floor: u64,
     ) !*Driver {
+        if (execution == .parked) return error.InvalidInput;
         const prepared = try program.executable(execution);
         return startPrepared(a, program, prepared, instance, execution.owned(), floor, false);
     }
@@ -1594,9 +1646,11 @@ pub const Driver = opaque {
         floor: u64,
         floor_resident: bool,
     ) !*Driver {
+        if (execution == .parked) return error.InvalidInput;
         const prepared = switch (execution) {
-            .certified, .parked => program.reference(),
+            .certified => program.reference(),
             .reference => try program.base(),
+            .parked => unreachable,
         };
         return startPrepared(
             a,
@@ -1639,6 +1693,7 @@ pub const Driver = opaque {
                     resident_floor,
                 ),
             },
+            .floored_resident = instance == .state and floor_resident and floor != 0,
             .advance = .{ .ready = if (instance == .state) floor else 0 },
             .checkpoint = null,
             .capsule = null,
@@ -1740,7 +1795,7 @@ pub const Driver = opaque {
         quantum: u64,
     ) !Published {
         const owner = self.storage();
-        if (owner.life != .live) return error.InvalidState;
+        if (owner.life != .live or owner.parked) return error.InvalidState;
         if (self.advancing() and (control != .none or quantum != 0)) return error.InvalidState;
         const segment = self.nextSegment(control, quantum);
         if (try self.arm()) |refused| return .{ .refused = refused };
@@ -2039,16 +2094,17 @@ pub const Driver = opaque {
                     };
                     return null;
                 };
-                const bytes = record orelse {
+                const taken = record orelse {
                     try self.releaseUncaptured(armed);
-                    pair.* = try self.executingPair(origin);
+                    pair.* = self.priorPair() orelse try self.executingPair(origin);
                     const executed = pair.* orelse return null;
                     return .{ .missing = .{ .pair = executed, .reason = .evidence_unavailable } };
                 };
-                var held = try armed.capture(owner.parent, bytes) orelse {
+                var held = try armed.capture(owner.parent, taken.record, taken.downgrade) orelse {
                     try self.releaseUncaptured(armed);
-                    pair.* = null;
-                    return null;
+                    pair.* = taken.downgrade;
+                    const executed = pair.* orelse return null;
+                    return .{ .missing = .{ .pair = executed, .reason = .evidence_unavailable } };
                 };
                 owner.attempt = .none;
                 held.slot = armed.slot;
@@ -2056,15 +2112,26 @@ pub const Driver = opaque {
             },
         }
     }
-    fn take(self: *Driver, armed: Armed) kosmos.Failure!?[]u8 {
+    const Taken = struct { record: []u8, downgrade: ?Certification.Pair };
+    fn take(self: *Driver, armed: Armed) kosmos.Failure!?Taken {
         try injected(.take);
         const owner = self.storage();
-        return Certification.takeRecord(
-            owner.host(),
+        const host = owner.host();
+        const executing = try Certification.executing(host, owner.resident);
+        const current = self.priorPair() orelse executing;
+        const downgrade: ?Certification.Pair = if (current != null and
+            !contracts.eql(current.?, armed.pair) and
+            try Certification.fenced(host, armed.pair))
+            current
+        else
+            null;
+        const record = (try Certification.takeRecord(
+            host,
             owner.resident,
             owner.parent,
             armed.key.raw(),
-        );
+        )) orelse return null;
+        return .{ .record = record, .downgrade = downgrade };
     }
     fn rewriteOutcome(output: std.mem.Allocator, published: *kosmos.Publication) !void {
         if (outcomes.times == 0) return;
@@ -2239,11 +2306,11 @@ pub const Driver = opaque {
         if (described.pair) |pair| if (!described.fenced) return pair;
         return Certification.planned(host, (try self.source()).prepared);
     }
-    fn takeSettled(self: *Driver, armed: Armed) !Outcome(?[]u8) {
+    fn takeSettled(self: *Driver, armed: Armed) !Outcome(?Taken) {
         var scope: kosmos.Scope = .{ .capture_allocation = true };
         const prior = kosmos.Scope.exchange(&scope);
         defer _ = kosmos.Scope.exchange(prior);
-        const bytes = self.take(armed) catch |err| {
+        const taken = self.take(armed) catch |err| {
             const resolved = kosmos.resolve(err);
             try hostFault(resolved.failure);
             return .{ .refused = .{
@@ -2252,22 +2319,26 @@ pub const Driver = opaque {
                 .settlement = null,
             } };
         };
-        return .{ .ok = bytes };
+        return .{ .ok = taken };
     }
     fn clearSettled(self: *Driver, armed: Armed) !?Refused {
-        const record = switch (try self.takeSettled(armed)) {
-            .ok => |bytes| bytes,
+        const taken = switch (try self.takeSettled(armed)) {
+            .ok => |value| value,
             .refused => |refused| return refused,
         };
-        if (record) |bytes| {
-            defer self.storage().parent.free(bytes);
-            if (bytes.len != 0) switch (recordBinding(bytes, armed.key, armed.pair)) {
+        if (taken) |held| {
+            defer self.storage().parent.free(held.record);
+            if (held.record.len != 0) switch (recordBinding(held.record, armed.key, armed.pair)) {
                 .matched => if (self.advancing()) {
-                    self.recordDrop(armed, bytes.len);
+                    self.recordDrop(armed, held.record.len);
                     try self.releaseDropped(armed);
                     return null;
                 },
                 .base => {},
+                .other => |actual| {
+                    const expected = held.downgrade orelse return error.InvalidState;
+                    if (!contracts.eql(actual, expected)) return error.InvalidState;
+                },
                 .invalid => return error.InvalidState,
             };
         }
@@ -2278,6 +2349,44 @@ pub const Driver = opaque {
             try self.surrenderHeld(armed.pair, armed.key);
         return null;
     }
+    const StaleArmed = union(enum) { cleared, kept, refused: Refused };
+    const SelectedKey = struct { key: AttemptKey, contingent: bool };
+    fn dropStaleArmed(self: *Driver, armed: Armed) !StaleArmed {
+        switch (try self.dropArmed(armed)) {
+            .dropped => {
+                if (self.storage().attempt.dropped.started) return .kept;
+                self.storage().attempt = .none;
+                return .cleared;
+            },
+            .settled => {
+                self.storage().attempt.armed.settled = true;
+                if (try self.clearSettled(self.storage().attempt.armed)) |refused|
+                    return .{ .refused = refused };
+                return .cleared;
+            },
+            .busy => |busy| return .{ .refused = try self.refusal(busy) },
+        }
+    }
+    fn selectAttempt(self: *Driver, owned: Owned, pair: Certification.Pair) !?SelectedKey {
+        const owner = self.storage();
+        const certifier = owned.certifier;
+        const choice =
+            try certifier.select(certifier.context, owned.subject, pair, try self.source());
+        return switch (choice) {
+            .skipped => {
+                owner.attempt = .{
+                    .unselected = .{ .pair = pair, .reason = .evidence_unavailable },
+                };
+                return null;
+            },
+            .omitted => |reason| {
+                owner.attempt = .{ .unselected = .{ .pair = pair, .reason = reason } };
+                return null;
+            },
+            .selected => |key| .{ .key = key, .contingent = false },
+            .contingent => |key| .{ .key = key, .contingent = true },
+        };
+    }
     fn arm(self: *Driver) !?Refused {
         const owner = self.storage();
         self.acceptPublication();
@@ -2286,7 +2395,18 @@ pub const Driver = opaque {
         }
         if (self.advancing() or owner.deferred != null) return null;
         switch (owner.attempt) {
-            .armed => return null,
+            .armed => |armed| {
+                const host = owner.host();
+                const stale = !Certification.attached(host) or
+                    try Certification.fenced(host, armed.pair) or
+                    !contracts.eql(try self.pairOf(), @as(?Certification.Pair, armed.pair));
+                if (!stale) return null;
+                switch (try self.dropStaleArmed(armed)) {
+                    .cleared => {},
+                    .kept => return null,
+                    .refused => |refused| return refused,
+                }
+            },
             .dropped => |*held| {
                 if (held.held) {
                     try self.giveBack(held.key);
@@ -2303,37 +2423,21 @@ pub const Driver = opaque {
         if (!Certification.attached(host)) return null;
         const pair = (try self.pairOf()) orelse return null;
         if (try Certification.fenced(host, pair)) return null;
-        const certifier = owned.certifier;
-        const choice =
-            try certifier.select(certifier.context, owned.subject, pair, try self.source());
-        const contingent = choice == .contingent;
-        const key = switch (choice) {
-            .skipped => {
-                owner.attempt = .{
-                    .unselected = .{ .pair = pair, .reason = .evidence_unavailable },
-                };
-                return null;
-            },
-            .omitted => |reason| {
-                owner.attempt = .{ .unselected = .{ .pair = pair, .reason = reason } };
-                return null;
-            },
-            .selected, .contingent => |key| key,
-        };
-        Certification.arm(host, owner.resident, key.raw()) catch |caught| {
+        const picked = (try self.selectAttempt(owned, pair)) orelse return null;
+        Certification.arm(host, owner.resident, picked.key.raw()) catch |caught| {
             const resolved = kosmos.resolve(caught);
-            try self.surrenderHeld(pair, key);
+            try self.surrenderHeld(pair, picked.key);
             try hostFault(resolved.failure);
             var refused = try self.refusal(resolved);
             if (refused.pair == null) refused.pair = pair;
             return refused;
         };
         owner.attempt = .{ .armed = .{
-            .key = key,
+            .key = picked.key,
             .pair = pair,
-            .contingent = contingent,
+            .contingent = picked.contingent,
         } };
-        observeKey(key, .arm);
+        observeKey(picked.key, .arm);
         return null;
     }
     fn giveBack(self: *Driver, key: AttemptKey) !void {
@@ -2378,12 +2482,11 @@ pub const Driver = opaque {
         switch (owner.attempt) {
             .unselected => owner.attempt = .none,
             .dropped => |*held| {
-                std.debug.assert(!held.started);
                 if (held.held) {
                     try self.giveBack(held.key);
                     held.held = false;
                 }
-                owner.attempt = .none;
+                if (!held.started) owner.attempt = .none;
             },
             .none, .handed, .armed => {},
         }
@@ -2434,7 +2537,11 @@ pub const Driver = opaque {
         else
             try self.surrenderHeld(armed.pair, armed.key);
     }
-    fn handed(self: *Driver, handover: ?kosmos.Evidence) !?Attempt {
+    fn handed(
+        self: *Driver,
+        handover: ?kosmos.Evidence,
+        downgrade: ?Certification.Pair,
+    ) !?Attempt {
         const owner = self.storage();
         const armed = switch (owner.attempt) {
             .armed => |held| held,
@@ -2445,7 +2552,7 @@ pub const Driver = opaque {
         };
         const attempt = if (handover) |record| blk: {
             std.debug.assert(contracts.eql(record.key, armed.key.raw()));
-            break :blk try armed.capture(owner.parent, record.record);
+            break :blk try armed.capture(owner.parent, record.record, downgrade);
         } else null;
         if (attempt == null) {
             try self.releaseUncaptured(armed);
@@ -2461,6 +2568,8 @@ pub const Driver = opaque {
             std.debug.assert(handover == null);
             return null;
         }
+        var unhanded = handover;
+        errdefer if (unhanded) |record| owner.parent.free(record.record);
         std.debug.assert(owner.evidence == null);
         if (owner.attempt == .dropped and owner.attempt.dropped.held) {
             try self.giveBack(owner.attempt.dropped.key);
@@ -2468,7 +2577,18 @@ pub const Driver = opaque {
         }
         const report = owner.attempt.omission();
         const contingent = owner.attempt == .armed and owner.attempt.armed.contingent;
-        const attempt = try self.handed(handover);
+        const executing = try Certification.executing(owner.host(), owner.resident);
+        const current = self.priorPair() orelse executing;
+        const downgrade: ?Certification.Pair = if (owner.attempt == .armed and
+            current != null and
+            !contracts.eql(current.?, owner.attempt.armed.pair) and
+            try Certification.fenced(owner.host(), owner.attempt.armed.pair))
+            current
+        else
+            null;
+        const passed = unhanded;
+        unhanded = null;
+        const attempt = try self.handed(passed, downgrade);
         if (attempt) |value| owner.evidence = value.record;
         if (report != null) owner.attempt = .none;
         if (comptime watching) if (owner_faults.times != 0) {
@@ -2477,7 +2597,6 @@ pub const Driver = opaque {
             return error.OutOfMemory;
         };
         if (attempt == null and try formOf(owner.host(), owner.resident) != .core) return null;
-        const executing = try Certification.executing(owner.host(), owner.resident);
         const pair = if (attempt) |value|
             value.pair
         else
@@ -2515,10 +2634,21 @@ pub const Driver = opaque {
     pub fn omission(self: *Driver) ?Omission {
         return self.storage().attempt.omission();
     }
+    pub fn droppedOmission(self: *Driver) ?Omission {
+        const held = self.omission() orelse return null;
+        return held.carried();
+    }
     fn retentionOmissionCall(self: *Driver) kosmos.Failure!?Omission {
         if (self.storage().attempt == .none) {
             const pair = try self.progressPair() orelse return null;
             return .{ .pair = pair, .reason = .evidence_unavailable };
+        }
+        if (self.storage().attempt == .armed) {
+            if (self.priorPair()) |prior| {
+                if (!contracts.eql(prior, self.storage().attempt.armed.pair))
+                    return .{ .pair = prior, .reason = .evidence_unavailable };
+            }
+            return null;
         }
         var missing = self.omission() orelse return null;
         if (self.priorPair()) |prior| {
@@ -3401,7 +3531,23 @@ pub const Root = opaque {
             return null;
         }
         try self.observeHome();
-        if (owner.driver.hasActiveAttempt()) return null;
+        const driver = owner.driver;
+        if (driver.storage().attempt == .armed and driver.storage().attempt.armed.settled) {
+            if (try driver.clearSettled(driver.storage().attempt.armed)) |refused| return refused;
+        }
+        if (driver.hasActiveAttempt()) {
+            if (homeOf(owner) == .core) return self.rehome();
+            if (driver.storage().attempt == .armed) {
+                switch (try driver.dropStaleArmed(driver.storage().attempt.armed)) {
+                    .cleared => return self.rehome(),
+                    .kept => {},
+                    .refused => |refused| return refused,
+                }
+            }
+            if (owner.origin == .program and driver.storage().floored_resident)
+                return self.rebase(false);
+            return null;
+        }
         return self.rehome();
     }
     fn rehome(self: *Root) !?Driver.Refused {
@@ -4549,13 +4695,27 @@ test "T-B13 a finish whose program release fails returns the error and resumes" 
     try std.testing.expectError(error.InvalidState, root.source());
 }
 
-fn expectBusyPairRead(driver: *Driver, omission: Omission) !void {
+fn expectBusyPairRead(
+    a: std.mem.Allocator,
+    program: *Program,
+    instance: data.invocation.Instance,
+    owned: Owned,
+    omission: Omission,
+) !void {
+    const carried = try Driver.startReference(a, program, instance, .{ .certified = owned });
+    defer carried.destroy() catch |err| {
+        std.debug.panic("carried driver destruction failed: {s}", .{@errorName(err)});
+    };
+    defer carried.discard() catch |err| {
+        std.debug.panic("carried driver discard failed: {s}", .{@errorName(err)});
+    };
+    try carried.carryDropped(omission);
     const prior = kosmos_refusals;
     defer kosmos_refusals = prior;
     kosmos_refusals = .{ .err = error.Busy, .site = .executing_pair, .times = 1 };
     var runs: u32 = 0;
     const site: FailingSite = .{ .err = error.Capacity, .runs = &runs };
-    const outcome = try driver.call(FailingSite.run, .{site});
+    const outcome = try carried.call(FailingSite.run, .{site});
     try std.testing.expect(outcome == .refused);
     const refused = outcome.refused;
     try std.testing.expectEqual(1, runs);
@@ -4563,7 +4723,7 @@ fn expectBusyPairRead(driver: *Driver, omission: Omission) !void {
     try std.testing.expectEqual(error.Busy, refused.cause());
     try std.testing.expect(!refused.settles());
     try std.testing.expectEqual(null, refused.settlement);
-    try std.testing.expectEqual(omission, driver.omission().?);
+    try std.testing.expectEqual(omission, carried.omission().?);
 }
 
 test "a take that runs out of memory drops the capture and its omission settles once on the retry" {
@@ -4620,7 +4780,7 @@ test "a take that runs out of memory drops the capture and its omission settles 
     try std.testing.expect(dropped.bytes != 0);
     try armDriver(driver);
     try std.testing.expectEqual(omission, driver.omission().?);
-    try expectBusyPairRead(driver, omission);
+    try expectBusyPairRead(a, roots.program, instance, owned, omission);
     const retried = try driver.call(FailingSite.run, .{semantic});
     try std.testing.expectEqual(2, runs);
     try std.testing.expectEqual(1, kosmos_refusals.fired);
@@ -7073,4 +7233,321 @@ test "E8 F14d Program.openSelected rejects non-core realization with explicit ru
         error.InvalidInput,
         Program.openSelected(a, host.package(), .of(&image), foreign, .direct),
     );
+}
+
+const SequencedCapture = struct {
+    next: u64 = 1,
+    surrendered: u32 = 0,
+    released: u32 = 0,
+
+    fn certifier(self: *SequencedCapture) Certifier {
+        return .{
+            .context = self,
+            .select = select,
+            .surrender = surrender,
+            .release = releaseKey,
+        };
+    }
+    fn of(context: *anyopaque) *SequencedCapture {
+        return @ptrCast(@alignCast(context));
+    }
+    fn select(
+        context: *anyopaque,
+        _: Subject,
+        _: Certification.Pair,
+        _: Source,
+    ) anyerror!CaptureSelection {
+        const self = of(context);
+        const seq = self.next;
+        self.next += 1;
+        return .{ .selected = .{ .issuer = 9, .sequence = seq } };
+    }
+    fn surrender(context: *anyopaque, _: Subject, _: AttemptKey) anyerror!void {
+        of(context).surrendered += 1;
+    }
+    fn releaseKey(context: *anyopaque, _: AttemptKey) void {
+        of(context).released += 1;
+    }
+};
+
+fn fencedAheadPair(pair: Certification.Pair) Certification.Pair {
+    var ahead = pair;
+    ahead.compiler[0] ^= 1;
+    ahead.code[0] ^= 1;
+    return ahead;
+}
+
+fn expectStaleArmedRetry(advance: bool) !void {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f5 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f5 detach: {s}", .{@errorName(err)});
+    var capture: SequencedCapture = .{};
+    const owned: Execution = .{ .certified = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(0x51) },
+        .revision = 1,
+    } };
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        owned,
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f5 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f5 discard: {s}", .{@errorName(err)});
+    kosmos_refusals = .{
+        .err = error.Busy,
+        .site = if (advance) .advance else .publish,
+        .times = 1,
+    };
+    defer kosmos_refusals = .{};
+    if (advance) {
+        const refused = (try driver.beginAdvance(.none, 256)).refused;
+        try std.testing.expectEqual(error.Busy, refused.cause());
+    } else {
+        const refused = (try driver.publish(a, .none, 256)).refused;
+        try std.testing.expectEqual(error.Busy, refused.cause());
+    }
+    try std.testing.expectEqual(@as(u32, 1), kosmos_refusals.fired);
+    try std.testing.expect(driver.attemptOpen());
+    const first = driver.storage().attempt.armed;
+    const real_pair = first.pair;
+    const ahead_pair = fencedAheadPair(real_pair);
+    driver.storage().attempt.armed.pair = ahead_pair;
+    try Certification.importFence(host, ahead_pair);
+    const done = if (advance) blk: {
+        try (try driver.beginAdvance(.none, 256)).value(driver);
+        for (0..cut_pumps_max) |_| {
+            if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
+        } else return error.UnfinishedTurn;
+        break :blk try driver.drive(a, .none, 0);
+    } else try driver.drive(a, .none, 256);
+    defer a.free(done.outcome);
+    const cert = done.certified orelse return error.MissingCertification;
+    try std.testing.expectEqual(real_pair, cert.pair);
+    const held = cert.attempt orelse return error.MissingCertification;
+    try std.testing.expectEqual(real_pair, held.pair);
+    try std.testing.expectEqual(@as(u64, 2), held.key.sequence);
+    try std.testing.expectEqual(@as(u32, 1), capture.surrendered);
+    try std.testing.expectEqual(@as(u32, 1), capture.released);
+    try std.testing.expect(driver.live());
+}
+
+test "E16 F5 stale unstarted armed drops and rearms after ahead-only fence on Busy retry" {
+    try expectStaleArmedRetry(false);
+    try expectStaleArmedRetry(true);
+}
+
+fn expectConcurrentDowngrade(fenced: bool) !void {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f5b close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f5b detach: {s}", .{@errorName(err)});
+    var capture: SequencedCapture = .{};
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = .{
+            .certifier = capture.certifier(),
+            .subject = .{ .task = @splat(0x52) },
+            .revision = 1,
+        } },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f5b destroy: {s}", .{@errorName(err)});
+    defer if (driver.live() or driver.ending())
+        driver.discard() catch |err| std.debug.panic("f5b discard: {s}", .{@errorName(err)});
+    try (try driver.beginAdvance(.none, 256)).value(driver);
+    for (0..cut_pumps_max) |_| {
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
+    } else return error.UnfinishedTurn;
+    const real_pair = driver.storage().attempt.armed.pair;
+    const ahead_pair = fencedAheadPair(real_pair);
+    driver.storage().attempt.armed.pair = ahead_pair;
+    if (fenced) {
+        try Certification.importFence(host, ahead_pair);
+        const done = try driver.drive(a, .none, 0);
+        defer a.free(done.outcome);
+        const cert = done.certified orelse return error.MissingCertification;
+        try std.testing.expectEqual(real_pair, cert.pair);
+        try std.testing.expectEqual(null, cert.attempt);
+        try std.testing.expectEqual(.evidence_unavailable, cert.missing);
+        try std.testing.expectEqual(@as(u32, 1), capture.surrendered);
+        try std.testing.expectEqual(@as(u32, 1), capture.released);
+        try std.testing.expect(driver.live());
+    } else {
+        try std.testing.expectError(error.InvalidState, driver.drive(a, .none, 0));
+    }
+}
+
+test "E16 F5 concurrent downgrade race degrades to omission while unfenced mismatch rejects" {
+    try expectConcurrentDowngrade(true);
+    try expectConcurrentDowngrade(false);
+}
+
+test "E16 F7 Execution.parked is rejected by start constructors and advance pump publish" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f7p close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    const program = launched.roots.storage().program;
+    const instance: data.invocation.Instance = .{ .initial_args = &.{ 1, 42 } };
+    try std.testing.expectError(
+        error.InvalidInput,
+        Driver.open(a, host.package(), .of(&image), instance, .parked),
+    );
+    try std.testing.expectError(
+        error.InvalidInput,
+        Driver.startFloored(a, program, instance, .parked, 0),
+    );
+    try std.testing.expectError(
+        error.InvalidInput,
+        Driver.startReference(a, program, instance, .parked),
+    );
+    try std.testing.expectError(
+        error.InvalidInput,
+        launched.roots.start(a, @splat(0x70), instance, .parked),
+    );
+    const root = try launched.roots.start(a, @splat(0x70), instance, .reference);
+    defer root.destroy() catch |err| std.debug.panic("f7p root destroy: {s}", .{@errorName(err)});
+    defer root.end(.discard) catch |err|
+        std.debug.panic("f7p root discard: {s}", .{@errorName(err)});
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(0x70),
+        .custody = @splat(0x71),
+        .publication = null,
+    };
+    const capsule = try root.parkCapsule(a, prov);
+    defer a.free(capsule);
+    var ctx: u8 = 0;
+    const parked = try Driver.openCapsule(
+        a,
+        host.package(),
+        .of(&image),
+        null,
+        capsule,
+        .{ .context = &ctx, .claim = acceptClaim },
+        null,
+        null,
+        null,
+        .parked,
+    );
+    defer parked.destroy() catch |err| std.debug.panic("f7p destroy: {s}", .{@errorName(err)});
+    defer parked.discard() catch |err| std.debug.panic("f7p discard: {s}", .{@errorName(err)});
+    try std.testing.expectError(error.InvalidState, parked.beginAdvance(.none, 256));
+    try std.testing.expectError(error.InvalidState, parked.pump(root_base_quantum));
+    try std.testing.expectError(error.InvalidState, parked.publish(a, .none, 256));
+    _ = try parked.description();
+    const foreign = try foreignRuntime(a, host);
+    defer releaseForTest(host, foreign);
+    var recorded: Recorded = .{};
+    var relay: Relay = .{ .publisher = recorded.publisher() };
+    try std.testing.expectEqual(
+        .committed,
+        try parked.realize(foreign, prov, relay.owner()),
+    );
+    try std.testing.expectError(error.InvalidState, parked.publish(a, .none, 256));
+}
+
+const MidTurnFenceMode = enum { none, unselected, dropped };
+
+fn prepareMidTurnMode(driver: *Driver, mode: MidTurnFenceMode) !void {
+    switch (mode) {
+        .unselected => {
+            try std.testing.expect(driver.storage().attempt == .unselected);
+            try std.testing.expectEqual(null, driver.droppedOmission());
+        },
+        .none => {
+            kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+            defer kosmos_refusals = .{};
+            const refused = (try driver.pumpCut(1)).refused;
+            try std.testing.expectEqual(error.InvalidInput, refused.cause());
+            try std.testing.expect(driver.storage().attempt == .none);
+        },
+        .dropped => {
+            kosmos_refusals = .{ .err = error.OutOfMemory, .site = .pump, .times = 1 };
+            defer kosmos_refusals = .{};
+            try std.testing.expect(!try (try driver.pumpCut(1)).value(driver));
+            try std.testing.expect(driver.storage().attempt == .dropped);
+            try std.testing.expect(driver.droppedOmission() != null);
+        },
+    }
+}
+
+fn expectMidTurnFencePrior(mode: MidTurnFenceMode) !void {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const launched = try launch(a, .of(&image), .core);
+    defer launched.close() catch |err| std.debug.panic("f8 close: {s}", .{@errorName(err)});
+    const host = launched.roots.storage().host;
+    try Certification.attach(host, 9);
+    defer Certification.detach(host) catch |err|
+        std.debug.panic("f8 detach: {s}", .{@errorName(err)});
+    var capture: SequencedCapture = .{};
+    var certifier = capture.certifier();
+    if (mode != .dropped) certifier.select = BaseSelection.omit;
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .{ .certified = .{
+            .certifier = certifier,
+            .subject = .{ .task = @splat(0x88) },
+            .revision = 1,
+        } },
+    );
+    defer driver.destroy() catch |err| std.debug.panic("f8 destroy: {s}", .{@errorName(err)});
+    defer driver.discard() catch |err| std.debug.panic("f8 discard: {s}", .{@errorName(err)});
+    const planned = (try Certification.planned(host, (try driver.source()).prepared)) orelse
+        return error.MissingPair;
+    try (try driver.beginAdvance(.none, 256)).value(driver);
+    try prepareMidTurnMode(driver, mode);
+    try Certification.importFence(host, planned);
+    for (0..cut_pumps_max) |_| {
+        if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
+    } else return error.UnfinishedTurn;
+    try std.testing.expect(!contracts.eql(
+        try Certification.executing(host, driver.storage().resident),
+        @as(?Certification.Pair, planned),
+    ));
+    try std.testing.expectEqual(@as(?Certification.Pair, planned), try driver.progressPair());
+    const prov: kosmos.Capsule.Provenance = .{
+        .execution = @splat(0x88),
+        .custody = @splat(0x89),
+        .publication = null,
+    };
+    const retained = try (try driver.retainOperation(a, prov)).value(driver);
+    defer retained.deinit(a);
+    const missing = retained.omission() orelse return error.MissingOmission;
+    try std.testing.expectEqual(planned, missing.pair);
+    try std.testing.expect(missing.reason != .unpaired_drop);
+    try std.testing.expectEqual(mode == .dropped, missing.carried() != null);
+    const done = try driver.drive(a, .none, 0);
+    defer a.free(done.outcome);
+    const cert = done.certified orelse return error.MissingCertification;
+    try std.testing.expectEqual(planned, cert.pair);
+    if (mode == .dropped) {
+        const lost = cert.droppedOmission() orelse return error.DropNotReported;
+        try std.testing.expectEqual(planned, lost.pair);
+        try std.testing.expectEqual(cert.dropped, lost.dropped);
+    } else {
+        try std.testing.expectEqual(null, cert.droppedOmission());
+    }
+}
+
+test "E16 F8 sliced beginAdvance preserves TurnStart.prior across mid-turn fence" {
+    for (std.enums.values(MidTurnFenceMode)) |mode| try expectMidTurnFencePrior(mode);
 }

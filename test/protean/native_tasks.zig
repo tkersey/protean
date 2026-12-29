@@ -21656,3 +21656,388 @@ test "T-m6 E7 F14 rootCut rejects forged bare cut.cancel=true on settled reply" 
     try fixture.namespace.commit("test.e7-f14-tamper");
     try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, id));
 }
+
+fn e16RewriteAttempt(
+    a: std.mem.Allocator,
+    store: anytype,
+    attempt: *native.testing.state.OpenAttempt,
+    compiler: [32]u8,
+) !native.certification.Pair {
+    const raw = try store.object(a, attempt.record, null);
+    defer a.free(raw);
+    const copy = try a.dupe(u8, raw);
+    defer a.free(copy);
+    var reader: horos.data.wire.Reader = .{ .input = copy };
+    const len = try reader.natural();
+    _ = try reader.take(len);
+    _ = try reader.fixed(u64);
+    _ = try reader.fixed(u64);
+    _ = try reader.take(32);
+    try std.testing.expectEqual(@as(u64, 1), try reader.natural());
+    _ = try reader.take(32);
+    const off = reader.position;
+    try std.testing.expectEqualSlices(u8, &attempt.compiler, copy[off..][0..32]);
+    @memcpy(copy[off..][0..32], &compiler);
+    attempt.compiler = compiler;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try std.testing.expect(evaluator.matchAttemptRecord(copy, attempt.key, pair));
+    attempt.record = try store.putObject(copy);
+    return pair;
+}
+
+test "root cut refusal: E16 F10 unpaired cut refusal clears prior transient pair" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    fixture.submitted = try service.submit(frame, "e16-f10", 10);
+    const id = fixture.submitted.receipt.task;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = std.math.maxInt(u32) };
+    const first = try settleRefusal(&fixture, id);
+    clearInjections();
+    try std.testing.expectEqual(.publication_refused, first.blocker.?);
+    const row1 = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(null, row1.pending);
+    try std.testing.expectEqual(.transient, row1.cut.?.class.?);
+    const p1 = row1.cut.?.pair orelse return error.MissingCutPair;
+    try reopenOnHome(&fixture, .direct);
+    _ = try service.resumeTask(frame, "e16-f10-reopen", id, first.revision);
+    evaluator.refusals = .{ .cause = .oversize, .times = 1 };
+    const second = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.refusals.fired);
+    clearInjections();
+    try std.testing.expectEqual(.publication_refused, second.blocker.?);
+    const row2 = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(null, row2.pending);
+    try std.testing.expectEqual(.deterministic, row2.cut.?.class.?);
+    try std.testing.expectEqual(null, row2.cut.?.pair);
+    try fencePair(&fixture, .{
+        .artifact = p1.artifact,
+        .compiler = p1.compiler,
+        .code = p1.code,
+    });
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.resumeTask(frame, "e16-f10-no-lift", id, second.revision),
+    );
+    try service.validateWorkspace(frame, id);
+}
+
+fn s6cLiveDropRootRestart(discard: bool) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const id = try legacyPark(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    var row = try rootRow(&fixture.namespace, frame, id);
+    const armed_key = row.pending.?.attempt.?.key;
+    try std.testing.expectEqual(null, row.pending.?.omission);
+    const pair1 = blk: {
+        const store = &fixture.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const rewritten =
+            try e16RewriteAttempt(frame, store, &row.pending.?.attempt.?, @splat(0x5c));
+        const RootOp = native.testing.state.RootOperation;
+        try store.putTurnRecord(RootOp, "root_operation", row.id, id, row);
+        try fixture.namespace.commit("test.e16-f2-root-pair");
+        break :blk rewritten;
+    };
+    try resumeParked(service, frame, id);
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 1, .site = .pump };
+    try s6cFencePublication(&fixture, id, pair1);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const kept = try rootRow(&fixture.namespace, frame, id);
+    const pending = kept.pending orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, pending.attempt);
+    const dropped = (pending.omission orelse return error.MissingOmission).dropped orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, dropped.key);
+    try std.testing.expect(dropped.bytes > 0);
+    try std.testing.expectEqual(@as(usize, 0), (try s6cOmitted(&fixture, id)).rows);
+    if (discard) {
+        const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+        try Lifecycle.endActive(service, .discard);
+        try restartOwner(&fixture);
+        const recovered = try rootRow(&fixture.namespace, frame, id);
+        try std.testing.expectEqualDeep(kept, recovered);
+        const current = (try service.task(frame, id)).value;
+        _ = try service.resumeTask(frame, "e16-f2-recover", id, current.revision);
+    }
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(@as(u64, 1), settled.execution_revision);
+    try std.testing.expectEqual(null, (try rootRow(&fixture.namespace, frame, id)).pending);
+    const reported = try s6cOmitted(&fixture, id);
+    try std.testing.expectEqual(@as(usize, 1), reported.rows);
+    try std.testing.expectEqual(.publication, reported.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, reported.key.?);
+    try std.testing.expectEqual(dropped.bytes, reported.bytes);
+    try std.testing.expect(!contracts.eql(pair1, reported.pair.?));
+    try workspace_test_support.expectKeyLinearity(service, frame);
+    try service.validateWorkspace(frame, id);
+}
+
+test "root cut refusal: E16 F2 live drop after restore survives gate restart" {
+    try s6cLiveDropRootRestart(false);
+    try s6cLiveDropRootRestart(true);
+}
+
+const E16ResidualSeed = struct {
+    task: [16]u8,
+    residual: [32]u8,
+    key: native.certification.Key,
+    pair: native.certification.Pair,
+};
+
+const E16Fence = struct {
+    var owner: ?*native.certification.Owner = null;
+    var pair: ?native.certification.Pair = null;
+    var fired = false;
+
+    fn fence() anyerror!void {
+        const current = owner orelse return;
+        const target = pair orelse return;
+        current.namespace.fences.committed.?.commit(target);
+        current.probe.releasing = null;
+        fired = true;
+    }
+};
+
+fn e16ResidualRow(
+    namespace: *native.Namespace,
+    frame: std.mem.Allocator,
+    task_id: [16]u8,
+    residual_id: [32]u8,
+) !native.testing.state.ControllerResidual {
+    const Residual = native.testing.state.ControllerResidual;
+    const bytes = (try namespace.store.recordBytes(
+        frame,
+        "controller_residual",
+        residual_id,
+        task_id,
+    )).?;
+    return (try protean.contracts.decodeOwned(Residual, frame, bytes)).value;
+}
+
+fn e16ResidualOmitted(
+    fixture: *ControllerMicroprogressFixture,
+    task_id: [16]u8,
+    residual_id: [32]u8,
+) !S6cOmitted {
+    var found: S6cOmitted = .{};
+    const kind = @backingInt(native.certification.Kind.overflow);
+    for (try fixture.namespace.store.certifications(fixture.frame, kind)) |raw| {
+        const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+        if (!contracts.eql(row.task, task_id) or row.has_work == 0 or
+            !contracts.eql(row.work, residual_id)) continue;
+        try std.testing.expect(row.bytes > 0);
+        found.rows += 1;
+        found.bytes = row.bytes;
+        found.outcome = row.outcome;
+        found.key = row.key;
+        found.pair = row.pair.toPair();
+    }
+    return found;
+}
+
+fn e16CreateResidualRecords(
+    fixture: *ControllerMicroprogressFixture,
+    task_id: [16]u8,
+    residual_id: [32]u8,
+) ![32]u8 {
+    const frame = fixture.frame;
+    const store = &fixture.namespace.store;
+    const task = (try fixture.service.task(frame, task_id)).value;
+    const desc: native.workspace.ProgramArtifact = .{
+        .source = task.image,
+        .source_kind = .source_records,
+        .construction_contract = .{ .bytes = "test" },
+        .authoring_identity = fixture.application.image_identity,
+        .image = task.image,
+        .input_schema = task.input,
+        .result_schema = task.input,
+        .failure_schema = task.input,
+        .controller = .{
+            .contract = .{ .bytes = "test" },
+            .private_input = .{ .bytes = "" },
+            .carry = .{ .bytes = "" },
+            .handoff_payload = .{ .bytes = "" },
+            .imports = .{ .items = &.{} },
+        },
+    };
+    const encoded = try contracts.encodeOwned(native.workspace.ProgramArtifact, frame, desc);
+    try store.begin();
+    defer store.rollback();
+    const artifact_ref = try store.putObject(encoded);
+    const custody_id = try native.workspace.custodyId(frame, task_id, artifact_ref.digest);
+    const program: native.workspace.Program = .{
+        .id = custody_id,
+        .task = task_id,
+        .artifact = artifact_ref,
+        .description = desc,
+    };
+    const Program = native.workspace.Program;
+    try store.createRecord(Program, "workspace_program", custody_id, task_id, program);
+    const binding_id: [32]u8 = @splat(0x21);
+    const Binding = native.testing.state.ControllerBinding;
+    const binding: Binding = .{
+        .id = binding_id,
+        .task = task_id,
+        .epoch = 1,
+        .program = artifact_ref.digest,
+        .image = task.image,
+        .program_identity = fixture.application.image_identity,
+        .predecessor = @splat(1),
+    };
+    try store.createRecord(Binding, "controller_binding", binding_id, task_id, binding);
+    const Residual = native.testing.state.ControllerResidual;
+    const residual: Residual = .{
+        .id = residual_id,
+        .task = task_id,
+        .controller = binding_id,
+        .succession = @splat(0x23),
+        .initial_checkpoint = task.checkpoint,
+        .checkpoint = task.checkpoint,
+        .outcome = task.outcome,
+        .outcome_kind = task.outcome_kind,
+        .current_occurrence = null,
+        .execution_revision = 0,
+        .schedule = .queued,
+    };
+    try store.createRecord(Residual, "controller_residual", residual_id, task_id, residual);
+    try fixture.namespace.commit("test.e16-residual-seed");
+    return artifact_ref.digest;
+}
+
+fn e16SeedResidual(fixture: *ControllerMicroprogressFixture) !E16ResidualSeed {
+    try legacyOwner(fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    fixture.submitted = try service.submit(frame, "e16-residual", 10);
+    const task_id = fixture.submitted.receipt.task;
+    try service.park(frame);
+    const residual_id: [32]u8 = @splat(0x22);
+    const artifact_digest = try e16CreateResidualRecords(fixture, task_id, residual_id);
+    try fixture.namespace.store.rememberValidation(
+        service.allocator,
+        &service.checked_workspace_programs,
+        artifact_digest,
+    );
+    try service.runnable.append(service.allocator, .{
+        .subject = .{ .task = task_id, .residual = residual_id },
+    });
+    service.roots.pace(1);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+    try Lifecycle.retire(service, frame);
+    var row = try e16ResidualRow(&fixture.namespace, frame, task_id, residual_id);
+    const armed_key = row.outer_operation.?.attempt.?.key;
+    try std.testing.expectEqual(null, row.outer_operation.?.omission);
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const pair1 = try e16RewriteAttempt(
+        frame,
+        store,
+        &row.outer_operation.?.attempt.?,
+        @splat(0x5c),
+    );
+    const Residual = native.testing.state.ControllerResidual;
+    try store.putTurnRecord(Residual, "controller_residual", residual_id, task_id, row);
+    try fixture.namespace.commit("test.e16-residual-pair");
+    return .{ .task = task_id, .residual = residual_id, .key = armed_key, .pair = pair1 };
+}
+
+fn e16FinishResidual(
+    fixture: *ControllerMicroprogressFixture,
+    seeded: E16ResidualSeed,
+    expected_bytes: u64,
+) !void {
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(microprogress_pace);
+    for (0..4096) |_| {
+        _ = try service.pump(frame);
+        const cur = try e16ResidualRow(&fixture.namespace, frame, seeded.task, seeded.residual);
+        if (cur.execution_revision == 1) {
+            try std.testing.expectEqual(null, cur.outer_operation);
+            break;
+        }
+    } else return error.TurnNotSettled;
+    const reported = try e16ResidualOmitted(fixture, seeded.task, seeded.residual);
+    try std.testing.expectEqual(@as(usize, 1), reported.rows);
+    try std.testing.expectEqual(.publication, reported.outcome.?);
+    try std.testing.expectEqualDeep(seeded.key, reported.key.?);
+    try std.testing.expectEqual(expected_bytes, reported.bytes);
+    try std.testing.expect(!contracts.eql(seeded.pair, reported.pair.?));
+    try workspace_test_support.expectKeyLinearity(service, frame);
+}
+
+test "root cut refusal: E16 F2 residual live drop after restore survives gate restart" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const seeded = try e16SeedResidual(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(microprogress_pace);
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 1, .site = .pump };
+    E16Fence.owner = service.certifier.?;
+    E16Fence.pair = seeded.pair;
+    E16Fence.fired = false;
+    service.certifier.?.probe.releasing = E16Fence.fence;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        E16Fence.owner = null;
+        E16Fence.pair = null;
+    }
+    for (0..4096) |_| {
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        if (E16Fence.fired) break;
+    } else return error.MissingPublication;
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const kept = try e16ResidualRow(&fixture.namespace, frame, seeded.task, seeded.residual);
+    const pending = kept.outer_operation orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, pending.attempt);
+    const dropped = (pending.omission orelse return error.MissingOmission).dropped orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(seeded.key, dropped.key);
+    try std.testing.expect(dropped.bytes > 0);
+    const pre = try e16ResidualOmitted(&fixture, seeded.task, seeded.residual);
+    try std.testing.expectEqual(@as(usize, 0), pre.rows);
+    try e16FinishResidual(&fixture, seeded, dropped.bytes);
+}
+
+test "root cut refusal: E16 F3 residual live drop on suspend survives fence before next turn" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const seeded = try e16SeedResidual(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(1);
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 1, .site = .pump };
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const mid = try e16ResidualRow(&fixture.namespace, frame, seeded.task, seeded.residual);
+    try std.testing.expectEqual(@as(u64, 0), mid.execution_revision);
+    const pending = mid.outer_operation orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, pending.attempt);
+    const dropped = (pending.omission orelse return error.MissingOmission).dropped orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(seeded.key, dropped.key);
+    try std.testing.expect(dropped.bytes > 0);
+    try fencePair(&fixture, seeded.pair);
+    try e16FinishResidual(&fixture, seeded, dropped.bytes);
+}

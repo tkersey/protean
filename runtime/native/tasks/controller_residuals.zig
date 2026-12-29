@@ -1029,7 +1029,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!residual.cancellation_applied and current != null and
                 try Cleanup.protectedAt(store(self), residual, current.?.value) and
                 !try Cleanup.mayRebind(store(self), residual, current.?.value))
-                return rejectResidual(self, a, latest, residual, .{ .hold = .denied });
+                return rejectResidual(
+                    self,
+                    a,
+                    latest,
+                    residual,
+                    .{ .hold = .denied },
+                    null,
+                    null,
+                );
             if (self.residents.active.?.root_control == null) {
                 if (try prepareResidualControl(
                     self,
@@ -1172,12 +1180,77 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return .progressed;
         }
+        const RestartTurn = struct {
+            control: data.invocation.Control,
+            quantum: u64,
+        };
+        fn retainFreshResidualDrop(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerResidual,
+            driver: *evaluator.Driver,
+            turn: RestartTurn,
+        ) !Step {
+            const subject: workspace.Subject = .{ .task = parent.id, .residual = initial.id };
+            const bytes =
+                try contracts.encodeOwned(data.invocation.Control, self.allocator, turn.control);
+            self.residents.active.?.root_control = bytes;
+            self.residents.active.?.root_quantum = turn.quantum;
+            switch (try driver.beginAdvance(turn.control, turn.quantum)) {
+                .ok => {},
+                .refused => |why| return refuseResidual(self, a, subject, why, turn.control),
+            }
+            if (try retainResidualOperation(self, a, self.residents.active.?)) |refused|
+                return refuseResidual(self, a, subject, refused, turn.control);
+            return .progressed;
+        }
+        fn restartResidualDropped(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *state.Task,
+            initial: state.ControllerResidual,
+            residual: state.ControllerResidual,
+            live_dropped: ?evaluator.Omission,
+            turn: ?RestartTurn,
+        ) !Step {
+            const persisted = if (initial.outer_operation) |pending|
+                pending.droppedOmission()
+            else
+                null;
+            const dropped = live_dropped orelse persisted;
+            if (dropped == null and initial.outer_operation != null) {
+                try store(self).begin();
+                defer store(self).rollback();
+                try ControllerState.putResidual(self, residual);
+                try self.namespace.commit("controller.residual-restart");
+            } else if (dropped != null and persisted == null and
+                initial.outer_operation != null)
+            {
+                var updated = initial;
+                updated.outer_operation.?.attempt = null;
+                updated.outer_operation.?.omission = dropped;
+                try store(self).begin();
+                defer store(self).rollback();
+                try ControllerState.putResidual(self, updated);
+                try self.namespace.commit("controller.residual-restart");
+            }
+            const driver = try residualResident(self, a, parent, residual);
+            if (dropped) |saved| {
+                try driver.carryDropped(saved);
+                if (initial.outer_operation == null) if (turn) |held|
+                    return retainFreshResidualDrop(self, a, parent.*, initial, driver, held);
+            }
+            return .progressed;
+        }
         fn rejectResidual(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             initial: state.ControllerResidual,
             decision: cuts.Decision,
+            live_dropped: ?evaluator.Omission,
+            turn: ?RestartTurn,
         ) !Step {
             var latest = parent;
             try Lifecycle.displaceFor(self, a, &latest, .retire);
@@ -1191,21 +1264,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var residual = initial;
             residual.floor = try Refusals.floorOf(self, a, initial.floor, initial.outer_operation);
             residual.outer_operation = null;
-            if (decision == .restart) {
-                const dropped = if (initial.outer_operation) |pending|
-                    if (pending.omission) |om| if (om.dropped != null) om else null else null
-                else
-                    null;
-                if (dropped == null and initial.outer_operation != null) {
-                    try store(self).begin();
-                    defer store(self).rollback();
-                    try ControllerState.putResidual(self, residual);
-                    try self.namespace.commit("controller.residual-restart");
-                }
-                const driver = try residualResident(self, a, &latest, residual);
-                if (dropped) |saved| try driver.carryDropped(saved);
-                return .progressed;
-            }
+            if (decision == .restart)
+                return restartResidualDropped(
+                    self,
+                    a,
+                    &latest,
+                    initial,
+                    residual,
+                    live_dropped,
+                    turn,
+                );
             residual.blocker = decision.hold;
             residual.schedule = .parked;
             var value = latest;
@@ -1236,6 +1304,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancel = control == .cancel;
             return (try Refusals.refuseCut(self, a, subject, refused, cancel, .{})).step;
         }
+        fn retainResidualDrop(
+            self: *Self,
+            a: std.mem.Allocator,
+            residual: state.ControllerResidual,
+            driver: *evaluator.Driver,
+        ) !?evaluator.Driver.Refused {
+            if (driver.droppedOmission() == null) return null;
+            if (residual.outer_operation) |pending| if (pending.droppedOmission() != null)
+                return null;
+            return retainResidualOperation(self, a, self.residents.active.?);
+        }
+        fn beginResidualCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            residual: state.ControllerResidual,
+            publication: evaluator.Driver.Publication,
+            control: data.invocation.Control,
+        ) !cuts.Decision {
+            return cuts.begin(Types, self, a, .{
+                .task = parent.id,
+                .child = .{ .role = .residual, .work = residual.id },
+            }, null, publication, false, .{
+                .revision = residual.execution_revision,
+                .control = evaluator.recordDigest(data.invocation.Control, control),
+                .control_revision = residual.control_revision,
+                .blocker = residual.blocker,
+                .cancel = control == .cancel or residual.cancellation_applied,
+            }, cuts.cancellationAfter(residual, control));
+        }
         fn advanceResidualController(
             self: *Self,
             a: std.mem.Allocator,
@@ -1257,6 +1355,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 if (progress == .suspended) {
                     self.residents.active.?.advanced = true;
+                    if (try retainResidualDrop(self, a, residual, driver)) |refused|
+                        return refuseResidual(self, a, subject, refused, control);
                     return .progressed;
                 }
                 if (progress != .cut) return error.InvalidRuntimeProgress;
@@ -1272,16 +1372,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self.allocator.free(self.residents.active.?.root_control.?);
             self.residents.active.?.root_control = null;
             self.residents.active.?.root_cut_ready = false;
-            var decision = try cuts.begin(Types, self, a, .{
-                .task = parent.id,
-                .child = .{ .role = .residual, .work = residual.id },
-            }, null, publication, false, .{
-                .revision = residual.execution_revision,
-                .control = evaluator.recordDigest(data.invocation.Control, control),
-                .control_revision = residual.control_revision,
-                .blocker = residual.blocker,
-                .cancel = control == .cancel or residual.cancellation_applied,
-            }, cuts.cancellationAfter(residual, control));
+            var decision = try beginResidualCut(self, a, parent, residual, publication, control);
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .refused) {
@@ -1289,8 +1380,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (refused.settles()) refused.settlement = driver.rejected(publication.certified);
                 return refuseResidual(self, a, subject, refused, control);
             }
-            if (decision != .release)
-                return rejectResidual(self, a, parent, residual, decision);
+            if (decision != .release) {
+                const dropped = if (publication.certified) |held| held.droppedOmission() else null;
+                const turn: RestartTurn = .{ .control = control, .quantum = quantum };
+                return rejectResidual(self, a, parent, residual, decision, dropped, turn);
+            }
             return publishResidualAdvance(
                 self,
                 a,

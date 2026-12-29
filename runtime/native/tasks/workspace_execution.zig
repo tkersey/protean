@@ -1344,7 +1344,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .command = operation_value.command,
                 .work = initial,
                 .execution = .forWork(initial, control),
+                .dropped = operation_value.dropped,
             })).admitted;
+        }
+        fn unsavedWorkDrop(driver: *evaluator.Driver, initial: workspace.Work) bool {
+            if (driver.droppedOmission() == null) return false;
+            const pending = initial.outer_operation orelse return true;
+            return pending.droppedOmission() == null;
+        }
+        fn storeAutomaticTurn(
+            self: *Self,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            guest_quantum: u64,
+            elapsed: u64,
+        ) !void {
+            const bytes = try contracts.encodeOwned(@TypeOf(control), self.allocator, control);
+            self.residents.active.?.turn = .{
+                .event_watermark = initial.event_watermark,
+                .control = bytes,
+                .quantum = guest_quantum,
+                .elapsed = elapsed,
+            };
         }
         fn workspacePumpDriver(
             self: *Self,
@@ -1367,8 +1388,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             const elapsed = task_types.elapsedSince(self.io, native_started);
             if (progress == .cut) {
-                // The operation already applied its control. Publish the cut
-                // with a read-only zero-quantum observation, never another reply.
                 var publication = switch (try driver.publish(a, .none, 0)) {
                     .published => |value| value,
                     .refused => |why| return refuseWork(self, a, initial, why, control, issued),
@@ -1388,15 +1407,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            const automatic = issued.command == null and !issued.replaced_outer;
+            const automatic = issued.command == null and !issued.replaced_outer and
+                !unsavedWorkDrop(driver, initial);
             if (automatic and driver.sliced() and self.residents.holds()) {
-                const bytes = try contracts.encodeOwned(@TypeOf(control), self.allocator, control);
-                self.residents.active.?.turn = .{
-                    .event_watermark = initial.event_watermark,
-                    .control = bytes,
-                    .quantum = guest_quantum,
-                    .elapsed = elapsed,
-                };
+                try storeAutomaticTurn(self, initial, control, guest_quantum, elapsed);
                 return null;
             }
             const suspended = try workspaceSuspendPump(
@@ -2155,6 +2169,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 issued.operation_id,
                 issued.request,
                 issued.command,
+                if (publication.certified) |held| held.droppedOmission() else null,
             );
             return try commitWorkspaceCut(
                 self,
@@ -2178,13 +2193,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: ?[]const u8,
             request: state.Digest,
             command: ?workspace.PublicationCommand,
+            live_dropped: ?evaluator.Omission,
         ) !Stepped {
             const pending = initial.outer_operation orelse
                 if (initial.guard) |guard| guard.reference_operation else null;
-            const dropped = if (pending) |held|
-                if (held.omission) |om| if (om.dropped != null) om else null else null
-            else
-                null;
+            const persisted = if (pending) |held| held.droppedOmission() else null;
+            const dropped = live_dropped orelse persisted;
             var latest = parent;
             try Lifecycle.displaceFor(self, a, &latest, .retire);
             const restarted = try workspaceRestarted(self, a, initial);

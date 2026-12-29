@@ -9,13 +9,13 @@ const Reason = @FieldType(@FieldType(C.Verdict, "incomplete"), "reason");
 const cpu_quantum = std.time.ns_per_s / 2;
 pub const accounting_margin = std.time.ns_per_s;
 pub const minimum_charge = cpu_quantum + accounting_margin;
-pub const maximum_charge = std.math.maxInt(u64) / cpu_quantum * cpu_quantum;
-pub const cpu_us_max = maximum_charge / std.time.ns_per_us;
-pub const watchdog_factor: u64 = 4;
 const watchdog_limit: u64 = 100_000_000;
+pub const cpu_us_max = watchdog_limit * std.time.us_per_s;
+pub const maximum_charge = watchdog_limit * std.time.ns_per_s + accounting_margin;
+pub const watchdog_factor: u64 = 4;
 
 pub fn validCharge(ns: u64) bool {
-    return ns >= minimum_charge and ns % cpu_quantum == 0;
+    return ns >= minimum_charge and ns <= maximum_charge and ns % cpu_quantum == 0;
 }
 
 pub const Input = struct {
@@ -403,4 +403,22 @@ fn sendTrailer(a: std.mem.Allocator, measured: ?Measured) !void {
 export fn protean_replay_worker() callconv(.c) c_int {
     worker() catch return 1;
     return 0;
+}
+
+test "E16 F1 replay charge and CPU caps stay within watchdog_limit" {
+    try std.testing.expectEqual(watchdog_limit * std.time.us_per_s, cpu_us_max);
+    try std.testing.expectEqual(
+        watchdog_limit * std.time.ns_per_s + accounting_margin,
+        maximum_charge,
+    );
+    try std.testing.expectEqual(@as(u64, 0), maximum_charge % cpu_quantum);
+    try std.testing.expectEqual(
+        cpu_us_max,
+        (maximum_charge - accounting_margin) / std.time.ns_per_us,
+    );
+    try std.testing.expectEqual(watchdog_limit, secondsOf(cpu_us_max));
+    try std.testing.expect(validCharge(maximum_charge));
+    try std.testing.expect(!validCharge(maximum_charge + cpu_quantum));
+    try std.testing.expect(watchdog(secondsOf(cpu_us_max), 0) >= secondsOf(cpu_us_max));
+    try std.testing.expectEqual(watchdog_limit, watchdog(secondsOf(cpu_us_max), 0));
 }

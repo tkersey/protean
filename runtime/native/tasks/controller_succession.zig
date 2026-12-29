@@ -521,6 +521,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             publication: evaluator.Driver.Publication,
             source: evaluator.Source,
+            boot: Boot,
+            pending_boot: *?*task_types.PendingBoot,
         ) !Step {
             const id = initial.id;
             const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
@@ -551,6 +553,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try retire(self, a);
                     if (decision == .retry)
                         return Scheduling.retryComparison(self, .{ .task = parent.id });
+                    if (publication.certified) |certified| if (certified.droppedOmission()) |saved|
+                        try boot.parkDropped(self, a, pending_boot, saved);
                     return .progressed;
                 },
                 .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
@@ -783,6 +787,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.residents.active = null;
                 return null;
             }
+            fn parkDropped(
+                boot: Boot,
+                self: *Self,
+                a: std.mem.Allocator,
+                held: *?*task_types.PendingBoot,
+                saved: evaluator.Omission,
+            ) !void {
+                const queue = self.runnable;
+                const index = queue.find(.{ .task = boot.task }, 0) orelse
+                    return error.CorruptState;
+                if (index >= queue.len) return error.CorruptState;
+                const driver = try boot.open(self, a);
+                Lifecycle.install(self, .{
+                    .task = boot.task,
+                    .subject = .{ .preparation = boot.operation_id },
+                    .execution_revision = 0,
+                    .driver = .{ .work = driver },
+                });
+                errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
+                try driver.carryDropped(saved);
+                if (held.* == null) {
+                    const key = try boot.identity(self.recordingHost());
+                    const pending = try self.allocator.create(task_types.PendingBoot);
+                    pending.* = .{
+                        .allocator = self.allocator,
+                        .reaper = self.roots.reaper(),
+                        .key = key,
+                        .active = self.residents.active.?,
+                    };
+                    held.* = pending;
+                } else held.*.?.active = self.residents.active.?;
+                queue.items(.boot)[index] = held.*;
+                held.* = null;
+                self.residents.active = null;
+            }
         };
         fn driveControllerBoot(
             self: *Self,
@@ -849,6 +888,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 input,
                 publication,
                 source,
+                boot,
+                &held,
             );
         }
         fn validControllerBoot(decided: cuts.Decided, input: []const u8) bool {
