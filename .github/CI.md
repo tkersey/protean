@@ -455,8 +455,12 @@ this hold depend only on facts that are identical on every form:
   identically on every form. A program root's requested turn is published: with
   no control Kosmos republishes the terminal outcome and checkpoint and ends the
   turn, and any other control fails with `InvalidState`, leaving the turn
-  requested. A pumped turn fails with `InvalidState` at `beginAdvance` and stays
-  requested.
+  requested. A pumped turn with no control and zero quantum runs the Kosmos
+  observer again. A short pump may leave the observation pending. It does zero
+  guest work and republishes the same terminal outcome and checkpoint with the
+  same guest revision and a fresh generation. Any control or positive quantum
+  on a pumped turn fails with `InvalidState` at `beginAdvance` and leaves the
+  turn requested.
 - A root returns home at the first step of its next requested turn. A turn that
   was retained before it was stepped finishes on the core, and its root returns
   home when the following turn is first stepped.

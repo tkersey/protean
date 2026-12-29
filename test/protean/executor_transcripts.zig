@@ -391,8 +391,33 @@ const Violation = struct { op: usize, law: []const u8 };
 
 const Mode = enum { plain, retry, stripped, finish, kept };
 
-const Capsule = struct { bytes: []const u8, pending: evaluator.Pending, runtime: Runtime };
-const TurnState = union(enum) { none, some: ControlKind, unknown };
+const Capsule = struct {
+    bytes: []const u8,
+    pending: evaluator.Pending,
+    runtime: Runtime,
+    terminal: ?Terminal,
+};
+const TurnState = union(enum) {
+    none,
+    some: struct { control: ControlKind, quantum: u64 },
+    unknown,
+
+    fn requested(request: Request) TurnState {
+        return .{ .some = .{ .control = request.control, .quantum = request.value().quantum } };
+    }
+
+    fn retained(pending: evaluator.Pending) TurnState {
+        return .{ .some = .{
+            .control = controlKind(pending.control),
+            .quantum = pending.quantum,
+        } };
+    }
+
+    fn observes(self: TurnState, pumped: bool) bool {
+        if (self != .some or self.some.control != .none) return false;
+        return !pumped or self.some.quantum == 0;
+    }
+};
 const Terminal = struct { outcome: [32]u8, checkpoint: [32]u8 };
 
 const Lane = struct {
@@ -573,7 +598,7 @@ const Run = struct {
             .begin => |request| {
                 const begun = root.begin(request.value());
                 try self.noteDone(index, begun);
-                if (begun) |_| self.held = .{ .some = request.control } else |_| {}
+                if (begun) |_| self.held = TurnState.requested(request) else |_| {}
                 const kept = if (self.heap.freed) "turned released" else "turned kept";
                 try t.text(self.a, index, kept);
             },
@@ -662,7 +687,7 @@ const Run = struct {
         const before = self.held;
         if (request) |value| if (before == .none) {
             const payload = value.control == .reply or value.control == .cancel;
-            self.held = if (applied == .root and payload) .unknown else .{ .some = value.control };
+            self.held = if (applied == .root and payload) .unknown else TurnState.requested(value);
         };
         const attempt = if (request) |value|
             self.completed(root, output.allocator(), value)
@@ -675,29 +700,28 @@ const Run = struct {
                 return self.retried(index, root, request);
             }
             if (applied == .none and self.terminal != null) {
-                const refused: ?ControlKind = if (request) |turn_request| switch (before) {
-                    .none => turn_request.control,
-                    else => null,
-                } else switch (before) {
-                    .some => |control| control,
-                    else => null,
-                };
-                if (refused) |control| self.terminalRefusal(index, root, control, err);
+                const driving = if (request != null) before == .none else before == .some;
+                if (driving) self.terminalRefusal(index, root, err);
             }
             if (err == error.InvalidState and request == null and before == .none)
                 self.held = .none;
             return t.text(self.a, index, @errorName(err));
         };
+        return self.result(index, value, applied);
+    }
+
+    fn pumped(self: *const Run) bool {
+        return self.origin() == .selected or self.handed;
+    }
+
+    fn result(self: *Run, index: usize, value: ?evaluator.Turned, applied: Fault) !void {
         const turned = value orelse {
-            if (self.terminal != null and applied == .none)
-                self.violate(index, "a terminal root reported a pending turn");
-            return t.text(self.a, index, "pending");
+            if (self.terminal != null and applied == .none and
+                (!self.pumped() or !self.held.observes(true)))
+                self.violate(index, "a terminal root reported an unexpected pending turn");
+            return self.transcript.text(self.a, index, "pending");
         };
-        const control: ?ControlKind = switch (self.held) {
-            .some => |control| control,
-            else => null,
-        };
-        try self.published(index, control, turned, applied);
+        try self.published(index, turned, applied);
     }
 
     fn completed(
@@ -727,34 +751,28 @@ const Run = struct {
                 error.InvalidState => {},
                 else => return t.text(self.a, index, @errorName(err)),
             };
-            if (self.held == .none) self.held = .{ .some = value.control };
+            if (self.held == .none) self.held = TurnState.requested(value);
             self.lane.launched.witness.pace(std.math.maxInt(u64));
             defer self.lane.launched.witness.pace(self.pace);
             const turned = finished(root, self.a) catch |err|
                 return t.text(self.a, index, @errorName(err));
-            return self.published(index, value.control, turned, .none);
+            return self.published(index, turned, .none);
         }
         const stepped_once = root.step(self.a) catch |err|
             return t.text(self.a, index, @errorName(err));
-        const turned = stepped_once orelse return t.text(self.a, index, "pending");
-        const control: ?ControlKind = switch (self.held) {
-            .some => |control| control,
-            else => null,
-        };
-        try self.published(index, control, turned, .none);
+        try self.result(index, stepped_once, .none);
     }
 
     fn published(
         self: *Run,
         index: usize,
-        control: ?ControlKind,
         turned: evaluator.Turned,
         applied: Fault,
     ) !void {
         const outcome = digest(turned.outcome);
         const checkpoint = digest(turned.checkpoint);
         if (self.terminal) |terminal| if (applied == .none) {
-            if (self.origin() == .selected or control != .none)
+            if (!self.held.observes(self.pumped()))
                 self.violate(index, "a terminal root published a turn its kind refuses");
             if (!std.mem.eql(u8, &terminal.outcome, &outcome) or
                 !std.mem.eql(u8, &terminal.checkpoint, &checkpoint))
@@ -783,15 +801,14 @@ const Run = struct {
         self: *Run,
         index: usize,
         root: *evaluator.Root,
-        control: ControlKind,
         err: anyerror,
     ) void {
         if (err != error.InvalidState) {
             self.violate(index, "a terminal root refused a turn with another error");
             return;
         }
-        if (self.origin() == .program and control == .none)
-            self.violate(index, "a published terminal root refused a turn without control");
+        if (self.held.observes(self.pumped()))
+            self.violate(index, "a terminal root refused an allowed observation");
         if (root.awaitingPublication())
             self.violate(index, "a refused terminal turn left a cut awaiting publication");
     }
@@ -829,7 +846,8 @@ const Run = struct {
         const capsule = self.capsules.items[self.capsules.items.len - 1];
         const root = self.restored(capsule) catch |err|
             return self.transcript.text(self.a, index, @errorName(err));
-        self.adopt(root, capsule.runtime, .{ .some = controlKind(capsule.pending.control) });
+        self.adopt(root, capsule.runtime, TurnState.retained(capsule.pending));
+        self.terminal = capsule.terminal;
         self.handed = true;
         try self.transcript.text(self.a, index, "restored");
     }
@@ -848,8 +866,13 @@ const Run = struct {
     }
 
     fn suspended(self: *Run, root: *evaluator.Root, suspension: evaluator.Suspension) !Capsule {
+        if (self.held == .some) {
+            try std.testing.expectEqual(self.held.some.control, controlKind(suspension.control));
+            try std.testing.expectEqual(self.held.some.quantum, suspension.quantum);
+        }
         self.handed = true;
         return .{
+            .terminal = self.terminal,
             .bytes = try self.a.dupe(u8, suspension.capsule),
             .pending = .{
                 .control = try ownedControl(self.a, suspension.control),
@@ -870,7 +893,7 @@ const Run = struct {
             const suspension = retained catch |err| return t.text(self.a, index, @errorName(err));
             defer suspension.deinit(self.a);
             parked = try self.suspended(root, suspension);
-            self.held = .{ .some = controlKind(suspension.control) };
+            self.held = TurnState.retained(parked.?.pending);
         }
         if (self.mode == .kept) return t.text(self.a, index, "parked");
         root.retire() catch |err| return t.text(self.a, index, @errorName(err));
@@ -1420,6 +1443,155 @@ test "executor transcripts agree across core direct and lockstep" {
         std.debug.print("law failed with error.{s}\n", .{@errorName(err)});
         return err;
     };
+}
+
+test "executor transcripts agree on terminal requests at zero quantum" {
+    var env = try Env.init(std.testing.allocator);
+    defer env.deinit();
+    const start: Op = .{ .start = .selected };
+    const run = complete(.none, 256, .none);
+    const finish = complete(.resume_yield, 256, .none);
+    const observe = complete(.none, 0, .none);
+    const begin: Op = .{ .begin = req(.none, 0) };
+    const step: Op = .{ .step = .none };
+    const refused = "InvalidState";
+    try expectTerminalWalk(
+        &env,
+        .plain,
+        &.{ .{ .start = .program }, run, finish, observe },
+        &.{ "started", "yielded", "completed", "completed" },
+    );
+    try expectTerminalWalk(
+        &env,
+        .plain,
+        &.{ start, run, finish, observe, begin, step, .retain },
+        &.{ "started", "yielded", "completed", "completed", "ok", "pending", "retained" },
+    );
+    try expectTerminalWalk(
+        &env,
+        .plain,
+        &.{ start, run, observe, finish, begin, step, begin },
+        &.{ "started", "yielded", "yielded", "completed", "ok", "pending", refused },
+    );
+    try expectTerminalWalk(
+        &env,
+        .plain,
+        &.{ start, complete(.cancel, 256, .none), .reload, observe },
+        &.{ "started", "cancelled", "reloaded", "cancelled" },
+    );
+    try expectTerminalWalk(
+        &env,
+        .finish,
+        &.{
+            start,   run,      .{ .begin = req(.resume_yield, 256) }, .retain,
+            .retire, .restore, step,                                  observe,
+        },
+        &.{
+            "started", "yielded",  "ok",        "retained",
+            "retired", "restored", "completed", "completed",
+        },
+    );
+    try expectTerminalWalk(
+        &env,
+        .finish,
+        &.{ start, run, finish, begin, .retain, .retire, .restore, step, observe },
+        &.{
+            "started", "yielded",  "completed", "ok",        "retained",
+            "retired", "restored", "completed", "completed",
+        },
+    );
+    try terminalControls(&env);
+    for (&env.lanes) |*lane| try terminalObservation(lane);
+}
+
+fn terminalControls(env: *Env) !void {
+    const run = complete(.none, 256, .none);
+    const finish = complete(.resume_yield, 256, .none);
+    const step: Op = .{ .step = .none };
+    const refused = "InvalidState";
+    for ([_]Origin{ .program, .selected }) |origin| {
+        const start: Op = .{ .start = origin };
+        for (std.enums.values(ControlKind)) |control| {
+            for (quanta) |quantum| {
+                const turn = complete(control, quantum, .none);
+                if (control == .none and (origin == .program or quantum == 0)) {
+                    try expectTerminalWalk(
+                        env,
+                        .plain,
+                        &.{ start, run, finish, turn, turn },
+                        &.{ "started", "yielded", "completed", "completed", "completed" },
+                    );
+                    continue;
+                }
+                try expectTerminalWalk(
+                    env,
+                    .plain,
+                    &.{
+                        start,   run,                         finish, turn, .awaiting, step,
+                        .retain, .{ .begin = req(.none, 0) },
+                    },
+                    &.{
+                        "started",      "yielded", "completed", refused,
+                        "not awaiting", refused,   refused,     refused,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn terminalObservation(lane: *Lane) !void {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try lane.launched.roots.startSelected(
+        a,
+        @splat(1),
+        .of(&yielding_image),
+        .{ .initial_args = start_args },
+        lane.foreign,
+        .reference,
+    );
+    defer discardFlooredRoot(root);
+    _ = try root.complete(scratch, req(.none, 256).value());
+    const done = try root.complete(scratch, req(.resume_yield, 256).value());
+    const checkpoint = digest(done.checkpoint);
+    const outcome = digest(done.outcome);
+    const before = try evaluator.rootDriver(root).runtimeBinding();
+    const again = try root.complete(scratch, req(.none, 0).value());
+    try std.testing.expectEqual(checkpoint, digest(again.checkpoint));
+    try std.testing.expectEqual(outcome, digest(again.outcome));
+    const observed = switch (try evaluator.rootDriver(root).runtimeObservation(scratch)) {
+        .ok => |value| value,
+        .refused => return error.ObservationRefused,
+    };
+    try std.testing.expectEqual(before.guest_revision, observed.binding.guest_revision);
+    try std.testing.expectEqual(0, observed.guest_work);
+    try std.testing.expect(observed.binding.generation != before.generation);
+}
+
+fn expectTerminalWalk(
+    env: *Env,
+    mode: Mode,
+    ops: []const Op,
+    expected: []const []const u8,
+) !void {
+    try std.testing.expectEqual(ops.len, expected.len);
+    for (0..forms.len) |form| {
+        var arena = std.heap.ArenaAllocator.init(env.a);
+        defer arena.deinit();
+        const transcript = try transcribe(env, arena.allocator(), form, ops, mode, small_pace);
+        var index: usize = 0;
+        for (transcript.entries.items) |*entry| {
+            if (index == expected.len) break;
+            if (entry.op != index) continue;
+            try std.testing.expectEqualStrings(expected[index], entry.slice());
+            index += 1;
+        }
+        try std.testing.expectEqual(expected.len, index);
+        try std.testing.expect(transcript.violation == null);
+    }
 }
 
 const CertifiedCapture = struct {
