@@ -17754,14 +17754,28 @@ fn capturedCleanupController(b: *source.Builder) !source.Module {
     return handoffCleanupController(b, .once);
 }
 
+const CleanupInbox = native.inbox.Reply(Reconstruction.Types.Message);
+
+fn interactionCleanupController(
+    b: *source.Builder,
+    original: source.Module,
+    question: bool,
+) !source.Module {
+    const result = if (question) try b.scalar(bool) else try contracts.schema(CleanupInbox, b);
+    const effect = try b.effect(.{
+        .identity = if (question) "controller/1/question" else "controller/1/inbox",
+        .payload = original.failure,
+        .result = result,
+        .external = false,
+    });
+    return protectController(b, original, effect, try b.constant(void, {}), false);
+}
+
 fn handoffCleanupController(
     b: *source.Builder,
     mode: enum { once, twice, denied },
 ) !source.Module {
     const original = try Reconstruction.controller(b, false, false);
-    const body = b.functions.items[@intCast(original.entry)];
-    const input = b.variables.items[@intCast(body.parameters[0])];
-    const unit = original.failure;
     const deliberate: Id = 0;
     const operation = b.effects.items[deliberate];
     const Payload = struct { proposal: Reconstruction.Proposal, carry: Reconstruction.Direct };
@@ -17786,30 +17800,49 @@ fn handoffCleanupController(
             },
         }),
     });
-    const info = try @import("horos").source.library.cleanup.exitInfo(b, unit);
-    const cleanup = try b.declare(&.{info}, unit, &.{deliberate}, &.{});
+    return protectController(b, original, deliberate, payload, mode == .twice);
+}
+
+fn protectController(
+    b: *source.Builder,
+    original: source.Module,
+    effect: Id,
+    payload: Id,
+    twice: bool,
+) !source.Module {
+    const body = b.functions.items[@intCast(original.entry)];
+    const input = b.variables.items[@intCast(body.parameters[0])];
+    const unit = original.failure;
+    const info = try horos.source.library.cleanup.exitInfo(b, unit);
+    const effects = try b.allocator().dupe(Id, &.{effect});
+    const operation = b.effects.items[@intCast(effect)];
+    const cleanup = try b.declare(&.{info}, unit, effects, &.{});
     var finish = try b.bind(
         try b.variable(operation.result),
-        try b.term(.{ .perform = .{ .effect = deliberate, .payload = payload } }),
+        try b.term(.{ .perform = .{ .effect = effect, .payload = payload } }),
         try b.pure(try b.constant(void, {})),
     );
-    if (mode == .twice) finish = try b.bind(
+    if (twice) finish = try b.bind(
         try b.variable(operation.result),
-        try b.term(.{ .perform = .{ .effect = deliberate, .payload = payload } }),
+        try b.term(.{ .perform = .{ .effect = effect, .payload = payload } }),
         finish,
     );
     try b.define(cleanup, finish);
     const body_type = try b.schema(.{ .internal = .{ .computation = .{
         .parameters = &.{input},
         .result = body.result,
-        .effects = &.{deliberate},
+        .effects = body.effects,
     } } });
     const cleanup_type = try b.schema(.{ .internal = .{ .computation = .{
         .parameters = &.{info},
         .result = unit,
-        .effects = &.{deliberate},
+        .effects = effects,
     } } });
-    const entry = try b.declare(&.{input}, body.result, &.{deliberate}, &.{});
+    const all = if (std.mem.indexOfScalar(Id, body.effects, effect) != null)
+        body.effects
+    else
+        try std.mem.concat(b.allocator(), Id, &.{ body.effects, effects });
+    const entry = try b.declare(&.{input}, body.result, all, &.{});
     try b.define(entry, try b.term(.{ .protect = .{
         .body = try b.lambda(original.entry, body_type),
         .cleanup = try b.lambda(cleanup, cleanup_type),
@@ -19969,6 +20002,8 @@ pub const ReconstructionCase = enum {
     adopt_body,
     adopt_boot,
     adopt_denied_offer,
+    adopt_question,
+    adopt_inbox,
     adopt_unsent_failed,
     adopt_ready_failed,
     adopt_unsent,
@@ -19983,6 +20018,10 @@ pub const ReconstructionCase = enum {
     cancel_after_fold,
     dispatch_cancel,
     cleanup_identity,
+
+    fn interaction(self: ReconstructionCase) bool {
+        return self == .adopt_question or self == .adopt_inbox;
+    }
 
     fn missingView(self: ReconstructionCase) bool {
         return self == .residual_missing_read or self == .residual_missing_wait;
@@ -22746,10 +22785,19 @@ fn reconstructionRegistry(
     };
     var model = ReconstructionModel.declaration(scenario == .plain_unknown_trial);
     if (recover and scenario == .adopt_body) model.recovery = guestRecovery();
+    if (scenario == .adopt_question) cleanup_declaration = native.registry.controllerImport(
+        .question,
+        native.question(void, bool, .{
+            .identity = WaitQuestion.identity,
+            .resource_role = "user",
+            .answer_schema_id = "wait-answer",
+        }, WaitQuestion.present),
+    );
+    const inbox = native.inbox.declaration(Reconstruction.Types.Message);
     const handlers = try native.Registry.init(a, &.{
         model,
         cleanup_declaration,
-        native.inbox.declaration(Reconstruction.Types.Message),
+        if (scenario == .adopt_inbox) native.registry.controllerImport(.inbox, inbox) else inbox,
         native.registry.controllerImport(.workspace, .{
             .identity = "fixture.reconstruction.workspace",
             .resource_role = "workspace",
@@ -22871,6 +22919,14 @@ test "WORK-C09 cleanup adoption before natural exit" {
     try reconstructionContinuity(null, .adopt_body);
 }
 
+test "WORK-C09 retired controller presents a fresh question" {
+    try reconstructionContinuity(null, .adopt_question);
+}
+
+test "WORK-C09 retired controller polls its inbox" {
+    try reconstructionContinuity(null, .adopt_inbox);
+}
+
 test "WORK-C07 authored controller boot yields across restart and allows a peer to run" {
     try reconstructionContinuity(null, .adopt_boot);
 }
@@ -22916,7 +22972,7 @@ fn deniedBootCase(scenario: ReconstructionCase) bool {
 
 fn adoptionDuringExit(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .adopt_body, .adopt_boot, .adopt_denied_offer => true,
+        .adopt_body, .adopt_boot, .adopt_denied_offer, .adopt_question, .adopt_inbox => true,
         .adopt_unsent_failed, .adopt_ready_failed, .adopt_unsent, .adopt_ready => true,
         .adopt_handoff, .adopt_handoff_reopen, .adopt_handoff_again, .adopt_handoff_full => true,
         else => deniedBootCase(scenario),
@@ -23050,7 +23106,7 @@ fn beginAdoption(
     const task = (try service.submit(a, "adopt", .{ .items = &.{2} })).receipt.task;
     var indexed: []const u8 = undefined;
     const fail = scenario == .adopt_unsent_failed or scenario == .adopt_ready_failed;
-    try reconstructionPrograms(service, a, a, .held_cleanup, fail, task, programs, &indexed);
+    try reconstructionPrograms(service, a, a, scenario, fail, task, programs, &indexed);
     const selection = if (code) |root| try service.workspaceInstallRoot(
         a,
         task,
@@ -23095,7 +23151,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     const rearm = scenario == .adopt_ready_failed or scenario == .adopt_ready or
         (guest != null and guest.?.rearm);
     const body = scenario == .adopt_body or scenario == .adopt_denied_offer or
-        scenario == .adopt_boot or deniedBootCase(scenario);
+        scenario == .adopt_boot or deniedBootCase(scenario) or scenario.interaction();
     const first = try adoptionHandoff(service, a, task, !body);
     const by_model = scenario == .adopt_handoff or scenario == .adopt_handoff_reopen or
         scenario == .adopt_handoff_again or scenario == .adopt_handoff_full;
@@ -23145,10 +23201,10 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     try std.testing.expect(replay.get("replayed").?.bool);
     try std.testing.expectEqualStrings("accepted", replay.get("disposition").?.string);
     if (scenario == .adopt_denied_offer) return RetiredCleanup.deniedOffer(fixture, after, op);
+    if (scenario.interaction()) return RetiredCleanup.interact(fixture, open, owner, after, op);
     if (refused) return;
     if (guest) |walk| return walk.run(fixture, open, owner, op, programs);
-    if (scenario == .adopt_body)
-        try RetiredCleanup.run(fixture, open, owner, after, op, command);
+    if (scenario == .adopt_body) try RetiredCleanup.run(fixture, open, owner, after, op, command);
 }
 
 fn convertedController(f: anytype) !native.testing.state.ControllerSuccession {
@@ -23586,6 +23642,248 @@ const RetiredCleanup = struct {
         const decoded = (try data.invocation.decode(data.invocation.Request, a, raw)).value;
         try std.testing.expectEqualDeep(pending.request, decoded.request_identity);
         return decoded;
+    }
+
+    fn interact(
+        f: anytype,
+        open: *bool,
+        owner: anytype,
+        after: native.testing.state.Task,
+        op: Succession,
+    ) !void {
+        const a = f.scratch;
+        const service = f.service;
+        const asking = owner.source_owner.*.registry.*.environment.scenario.* == .adopt_question;
+        const original = op.operator_admission.?.occurrence;
+        const pending = try presentInteraction(f, op, asking);
+        const message = if (asking) null else try checkEmptyPoll(f, pending);
+        try exportGuestWorkspace(service, a, f.task);
+        const next = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+        const root = for (0..256) |_| {
+            const current = (try service.task(a, f.task)).value;
+            try std.testing.expectEqualDeep(after.controller, current.controller);
+            try std.testing.expectEqual(after.controller_epoch, current.controller_epoch);
+            if (current.terminal()) break current;
+            const step = try service.pump(a);
+            if (step != .work) continue;
+            const work = step.work;
+            try std.testing.expect(work.subject_residual == null);
+            if (work.entry.declaration.inference)
+                try expectActiveInference(f, after, original, work);
+            try service.acquire(a, work, if (work.entry.declaration.inference) next else &.{});
+        } else return error.SuccessorStalled;
+        try std.testing.expectEqual(.completed, root.outcome_kind);
+        if (message) |saved| {
+            try checkDelivery(f, saved);
+        } else {
+            try std.testing.expect(!try service.taskCleanupComplete(a, root));
+            try exportGuestWorkspace(service, a, f.task);
+            try reopenAdoption(f, open, owner);
+            try waitingControls(f, pending);
+            try answerQuestion(f, (try service.task(a, f.task)).value, pending);
+        }
+        for (0..128) |_| {
+            const current = (try service.task(a, f.task)).value;
+            try std.testing.expectEqualDeep(root.checkpoint, current.checkpoint);
+            try std.testing.expectEqualDeep(root.outcome, current.outcome);
+            try std.testing.expectEqual(root.schedule, current.schedule);
+            if (try service.taskCleanupComplete(a, current)) break;
+            try std.testing.expect(try service.pump(a) != .work);
+        } else return error.UnfinishedRetiredCleanup;
+        const row = try read(f, op.residual.?);
+        try std.testing.expectEqual(.cancelled, row.outcome_kind);
+        try std.testing.expect(row.current_occurrence == null);
+        const done = try trialOccurrence(service, a, f.task, pending.id);
+        try std.testing.expect(done.state == .admitted and done.state.admitted == .reply);
+        try std.testing.expectEqualDeep(pending.request, done.request);
+        try std.testing.expectEqualDeep(pending.residual, done.residual);
+        if (asking) {
+            const reply = done.state.admitted.reply;
+            const question = pending.state.awaiting.question;
+            try std.testing.expectEqualDeep(question, reply.answer.?.question);
+            try std.testing.expect(try interactionReply(bool, f, done, reply.reply));
+        } else {
+            try std.testing.expectEqualDeep(pending.state.settled_reply, done.state.admitted.reply);
+        }
+        var cancelled = original;
+        cancelled.state = .{ .admitted = .{ .cancelled = null } };
+        const prior = try trialOccurrence(service, a, f.task, original.id);
+        try std.testing.expectEqualDeep(cancelled, prior);
+        if (!asking) try rejectDetachedPoll(f, done);
+        try exportGuestWorkspace(service, a, f.task);
+    }
+
+    fn rejectDetachedPoll(f: anytype, done: Occ) !void {
+        const a = f.scratch;
+        const db = &f.namespace.store;
+        const Route = native.workspace.ExecutionRoute;
+        var route = try reconstructionRecord(Route, f, a, "execution_route", done.id);
+        var copy = done;
+        copy.id[0] ^= 1;
+        route.id = copy.id;
+        try db.begin();
+        defer db.rollback();
+        const body = try db.putObject(try contracts.encodeOwned(Occ, a, copy));
+        try db.database.run("INSERT INTO records VALUES('occurrence',?,?,?)", &.{
+            .{ .blob = &copy.id }, .{ .blob = &f.task }, .{ .blob = &body.digest },
+        });
+        try db.createRecord(Route, "execution_route", route.id, f.task, route);
+        try std.testing.expectError(error.InvalidArchive, f.service.validateWorkspace(a, f.task));
+    }
+
+    fn waitingControls(f: anytype, pending: Occ) !void {
+        const id = pending.residual.?;
+        var expected = try read(f, id);
+        inline for (.{ .park, .advance, .cancel }) |action| {
+            try GuestHistory.issueControl(f, expected, action, "waiting-" ++ @tagName(action));
+            expected.control_revision += 1;
+            try std.testing.expectEqualDeep(expected, try read(f, id));
+            const saved = try trialOccurrence(f.service, f.scratch, f.task, pending.id);
+            try std.testing.expectEqualDeep(pending, saved);
+        }
+    }
+
+    fn presentInteraction(f: anytype, op: Succession, asking: bool) !Occ {
+        const a = f.scratch;
+        const service = f.service;
+        const row = for (0..128) |_| {
+            const current = try read(f, op.residual.?);
+            if (current.cancellation_applied and current.current_occurrence != null) break current;
+            try pumpCancellationSubject(f, a, current.id);
+        } else return error.MissingRetiredInteraction;
+        const ready = try trialOccurrence(service, a, f.task, row.current_occurrence.?);
+        try std.testing.expect(ready.state == .ready);
+        try std.testing.expectEqualDeep(row.id, ready.residual.?);
+        try std.testing.expect(!contracts.eql(op.operator_admission.?.occurrence.id, ready.id));
+        const req = try request(f, ready);
+        try std.testing.expectEqualStrings(
+            if (asking) "protean.controller/1/question" else "protean.controller/1/inbox",
+            req.binding.semantic_identity,
+        );
+        if (!asking) _ = try service.message(a, "for-successor", f.task, .{ .bytes = "hello" });
+        const before = (try service.task(a, f.task)).value;
+        try pumpCancellationSubject(f, a, row.id);
+        const root = (try service.task(a, f.task)).value;
+        try std.testing.expectEqual(before.schedule, root.schedule);
+        try std.testing.expectEqualDeep(before.checkpoint, root.checkpoint);
+        try std.testing.expectEqualDeep(before.current_occurrence, root.current_occurrence);
+        try std.testing.expectEqualDeep(before.messages, root.messages);
+        const current = try read(f, row.id);
+        try std.testing.expectEqualDeep(row.current_occurrence, current.current_occurrence);
+        try std.testing.expectEqualDeep(row.checkpoint, current.checkpoint);
+        try std.testing.expectEqual(null, current.blocker);
+        const pending = try trialOccurrence(service, a, f.task, ready.id);
+        if (asking) {
+            try std.testing.expectEqual(.parked, current.schedule);
+            try std.testing.expect(pending.state == .awaiting);
+        } else {
+            try std.testing.expectEqual(.queued, current.schedule);
+            try std.testing.expect(pending.state == .settled_reply);
+        }
+        return pending;
+    }
+
+    fn interactionReply(comptime T: type, f: anytype, pending: Occ, id: Digest) !T {
+        const raw = try f.namespace.store.acquiredObject(f.scratch, id, null);
+        const reply = (try data.invocation.decode(data.invocation.Result, f.scratch, raw)).value;
+        try std.testing.expectEqualDeep(pending.request, reply.request_identity);
+        return (try contracts.decodeOwned(T, f.scratch, reply.value)).value;
+    }
+
+    const Message = native.testing.state.Message;
+
+    fn checkEmptyPoll(f: anytype, pending: Occ) !Message {
+        const reply = pending.state.settled_reply.reply;
+        const inbox = try interactionReply(CleanupInbox, f, pending, reply);
+        try std.testing.expect(inbox == .empty);
+        const queue = (try f.service.task(f.scratch, f.task)).value.messages.items;
+        try std.testing.expectEqual(1, queue.len);
+        const saved = try reconstructionRecord(Message, f, f.scratch, "message", queue[0]);
+        try std.testing.expectEqual(.queued, saved.disposition);
+        try std.testing.expect(saved.occurrence == null);
+        return saved;
+    }
+
+    fn checkDelivery(f: anytype, queued: Message) !void {
+        const a = f.scratch;
+        const saved = try reconstructionRecord(Message, f, a, "message", queued.id);
+        try std.testing.expectEqual(.consumed, saved.disposition);
+        try std.testing.expectEqualDeep(queued.value, saved.value);
+        const poll = try trialOccurrence(f.service, a, f.task, saved.occurrence.?);
+        try std.testing.expect(poll.residual == null and poll.work == null);
+        try std.testing.expect(poll.state == .admitted and poll.state.admitted == .reply);
+        const result = try interactionReply(CleanupInbox, f, poll, poll.state.admitted.reply.reply);
+        try std.testing.expect(result == .message);
+        const id = std.fmt.bytesToHex(saved.id, .lower);
+        try std.testing.expectEqualStrings(&id, result.message.id.bytes);
+        try std.testing.expectEqualStrings("hello", result.message.value.bytes);
+    }
+
+    fn answerQuestion(f: anytype, root: native.testing.state.Task, pending: Occ) !void {
+        const a = f.scratch;
+        const json = native.json;
+        const service = f.service;
+        const task = f.task;
+        const waiting = pending.state.awaiting;
+        const id = pending.residual.?;
+        var client: native.client.Client(Reconstruction.Types) = .{ .service = f.service };
+        try std.testing.expectEqualDeep(pending, try trialOccurrence(service, a, task, pending.id));
+        const status = try operatorStatus(&client, a, f.task, id, .residual);
+        const q = status.object.get("question").?;
+        try std.testing.expect(q == .object);
+        const question = q.object.get("question_id").?;
+        const selected = try native.client.identifier(32, question);
+        try std.testing.expectEqualDeep(waiting.question, selected);
+        const prompt = q.object.get("prompt").?.string;
+        try std.testing.expectEqualStrings("Continue after the amendment?", prompt);
+        var params = json.object();
+        try json.put(a, &params, "task_id", status.object.get("task_id").?);
+        const unselected = try client.call(a, .@"task.status", params);
+        try std.testing.expect(unselected.object.get("question").? == .null);
+        try json.put(a, &params, "client_operation_id", json.string("answer-cleanup"));
+        try json.put(a, &params, "question_id", question);
+        try json.put(a, &params, "question_revision", q.object.get("question_revision").?);
+        var answer = json.object();
+        try json.put(a, &answer, "schema_id", q.object.get("answer_schema_id").?);
+        try json.put(a, &answer, "value", .{ .bool = true });
+        try json.put(a, &params, "answer", answer);
+        var wrong = pending.request;
+        wrong[0] ^= 1;
+        const digest = std.fmt.bytesToHex(wrong, .lower);
+        try json.put(a, &params, "request_digest", json.string(&digest));
+        try std.testing.expectError(
+            error.StaleInteraction,
+            client.call(a, .@"task.respond", params),
+        );
+        try std.testing.expectEqualDeep(pending, try trialOccurrence(service, a, task, pending.id));
+        try json.put(a, &params, "request_digest", q.object.get("request_digest").?);
+        {
+            service.profile.authority.revoked = true;
+            defer service.profile.authority.revoked = false;
+            try std.testing.expectError(error.Denied, client.call(a, .@"task.respond", params));
+        }
+        const first = (try client.call(a, .@"task.respond", params)).object;
+        try std.testing.expect(!first.get("replayed").?.bool);
+        try std.testing.expectEqualStrings("answer_acquired", first.get("disposition").?.string);
+        try std.testing.expectEqualStrings(question.string, first.get("question_id").?.string);
+        const active = try read(f, id);
+        try std.testing.expectEqual(.queued, active.schedule);
+        try std.testing.expectEqualDeep(pending.id, active.current_occurrence.?);
+        const current = (try f.service.task(a, f.task)).value;
+        try std.testing.expectEqual(root.schedule, current.schedule);
+        try std.testing.expectEqual(root.revision + 1, current.revision);
+        const answered = try trialOccurrence(service, a, task, pending.id);
+        try std.testing.expect(answered.state == .settled_reply);
+        try std.testing.expectEqualDeep(waiting.attempt, answered.state.settled_reply.attempt);
+        const replay = (try client.call(a, .@"task.respond", params)).object;
+        try std.testing.expect(replay.get("replayed").?.bool);
+        inline for (.{ "receipt_id", "receipt_revision", "question_id" }) |field| {
+            const saved = first.get(field).?.string;
+            try std.testing.expectEqualStrings(saved, replay.get(field).?.string);
+        }
+        try std.testing.expectEqualDeep(current, (try f.service.task(a, f.task)).value);
+        try std.testing.expectEqualDeep(active, try read(f, id));
+        try exportGuestWorkspace(f.service, a, f.task);
     }
 
     fn deniedOffer(f: anytype, after: native.testing.state.Task, op: Succession) !void {
@@ -24391,7 +24689,7 @@ const GuestHistory = struct {
         try std.testing.expectEqualDeep(before, after);
     }
 
-    fn control(f: anytype, row: Residual, action: Guest.Action, key: []const u8) !void {
+    fn issueControl(f: anytype, row: Residual, action: Guest.Action, key: []const u8) !void {
         const a = f.scratch;
         const expected: contracts.workspace.Expected = .{
             .work = try workspaceRef(a, .residual, row.id),
@@ -24406,6 +24704,11 @@ const GuestHistory = struct {
         } };
         const result = try f.service.workspaceCommand(a, key, f.task, command);
         try std.testing.expectEqual(.observed, result.disposition);
+    }
+
+    fn control(f: anytype, row: Residual, action: Guest.Action, key: []const u8) !void {
+        const a = f.scratch;
+        try issueControl(f, row, action, key);
         for (0..128) |_| {
             const current = try RetiredCleanup.read(f, row.id);
             if (current.schedule == .parked) {
@@ -24698,6 +25001,14 @@ fn reconstructionInitialSource(
     scenario: ReconstructionCase,
     cleanup_command: ?contracts.workspace.Command,
 ) ![]const u8 {
+    if (scenario.interaction()) return native.source_records.encode(
+        scratch,
+        try interactionCleanupController(
+            source_builder,
+            try Reconstruction.controller(source_builder, false, false),
+            scenario == .adopt_question,
+        ),
+    );
     if (scenario == .residual_wait_child)
         return native.source_records.encode(scratch, try ChildResumeWait.initial(source_builder));
     if (scenario == .adopt_handoff_again or scenario == .adopt_denied_offer)
@@ -29317,6 +29628,18 @@ fn reconstructionRegistryOwner(environment: anytype) !void {
     defer handlers.deinit();
     var imports: [3]contracts.controller.Signature = undefined;
     const contract = try reconstructionContract(environment.scratch.*, &imports);
+    if (environment.scenario.*.interaction()) {
+        const ask = environment.scenario.* == .adopt_question;
+        const a = environment.scratch.*;
+        imports[1] = .{
+            .import = if (ask) .question else .inbox,
+            .payload = .{ .bytes = try native.values.schemaBytes(void, a) },
+            .result = .{ .bytes = if (ask)
+                try native.values.schemaBytes(bool, a)
+            else
+                try native.values.schemaBytes(CleanupInbox, a) },
+        };
+    }
     try reconstructionSourceOwner(.{
         .handlers = &handlers,
         .contract = &contract,
@@ -31314,7 +31637,9 @@ fn reconstructionPrograms(
         );
         const text = try native.source_records.encode(
             scratch,
-            if (i == 0 and scenario == .residual_wait_cancel)
+            if (i == 0 and scenario == .adopt_inbox)
+                try interactionCleanupController(&b, module, false)
+            else if (i == 0 and scenario == .residual_wait_cancel)
                 try yieldingSuccessor(&b, module)
             else if (i == 0 and doubleYieldWait(scenario))
                 try yieldingSuccessor(&b, try yieldingSuccessor(&b, module))

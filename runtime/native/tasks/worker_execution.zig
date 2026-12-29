@@ -117,9 +117,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pending,
                     if (err == error.Denied) .denied else .missing_capability,
                 );
-            if (entry.declaration.kind != .leaf and
-                (pending.work != null or
-                    (pending.residual != null and entry.declaration.kind != .workspace)))
+            if (pending.work != null and entry.declaration.kind != .leaf)
                 return blockedOccurrence(self, a, initial, pending, .missing_capability);
             if (pending.residual != null and
                 !try permitsResidual(self, a, initial, pending, entry))
@@ -242,8 +240,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const event_bytes = try json.canonical(a, event_data);
             defer a.free(event_bytes);
             try event(self, value, .input_required, event_bytes);
+            try effectSchedule(self, a, value, pending, .parked, null);
             try persist(self, a, value.*, initial.revision, "question.awaiting", .preserve);
-            Scheduling.removeRoot(self, value.id);
+            Scheduling.withdraw(self, .{ .task = value.id, .residual = pending.residual });
             try retire(self, a);
             return .waiting;
         }
@@ -251,7 +250,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            value: state.Task,
+            value: *state.Task,
             pending: Occurrence,
             attempt: state.Digest,
         ) !Step {
@@ -261,7 +260,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (message_value) |*item| item.deinit();
             var input: InboxReply(Types.Message) = .empty;
             var message_name: [64]u8 = undefined;
-            if (value.messages.items.len != 0) {
+            if (pending.residual == null and value.messages.items.len != 0) {
                 message_decoded = try record(
                     self,
                     state.Message,
@@ -299,7 +298,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
-            value: state.Task,
+            value: *state.Task,
             pending: Occurrence,
             attempt: state.Digest,
             input: InboxReply(Types.Message),
@@ -327,7 +326,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .attempt = attempt,
                 .reply = reply.digest,
             });
-            try persist(self, a, value, initial.revision, "inbox.acquire", .preserve);
+            try effectSchedule(self, a, value, pending, .queued, null);
+            try persist(self, a, value.*, initial.revision, "inbox.acquire", .preserve);
             return .progressed;
         }
         fn dispatchLeaf(
@@ -526,7 +526,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     request,
                     request_bytes,
                 ),
-                .inbox => return dispatchInbox(self, a, root, value, pending, attempt),
+                .inbox => return dispatchInbox(self, a, root, &value, pending, attempt),
                 .leaf => return dispatchLeaf(
                     self,
                     a,

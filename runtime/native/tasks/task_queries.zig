@@ -339,21 +339,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             )) return error.Denied;
             return readFrozenInputs(a, decoded.value, &reader);
         }
-        pub fn pendingQuestion(
+        pub fn pendingControllerQuestion(
             self: *Self,
             a: std.mem.Allocator,
             id: state.TaskId,
+            residual: ?state.Digest,
         ) !?contracts.Decoded(state.Question) {
             var value = try task(self, a, id);
             defer value.deinit();
-            const current = value.value.current_occurrence orelse return null;
+            const current = if (residual) |selected| blk: {
+                var item = try Records.findResidual(self, a, id, selected) orelse
+                    return error.NotFound;
+                defer item.deinit();
+                if (!item.value.cancellation_applied) return null;
+                break :blk item.value.current_occurrence orelse return null;
+            } else value.value.current_occurrence orelse return null;
             var saved = try Records.read(self, a, .occurrence, current, id);
             defer saved.deinit();
-            const question_id = switch (saved.value.state) {
-                .awaiting => |waiting| waiting.question,
-                else => return null,
-            };
-            return try record(self, state.Question, a, "question", question_id, id);
+            const pending = saved.value;
+            if (pending.state != .awaiting) return null;
+            if (pending.work != null or !contracts.eql(pending.residual, residual) or
+                !same(&pending.id, &current) or !same(&pending.task, &id))
+                return error.CorruptState;
+            const question_id = pending.state.awaiting.question;
+            var question = try Records.read(self, a, .question, question_id, id);
+            errdefer question.deinit();
+            const q = question.value;
+            if (!same(&q.task, &id) or !same(&q.id, &question_id) or
+                !same(&q.occurrence, &current) or !same(&q.request_digest, &pending.request) or
+                !same(&q.pending_digest, &pending.state.awaiting.pending_digest) or
+                q.retired or q.answer != null) return error.CorruptState;
+            return question;
         }
         fn occurrenceInFlight(self: *const Self, task_id: state.TaskId, id: state.Digest) bool {
             const work = self.namespace.services.find(.{ .task = task_id }) orelse return false;

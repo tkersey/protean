@@ -484,6 +484,11 @@ const AdmissionFact = struct {
 const AdmissionFacts = std.AutoHashMap(u64, AdmissionFact);
 const EventPosition = struct { revision: u64, seq: u64 };
 const RecordEvents = std.AutoHashMap(state.Digest, EventPosition);
+const QuestionFact = struct {
+    cleanup: bool,
+    receipt: ?state.Digest,
+    published: bool = false,
+};
 
 fn admissionMethod(kind: state.EventType) ?state.Method {
     return switch (kind) {
@@ -572,10 +577,10 @@ const EventFacts = struct {
                 return null;
             },
             .input_required => try self.inputRequired(),
-            .input_accepted => try self.inputAccepted(),
             .message_queued, .message_consumed, .message_not_consumed => try self.messageFacts(),
             .imported => try self.imported(),
             .workspace => try self.workspace(),
+            .input_accepted,
             .workspace_progress,
             .workspace_read,
             .preparation,
@@ -734,19 +739,6 @@ const EventFacts = struct {
         self.record_id = id;
         const prompt = try self.store.object(self.a, question.prompt, null);
         return try state.questionData(self.a, question, prompt);
-    }
-    fn inputAccepted(self: *EventFacts) !?json.Value {
-        const fact = self.admission.?;
-        const id = fact.question orelse return error.InvalidArchive;
-        const reference = record(self.archive, .question, id) orelse return error.InvalidArchive;
-        const bytes = try self.store.object(self.a, reference, null);
-        const question = (try contracts.decodeOwned(state.Question, self.a, bytes)).value;
-        const receipt = question.receipt orelse return error.InvalidArchive;
-        if (question.answer == null or !same(
-            &storage.digest(try contracts.encodeOwned(state.Receipt, self.a, receipt)),
-            &fact.receipt,
-        )) return error.InvalidArchive;
-        return null;
     }
     fn messageFacts(self: *EventFacts) !?json.Value {
         var id: state.Digest = undefined;
@@ -924,7 +916,7 @@ const Inspection = struct {
     terminal: ?EventPosition = null,
     nonterminal_event: bool = false,
     pending_refusal: ?state.Digest = null,
-    questions: RecordEvents,
+    questions: std.AutoHashMap(state.Digest, QuestionFact),
     settlements: RecordEvents,
     event_next: u64,
     event_revision: u64 = 0,
@@ -1017,6 +1009,8 @@ const Inspection = struct {
                 if (item.state == .admitted) return error.CorruptState;
                 self.current = item;
             };
+        } else if (comptime same(kind, "question")) {
+            try self.questionFacts(item);
         } else if (comptime same(kind, "attempt")) {
             if (item.inference) {
                 self.inference_attempts = try std.math.add(u64, self.inference_attempts, 1);
@@ -1052,6 +1046,29 @@ const Inspection = struct {
                 item.source_revision >= self.value.revision)
                 return error.CorruptState;
         }
+    }
+    fn questionFacts(self: *Inspection, question: state.Question) !void {
+        const ref = record(self.archive, .occurrence, question.occurrence) orelse
+            return error.InvalidArchive;
+        const a = self.store.allocator;
+        const bytes = try self.store.object(a, ref, null);
+        defer a.free(bytes);
+        var saved = try contracts.decodeOwned(occurrence.Occurrence, a, bytes);
+        defer saved.deinit();
+        if (saved.value.residual) |id| {
+            if (saved.value.work != null or record(self.archive, .controller_residual, id) == null)
+                return error.InvalidArchive;
+        }
+        const receipt_digest = if (question.receipt) |receipt| digest: {
+            if (question.answer == null) return error.InvalidArchive;
+            const encoded = try contracts.encodeOwned(state.Receipt, a, receipt);
+            defer a.free(encoded);
+            break :digest storage.digest(encoded);
+        } else null;
+        try self.questions.put(question.id, .{
+            .cleanup = saved.value.residual != null,
+            .receipt = receipt_digest,
+        });
     }
     fn placementAction(self: *Inspection, item: storage.Record("placement_action")) !void {
         const p = @import("placement.zig");
@@ -1198,18 +1215,21 @@ const Inspection = struct {
             !self.value.terminal() and
             self.value.cancellation == null)
             return error.InvalidArchive;
-        switch (receipt.method) {
-            .submit,
-            .respond,
-            .message,
-            .@"resume",
-            .adopt,
-            => self.last_nonterminal_revision = @max(
-                self.last_nonterminal_revision,
-                receipt.revision,
-            ),
-            .cancel, .import_checkpoint, .workspace, .reconcile => {},
-        }
+        const needs_root = switch (receipt.method) {
+            .submit, .message, .@"resume", .adopt => true,
+            .respond => root: {
+                const id = receipt.question orelse return error.InvalidArchive;
+                const question = self.questions.get(id) orelse return error.InvalidArchive;
+                const digest = question.receipt orelse return error.InvalidArchive;
+                if (!same(&digest, &row.body.digest)) return error.InvalidArchive;
+                break :root !question.cleanup;
+            },
+            .cancel, .import_checkpoint, .workspace, .reconcile => false,
+        };
+        if (needs_root) self.last_nonterminal_revision = @max(
+            self.last_nonterminal_revision,
+            receipt.revision,
+        );
         const fact: AdmissionFact = .{
             .request_digest = receipt.request_digest,
             .method = receipt.method,
@@ -1237,12 +1257,7 @@ const Inspection = struct {
             if (admitted.found_existing) return error.InvalidArchive;
             admitted.value_ptr.* = receipt.revision;
         }
-        if (receipt.method == .respond and receipt.question == null) return error.InvalidArchive;
-        if (receipt.question) |id| if (record(
-            self.archive,
-            .question,
-            id,
-        ) == null) return error.InvalidArchive;
+        if (receipt.method != .respond and receipt.question != null) return error.InvalidArchive;
         if ((receipt.method == .reconcile) != (receipt.reconciliation != null))
             return error.InvalidArchive;
         if (receipt.reconciliation) |id| try self.reconciliationReceipt(receipt, id);
@@ -1329,17 +1344,14 @@ const Inspection = struct {
             admitted.event_seen = true;
         }
         const position: EventPosition = .{ .revision = row.revision, .seq = row.seq };
-        const records: ?*RecordEvents = switch (decoded.value.kind) {
-            .input_required => &self.questions,
-            .message_consumed, .message_not_consumed => &self.settlements,
-            else => null,
-        };
-        if (records) |index| {
-            const entry = try index.getOrPut(identity.?);
+        if (decoded.value.kind == .message_consumed or
+            decoded.value.kind == .message_not_consumed)
+        {
+            const entry = try self.settlements.getOrPut(identity.?);
             if (entry.found_existing) return error.InvalidArchive;
             entry.value_ptr.* = position;
         }
-        try self.eventPosition(decoded.value, position);
+        try self.eventPosition(decoded.value, position, identity);
         self.event_next += 1;
         self.event_revision = row.revision;
     }
@@ -1347,7 +1359,12 @@ const Inspection = struct {
         if (self.terminal != null) return error.InvalidArchive;
         self.nonterminal_event = true;
     }
-    fn eventPosition(self: *Inspection, event: state.Event, position: EventPosition) !void {
+    fn eventPosition(
+        self: *Inspection,
+        event: state.Event,
+        position: EventPosition,
+        identity: ?state.Digest,
+    ) !void {
         if (self.pending_refusal) |detail| {
             const child = try ChildBlock.read(self.store.allocator, self.store, event);
             if (!ChildBlock.matches(child, self.event_revision, detail)) try self.rootEvent();
@@ -1360,7 +1377,18 @@ const Inspection = struct {
                     return error.InvalidArchive;
                 self.terminal = position;
             },
-            // These are the only publications that may follow termination.
+            .input_required, .input_accepted => {
+                const id = if (event.kind == .input_required)
+                    identity.?
+                else
+                    self.admissions.get(event.revision).?.question.?;
+                const question = self.questions.getPtr(id) orelse return error.InvalidArchive;
+                if (event.kind == .input_required) {
+                    if (question.published) return error.InvalidArchive;
+                    question.published = true;
+                }
+                if (!question.cleanup) try self.rootEvent();
+            },
             .cancellation_requested,
             .imported,
             .message_not_consumed,
@@ -1457,7 +1485,7 @@ const Inspection = struct {
     }
     fn omittedRecord(self: *Inspection, row: state.ArchiveRecord, first_revision: u64) !u64 {
         if (row.kind == .question) {
-            if (!self.questions.contains(row.id)) return 1;
+            if (!self.questions.get(row.id).?.published) return 1;
         } else if (row.kind == .message) {
             const admitted = self.message_admissions.get(row.id) orelse return error.InvalidArchive;
             const bytes = try self.store.object(self.store.allocator, row.body, null);

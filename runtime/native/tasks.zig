@@ -259,8 +259,16 @@ pub fn Service(comptime Types: type) type {
             a: std.mem.Allocator,
             id: state.TaskId,
         ) !?contracts.Decoded(state.Question) {
+            return self.pendingControllerQuestion(a, id, null);
+        }
+        pub fn pendingControllerQuestion(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: state.TaskId,
+            residual: ?state.Digest,
+        ) !?contracts.Decoded(state.Question) {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);
-            return domain.pendingQuestion(self, a, id);
+            return domain.pendingControllerQuestion(self, a, id, residual);
         }
         pub fn status(self: *Self, a: std.mem.Allocator, value: state.Task) !Status {
             const domain = @import("tasks/task_queries.zig").Operations(Types, Self);

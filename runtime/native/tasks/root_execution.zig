@@ -268,10 +268,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .needs_capacity => return error.InvalidState,
             }
         }
-        fn consumeRootOccurrence(
+        pub fn retireQuestion(
             self: *Self,
             a: std.mem.Allocator,
-            value: *state.Task,
+            task_id: state.TaskId,
             prior: occurrence.Occurrence,
         ) !void {
             const question_id: ?state.Digest = switch (prior.state.admitted) {
@@ -280,11 +280,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .disposed, .cancelled_unknown => null,
             };
             if (question_id) |id| {
-                var saved = try record(self, state.Question, a, "question", id, value.id);
+                var saved = try record(self, state.Question, a, "question", id, task_id);
                 defer saved.deinit();
                 saved.value.retired = true;
-                try store(self).putRecord(state.Question, "question", id, value.id, saved.value);
+                try store(self).putRecord(state.Question, "question", id, task_id, saved.value);
             }
+        }
+        fn consumeRootOccurrence(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: *state.Task,
+            prior: occurrence.Occurrence,
+        ) !void {
+            try retireQuestion(self, a, value.id, prior);
             if (value.messages.items.len != 0) {
                 const message_id = value.messages.items[0];
                 var saved =

@@ -534,6 +534,14 @@ committed handoff receives the recorded response once, without another
 adoption. An explicit operator replacement returns the response with
 `ControllerSuperseded`. No residual can select a controller.
 
+The successor owns the task inbox. A retired controller polling during cleanup
+receives an empty reply even when messages are queued. It can still ask a fresh
+question. Select its `residual_id` in `task.status` to see that question, then
+use `task.respond` with the returned question ID, revision and request digest.
+The service checks current permissions for the issuing controller. The answer
+resumes only that cleanup, even after the successor finishes. An unqualified
+`task.status` shows the active controller's question.
+
 An older build using the same state format could transfer an unsent model
 request during operator adoption. Cancelling ordinary body execution
 can also enter cleanup that makes a fresh request. The first case preserves

@@ -493,6 +493,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     command.dispose,
                 );
                 if (pending.value.state == .refused) return pending.value;
+                if (value.cancellation_applied and pending.value.state == .awaiting)
+                    return pending.value;
                 if (pending.value.state == .unknown or pending.value.state == .dispatching)
                     return error.UnsettledOccurrence;
                 if (command != .park and pending.value.state == .not_sent)
@@ -575,7 +577,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             const refused = if (rearmed) |pending| pending.state == .refused else false;
-            value.schedule = if (command == .park or refused) .parked else .queued;
+            const waiting = if (rearmed) |pending| pending.state == .awaiting else false;
+            value.schedule = if (command == .park or refused or waiting) .parked else .queued;
             value.blocker = controlledBlocker(initial.blocker, command, refused);
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
             if (command == .cancel and verdict == .abandons) {
@@ -587,7 +590,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             if (value.execution_revision != execution) try Refusals.discardRequest(self, subject);
-            try persistResidualControl(self, value, execution, command, rearmed, refused);
+            try persistResidualControl(self, value, execution, command, rearmed);
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -620,12 +623,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             execution: u64,
             command: workspace.ResidualCommand,
             rearmed: ?occurrence.Occurrence,
-            refused: bool,
         ) !void {
             if (command == .dispose) {
                 const expected = rearmed.?.state.settled_reply.reply;
                 try Cleanup.answer(store(self), Publish, value.task, command.dispose, expected);
-            } else if (rearmed) |pending| if (!refused) try Cleanup.rearmResidual(
+            } else if (rearmed) |pending| if (pending.state == .not_sent) try Cleanup.rearmResidual(
                 store(self),
                 Publish,
                 value.id,
@@ -1139,6 +1141,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 occurrence.controlOf(control),
                 publication,
             );
+            if (saved.consumed) |prior| try Root.retireQuestion(self, a, task_id, prior);
             residual.checkpoint = saved.checkpoint;
             residual.outcome = saved.outcome;
             try storeResidualOutcome(self, a, value, &residual, outcome);

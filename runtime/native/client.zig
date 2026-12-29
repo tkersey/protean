@@ -120,6 +120,7 @@ pub fn Client(comptime Types: type) type {
             defer decoded.deinit();
             const task = decoded.value;
             var result = try self.snapshotMetadata(a, id, task);
+            try self.snapshotQuestion(a, id, residual, &result);
             try self.snapshotMessages(a, id, task, &result);
             try self.snapshotRecovery(a, id, residual, work, &result);
             return result;
@@ -218,7 +219,6 @@ pub fn Client(comptime Types: type) type {
             );
             try json.put(a, result, "pending_messages_truncated", .{ .bool = false });
             try json.put(a, result, "message_history", json.string("task.events"));
-            try self.snapshotQuestion(a, id, result);
             for (task.messages.items[0..@min(
                 task.messages.items.len,
                 (protocol.Limits{}).pending_message_page,
@@ -248,9 +248,10 @@ pub fn Client(comptime Types: type) type {
             self: *Self,
             a: std.mem.Allocator,
             id: state.TaskId,
+            residual: ?state.Digest,
             result: *json.Value,
         ) !void {
-            if (try self.service.pendingQuestion(a, id)) |pending| {
+            if (try self.service.pendingControllerQuestion(a, id, residual)) |pending| {
                 var question = pending;
                 defer question.deinit();
                 const bytes = try self.service.namespace.store.object(
