@@ -328,7 +328,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (self.shutdown_cancel_requested) self.scheduling.shutdown_rescan = true;
             return true;
         }
-        fn rootAllowed(self: *Self, a: std.mem.Allocator, id: state.TaskId) !bool {
+        fn rootAllowed(
+            self: *Self,
+            a: std.mem.Allocator,
+            pool: *task_types.Residents,
+            index: usize,
+        ) !bool {
+            if (!pool.runnable.items(.policy_denied)[index]) return true;
+            const id = pool.runnable.items(.subject)[index].task;
             var parent = try self.task(a, id);
             defer parent.deinit();
             if (parent.value.cancellation != null) return true;
@@ -343,7 +350,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } else if (saved.value.phase != .ready) return error.CorruptState;
                 break :boot try Controller.successionRuntime(self, a, saved.value);
             } else parent.value.controller_runtime;
-            requireRuntimePolicy(self, a, id, runtime) catch |err|
+            const policy = pool.profile.semantic_construction;
+            Observations.requireRuntimePolicyFor(self, a, id, runtime, policy) catch |err|
                 return if (err == error.SemanticPolicyDenied) false else err;
             return true;
         }
@@ -357,11 +365,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const queue = &pool.runnable;
                 const index = queue.find(root, 0) orelse continue;
                 if (index >= queue.len) continue;
-                const denied = queue.items(.policy_denied)[index];
                 if (queue == self.runnable) {
                     if (blockedAt(self, index, .priority)) continue;
-                    if (!denied or try rootAllowed(self, a, root.task)) return true;
-                } else if (!denied and queue.items(.until)[index] == 0) return true;
+                } else if (queue.items(.until)[index] != 0) continue;
+                if (try rootAllowed(self, a, pool, index)) return true;
             }
             return false;
         }
@@ -500,9 +507,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const queue = &pool.runnable;
                 const index = queue.find(root, 0) orelse continue;
                 if (index >= queue.len) continue;
-                if (queue.items(.policy_denied)[index] and
-                    (queue != self.runnable or !try rootAllowed(self, a, parent.id)))
-                {
+                if (!try rootAllowed(self, a, pool, index)) {
                     denied = true;
                     continue;
                 }

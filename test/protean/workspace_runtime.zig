@@ -200,7 +200,7 @@ fn restartGuardOwner(a: std.mem.Allocator, service: anytype) !void {
     const assets = service.assets;
     const application = service.application;
     const handlers = service.handlers;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try service.close(a);
     service.* = try @TypeOf(service.*).init(
         allocator,
@@ -5267,8 +5267,8 @@ fn placementBuildChild(comptime scenario: anytype, borrow: anytype) !void {
 
 fn placementSelectRuntime(comptime scenario: anytype, borrow: anytype) !void {
     const state_profile = &borrow.application.profile;
-    const state_profile_current = &borrow.services.sender.*.profile;
-    const state_profile_current_current = &borrow.services.receiver.*.profile;
+    const state_profile_current = borrow.services.sender.*.profile;
+    const state_profile_current_current = borrow.services.receiver.*.profile;
 
     const sender_host = borrow.services.sender.*.roots.host();
     const packaged_root = try support.packagedRoot(borrow.services.sender.*.roots);
@@ -13798,7 +13798,7 @@ fn observerArchiveRoundTrip(
     const assets = service.assets;
     const application = service.application;
     const handlers = service.handlers;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try service.close(allocator);
     try source_namespace.close();
     defer {

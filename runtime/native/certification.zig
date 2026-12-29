@@ -1417,7 +1417,7 @@ const SliceProgress = enum {
 
 pub const RequestHolds = struct {
     stages: std.AutoHashMapUnmanaged(request_stage.Publisher, Progress) = .empty,
-    retired: std.ArrayList(request_stage.Publisher) = .empty,
+    changes: std.AutoHashMapUnmanaged(request_stage.Publisher, ?state.Digest) = .empty,
 
     const Progress = struct {
         key: Key,
@@ -1432,7 +1432,23 @@ pub const RequestHolds = struct {
 
     pub fn deinit(self: *RequestHolds, a: std.mem.Allocator) void {
         self.stages.deinit(a);
-        self.retired.deinit(a);
+        self.changes.deinit(a);
+    }
+
+    pub fn bindInitial(
+        self: *RequestHolds,
+        a: std.mem.Allocator,
+        publisher: request_stage.Publisher,
+        key: Key,
+        initial: []const u8,
+        checkpoint: []const u8,
+    ) !void {
+        std.debug.assert(publisher.child != null and publisher.roleOf() == .work);
+        const held = self.stages.getPtr(publisher) orelse return;
+        if (self.changes.contains(publisher) or !contracts.eql(held.key, key)) return;
+        const digest = @import("protean_content").digest;
+        if (!contracts.eql(held.binding.digest, digest(initial))) return;
+        try self.changes.put(a, publisher, digest(checkpoint));
     }
 
     pub fn retire(
@@ -1443,16 +1459,20 @@ pub const RequestHolds = struct {
     ) !void {
         const held = self.stages.getPtr(subject) orelse return;
         if (raw) |bytes| {
+            const expected = if (self.changes.get(subject)) |change|
+                change orelse return
+            else
+                held.binding.digest;
             const digest = @import("protean_content").digest(bytes);
-            if (contracts.eql(digest, held.binding.digest)) return;
+            if (contracts.eql(digest, expected)) return;
         }
-        try self.retired.append(a, subject);
+        try self.changes.put(a, subject, null);
     }
 
     pub fn retireTask(self: *RequestHolds, a: std.mem.Allocator, task: state.TaskId) !void {
         var subjects = self.stages.keyIterator();
         while (subjects.next()) |subject| {
-            if (contracts.eql(subject.task, task)) try self.retired.append(a, subject.*);
+            if (contracts.eql(subject.task, task)) try self.changes.put(a, subject.*, null);
         }
     }
 
@@ -1461,7 +1481,7 @@ pub const RequestHolds = struct {
         while (subjects.next()) |subject| {
             if (!contracts.eql(subject.task, task)) continue;
             if (subject.child == null or subject.child.?.role == .boot)
-                try self.retired.append(a, subject.*);
+                try self.changes.put(a, subject.*, null);
         }
     }
 
@@ -1477,10 +1497,16 @@ pub const RequestHolds = struct {
     }
 
     pub fn finish(self: *RequestHolds, accepted: bool) void {
-        if (accepted) for (self.retired.items) |subject| {
-            _ = self.stages.remove(subject);
-        };
-        self.retired.clearRetainingCapacity();
+        if (self.changes.count() == 0) return;
+        defer self.changes.clearRetainingCapacity();
+        if (!accepted) return;
+        var changes = self.changes.iterator();
+        while (changes.next()) |entry| {
+            const subject = entry.key_ptr.*;
+            if (entry.value_ptr.*) |digest| {
+                self.stages.getPtr(subject).?.binding.digest = digest;
+            } else _ = self.stages.remove(subject);
+        }
     }
 
     fn lookup(self: *RequestHolds, pending: HoldRun) ?*Progress {
@@ -4531,13 +4557,16 @@ pub const Owner = struct {
         const done = switch (launch.*) {
             .local => return self.sliceOnOwner(run, self.cpu()),
             .finished => |finished| finished,
-            .ready => |*prepared| if (prepared.launch(.{
-                .setup = 0,
-                .run = .{ .adaptive = run },
-            })) |launched| {
+            .ready => |*prepared| issue: {
+                prepared.input.cpu_us = self.sliceAllowance(run.right.nanoseconds, started);
+                if (prepared.input.cpu_us == 0) break :issue exhausted;
+                const launched = prepared.launch(.{
+                    .setup = 0,
+                    .run = .{ .adaptive = run },
+                }) orelse break :issue operational;
                 launched.ticket.setup = self.cpu() -| started;
                 return .launched;
-            } else operational,
+            },
         };
         var job = run.job;
         var right = run.right;
@@ -4547,6 +4576,12 @@ pub const Owner = struct {
     }
 
     const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };
+    const exhausted: runner.Finished = .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
+
+    fn sliceAllowance(self: *Owner, grant_ns: u64, started: u64) u64 {
+        const setup_ns = self.cpu() -| started;
+        return (grant_ns -| runner.accounting_margin -| setup_ns) / std.time.ns_per_us;
+    }
 
     fn settleSlice(self: *Owner, run: Adaptive, parent: u64, finished: runner.Finished) !void {
         var job = run.job;
@@ -4599,11 +4634,8 @@ pub const Owner = struct {
         const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
         if (cursor.len != right.cursor_bytes) return .{ .finished = incomplete(key, .restore) };
         if (builtin.is_test) self.burnCpu(started, self.probe.setup);
-        const setup = self.cpu() -| started;
-        const execution_ns = right.nanoseconds -| runner.accounting_margin -| setup;
-        const cpu_us = execution_ns / std.time.ns_per_us;
-        if (cpu_us == 0)
-            return .{ .finished = .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 } };
+        const cpu_us = self.sliceAllowance(right.nanoseconds, started);
+        if (cpu_us == 0) return .{ .finished = exhausted };
         return .{ .ready = .{ .replay = .{
             .key = job.key,
             .artifact = job.pair.artifact,
@@ -5005,13 +5037,16 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         var all = try store.certificationRows(@backingInt(Kind.pair));
         defer all.deinit();
+        var publications: u128 = 0;
         while (try all.step() == .row) {
             const value = try PairState.fromRow(try all.bytes(0));
             result.pairs += 1;
+            publications += value.publications;
             inline for (.{
-                "publications", "refusals",         "mandatory",          "selected",
-                "overflow",     "unchecked",        "agreements",         "incomplete",
-                "holds",        "hold_nanoseconds", "replay_nanoseconds", "fenced",
+                "refusals",           "mandatory", "selected",
+                "overflow",           "unchecked", "agreements",
+                "incomplete",         "holds",     "hold_nanoseconds",
+                "replay_nanoseconds", "fenced",
             }) |name| @field(result, name) +|= @field(value, name);
             coverage(&result, value);
             if (samples) |out| if (value.fenced != 0 and out.fences.items.len < report_limit)
@@ -5044,8 +5079,9 @@ pub const Owner = struct {
         const retained = result.evidence_retained_bytes;
         result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
         result.base_publications = reported.base_publications;
-        const total = @as(u128, result.publications) + result.base_publications;
-        result.t_share_permille = scaledRatio(result.publications, total, 1000);
+        result.publications = reportedCounter(publications);
+        const total = publications + result.base_publications;
+        result.t_share_permille = scaledRatio(publications, total, 1000);
         try self.rights(&result);
         const list = if (samples) |out| &out.suspects else null;
         result.suspects = try self.suspectRows(a, list, report_limit);
@@ -5071,30 +5107,34 @@ pub const Owner = struct {
     fn rights(self: *Owner, result: *Statistics) !void {
         var ledgers = try self.namespace.store.certificationRows(@backingInt(Kind.ledger));
         defer ledgers.deinit();
+        var earned: u128 = 0;
+        var spent: u128 = 0;
         while (try ledgers.step() == .row) {
             const value = try decode(Ledger, try ledgers.bytes(0));
-            result.adaptive_earned_nanoseconds +|= value.earned;
-            result.adaptive_spent_nanoseconds +|= value.spent +| value.overrun;
+            earned += value.earned;
+            spent += @as(u128, value.spent) + value.overrun;
             result.lost +|= value.lost;
             result.adaptive_opportunities +|= value.opportunities;
             result.adaptive_selections +|= value.selections;
             result.unreconciled_reserved_nanoseconds +|= value.reserved;
             result.overrun_nanoseconds +|= value.overrun;
         }
-        result.adaptive_rate_permille = scaledRatio(
-            result.adaptive_spent_nanoseconds,
-            result.adaptive_earned_nanoseconds,
-            sampling_permille,
-        );
+        result.adaptive_earned_nanoseconds = reportedCounter(earned);
+        result.adaptive_spent_nanoseconds = reportedCounter(spent);
+        result.adaptive_rate_permille = scaledRatio(spent, earned, sampling_permille);
         result.unreconciled_selections = try self.count(.adaptive_selection);
         result.escrowed_rights = try self.count(.adaptive_transfer);
     }
 };
 
-fn scaledRatio(numerator: u64, denominator: u128, scale: u64) u64 {
+fn reportedCounter(total: u128) u64 {
+    return @intCast(@min(total, std.math.maxInt(u64)));
+}
+
+fn scaledRatio(numerator: u128, denominator: u128, comptime scale: u64) u64 {
+    comptime std.debug.assert(scale <= 1000);
     if (denominator == 0) return 0;
-    const quotient = @as(u128, numerator) * scale / denominator;
-    return @intCast(@min(quotient, std.math.maxInt(u64)));
+    return reportedCounter(numerator * scale / denominator);
 }
 
 fn divCeil(numerator: u64, denominator: u64) u64 {

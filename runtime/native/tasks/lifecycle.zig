@@ -40,6 +40,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const rootResident = Controller.rootResident;
         const task = Tasks.task;
         const validateRootOperation = Controller.validateRootOperation;
+        fn initResidents(
+            a: std.mem.Allocator,
+            profile: Profile,
+            image: storage.Content,
+        ) !*task_types.Residents {
+            const residents = try a.create(task_types.Residents);
+            errdefer a.destroy(residents);
+            const roots = if (profile.roots) |supplied| roots: {
+                if (supplied.origin(.{
+                    .digest = image.reference.digest,
+                    .bytes = image.reference.bytes,
+                }, null) != .program) return error.InvalidAssets;
+                break :roots supplied;
+            } else try evaluator.Roots.openDefault(a, image);
+            residents.* = .{
+                .allocator = a,
+                .profile = profile,
+                .roots = roots,
+                .preparations = .init(a),
+            };
+            return residents;
+        }
         pub fn init(
             a: std.mem.Allocator,
             io: std.Io,
@@ -51,20 +73,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Self {
             try profile.validate();
             if (!application.borrows(assets)) return error.InvalidAssets;
-            const image = application.image;
             const profile_objects = try task_types.ProfileObjects.init(a, profile);
             errdefer a.free(profile_objects.resources);
-            const residents = try a.create(task_types.Residents);
+            const residents = try initResidents(a, profile, application.image);
             errdefer a.destroy(residents);
-            const roots = if (profile.roots) |supplied| roots: {
-                if (supplied.origin(.{
-                    .digest = image.reference.digest,
-                    .bytes = image.reference.bytes,
-                }, null) != .program) return error.InvalidAssets;
-                break :roots supplied;
-            } else try evaluator.Roots.openDefault(a, image);
-            residents.* = .{ .allocator = a, .roots = roots, .preparations = .init(a) };
             errdefer residents.preparations.close();
+            const roots = residents.roots;
             var self: Self = .{
                 .residents = residents,
                 .attempts = &residents.attempts,
@@ -75,7 +89,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .assets = assets,
                 .application = application,
                 .handlers = handlers,
-                .profile = profile,
+                .profile = &residents.profile,
                 .profile_objects = profile_objects,
                 .roots = roots,
                 .owns_roots = profile.roots == null,

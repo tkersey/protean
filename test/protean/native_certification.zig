@@ -5745,6 +5745,68 @@ test "native_certification. operator rates keep full precision until division" {
     }
 }
 
+fn aggregateRates(
+    count: u8,
+    publications: u64,
+    base: u64,
+    earned: u64,
+    spent: u64,
+    overrun: u64,
+) !certification.Statistics {
+    var held: VerifierFixture = undefined;
+    try held.init("aggregate-rates");
+    defer held.deinit();
+    const store = &held.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const report: certification.Report = .{ .base_publications = base };
+    const report_kind = @backingInt(certification.Kind.report);
+    const pair_kind = @backingInt(certification.Kind.pair);
+    const ledger_kind = @backingInt(certification.Kind.ledger);
+    try store.putCertification(report_kind, "report", std.mem.asBytes(&report));
+    for (0..count) |i| {
+        const byte: u8 = @intCast(i + 1);
+        const pair: certification.PairState = .{
+            .pair = .{ .artifact = @splat(byte), .compiler = @splat(2), .code = @splat(3) },
+            .ordinal = publications,
+            .publications = publications,
+        };
+        const ledger: certification.Ledger = .{
+            .task = @splat(byte),
+            .earned = earned,
+            .spent = spent,
+            .overrun = overrun,
+        };
+        try store.putCertification(pair_kind, std.mem.asBytes(&pair.pair), std.mem.asBytes(&pair));
+        try store.putCertification(ledger_kind, &ledger.task, std.mem.asBytes(&ledger));
+    }
+    return held.service.certifier.?.statistics(std.testing.allocator);
+}
+
+test "native_certification. operator rates combine pairs before capping publication counts" {
+    const unit: u64 = 1 << 62;
+    const stats = try aggregateRates(2, 3 * unit, 2 * unit, 0, 0, 0);
+    try std.testing.expectEqual(std.math.maxInt(u64), stats.publications);
+    try std.testing.expectEqual(750, stats.t_share_permille);
+}
+
+test "native_certification. operator rates are invariant under replication of task accounts" {
+    const unit: u64 = 1_000_000_000_000_000_000;
+    for ([_]u8{ 1, 18, 19, 20, 40 }) |copies| {
+        const stats = try aggregateRates(copies, 0, 0, unit, unit / 2, 0);
+        try std.testing.expectEqual(50, stats.adaptive_rate_permille);
+        if (copies > 18)
+            try std.testing.expectEqual(std.math.maxInt(u64), stats.adaptive_earned_nanoseconds);
+    }
+}
+
+test "native_certification. operator rates include the full charge for an overrun" {
+    const limit = std.math.maxInt(u64);
+    const stats = try aggregateRates(1, 0, 0, limit, limit, limit);
+    try std.testing.expectEqual(limit, stats.adaptive_spent_nanoseconds);
+    try std.testing.expectEqual(200, stats.adaptive_rate_permille);
+}
+
 test "native_certification. ping counts the full history and samples in key order" {
     var held: VerifierFixture = undefined;
     try held.init("ping-history");
@@ -8402,6 +8464,10 @@ pub const DeferredQuestion = struct {
     }
 
     pub fn launch(self: *DeferredQuestion) !void {
+        return self.launchQuestion(true);
+    }
+
+    fn launchQuestion(self: *DeferredQuestion, yielding: bool) !void {
         const parent = std.testing.allocator;
         self.namespace = try native.Namespace.open(parent, std.testing.io, self.owned.path);
         errdefer expectCleanup(self.namespace.close());
@@ -8409,7 +8475,7 @@ pub const DeferredQuestion = struct {
         errdefer expectCleanup(self.service.close(parent));
         const a = self.arena.allocator();
         self.task = (try self.service.submit(a, "parent", .{ 25, 5 })).receipt.task;
-        self.program = try workspaceQuestion(&self.service, a, self.task, true);
+        self.program = try workspaceQuestion(&self.service, a, self.task, yielding);
         release_failures = 0;
         self.service.certifier.?.probe.releasing = exhaustRelease;
         self.running = true;
@@ -8628,6 +8694,84 @@ test "native_certification. an unstaged deferred workspace start publishes on it
     try expectPublishedAt(yielded, 2);
     try std.testing.expectEqual(.yielded, yielded.outcome_kind);
     try fixture.expectSettled();
+}
+
+const InitialRetry = enum { retry, rollback, replay, park };
+
+fn retryInitialQuestion(history: InitialRetry, cost: u64) !void {
+    var fixture: DeferredQuestion = undefined;
+    try fixture.prepare();
+    defer fixture.deinit();
+    try fixture.launchQuestion(false);
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const owner = service.certifier.?;
+    owner.hold = true;
+    _ = try drain(service);
+    observeComparison(owner);
+    hold_comparisons = 0;
+    owner.probe.verdict = trackComparison;
+    owner.probe.cost = cost;
+    if (history == .replay)
+        owner.probe.replay_allocator = std.testing.failing_allocator
+    else
+        release_failures = 1;
+    const id = try fixture.start("immediate");
+    owner.probe.replay_allocator = null;
+    const before = try fixture.work(id);
+    try expectDeferredAt(before, 1);
+    try std.testing.expectEqual(null, before.current_occurrence);
+    try std.testing.expectEqual(0, release_failures);
+    try std.testing.expectEqual(@as(u64, @intFromBool(history != .replay)), hold_comparisons);
+    const stage = certification.request_stage;
+    const store = &fixture.namespace.store;
+    const publisher = stage.Publisher.of(.{ .task = before.task, .work = id }, .work);
+    const key = try stage.stagedKey(a, store, publisher) orelse return error.MissingStagedEvidence;
+    if (history != .replay) try std.testing.expectEqual(key, compared_key.?);
+    if (history == .rollback) {
+        try store.begin();
+        defer store.rollback();
+        try stage.consumeFor(store, publisher);
+    }
+    if (history == .park) {
+        _ = try service.workspaceControl(
+            a,
+            "park",
+            before.task,
+            id,
+            before.execution_revision,
+            before.control_revision,
+            .park,
+        );
+        try std.testing.expect(!store.request_holds.stages.contains(publisher));
+    }
+    owner.probe.cost = 41;
+    const after = try fixture.advance(id, "resume");
+    try expectPublishedAt(after, 2);
+    try std.testing.expect(after.current_occurrence != null);
+    try std.testing.expectEqual(history != .park, contracts.eql(key, compared_key.?));
+    try std.testing.expectEqual(@as(u64, if (history == .park) 2 else 1), hold_comparisons);
+    const expected = switch (history) {
+        .park => 41,
+        .replay => cost + 41,
+        .retry, .rollback => cost,
+    };
+    try std.testing.expectEqual(expected, (try owner.statistics(a)).hold_nanoseconds);
+    try fixture.expectSettled();
+    try service.validateWorkspace(a, before.task);
+}
+
+test "native_certification. initial checkpoint retains an agreed request and its replay cost" {
+    try retryInitialQuestion(.retry, 17);
+    try retryInitialQuestion(.rollback, 23);
+}
+
+test "native_certification. initial checkpoint retains the cost of a deferred comparison" {
+    try retryInitialQuestion(.replay, 31);
+}
+
+test "native_certification. initial checkpoint loses agreement on a later park" {
+    try retryInitialQuestion(.park, 11);
 }
 
 test "native_certification. a deferred advance retains its agreement across observer changes" {
@@ -10243,6 +10387,84 @@ const SliceRun = struct {
     }
 };
 
+const SliceSetup = struct {
+    threadlocal var spent: u64 = 0;
+    threadlocal var cost: u64 = 0;
+
+    fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock != .cpu_thread) return std.testing.io.vtable.now(context, clock);
+        return .{ .nanoseconds = spent };
+    }
+
+    fn commit(_: *Store, transition: []const u8) anyerror!void {
+        if (std.mem.eql(u8, transition, "certification.slice")) spent += cost;
+    }
+
+    fn issue(run: *SliceRun, cost_ns: u64) !?u64 {
+        const owner = run.held.service.certifier.?;
+        const store = &run.held.namespace.store;
+        const prior = owner.io.vtable;
+        var table = prior.*;
+        table.now = now;
+        spent = 0;
+        cost = cost_ns;
+        owner.io.vtable = &table;
+        defer owner.io.vtable = prior;
+        store.observe_transition = commit;
+        defer store.observe_transition = null;
+        try run.issue();
+        try std.testing.expectEqual(cost_ns, spent);
+        for (owner.verifier.active()) |slot| if (slot) |job| return job.input.cpu_us;
+        return null;
+    }
+};
+
+fn checkSliceLaunch(cost_ns: u64, retained: bool) !void {
+    var run: SliceRun = undefined;
+    try run.init("slice-setup");
+    defer run.deinit();
+    if (retained) try retainAdaptiveCursor(&run);
+    const owner = run.held.service.certifier.?;
+    const before = try onlyJob(owner);
+    const right = try owner.slice(before);
+    try std.testing.expectEqual(slice_charge, right.nanoseconds);
+    try std.testing.expectEqual(retained, right.cursor_bytes != 0);
+    const granted = try SliceSetup.issue(&run, cost_ns);
+    _ = try run.settled();
+    if (cost_ns <= 499_999_000) {
+        const micros = granted orelse return error.MissingFundedWorker;
+        const total = cost_ns + micros * std.time.ns_per_us;
+        try std.testing.expect(total <= 500_000_000);
+        try std.testing.expect(500_000_000 - total < std.time.ns_per_us);
+        return;
+    }
+    try std.testing.expectEqual(null, granted);
+    const pending = try onlyJob(owner);
+    const retry = try owner.slice(pending);
+    try std.testing.expectEqual(before.key, pending.key);
+    try std.testing.expectEqual(.pending, pending.phase);
+    try std.testing.expectEqual(0, pending.charged);
+    try std.testing.expectEqual(before.spent + cost_ns, pending.spent);
+    try std.testing.expectEqual(pending.spent, (try owner.ledger(pending.task)).consumed());
+    try std.testing.expectEqual(right.number + 1, retry.number);
+    try std.testing.expectEqual(2 * right.nanoseconds, retry.nanoseconds);
+    try std.testing.expectEqual(right.authorized_cursor, retry.authorized_cursor);
+    try std.testing.expectEqual(right.cursor_bytes, retry.cursor_bytes);
+    try std.testing.expect(try hasEvidence(owner, pending.key));
+}
+
+test "native_certification. adaptive launch deducts setup through the slice commit" {
+    try checkSliceLaunch(0, false);
+    try checkSliceLaunch(125_000_001, false);
+    try checkSliceLaunch(499_999_000, false);
+}
+
+test "native_certification. adaptive launch exhaustion widens without a worker" {
+    try checkSliceLaunch(499_999_001, true);
+    try checkSliceLaunch(500_000_000, false);
+    try checkSliceLaunch(slice_charge + 1, false);
+}
+
 fn closeDuringReplay(name: []const u8, mismatch: bool, prior: ?usize) !usize {
     var run: SliceRun = undefined;
     try run.init(name);
@@ -11840,7 +12062,7 @@ test "native_certification. shared roots stay attached until their last borrower
             first.assets,
             first.application,
             first.handlers,
-            first.profile,
+            first.profile.*,
         );
         var second_live = true;
         defer if (second_live) expectCleanup(second.close(frame));
@@ -18896,6 +19118,90 @@ test "native_certification. a refused retry of an interrupted pump keeps the mat
     );
     try std.testing.expectEqual(key, compared_key);
     try service.validateWorkspace(a, work.task);
+}
+
+fn cutInterruptedPump(
+    retried: bool,
+    failure: ?native.kosmos.Error,
+) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const work = (try interruptObservedPump(&owned, a)).source;
+    var ns = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(owned.parent));
+    const stages = certification.request_stage;
+    const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+    const initial = try stages.bytes(a, &ns.store, subject) orelse return error.MissingStage;
+    const stage = (try contracts.decodeOwned(certification.RequestStage, a, initial)).value;
+    const key = stage.key orelse return error.MissingStagedEvidence;
+    try std.testing.expectEqual(work.control_revision + 1, stage.control_revision);
+    if (retried) try refuseExplicitPump(&service, a, work);
+    const before = (try service.workspaceWork(a, work.task, work.id)).value;
+    try waitForWork(&service, before);
+    if (failure) |err| evaluator.kosmos_refusals = .{ .err = err, .site = .capsule, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const reply = try service.workspaceCommand(a, "cut", work.task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(a, .work, work.id),
+                .execution_revision = before.execution_revision,
+                .control_revision = before.control_revision,
+            },
+            .level = .outer_execution,
+        } },
+    });
+    try std.testing.expectEqual(@intFromBool(failure != null), evaluator.kosmos_refusals.fired);
+    try std.testing.expectEqual(failure != null, reply.disposition == .rejected);
+    const after = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    const revision = before.control_revision + @intFromBool(failure == null);
+    try std.testing.expectEqual(revision, after.control_revision);
+    const remaining = try stages.bytes(a, &ns.store, subject);
+    if (failure == null or failure.? == error.InvalidInput) {
+        try std.testing.expectEqual(failure != null, after.blocker == .publication_refused);
+        try std.testing.expectEqual(null, remaining);
+    } else {
+        try std.testing.expectEqual(null, after.blocker);
+        try std.testing.expectEqualSlices(u8, initial, remaining orelse return error.LostAttempt);
+        try waitForWork(&service, after);
+        observeComparison(service.certifier.?);
+        if (retried) {
+            _ = try service.workspaceControl(
+                a,
+                "advance",
+                work.task,
+                work.id,
+                after.execution_revision,
+                after.control_revision,
+                .advance,
+            );
+        } else try requestPump(&service, a, "retry", after, 65536);
+        try std.testing.expectEqual(key, compared_key);
+    }
+    try service.validateWorkspace(a, work.task);
+}
+
+test "native_certification. a client cut at an interrupted pump keeps its proposed attempt" {
+    for ([_]native.kosmos.Error{ error.Busy, error.RegistryFull }) |failure|
+        try cutInterruptedPump(false, failure);
+}
+
+test "native_certification. a client cut at an interrupted pump keeps its retry attempt" {
+    for ([_]native.kosmos.Error{ error.Busy, error.RegistryFull }) |failure|
+        try cutInterruptedPump(true, failure);
+}
+
+test "native_certification. a client cut at an interrupted pump retires on commit or block" {
+    for ([_]bool{ false, true }) |retried| {
+        try cutInterruptedPump(retried, null);
+        try cutInterruptedPump(retried, error.InvalidInput);
+    }
 }
 
 test "native_certification. E7 F9 explicit_only work.pump discards stage on transient refusal" {

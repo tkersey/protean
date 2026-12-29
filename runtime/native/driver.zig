@@ -1673,6 +1673,7 @@ pub const Driver = opaque {
     ) !Published {
         const owner = self.storage();
         if (owner.life != .live) return error.InvalidState;
+        if (self.advancing() and (control != .none or quantum != 0)) return error.InvalidState;
         const segment = self.nextSegment(control, quantum);
         if (try self.arm()) |refused| return .{ .refused = refused };
         var published = switch (try self.call(publishCall, .{ output, control, quantum })) {
@@ -6665,7 +6666,18 @@ test "a runtime switch cannot replace a pending turn or its omission before publ
     try expectUninterruptedTurn(.realize);
 }
 
-fn expectUninterruptedTurn(action: enum { begin, realize }) !void {
+test "a handed turn rejects a second control and allowance at publication" {
+    try expectUninterruptedTurn(.{ .publish = .{ .control = .resume_yield, .quantum = 256 } });
+}
+
+test "a handed turn rejects extra work alone and control alone" {
+    try expectUninterruptedTurn(.{ .publish = .{ .control = .none, .quantum = 1 } });
+    try expectUninterruptedTurn(.{ .publish = .{ .control = .resume_yield, .quantum = 0 } });
+}
+
+const Overlap = union(enum) { begin, realize, publish: Request };
+
+fn expectUninterruptedTurn(action: Overlap) !void {
     const a = std.testing.allocator;
     const image = try yieldingImage();
     const host = try testHost(a);
@@ -6697,11 +6709,9 @@ fn expectUninterruptedTurn(action: enum { begin, realize }) !void {
     const key = driver.custodyKey();
     const missing = driver.omission();
     for ([_]bool{ false, true }) |at_cut| {
-        if (at_cut) {
-            for (0..cut_pumps_max) |_| {
-                if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
-            } else return error.UnfinishedTurn;
-        }
+        if (at_cut) for (0..cut_pumps_max) |_| {
+            if (try (try driver.pumpCut(root_base_quantum)).value(driver)) break;
+        } else return error.UnfinishedTurn;
         const revision = try driver.outerRevision();
         switch (action) {
             .begin => if (driver.beginAdvance(.none, 1)) |overlap| {
@@ -6712,6 +6722,7 @@ fn expectUninterruptedTurn(action: enum { begin, realize }) !void {
                 error.GuestCutUnavailable,
                 driver.realize(foreign, prov, relay.owner()),
             ),
+            .publish => |extra| if (at_cut) try rejectSecondPublication(driver, a, extra),
         }
         try std.testing.expect(driver.advancing());
         try std.testing.expectEqual(revision, try driver.outerRevision());
@@ -6724,7 +6735,7 @@ fn expectUninterruptedTurn(action: enum { begin, realize }) !void {
     defer a.free(result.outcome);
     const proof = result.certified orelse return error.MissingCertification;
     switch (action) {
-        .begin => {
+        .begin, .publish => {
             const armed = key orelse return error.CaptureNotArmed;
             const held = proof.attempt orelse return error.MissingCertification;
             try std.testing.expectEqual(armed, held.key);
@@ -6734,6 +6745,27 @@ fn expectUninterruptedTurn(action: enum { begin, realize }) !void {
             try std.testing.expectEqual(.no_program_slot, proof.missing);
         },
     }
+    if (action == .publish) try expectNextTurn(driver, result);
+}
+
+fn rejectSecondPublication(driver: *Driver, a: std.mem.Allocator, extra: Request) !void {
+    if (driver.publish(a, extra.control, extra.quantum)) |result| {
+        if (result == .published) a.free(result.published.outcome);
+        return error.OverlappingPublication;
+    } else |err| try std.testing.expectEqual(error.InvalidState, err);
+}
+
+fn expectNextTurn(driver: *Driver, result: Driver.Publication) !void {
+    const a = std.testing.allocator;
+    var yielded = try data.invocation.decode(data.invocation.Outcome, a, result.outcome);
+    defer yielded.deinit();
+    try std.testing.expect(yielded.value == .yielded);
+    const next = try driver.drive(a, .resume_yield, 256);
+    defer a.free(next.outcome);
+    var end = try data.invocation.decode(data.invocation.Outcome, a, next.outcome);
+    defer end.deinit();
+    try std.testing.expect(end.value == .completed);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 42 }, end.value.completed);
 }
 
 test "E8 F14c endOrReap and Reaper.push guard duplicate teardown on ending driver" {

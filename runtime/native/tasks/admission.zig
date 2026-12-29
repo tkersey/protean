@@ -162,7 +162,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             id: []const u8,
         ) !state.Digest {
-            var profile_digest = self.profile_objects.policyFor(self.profile).reference.digest;
+            var profile_digest = self.profile_objects.policyFor(self.profile.*).reference.digest;
             const key = try operationKey(self, a, id);
             if (try store(self).savedReceipt(a, &key)) |bytes| {
                 defer a.free(bytes);
@@ -217,7 +217,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .principal = try name(self.profile.authority.principal),
                 .tenant = try name(self.profile.authority.tenant),
                 .profile_id = try name(self.profile.id),
-                .profile = try store(self).putContent(self.profile_objects.policyFor(self.profile)),
+                .profile = try store(self).putContent(
+                    self.profile_objects.policyFor(self.profile.*),
+                ),
                 .resources = .{ .items = resources },
                 .image = try store(self).putContent(self.application.image),
                 .controller = controller_id,
@@ -317,7 +319,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             outcome: []const u8,
         ) !Admission {
             for (resources, 0..) |*reference, i| {
-                const content = self.profile_objects.resourceFor(self.profile, i);
+                const content = self.profile_objects.resourceFor(self.profile.*, i);
                 reference.* = try store(self).putContent(content);
             }
             const value = try submittedTask(

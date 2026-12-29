@@ -949,7 +949,6 @@ const Staged = struct {
     settling: ?evaluator.Settling,
     role: certification.request_stage.Role = .work,
     origin: ?certification.ReservedOrigin = null,
-    release_stage: bool = false,
 
     const none: Staged = .{ .settlement = null, .settling = null };
 
@@ -1988,13 +1987,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var task = parent;
             const floor = if (v == .abandons) try abandonFloor(self, a, turn) else null;
             try apply(&task, turn, .refusal, v, record, command.kind(), floor);
-            var settled = staged;
-            settled.release_stage = !heldTurn(turn) and switch (turn) {
-                .work => |row| row.schedule == .parked and command.kind() != .pump,
-                .residual => |row| row.schedule == .parked,
-                .root, .succession => true,
-            };
-            return commit(self, a, parent, &task, turn, .refusal, v, record, settled, command);
+            return commit(self, a, parent, &task, turn, .refusal, v, record, staged, command);
         }
 
         fn commit(
@@ -2071,18 +2064,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self.certifier,
                     stagePublisher(turn, task.id),
                 ),
-            } else if (v == .blocks or staged.release_stage)
+            } else if (v == .blocks)
                 try releaseRequest(self, turn, task.id)
-            else if (moment == .refusal and !heldTurn(turn)) try stages.supersedeStale(
-                self.namespace,
-                self.certifier,
-                stagePublisher(turn, task.id),
-                switch (turn) {
-                    .root, .succession => task.revision,
-                    inline .work, .residual => |row| row.control_revision,
-                },
-                command.execution,
-            );
+            else if (moment == .refusal and !heldTurn(turn))
+                try retryRequest(self, turn, task.id, command);
             try putRow(self, a, task, turn);
             switch (turn) {
                 .root => |row| if (v == .abandons) try abandonedEvent(self, task, row.floor),
@@ -2114,6 +2099,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.namespace,
                 self.certifier,
                 publisherFor(subject),
+            );
+        }
+        fn retryRequest(self: *Self, turn: Turn, task: state.TaskId, command: Command) !void {
+            if (command.kind() == .request_cut) return;
+            const control_revision = switch (turn) {
+                .root, .succession => return releaseRequest(self, turn, task),
+                .residual => |row| if (row.schedule == .parked)
+                    return releaseRequest(self, turn, task)
+                else
+                    row.control_revision,
+                .work => |row| row.control_revision,
+            };
+            try certification.request_stage.supersedeStale(
+                self.namespace,
+                self.certifier,
+                stagePublisher(turn, task),
+                control_revision,
+                command.execution,
             );
         }
         fn releaseRequest(self: *Self, turn: Turn, task: state.TaskId) !void {

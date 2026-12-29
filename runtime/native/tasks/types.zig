@@ -792,6 +792,7 @@ pub const Residents = struct {
     next: ?*Residents = null,
     epoch: state.Digest = undefined,
     allocator: std.mem.Allocator,
+    profile: Profile,
     roots: *evaluator.Roots,
     attempts: Attempts = .{},
     preparations: @import("../preparation.zig").Preparations,

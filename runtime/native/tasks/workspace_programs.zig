@@ -395,9 +395,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             use: task_types.RuntimeUse,
             comptime decision: task_types.Decision,
         ) !SelectedRuntime {
-            return try findRuntime(self, a, task, selector, requested, use, decision) orelse
+            const policy: RuntimeDecision = switch (decision) {
+                .admit => .{ .admit = self.profile.semantic_construction },
+                .preserve => .preserve,
+            };
+            return try findRuntime(self, a, task, selector, requested, use, policy) orelse
                 return error.CorruptState;
         }
+        const RuntimeDecision = union(task_types.Decision) {
+            admit: ?task_types.SemanticPolicy,
+            preserve,
+        };
         pub fn findRuntime(
             self: *Self,
             a: std.mem.Allocator,
@@ -405,7 +413,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             selector: state.Digest,
             requested: ?state.Digest,
             use: task_types.RuntimeUse,
-            comptime decision: task_types.Decision,
+            decision: RuntimeDecision,
         ) !?SelectedRuntime {
             var saved = try findRuntimeRow(self, a, task, selector) orelse return null;
             errdefer saved.deinit();
@@ -433,8 +441,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const manifest = try host.runtimeManifest(admitted, a);
             defer a.free(manifest.text);
             try checkRuntimeGuest(manifest, guest);
-            if (decision == .admit) try Observations.requireSemanticPolicy(
-                self,
+            if (decision == .admit) try Observations.requireSemanticPolicyFor(
+                decision.admit,
                 try host.approvedRootIdentity(admitted),
                 kosmos.Compiler.checker_identity,
             );

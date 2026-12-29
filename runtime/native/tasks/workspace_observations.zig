@@ -45,8 +45,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Observers = @import("workspace_observers.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         pub fn requireSemanticPolicy(self: *Self, root: state.Digest, checker: []const u8) !void {
-            const policy = self.profile.semantic_construction orelse
-                return error.SemanticPolicyDenied;
+            return requireSemanticPolicyFor(self.profile.semantic_construction, root, checker);
+        }
+        pub fn requireSemanticPolicyFor(
+            configured: ?task_types.SemanticPolicy,
+            root: state.Digest,
+            checker: []const u8,
+        ) !void {
+            const policy = configured orelse return error.SemanticPolicyDenied;
             const root_allowed = for (policy.roots) |permitted| {
                 if (std.meta.eql(permitted, root)) break true;
             } else false;
@@ -61,19 +67,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             reference: ?state.Reference,
         ) !void {
+            return requireRuntimePolicyFor(
+                self,
+                a,
+                task_id,
+                reference,
+                self.profile.semantic_construction,
+            );
+        }
+        pub fn requireRuntimePolicyFor(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            reference: ?state.Reference,
+            policy: ?task_types.SemanticPolicy,
+        ) !void {
             const ref = reference orelse return;
             for (self.runtime_cache.entries[0..self.runtime_cache.count]) |cached| {
                 const binding = cached.selection orelse continue;
                 if (store(self).acceptsValidation(cached.epoch) and
                     contracts.eql(binding.task, task_id) and contracts.eql(binding.reference, ref))
-                    return requireSemanticPolicy(
-                        self,
+                    return requireSemanticPolicyFor(
+                        policy,
                         binding.root,
                         kosmos.Compiler.checker_identity,
                     );
             }
-            var selected =
-                try Programs.selectRuntime(self, a, task_id, ref.digest, null, .inspection, .admit);
+            var selected = try Programs.findRuntime(
+                self,
+                a,
+                task_id,
+                ref.digest,
+                null,
+                .inspection,
+                .{ .admit = policy },
+            ) orelse return error.CorruptState;
             defer selected.deinit();
             if (!contracts.eql(ref, try workspace.runtimeSelection(a, selected.record.value)))
                 return error.InvalidRuntime;

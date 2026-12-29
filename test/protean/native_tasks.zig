@@ -738,7 +738,7 @@ fn checkCaptureImport(
     const assets = service.assets;
     const application = service.application;
     const handlers = service.handlers;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const valid = try std.fmt.allocPrint(frame, "{s}/{s}.bundle", .{ directory, label });
     const invalid = try std.fmt.allocPrint(frame, "{s}/{s}-omitted.bundle", .{ directory, label });
     const target = try std.fmt.allocPrint(frame, "{s}/{s}-import", .{ directory, label });
@@ -4157,7 +4157,7 @@ fn checkCleanupArchiveFact(
         .assets = service.assets,
         .application = service.application,
         .handlers = service.handlers,
-        .profile = service.profile,
+        .profile = service.profile.*,
     };
     if (pending) _ = try service.requestCancel(frame, "later-cancel", id, "different later reason");
     var task = try service.task(frame, id);
@@ -9717,7 +9717,7 @@ const PureRecoveryFixture = struct {
             .unknown,
             try self.service.status(self.frame, readable.value),
         );
-        self.service.profile = self.profile;
+        self.service.profile.* = self.profile;
     }
 
     fn startWorker(self: *PureRecoveryFixture) !void {

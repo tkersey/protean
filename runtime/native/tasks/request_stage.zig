@@ -804,11 +804,15 @@ pub fn bindInitialCheckpoint(
         return error.InvalidInitialCheckpoint;
     work.blocker = blocker;
     work.schedule = .parked;
-    var held = try load(a, store, .{ .task = work.task, .work = work.id }) orelse return;
+    const publisher = Publisher.of(.{ .task = work.task, .work = work.id }, .work);
+    const initial = try bytesFor(a, store, publisher) orelse return;
+    defer a.free(initial);
+    if (isMarker(initial)) return error.PrivateStageUnavailable;
+    var held = try contracts.decodeBorrowed(Stage, a, initial);
     defer held.deinit();
     const value = &held.value;
-    if (value.revision != 0 or !contracts.eql(value.control, request) or
-        value.control_revision != null)
+    try checkSubject(value, publisher);
+    if (!value.initial() or !contracts.eql(value.control, request))
         return error.CorruptState;
     const key = value.key;
     value.revision = work.execution_revision;
@@ -822,7 +826,20 @@ pub fn bindInitialCheckpoint(
         segment.input = .{ .digest = work.checkpoint.digest, .bytes = work.checkpoint.bytes };
     }
     std.debug.assert(contracts.eql(key, value.key));
-    try value.put(a, store, .of(.{ .task = work.task, .work = work.id }, .work));
+    const checkpoint = try contracts.encodeOwned(Stage, a, value.*);
+    defer a.free(checkpoint);
+    if (blocker == .certification_deferred) if (key) |attempt| {
+        try store.writing();
+        try store.request_holds.bindInitial(
+            store.allocator,
+            publisher,
+            attempt,
+            initial,
+            checkpoint,
+        );
+    };
+    const id = Address.of(publisher);
+    try store.putCertification(stage_kind, id.slice(), checkpoint);
 }
 
 pub fn consume(store: *storage.Store, subject: cert.Subject) !void {

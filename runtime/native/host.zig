@@ -748,7 +748,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                     std.debug.assert(self.profile.*.id.len > 0 and
                         !self.profile.*.authority.revoked);
                     self.application.execution_mode = if (self.options.offline) .offline else .live;
-                    if (self.service.*) |*owner| owner.profile = self.profile.*;
+                    if (self.service.*) |*owner| owner.profile.* = self.profile.*;
                 }
             }
             return null;

@@ -38,14 +38,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn compatible(self: *Self, value: state.Task) !void {
             try compatibleApplication(self, value);
-            const policy = self.profile_objects.policyFor(self.profile);
+            const policy = self.profile_objects.policyFor(self.profile.*);
             if (!same(&value.profile.digest, &policy.reference.digest) or
                 !same(&value.runtime_identity, &self.profile.runtime_identity))
                 return error.IncompatibleProfile;
             if (value.resources.items.len != self.profile.resources.len)
                 return error.IncompatibleProfile;
             for (value.resources.items, 0..) |reference, i| {
-                const content = self.profile_objects.resourceFor(self.profile, i);
+                const content = self.profile_objects.resourceFor(self.profile.*, i);
                 if (!contracts.eql(reference, content.reference)) return error.IncompatibleProfile;
             }
         }

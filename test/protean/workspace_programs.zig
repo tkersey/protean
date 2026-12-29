@@ -4703,12 +4703,12 @@ fn heldWorkerPlan(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const root = try support.packagedRoot(service.roots);
-    const profile = service.profile;
+    const profile = service.profile.*;
     service.profile.semantic_construction = .{
         .roots = &.{root},
         .checkers = &.{kosmos.Compiler.checker_identity},
     };
-    defer service.profile = profile;
+    defer service.profile.* = profile;
     const prepared = try prepareWorkerValidation(fixture);
     const builds = planBuilds(service);
     const captured = try heldValidation(service, a, prepared.task, builds);
@@ -4911,11 +4911,11 @@ fn validatedPolicy(service: anytype, authored: ?[32]u8) !void {
 fn heldFencedSwitch(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try validatedPolicy(service, null);
     defer {
         service.allocator.free(service.profile.semantic_construction.?.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     var stage: []const u8 = "validate";
     errdefer std.debug.print("held fenced switch: {s}\n", .{stage});
@@ -4963,12 +4963,12 @@ fn captures(value: native.certification.PairState) u64 {
 fn packagedReturnAfterRevocation(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try validatedPolicy(service, null);
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const work = try gcdWork(service, a, validated, "base-return");
@@ -5005,13 +5005,13 @@ test "workspace commands return a derived runtime's work to packaged after revoc
 fn cancelledAfterRevocation(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const work = try gcdWork(service, a, validated, "base-cancel");
@@ -5232,13 +5232,13 @@ test "workspace commands cancel a derived runtime's work after revocation" {
 fn authoredAfterRevocation(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -5284,13 +5284,13 @@ test "workspace commands replay, cancel and refuse packaged return of revoked au
 fn authoredWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -5419,12 +5419,12 @@ test "workspace commands apply cancellation only when the authored runtime honor
 fn checkWorkCancellation(fixture: anytype, mode: CleanupRuntime) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try cleanupRuntime(service, a, mode);
     try validatedPolicy(service, native.testing.digest(authored));
     defer {
         service.allocator.free(service.profile.semantic_construction.?.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const subject = try s6cFenceWorkSubject(fixture, .sliced, authored);
     const task = subject.task;
@@ -5466,13 +5466,13 @@ fn expectPublicationRefused(reply: anytype) !void {
 fn refusedWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -5909,13 +5909,13 @@ fn awaitWorkRetry(service: anytype, work: native.workspace.Work) !void {
 fn progressKeepsRefusal(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const sliced = try authoredSliced(fixture, authored, "kept-refusal");
     const refusals = native.evaluator.kosmosRefusals();
@@ -5972,13 +5972,13 @@ fn suspendedHistory(
 ) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6024,13 +6024,13 @@ fn suspendedHistory(
 fn forgedCutWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const sliced = try authoredSliced(fixture, authored, "forged-cut");
     if (publicationCheck(.floor)) |inject| return checkFreshWorkFloor(fixture, sliced, inject);
@@ -6178,13 +6178,13 @@ fn authoredSliced(fixture: anytype, authored: []const u8, name: []const u8) !Aut
 fn refusedPackagedCancel(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6334,13 +6334,13 @@ fn refusedPackagedCancelSuspends(fixture: anytype) !void {
 fn suspendedPackagedCancel(fixture: anytype, comptime check: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6459,13 +6459,13 @@ fn refuseOuterCut(
 fn refusedCancelTurnHint(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6603,13 +6603,13 @@ test "workspace commands validation refuses a deferred hold that drops its turn'
 fn refusedCancelResumed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6655,13 +6655,13 @@ fn deferRelease() anyerror!void {
 fn deferredDroppedTurn(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6771,13 +6771,13 @@ fn liveWorkReopens(fixture: anytype) !void {
         Service.ApplicationTypes,
         Service,
     );
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6833,13 +6833,13 @@ fn queuedWorkReopens(fixture: anytype) !void {
 fn queuedGuardReference(fixture: anytype, cancel: bool) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     service.profile.semantic_construction.?.guard = true;
     const validated = try validatedRuntime(fixture);
@@ -6936,13 +6936,13 @@ test "workspace commands validate an abandoned work imported onto another binary
 fn refusedRuntimeSwitch(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -6965,13 +6965,13 @@ fn refusedRuntimeSwitch(fixture: anytype) !void {
 fn refusedGuardCut(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     service.profile.semantic_construction.?.guard = true;
     const validated = try validatedRuntime(fixture);
@@ -7021,13 +7021,13 @@ fn pumpGuardRefused(
 fn importedAbandon(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         fixture.a.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -7054,7 +7054,7 @@ fn moveCutHistory(fixture: anytype, task: [16]u8, cut: MovedCut) !void {
     const root = fixture.path_buffer.*[0..fixture.length];
     const archive = try std.fmt.allocPrint(a, "{s}/cut-archive", .{root});
     _ = try service.exportCheckpoint(a, task, archive);
-    var moved = service.profile;
+    var moved = service.profile.*;
     moved.runtime_identity = @splat(43);
     try service.close(fixture.a);
     fixture.service_open.* = false;
@@ -7147,13 +7147,13 @@ fn pumpWholeRefused(
 fn capacityWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -7172,13 +7172,13 @@ fn capacityWork(fixture: anytype) !void {
 fn scopedTransientWork(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const sliced = try authoredSliced(fixture, authored, "scoped-transient");
     const refusals = native.evaluator.kosmosRefusals();
@@ -7229,13 +7229,13 @@ const RefusedPath = enum { sliced, one_call };
 fn faultedWorkRefusal(fixture: anytype, path: RefusedPath, transition: []const u8) !bool {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const subject: AuthoredFixture = switch (path) {
         .sliced => try authoredSliced(fixture, authored, "faulted-sliced"),
@@ -7291,13 +7291,13 @@ fn stepRefusedPath(
 fn authoredGuard(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     service.profile.semantic_construction.?.guard = true;
     const validated = try validatedRuntime(fixture);
@@ -7380,12 +7380,12 @@ const Authored = struct {
 fn authoredFixture(fixture: anytype) !Authored {
     const service = fixture.service;
     const authored = try authoredRoot(service, fixture.scratch);
-    const profile = service.profile;
+    const profile = service.profile.*;
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     errdefer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const live = try prepareWorkerValidation(fixture);
     for (0..64) |_| {
@@ -7465,11 +7465,11 @@ test "workspace commands preserve the previous turn when control encoding fails"
 fn failTurnEncoding(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     const input = try gcdWork(service, a, owned.validated, "turn-input");
@@ -7501,11 +7501,11 @@ fn failTurnEncoding(fixture: anytype) !void {
 fn authoredOwnerTurn(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
-        service.allocator.free(owned.roots);
-        service.profile = profile;
+        fixture.a.free(owned.roots);
+        if (fixture.service_open.*) service.profile.* = profile;
     }
     const task = owned.validated.task;
     const input = try gcdWork(service, a, owned.validated, "owner-input");
@@ -7530,9 +7530,9 @@ fn authoredOwnerTurn(fixture: anytype) !void {
     try std.testing.expect(!holdsTurn(service, task, id));
     try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
     _ = try ownerHolds(service, a, task, id);
-    const live = service.profile;
+    const live = service.profile.*;
     try reopenSharing(fixture);
-    service.profile = live;
+    service.profile.* = live;
     const pending = try expectFlushed(service, a, task, id, uninterrupted);
     const second = try startedWork(service, a, task, start, "owner-second");
     _ = try ownerHolds(service, a, task, second);
@@ -7572,7 +7572,7 @@ fn checkPeerTurn(
         fixture.assets,
         fixture.application,
         fixture.handlers.*,
-        service.profile,
+        service.profile.*,
     );
     defer support.expectCleanup(peer.close(fixture.a));
     const held = try ownerHolds(service, a, task, id);
@@ -7777,11 +7777,11 @@ fn controlWork(
 fn authoredLoop(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     const spinning = try spinProgram(service, a, owned.validated);
@@ -7848,13 +7848,13 @@ test "workspace commands answer park and cancel while an approved authored root'
 fn authoredRecheck(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -8167,11 +8167,11 @@ test "workspace commands re-check authored turns for placement one owner slice p
 fn switchedTurnArmed(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try validatedPolicy(service, null);
     defer {
         service.allocator.free(service.profile.semantic_construction.?.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     var stage: []const u8 = "validate";
     errdefer std.debug.print("armed switch: {s}\n", .{stage});
@@ -8451,12 +8451,12 @@ fn workerValidationReuse(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const root = try support.packagedRoot(service.roots);
-    const profile = service.profile;
+    const profile = service.profile.*;
     service.profile.semantic_construction = .{
         .roots = &.{root},
         .checkers = &.{kosmos.Compiler.checker_identity},
     };
-    defer service.profile = profile;
+    defer service.profile.* = profile;
     const prepared = try prepareWorkerValidation(fixture);
     const task = prepared.task;
     const derived = prepared.derived;
@@ -8520,12 +8520,12 @@ fn durableValidationSharing(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const root = try support.packagedRoot(service.roots);
-    const profile = service.profile;
+    const profile = service.profile.*;
     service.profile.semantic_construction = .{
         .roots = &.{root},
         .checkers = &.{kosmos.Compiler.checker_identity},
     };
-    defer service.profile = profile;
+    defer service.profile.* = profile;
     const checks = service.roots.checks();
     const prepared = try prepareWorkerValidation(fixture);
     var input: []const u8 = &.{};
@@ -8668,13 +8668,15 @@ fn sharingLawRun(fixture: anytype) !void {
     if (!SharingLaw.shared) native.tasks.isolated_checks = separate;
     defer native.tasks.isolated_checks = null;
     const root = try support.packagedRoot(service.roots);
-    const profile = service.profile;
+    const profile = service.profile.*;
     const construction: @TypeOf(profile.semantic_construction) = .{
         .roots = &.{root},
         .checkers = &.{kosmos.Compiler.checker_identity},
     };
     service.profile.semantic_construction = construction;
-    defer service.profile = profile;
+    defer if (fixture.service_open.*) {
+        service.profile.* = profile;
+    };
     const run = &SharingLaw.run;
     const prepared = try prepareWorkerValidation(fixture);
     const captured = try captureSemanticSuccess(service, fixture.a, prepared.task, true);
@@ -8885,7 +8887,7 @@ fn expectRuntimeSelectionReuse(
         try std.testing.expectEqual(.observed, reply.disposition);
         try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
     }
-    const approved = service.profile;
+    const approved = service.profile.*;
     try service.close(fixture.a);
     fixture.service_open.* = false;
     service.* = try native.tasks.Service(ContextTypes).init(
@@ -10014,7 +10016,7 @@ fn snapshotContextDeriveProgress(fixture: anytype) !void {
                     fixture.path_buffer.*[0..fixture.length],
                 }),
             );
-            const active_profile = fixture.service.*.profile;
+            const active_profile = fixture.service.*.profile.*;
             try fixture.service.*.close(fixture.a);
             fixture.service.* = try native.tasks.Service(ContextTypes).init(
                 fixture.a,
@@ -10194,7 +10196,7 @@ fn snapshotContextRetainedAcquisition(
         null,
     );
     try std.testing.expectEqualStrings(fixture.profile.bytes, frozen_profile);
-    var revoked = fixture.service.*.profile;
+    var revoked = fixture.service.*.profile.*;
     revoked.semantic_construction = if (validation)
         .{ .roots = &fixture.roots, .checkers = &.{} }
     else
@@ -12240,11 +12242,11 @@ fn PeerDelivery(comptime check: enum { repeat, validate, denied }) type {
         pub fn run(f: anytype) !void {
             const a = f.scratch;
             const service = f.service;
-            const profile = service.profile;
+            const profile = service.profile.*;
             if (check == .denied) try validatedPolicy(service, null);
             defer if (check == .denied) {
                 service.allocator.free(service.profile.semantic_construction.?.roots);
-                service.profile = profile;
+                service.profile.* = profile;
             };
             const task = (try service.submit(a, "guest-owner", {})).receipt.task;
             var algorithm = source.Builder.init(f.a);
@@ -18340,16 +18342,16 @@ fn moveParkedTrialController(service: anytype, open: *bool, owner: anytype) !voi
     executor.channel = .{ .argv = &.{"/usr/bin/false"}, .remote_name = peer.name };
     const sending = p.Configuration{ .signing_key = from, .peers = &.{peer} };
     const receiving = p.Configuration{ .signing_key = to, .peers = &.{executor} };
-    const prior = service.profile;
+    const prior = service.profile.*;
     defer if (open.*) {
-        service.profile = prior;
+        service.profile.* = prior;
     };
     service.profile.placement = &sending;
     const subject = p.Subject{ .task = task };
     const cut = try service.placementCut(a, subject);
     _ = try service.placementFreeze(a, subject, peer.name, cut, @splat(84));
     const offer = try service.placementOffer(a, subject, peer.name, bundle);
-    const source_profile = service.profile;
+    const source_profile = service.profile.*;
     var destination_profile = prior;
     destination_profile.placement = &receiving;
     try reopenControllerAt(service, open, owner, path, destination_profile);
@@ -19041,7 +19043,7 @@ fn roundtripCapturedCleanupTrial(
         .assets = service.assets,
         .application = service.application,
         .handlers = service.handlers,
-        .profile = service.profile,
+        .profile = service.profile.*,
     };
     const namespace_owner = owner.namespace_owner.*;
     try service.close(configuration.allocator);
@@ -19815,7 +19817,7 @@ fn reconstructionModelMove(
         service.profile.placement = prior_placement;
     };
     service.profile.placement = &source_config;
-    var profile = service.profile;
+    var profile = service.profile.*;
     profile.placement = &destination_config;
     try moveReconstructionModel(
         service,
@@ -19900,6 +19902,8 @@ pub const ReconstructionCase = enum {
     traced_residual_retry,
     denied_controller,
     denied_boot,
+    peer_denied_boot,
+    peer_restored_boot,
     unknown_trial,
     placed_unknown_trial,
     unknown_exit,
@@ -20052,6 +20056,14 @@ test "WORK-C07 a denied controller with a verdict lets its child run until polic
 
 test "WORK-C07 a denied successor with a boot verdict lets its child run until policy returns" {
     try reconstructionContinuity(null, .denied_boot);
+}
+
+test "WORK-C07 a peer can run a child while the boot owner lacks permission" {
+    try reconstructionContinuity(null, .peer_denied_boot);
+}
+
+test "WORK-C07 a peer respects a restored boot verdict before the owner pumps again" {
+    try reconstructionContinuity(null, .peer_restored_boot);
 }
 
 test "WORK-C07 equal IDs preserve the deferred residual across a new work start" {
@@ -22827,12 +22839,19 @@ test "WORK-C09 a second identical cleanup request keeps the predecessor active" 
     try reconstructionContinuity(null, .adopt_handoff_again);
 }
 
+fn deniedBootCase(scenario: ReconstructionCase) bool {
+    return switch (scenario) {
+        .denied_boot, .peer_denied_boot, .peer_restored_boot => true,
+        else => false,
+    };
+}
+
 fn adoptionDuringExit(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .adopt_body, .adopt_boot, .denied_boot, .adopt_denied_offer => true,
+        .adopt_body, .adopt_boot, .adopt_denied_offer => true,
         .adopt_unsent_failed, .adopt_ready_failed, .adopt_unsent, .adopt_ready => true,
         .adopt_handoff, .adopt_handoff_reopen, .adopt_handoff_again, .adopt_handoff_full => true,
-        else => false,
+        else => deniedBootCase(scenario),
     };
 }
 
@@ -22953,7 +22972,7 @@ fn beginAdoption(
     const environment = owner.source_owner.*.registry.*.environment.*;
     const a = environment.scratch.*;
     const scenario = environment.scenario.*;
-    const code = if (scenario == .denied_boot)
+    const code = if (deniedBootCase(scenario))
         try tracedControllerRuntime(service, owner, a)
     else if (scenario == .adopt_boot or
         (environment.guest != null and environment.guest.?.authored()))
@@ -23008,7 +23027,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     const rearm = scenario == .adopt_ready_failed or scenario == .adopt_ready or
         (guest != null and guest.?.rearm);
     const body = scenario == .adopt_body or scenario == .adopt_denied_offer or
-        scenario == .adopt_boot or scenario == .denied_boot;
+        scenario == .adopt_boot or deniedBootCase(scenario);
     const first = try adoptionHandoff(service, a, task, !body);
     const by_model = scenario == .adopt_handoff or scenario == .adopt_handoff_reopen or
         scenario == .adopt_handoff_again or scenario == .adopt_handoff_full;
@@ -23028,7 +23047,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
         return refusedRootCancellation(fixture, open, owner, before, pending);
     const params = try reconstructionOperatorCommand(fixture, a, command);
     if (scenario == .adopt_boot) try restartAuthoredBoot(fixture, open, owner);
-    if (scenario == .denied_boot) try deniedBoot(fixture);
+    if (deniedBootCase(scenario)) try deniedBoot(fixture, scenario);
     const current = if (guest) |g| try g.resumeAdoption(fixture, open, owner, pending) else pending;
     const op = try finishControllerPreparation(fixture, a);
     try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
@@ -23232,7 +23251,7 @@ fn readyHandoff(fixture: anytype, open: *bool, owner: anytype, id: [32]u8, resta
 }
 
 fn reopenAdoption(fixture: anytype, open: *bool, owner: anytype) !void {
-    try reopenControllerAt(fixture.service, open, owner, owner.path.*, fixture.service.profile);
+    try reopenControllerAt(fixture.service, open, owner, owner.path.*, fixture.service.profile.*);
 }
 
 fn reopenControllerAt(
@@ -23949,7 +23968,7 @@ const GuestHistory = struct {
         try std.testing.expect(if (phase == .ready) op.phase == .ready else op.phase == .preparing);
         try std.testing.expectEqualDeep(pending, op.operator_admission.?.occurrence);
         const restart = try self.interrupt();
-        var profile = service.profile;
+        var profile = service.profile.*;
         const approved = profile.semantic_construction;
         defer service.profile.semantic_construction = approved;
         if (self.authored()) {
@@ -26058,7 +26077,7 @@ fn resumeDelayedBoot(fixture: anytype, frame: std.mem.Allocator) !void {
 
 fn reconstructionBootRestart(fixture: anytype, frame: std.mem.Allocator) !void {
     fixture.stage.* = "refused controller boot restart";
-    const profile = fixture.service.profile;
+    const profile = fixture.service.profile.*;
     try fixture.service.close(fixture.a);
     fixture.service_open.* = false;
     fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
@@ -27138,7 +27157,7 @@ fn cancelResidualRetry(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !
         fixture.assets,
         fixture.application,
         fixture.handlers.*,
-        service.profile,
+        service.profile.*,
     );
     defer if (peer) |*other| support.expectCleanup(other.close(fixture.a));
     const issuer = if (plan.peer_issuer) &peer.? else service;
@@ -28128,7 +28147,7 @@ fn reconstructionOperatorAdmissionForgery(fixture: anytype, frame: std.mem.Alloc
 fn reconstructionOperatorReopen(fixture: anytype, frame: std.mem.Allocator) !void {
     if (fixture.scenario == .operator) {
         fixture.stage.* = "operator reopen";
-        const reopened_profile = fixture.service.profile;
+        const reopened_profile = fixture.service.profile.*;
         try fixture.service.close(fixture.a);
         fixture.service_open.* = false;
         fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
@@ -29831,7 +29850,7 @@ fn peerWakeAfterResume(
         fixture.assets,
         fixture.application,
         fixture.handlers.*,
-        service.profile,
+        service.profile.*,
     );
     defer support.expectCleanup(peer.close(fixture.a));
     const parked = (try service.task(a, task)).value;
@@ -30808,7 +30827,7 @@ fn reconstructionPendingRecoveryMobility(fixture: anytype, pending: anytype) !vo
         reopened.value.outcome == .unresolved and reopened.value.outcome.unresolved == .interrupted,
     );
     try std.testing.expect(try fixture.service.pump(fixture.scratch) == .idle);
-    fixture.service.profile = fixture.profile;
+    fixture.service.profile.* = fixture.profile;
 }
 
 fn reconstructionImportPendingRecovery(
@@ -31388,13 +31407,26 @@ fn selectTracedController(
     });
 }
 
-fn deniedBoot(fixture: anytype) !void {
+fn deniedBoot(fixture: anytype, scenario: ReconstructionCase) !void {
     const service = fixture.service;
     const a = fixture.scratch;
     const task = fixture.task;
     const conversion = try convertedController(fixture);
     try std.testing.expectEqual(null, (try service.task(a, task)).value.controller_runtime);
-    const child = try support.startYieldingWork(service, a, task);
+    const Service = native.tasks.Service(Reconstruction.Types);
+    var peer: ?Service = null;
+    if (scenario != .denied_boot) peer = try Service.init(
+        service.allocator,
+        service.io,
+        service.namespace,
+        service.assets,
+        service.application,
+        service.handlers,
+        service.profile.*,
+    );
+    defer if (peer) |*other| support.expectCleanup(other.close(service.allocator));
+    const issuer = if (peer) |*other| other else service;
+    const child = try support.startYieldingWork(issuer, a, task);
     const cert = service.certifier.?;
     cert.hold = true;
     cert.probe.releasing = deferRelease;
@@ -31417,11 +31449,25 @@ fn deniedBoot(fixture: anytype) !void {
     const policy = service.profile.semantic_construction.?;
     defer service.profile.semantic_construction = policy;
     service.profile.semantic_construction = null;
-    queue.cursor = queue.find(.{ .task = task, .work = child }, 0).?;
-    for (0..8) |_| {
+    if (peer) |*other| {
+        try std.testing.expect(other.runnable.find(.{ .task = task }, 0) == null);
         try std.testing.expect(try service.pump(a) != .work);
+        try std.testing.expect(queue.items(.policy_denied)[queue.find(.{ .task = task }, 0).?]);
+        if (scenario == .peer_restored_boot) {
+            service.profile.semantic_construction = policy;
+            other.profile.semantic_construction = null;
+        }
+    }
+    issuer.runnable.cursor = issuer.runnable.find(.{ .task = task, .work = child }, 0).?;
+    for (0..8) |_| {
+        try std.testing.expect(try issuer.pump(a) != .work);
         if ((try service.workspaceWork(a, task, child)).value.execution_revision > prior) break;
-    } else return error.ChildDidNotProgress;
+    } else if (scenario != .peer_restored_boot) return error.ChildDidNotProgress;
+    if (scenario == .peer_restored_boot) {
+        const current = (try service.workspaceWork(a, task, child)).value.execution_revision;
+        try std.testing.expectEqual(prior, current);
+        try std.testing.expect(holds.stages.get(publisher).?.verdict != null);
+    }
     const active = (try service.task(a, task)).value;
     try std.testing.expectEqual(conversion.id, active.controller_succession.?);
     try std.testing.expectEqual(null, active.controller_runtime);
@@ -31760,13 +31806,13 @@ test "OWN-02 sibling control reaches the peer while a model call holds its move 
 fn boundedFamilies(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const input = try gcdWork(service, a, validated, "bounded-input");
@@ -31818,13 +31864,13 @@ fn parkOuterAs(
 fn reclassifiedFamily(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const input = try gcdWork(service, a, validated, "reclassified-input");
@@ -31861,12 +31907,12 @@ test "T-F3 a root classified again after the family cache clears keeps its famil
 fn reapedRealization(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try validatedPolicy(service, null);
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const work = try gcdWork(service, a, validated, "reaped-input");
@@ -31912,13 +31958,13 @@ fn forgedCutValidation(
 fn forgedFirstRefusal(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -32067,13 +32113,13 @@ fn liftedAt(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !u
 fn fencedLift(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -32155,13 +32201,13 @@ fn saturatedLiftImport(fixture: anytype) !void {
 fn importLift(fixture: anytype, saturate: bool) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         fixture.a.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -32204,13 +32250,13 @@ test "L14 a lift written before an import validates on the importing binary" {
 fn blockedAbandonForged(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -32776,7 +32822,7 @@ fn s6eRefuseResidual(
 }
 
 fn s6eReopen(fixture: anytype) !void {
-    try reopenReconstruction(fixture, fixture.service.profile);
+    try reopenReconstruction(fixture, fixture.service.profile.*);
 }
 
 fn reopenReconstruction(fixture: anytype, profile: native.tasks.Profile) !void {
@@ -32909,13 +32955,13 @@ fn forgedKeptCancel(
 fn refusedTurnCancelKept(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -32963,7 +33009,7 @@ fn reconstructionBootLift(fixture: anytype, frame: std.mem.Allocator, id: [32]u8
         );
     }
     try fixture.service.validateWorkspace(frame, fixture.task);
-    var moved = fixture.service.profile;
+    var moved = fixture.service.profile.*;
     moved.runtime_identity = @splat(43);
     const moved_path = try reconstructionMoveBinary(fixture, frame, moved);
     const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
@@ -33561,13 +33607,13 @@ fn s6cL9Work(fixture: anytype) !void {
     const cell = s6c_fence.?;
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const subject = try s6cFenceWorkSubject(fixture, cell.path, authored);
     defer s6cClearFence();
@@ -33961,12 +34007,12 @@ fn blockReplySource(
 fn refusedObservationSchedule(fixture: anytype) !void {
     const service = fixture.service;
     const a = fixture.scratch;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const authored = try authoredRoot(service, a);
     try validatedPolicy(service, native.testing.digest(authored));
     defer {
         service.allocator.free(service.profile.semantic_construction.?.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const validated = try validatedRuntime(fixture);
     const task = validated.task;
@@ -34013,11 +34059,11 @@ test "workspace commands carry a refused cancellation deferral after observation
 fn abandonedSlicedCancelFlush(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     var builder = source.Builder.init(a);
@@ -34149,11 +34195,11 @@ test "workspace commands preserve abandoned sliced outer control across flush an
 fn observerBlocksCachedSlicedTurn(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     const spinning = try spinProgram(service, a, owned.validated);
@@ -34298,7 +34344,7 @@ fn checkHeldTurn(
             fixture.assets,
             fixture.application,
             fixture.handlers.*,
-            service.profile,
+            service.profile.*,
         );
     }
     if (plan.change == .pending_step) try pumpQuantum(service, a, task, id, "pending-first", 1);
@@ -34548,11 +34594,11 @@ test "workspace commands preserve PublicationRefused refusal evidence across arc
 fn cancelAbandonAfterReopen(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     var builder = source.Builder.init(a);
@@ -34700,12 +34746,12 @@ fn guardedFencedRestartFloor(fixture: anytype) !void {
 fn workspaceRetention(fixture: anytype, fault: ?RetentionFault) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     try validatedPolicy(service, null);
     const roots = service.profile.semantic_construction.?.roots;
     defer {
         service.allocator.free(roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     service.profile.semantic_construction.?.guard = true;
     const task = (try service.submit(a, "gf-task", .{ .program = .{ .describe = .{
@@ -34834,11 +34880,11 @@ fn refusedGuardRestart(advance: bool, transient: bool) !void {
 fn flushOomPreservesActiveTurn(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     const spinning = try spinProgram(service, a, owned.validated);
@@ -34906,11 +34952,11 @@ test "workspace commands preserve active turn ownership across flush OOM" {
 fn requestCutPreservesParkedAndRejectsForgedHold(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     try settleValidation(service, a, owned.held);
@@ -34958,11 +35004,11 @@ test "T-m6 work request_cut refusal preserves parked schedule and reports struct
 fn cancellingParkedRequestCutCountsAndPaces(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     try settleValidation(service, a, owned.held);
@@ -35027,11 +35073,11 @@ const LiftMismatch = enum { watermark, schedule, task };
 fn workLiftHistory(fixture: anytype, changes: []const LiftMismatch) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     try settleValidation(service, a, owned.held);
@@ -35132,11 +35178,11 @@ test "T-m6 lift clears publication_refused blocker on work and validates archive
 fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     try settleValidation(service, a, owned.held);
@@ -35563,11 +35609,11 @@ fn droppedWorkRestart(fixture: anytype) !void {
 fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, cold: bool) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     try service.completeWork(a, owned.held, .not_sent);
     const task = owned.validated.task;
@@ -35800,11 +35846,11 @@ const BoundedPumpRetry = struct {
 fn boundedPumpRetry(fixture: anytype, cases: []const BoundedPumpRetry) !void {
     const service = fixture.service;
     const a = fixture.scratch;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         fixture.a.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     try service.completeWork(a, owned.held, .not_sent);
     const task = owned.validated.task;
@@ -36723,13 +36769,13 @@ const PeerRestart = struct {
     fn exercise(fixture: anytype) !void {
         const a = fixture.scratch;
         const service = fixture.service;
-        const profile = service.profile;
+        const profile = service.profile.*;
         const authored = try authoredRoot(service, a);
         try validatedPolicy(service, native.testing.digest(authored));
         const roots = service.profile.semantic_construction.?.roots;
         defer {
             service.allocator.free(roots);
-            service.profile = profile;
+            service.profile.* = profile;
         }
         const sliced = try authoredSliced(fixture, authored, "peer-restart");
         const task = sliced.task;
@@ -36748,7 +36794,7 @@ const PeerRestart = struct {
             fixture.assets,
             fixture.application,
             fixture.handlers.*,
-            service.profile,
+            service.profile.*,
         );
         defer support.expectCleanup(peer.close(fixture.a));
         const refused = try refuseRestart(&peer, a, sliced, raw);
@@ -37003,7 +37049,7 @@ const ResidualOrder = struct {
             fixture.assets,
             fixture.application,
             fixture.handlers.*,
-            service.profile,
+            service.profile.*,
         );
         defer support.expectCleanup(peer.close(fixture.a));
         const issuer = if (order.peer) &peer else service;
@@ -37303,11 +37349,11 @@ test "workspace commands preserve cleanup across refusal and restart" {
 fn checkIncompatibleCancelOwned(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task1 = owned.validated.task;
     try settleValidation(service, a, owned.held);
@@ -37542,11 +37588,11 @@ test "WORK-C07 E7 F5 delegation identity is deterministic and domain-separated" 
 fn checkWorkspaceEvidenceTamper(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const owned = try authoredFixture(fixture);
     defer {
         service.allocator.free(owned.roots);
-        service.profile = profile;
+        service.profile.* = profile;
     }
     const task = owned.validated.task;
     try service.completeWork(a, owned.held, .not_sent);

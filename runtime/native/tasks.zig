@@ -63,7 +63,7 @@ pub fn Service(comptime Types: type) type {
         assets: discovery.Assets,
         application: *const discovery.Application,
         handlers: registry.Registry,
-        profile: Profile,
+        profile: *Profile,
         profile_objects: task_types.ProfileObjects,
         roots: *evaluator.Roots,
         owns_roots: bool,
