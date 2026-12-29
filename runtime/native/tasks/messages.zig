@@ -129,14 +129,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try self.task(a, task_id);
             defer decoded.deinit();
             const value = decoded.value;
-            // Client-selected identities may be absent without corrupting the
-            // store. Missing references from durable state still use record().
             const question_bytes =
                 (try store(self).recordBytes(a, "question", question_id, task_id)) orelse {
-                    // Missing durable current-question references remain storage
-                    // corruption even when discovered during a client lookup.
-                    var current = try self.pendingQuestion(a, task_id);
-                    if (current) |*question| question.deinit();
+                    try Tasks.checkQuestionReferences(self, a, value);
                     return error.StaleInteraction;
                 };
             defer a.free(question_bytes);
@@ -198,14 +193,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = try contracts.encodeOwned(state.Receipt, a, original);
             defer a.free(bytes);
             const key = try operationKey(self, a, id);
-            try store(self).begin();
-            defer store(self).rollback();
-            try store(self).putReceipt(&key, request, bytes);
-            try self.namespace.commit("task.respond.replay");
+            if (!try Records.matchesReceipt(self, a, &key, bytes, original))
+                return error.CorruptState;
             var retained = original;
             retained.client_operation_id = .{
                 .bytes = try a.dupe(u8, original.client_operation_id.bytes),
             };
+            errdefer a.free(retained.client_operation_id.bytes);
+            try store(self).begin();
+            defer store(self).rollback();
+            try store(self).putReceipt(&key, request, bytes);
+            try self.namespace.commit("task.respond.replay");
             return .{ .receipt = retained, .replayed = true };
         }
         fn admitAnswer(

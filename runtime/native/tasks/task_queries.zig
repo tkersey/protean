@@ -69,11 +69,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = try store(self).findReceipt(a, key.bytes(), null, true) orelse
                 return null;
             defer a.free(bytes);
-            var receipt = try contracts.decodeOwned(state.Receipt, a, bytes);
+            var receipt = try Records.decodeReceipt(self, a, id, key, bytes);
             errdefer receipt.deinit();
             var value = try task(self, a, receipt.value.task);
             defer value.deinit();
-            if (!same(receipt.value.client_operation_id.bytes, id)) return error.CorruptState;
             return receipt;
         }
         pub fn applicationValue(
@@ -347,13 +346,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?contracts.Decoded(state.Question) {
             var value = try task(self, a, id);
             defer value.deinit();
+            return controllerQuestion(self, a, value.value, residual);
+        }
+        pub fn checkQuestionReferences(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+        ) !void {
+            var root = try controllerQuestion(self, a, value, null);
+            if (root) |*question| question.deinit();
+            const ids = try Recovery.controllerResidualIds(self, a, value.id);
+            defer a.free(ids);
+            for (ids) |id| {
+                var current = try controllerQuestion(self, a, value, id);
+                if (current) |*question| question.deinit();
+            }
+        }
+        fn controllerQuestion(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            residual: ?state.Digest,
+        ) !?contracts.Decoded(state.Question) {
+            const id = value.id;
             const current = if (residual) |selected| blk: {
                 var item = try Records.findResidual(self, a, id, selected) orelse
                     return error.NotFound;
                 defer item.deinit();
                 if (!item.value.cancellation_applied) return null;
                 break :blk item.value.current_occurrence orelse return null;
-            } else value.value.current_occurrence orelse return null;
+            } else value.current_occurrence orelse return null;
             var saved = try Records.read(self, a, .occurrence, current, id);
             defer saved.deinit();
             const pending = saved.value;

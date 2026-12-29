@@ -96,7 +96,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return null;
             };
             defer a.free(bytes);
-            var decoded = try contracts.decodeOwned(state.Receipt, a, bytes);
+            var decoded = try decodeReceipt(self, a, id, key, bytes);
             defer decoded.deinit();
             var bound_task = try self.task(a, decoded.value.task);
             defer bound_task.deinit();
@@ -137,18 +137,43 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .owner = ownerIssued(self, id),
             };
         }
-        pub fn receiptKey(
+        pub fn decodeReceipt(
+            self: *Self,
+            a: std.mem.Allocator,
+            id: []const u8,
+            key: IssuedKey,
+            bytes: []const u8,
+        ) !contracts.Decoded(state.Receipt) {
+            var decoded = try contracts.decodeOwned(state.Receipt, a, bytes);
+            errdefer decoded.deinit();
+            const value = decoded.value;
+            if (std.mem.eql(u8, value.client_operation_id.bytes, id)) return decoded;
+            if (key.owner or value.method != .respond) return error.CorruptState;
+            if (!try matchesReceipt(self, a, key.bytes(), bytes, value)) return error.CorruptState;
+            return decoded;
+        }
+        pub fn matchesReceipt(
             self: *Self,
             a: std.mem.Allocator,
             stored: []const u8,
+            bytes: []const u8,
             value: state.Receipt,
-        ) !IssuedKey {
-            var key = try issuedKey(self, a, value.client_operation_id.bytes);
+        ) !bool {
+            var key = issuedKey(self, a, value.client_operation_id.bytes) catch |err| switch (err) {
+                error.InvalidParams => return false,
+                else => return err,
+            };
             key.owner = stored.len == key.tagged.len;
             if (key.owner and ((value.method != .workspace and value.method != .cancel) or
                 !contracts.eql(key.identity(value.request_digest), value.id)))
-                return error.InvalidArchive;
-            return key;
+                return false;
+            if (!std.mem.eql(u8, stored, key.bytes()) and
+                (stored.len != 64 or value.method != .respond or
+                    value.disposition != .answer_acquired or value.question == null or
+                    value.message != null)) return false;
+            const original = try store(self).savedReceipt(a, key.bytes()) orelse return false;
+            defer a.free(original);
+            return std.mem.eql(u8, bytes, original);
         }
         pub fn operationKey(self: *Self, a: std.mem.Allocator, id: []const u8) ![64]u8 {
             const Key = struct {

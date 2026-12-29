@@ -971,6 +971,79 @@ test "native_certification. generated placement histories preserve execution cus
     try History.check(placementHistory, .placement, 3, &.{44675});
 }
 
+fn failOffer(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "placement.offer")) return error.OutOfMemory;
+}
+
+fn interruptedOutgoing(foreign: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const io = std.testing.io;
+    var route: Route = undefined;
+    const subject: p.Subject = .{ .task = try route.start(&fixture) };
+    defer route.close();
+    const spool = try fixture.path("spool");
+    const dir = fixture.temporary.dir;
+    try dir.createDir(io, "spool", .fromMode(0o700));
+    route.configs[0].transport_directory = spool;
+    const transfer: p.Digest = @splat(19);
+    const name = try std.fmt.allocPrint(a, "spool/outgoing-{s}.par", .{
+        std.fmt.bytesToHex(transfer, .lower),
+    });
+    const path = try fixture.path(name);
+    const source = &route.site.service;
+    const cut = try source.placementCut(a, subject);
+    _ = try source.placementFreeze(a, subject, "away", cut, transfer);
+    {
+        route.site.namespace.store.observe_transition = failOffer;
+        defer route.site.namespace.store.observe_transition = null;
+        try std.testing.expectError(
+            error.OutOfMemory,
+            source.placementOffer(a, subject, "away", path),
+        );
+    }
+    route.close();
+    const temporary = "spool/.protean-archive-0123456789abcdef0123456789abcdef";
+    const other = "spool/.protean-archive-00000000000000000000000000000000";
+    try dir.writeFile(io, .{ .sub_path = other, .data = "another export" });
+    if (!foreign) try dir.hardLink(name, dir, temporary, io, .{});
+    const retry = &(try route.at(0)).service;
+    try retry.recoverPlacementFiles(a);
+    try dir.access(io, name, .{});
+    try std.testing.expectEqual(null, (try retry.placementStatus(a, subject)).?.offer);
+    const offered = try retry.placementOffer(a, subject, "away", path);
+    const signed = try route.receive(0, 1, .{ .offer = offered, .bundle = path }, 1);
+    const sender = &(try route.at(0)).service;
+    if (foreign) {
+        const extra = "spool/unrelated";
+        try dir.hardLink(name, dir, extra, io, .{});
+        try std.testing.expectError(
+            error.UnsafeStatePath,
+            sender.placementApplyDecision(a, subject, signed),
+        );
+        try dir.access(io, name, .{});
+        try dir.deleteFile(io, extra);
+    } else try sender.placementApplyDecision(a, subject, signed);
+    route.close();
+    const recovered = &(try route.at(0)).service;
+    try recovered.recoverPlacementFiles(a);
+    const status = (try recovered.placementStatus(a, subject)).?;
+    try std.testing.expectEqualDeep(signed, status.decision.?);
+    try std.testing.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, temporary, .{}));
+    try dir.access(io, other, .{});
+}
+
+test "native_certification. interrupted outgoing publication retires both names after retry" {
+    try interruptedOutgoing(false);
+}
+
+test "native_certification. outgoing retirement refuses an unrelated hard link" {
+    try interruptedOutgoing(true);
+}
+
 fn earnedAway(site: *Site, task: [16]u8) !certification.Ledger {
     const owner = site.owner();
     owner.frozen = std.time.ns_per_s;

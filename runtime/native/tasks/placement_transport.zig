@@ -58,10 +58,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const directory = try placementDirectory(self, a);
             if (contracts.eql(site, decision.value.destination)) {
                 const offer = decision.value.offer_digest;
-                try stage.retire(a, self.namespace, directory, .placement, offer);
+                try stage.retire(a, self.io, self.namespace, directory, .placement, offer);
             }
-            if (std.meta.eql(site, decision.value.source))
-                try stage.retire(a, self.namespace, directory, .outgoing, decision.value.transfer);
+            if (contracts.eql(site, decision.value.source)) {
+                const transfer = decision.value.transfer;
+                try stage.retire(a, self.io, self.namespace, directory, .outgoing, transfer);
+            }
         }
         pub fn recoverPlacementFiles(self: *Self, a: std.mem.Allocator) !void {
             const config = self.profile.placement orelse return;

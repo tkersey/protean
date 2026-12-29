@@ -16,6 +16,17 @@ pub const Grant = @import("adaptive_transfer.zig").Grant;
 const placement = @import("placement.zig");
 const temporary_prefix = ".protean-archive-";
 const temporary_length = temporary_prefix.len + 32;
+
+pub fn temporaryName(name: []const u8) bool {
+    if (name.len != temporary_length or !std.mem.startsWith(u8, name, temporary_prefix))
+        return false;
+    for (name[temporary_prefix.len..]) |byte| switch (byte) {
+        '0'...'9', 'a'...'f' => {},
+        else => return false,
+    };
+    return true;
+}
+
 pub const Exported = struct { sha256: state.Digest, bytes: u64 };
 const Blob = struct { reference: state.Reference, bytes: []const u8 };
 const SchemaSet = struct { schemas: []const state.ArchiveSchema, blobs: []const Blob };

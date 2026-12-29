@@ -12,17 +12,22 @@ pub fn path(a: std.mem.Allocator, directory: []const u8, offer: p.Offer) ![]u8 {
     });
 }
 
-fn size(fd: c_int) !u64 {
+fn privateFile(fd: c_int) !c.struct_protean_native_stat {
     var stat: c.struct_protean_native_stat = undefined;
     if (c.protean_native_fstat(fd, &stat) != 0) return error.StorageUnavailable;
     if (stat.st_mode & c.S_IFMT != c.S_IFREG or
         stat.st_mode & 0o077 != 0 or
         stat.st_uid != c.geteuid() or
-        stat.st_nlink != 1 or
         stat.st_size < 0)
     {
         return error.UnsafeStatePath;
     }
+    return stat;
+}
+
+fn size(fd: c_int) !u64 {
+    const stat = try privateFile(fd);
+    if (stat.st_nlink != 1) return error.UnsafeStatePath;
     return @intCast(stat.st_size);
 }
 
@@ -68,8 +73,38 @@ fn admitGrowth(
     }
 }
 
+fn retireTemporary(
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir: c_int,
+    outgoing: c.struct_protean_native_stat,
+) !void {
+    const directory: std.Io.Dir = .{ .handle = dir };
+    var iterator = directory.iterate();
+    while (try iterator.next(io)) |entry| {
+        if (!@import("archive.zig").temporaryName(entry.name)) continue;
+        if (entry.kind != .file and entry.kind != .unknown) continue;
+        if (entry.inode != 0 and entry.inode != outgoing.st_ino) continue;
+        const name = try a.dupeSentinel(u8, entry.name, 0);
+        defer a.free(name);
+        const fd = c.openat(dir, name.ptr, c.O_RDONLY | c.O_NONBLOCK | c.O_NOFOLLOW | c.O_CLOEXEC);
+        if (fd < 0) {
+            if (std.c.errno(fd) == .NOENT) continue;
+            return error.StorageUnavailable;
+        }
+        defer _ = c.close(fd);
+        var stat: c.struct_protean_native_stat = undefined;
+        if (c.protean_native_fstat(fd, &stat) != 0) return error.StorageUnavailable;
+        if (stat.st_dev != outgoing.st_dev or stat.st_ino != outgoing.st_ino) continue;
+        if (c.unlinkat(dir, name.ptr, 0) != 0) return error.StorageUnavailable;
+        return;
+    }
+    return error.UnsafeStatePath;
+}
+
 pub fn retire(
     a: std.mem.Allocator,
+    io: std.Io,
     space: *namespace.Namespace,
     directory: []const u8,
     comptime kind: enum { placement, outgoing },
@@ -89,7 +124,12 @@ pub fn retire(
     if (fd < 0) return if (std.c.errno(fd) == .NOENT) {} else error.StorageUnavailable;
     defer _ = c.close(fd);
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
-    _ = try size(fd);
+    const stat = try privateFile(fd);
+    if (kind == .outgoing and stat.st_nlink == 2) {
+        try retireTemporary(a, io, dir, stat);
+        _ = try size(fd);
+    } else if (stat.st_nlink != 1) return error.UnsafeStatePath;
+    if (kind == .outgoing) try space.persistWith(dir, fd);
     if (c.unlinkat(dir, name.ptr, 0) != 0) return error.StorageUnavailable;
     try space.persistWith(dir, fd);
 }
@@ -254,8 +294,8 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, limits, first, 2, "ef"));
     try std.testing.expectError(error.Capacity, put(&space, directory, limits, second, 2, "gh"));
     try std.testing.expectEqual(@as(u64, 2), try put(&space, directory, limits, second, 0, ""));
-    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, first));
-    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, first));
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, first));
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, first));
     try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, limits, second, 2, "gh"));
     try std.testing.expectEqual(@as(u64, 0), try put(&space, directory, limits, third, 0, ""));
     const filename = try path(a, directory, second);
@@ -268,8 +308,8 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     try std.testing.expectEqual(@as(c_int, 0), c.flock(dir, c.LOCK_EX | c.LOCK_NB));
     try std.testing.expectError(error.Busy, put(&space, directory, limits, third, 0, ""));
     try std.testing.expectEqual(@as(c_int, 0), c.flock(dir, c.LOCK_UN));
-    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, second));
-    try retire(a, &space, directory, .placement, try p.digest(p.Offer, a, third));
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, second));
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, third));
     const spool: std.Io.Dir = .{ .handle = dir };
     var iterator = spool.iterate();
     try std.testing.expectEqual(null, try iterator.next(io));

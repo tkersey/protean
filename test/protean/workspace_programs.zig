@@ -20018,9 +20018,16 @@ pub const ReconstructionCase = enum {
     cancel_after_fold,
     dispatch_cancel,
     cleanup_identity,
+    adopt_question_alias,
+    adopt_question_missing,
+
+    fn asksQuestion(self: ReconstructionCase) bool {
+        return self == .adopt_question or self == .adopt_question_alias or
+            self == .adopt_question_missing;
+    }
 
     fn interaction(self: ReconstructionCase) bool {
-        return self == .adopt_question or self == .adopt_inbox;
+        return self.asksQuestion() or self == .adopt_inbox;
     }
 
     fn missingView(self: ReconstructionCase) bool {
@@ -22785,7 +22792,7 @@ fn reconstructionRegistry(
     };
     var model = ReconstructionModel.declaration(scenario == .plain_unknown_trial);
     if (recover and scenario == .adopt_body) model.recovery = guestRecovery();
-    if (scenario == .adopt_question) cleanup_declaration = native.registry.controllerImport(
+    if (scenario.asksQuestion()) cleanup_declaration = native.registry.controllerImport(
         .question,
         native.question(void, bool, .{
             .identity = WaitQuestion.identity,
@@ -22923,6 +22930,14 @@ test "WORK-C09 retired controller presents a fresh question" {
     try reconstructionContinuity(null, .adopt_question);
 }
 
+test "WORK-C09 retired controller answer alias survives restart" {
+    try reconstructionContinuity(null, .adopt_question_alias);
+}
+
+test "WORK-C09 retired controller missing question reports corruption" {
+    try reconstructionContinuity(null, .adopt_question_missing);
+}
+
 test "WORK-C09 retired controller polls its inbox" {
     try reconstructionContinuity(null, .adopt_inbox);
 }
@@ -22972,10 +22987,10 @@ fn deniedBootCase(scenario: ReconstructionCase) bool {
 
 fn adoptionDuringExit(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .adopt_body, .adopt_boot, .adopt_denied_offer, .adopt_question, .adopt_inbox => true,
+        .adopt_body, .adopt_boot, .adopt_denied_offer => true,
         .adopt_unsent_failed, .adopt_ready_failed, .adopt_unsent, .adopt_ready => true,
         .adopt_handoff, .adopt_handoff_reopen, .adopt_handoff_again, .adopt_handoff_full => true,
-        else => deniedBootCase(scenario),
+        else => scenario.interaction() or deniedBootCase(scenario),
     };
 }
 
@@ -23644,20 +23659,13 @@ const RetiredCleanup = struct {
         return decoded;
     }
 
-    fn interact(
+    fn finishSuccessor(
         f: anytype,
-        open: *bool,
-        owner: anytype,
         after: native.testing.state.Task,
-        op: Succession,
-    ) !void {
+        original: Occ,
+    ) !native.testing.state.Task {
         const a = f.scratch;
         const service = f.service;
-        const asking = owner.source_owner.*.registry.*.environment.scenario.* == .adopt_question;
-        const original = op.operator_admission.?.occurrence;
-        const pending = try presentInteraction(f, op, asking);
-        const message = if (asking) null else try checkEmptyPoll(f, pending);
-        try exportGuestWorkspace(service, a, f.task);
         const next = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
         const root = for (0..256) |_| {
             const current = (try service.task(a, f.task)).value;
@@ -23673,6 +23681,25 @@ const RetiredCleanup = struct {
             try service.acquire(a, work, if (work.entry.declaration.inference) next else &.{});
         } else return error.SuccessorStalled;
         try std.testing.expectEqual(.completed, root.outcome_kind);
+        return root;
+    }
+
+    fn interact(
+        f: anytype,
+        open: *bool,
+        owner: anytype,
+        after: native.testing.state.Task,
+        op: Succession,
+    ) !void {
+        const a = f.scratch;
+        const service = f.service;
+        const scenario = owner.source_owner.*.registry.*.environment.scenario.*;
+        const asking = scenario.asksQuestion();
+        const original = op.operator_admission.?.occurrence;
+        const pending = try presentInteraction(f, op, asking);
+        const message = if (asking) null else try checkEmptyPoll(f, pending);
+        try exportGuestWorkspace(service, a, f.task);
+        const root = try finishSuccessor(f, after, original);
         if (message) |saved| {
             try checkDelivery(f, saved);
         } else {
@@ -23680,7 +23707,9 @@ const RetiredCleanup = struct {
             try exportGuestWorkspace(service, a, f.task);
             try reopenAdoption(f, open, owner);
             try waitingControls(f, pending);
+            if (scenario == .adopt_question_missing) try missingQuestion(f, pending);
             try answerQuestion(f, (try service.task(a, f.task)).value, pending);
+            if (scenario == .adopt_question_alias) try answerAlias(f, open, owner, pending);
         }
         for (0..128) |_| {
             const current = (try service.task(a, f.task)).value;
@@ -23817,6 +23846,93 @@ const RetiredCleanup = struct {
         const id = std.fmt.bytesToHex(saved.id, .lower);
         try std.testing.expectEqualStrings(&id, result.message.id.bytes);
         try std.testing.expectEqualStrings("hello", result.message.value.bytes);
+    }
+
+    const Question = native.testing.state.Question;
+
+    fn respond(f: anytype, q: Question, id: []const u8, answer: bool) !native.tasks.Admission {
+        return f.service.respond(
+            f.scratch,
+            id,
+            f.task,
+            q.id,
+            q.revision,
+            q.request_digest,
+            q.answer_schema_id.bytes,
+            .{ .bool = answer },
+        );
+    }
+
+    fn missingQuestion(f: anytype, pending: Occ) !void {
+        const a = f.scratch;
+        const id = pending.residual.?;
+        const q = (try f.service.pendingControllerQuestion(a, f.task, id)).?.value;
+        try std.testing.expectEqualDeep(pending.state.awaiting.question, q.id);
+        var unknown = q;
+        unknown.id[0] ^= 1;
+        try std.testing.expectError(error.StaleInteraction, respond(f, unknown, "unknown", true));
+        const db = &f.namespace.store;
+        try db.begin();
+        defer db.rollback();
+        try db.database.run(
+            "DELETE FROM records WHERE kind='question' AND id=? AND task=?",
+            &.{ .{ .blob = &q.id }, .{ .blob = &f.task } },
+        );
+        try std.testing.expectError(
+            error.CorruptState,
+            f.service.pendingControllerQuestion(a, f.task, id),
+        );
+        try std.testing.expectError(error.CorruptState, respond(f, q, "missing", true));
+    }
+
+    fn answerAlias(f: anytype, open: *bool, owner: anytype, pending: Occ) !void {
+        const a = f.scratch;
+        const service = f.service;
+        const db = &f.namespace.store;
+        const question = pending.state.awaiting.question;
+        const q = try reconstructionRecord(Question, f, a, "question", question);
+        const original = q.receipt.?;
+        const primary = original.client_operation_id.bytes;
+        try std.testing.expectEqualStrings("answer-cleanup", primary);
+        const key = blk: {
+            var rows = try db.database.prepare(
+                "SELECT id FROM operations WHERE task=? AND request=?",
+                &.{ .{ .blob = &f.task }, .{ .blob = &original.request_digest } },
+            );
+            defer rows.deinit();
+            try std.testing.expect(try rows.step() == .row);
+            const stored = try a.dupe(u8, try rows.bytes(0));
+            try std.testing.expect(try rows.step() == .done);
+            break :blk stored;
+        };
+        const alias = "answer-cleanup-alias";
+        try std.testing.expectError(error.AnswerConflict, respond(f, q, alias, false));
+        try std.testing.expect(try service.operationLookup(a, alias) == null);
+        const replay = try respond(f, q, alias, true);
+        try std.testing.expect(replay.replayed);
+        try std.testing.expectEqualDeep(original, replay.receipt);
+        for (0..2) |pass| {
+            if (pass == 1) {
+                try exportGuestWorkspace(service, a, f.task);
+                try reopenAdoption(f, open, owner);
+            }
+            try std.testing.expectError(error.OperationConflict, respond(f, q, alias, false));
+            try std.testing.expectEqualDeep(replay, try respond(f, q, alias, true));
+            for ([_][]const u8{ primary, alias }) |id| {
+                const saved = (try service.operationLookup(a, id)) orelse return error.NoReceipt;
+                try std.testing.expectEqualDeep(original, saved.value);
+            }
+        }
+        try std.testing.expect(try service.pump(a) == .idle);
+        const retained = try read(f, pending.residual.?);
+        try std.testing.expectEqual(.queued, retained.schedule);
+        try std.testing.expectEqualDeep(pending.id, retained.current_occurrence.?);
+        try GuestHistory.issueControl(f, retained, .advance, "resume-answered-cleanup");
+        try db.begin();
+        defer db.rollback();
+        try db.database.run("DELETE FROM operations WHERE id=?", &.{.{ .text = key }});
+        try std.testing.expect(try service.operationLookup(a, primary) == null);
+        try std.testing.expectError(error.CorruptState, service.operationLookup(a, alias));
     }
 
     fn answerQuestion(f: anytype, root: native.testing.state.Task, pending: Occ) !void {
@@ -25006,7 +25122,7 @@ fn reconstructionInitialSource(
         try interactionCleanupController(
             source_builder,
             try Reconstruction.controller(source_builder, false, false),
-            scenario == .adopt_question,
+            scenario.asksQuestion(),
         ),
     );
     if (scenario == .residual_wait_child)
@@ -29629,7 +29745,7 @@ fn reconstructionRegistryOwner(environment: anytype) !void {
     var imports: [3]contracts.controller.Signature = undefined;
     const contract = try reconstructionContract(environment.scratch.*, &imports);
     if (environment.scenario.*.interaction()) {
-        const ask = environment.scenario.* == .adopt_question;
+        const ask = environment.scenario.*.asksQuestion();
         const a = environment.scratch.*;
         imports[1] = .{
             .import = if (ask) .question else .inbox,

@@ -189,20 +189,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     bytes: []const u8,
                     receipt_value: state.Receipt,
                 ) !void {
-                    const primary = try Records.receiptKey(
+                    if (!try Records.matchesReceipt(
                         admission.service,
                         temporary,
                         row.key.bytes,
+                        bytes,
                         receipt_value,
-                    );
-                    const original = (try store(admission.service).savedReceipt(
-                        temporary,
-                        primary.bytes(),
-                    )) orelse return error.InvalidArchive;
-                    if (!same(bytes, original)) return error.InvalidArchive;
-                    if (!same(row.key.bytes, primary.bytes()) and
-                        (receipt_value.method != .respond or row.key.bytes.len != 64))
-                        return error.InvalidArchive;
+                    )) return error.InvalidArchive;
                     const expected: state.Disposition = switch (receipt_value.method) {
                         .submit => .accepted,
                         .message => .queued,
