@@ -19335,7 +19335,7 @@ fn s6cGateRestart(home: evaluator.Realization, discard: bool) !void {
     try std.testing.expectEqualDeep(dropped, carried.dropped.?);
     const selected = (try driver.description()).pair orelse return error.MissingPair;
     try std.testing.expect(!contracts.eql(selected, omission.pair));
-    try std.testing.expect(try driver.outerRevision() > revision);
+    try std.testing.expect(try active.driver.root.outerRevision() > revision);
     try std.testing.expectEqual(pending.guest_quantum, active.root_quantum);
     const control = try fixture.namespace.store.object(frame, pending.control, null);
     try std.testing.expectEqualSlices(u8, control, active.root_control.?);

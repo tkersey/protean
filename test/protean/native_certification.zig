@@ -3993,6 +3993,22 @@ fn splitTurn(service: anytype, guest: *evaluator.Program, comptime probationary:
         try freeProgramSlots(service, a);
     } else owner.frozen = owner.now() + 10 * slice_charge;
     try std.testing.expect(try (try driver.pumpCut(std.math.maxInt(u64))).value(driver));
+    if (probationary) {
+        const revision = try driver.outerRevision();
+        const omission = driver.omission() orelse return error.MissingOmission;
+        try std.testing.expectEqual(.no_program_slot, omission.reason);
+        if (driver.publish(a, .{ .reply = "unsolicited" }, 0)) |result| {
+            switch (result) {
+                .published => |published| a.free(published.outcome),
+                .refused => |refused| if (refused.settlement) |held| driver.settling().?.free(held),
+            }
+            return error.OverlappingPublication;
+        } else |err| try std.testing.expectEqual(error.InvalidState, err);
+        try std.testing.expect(driver.advancing());
+        try std.testing.expectEqual(revision, try driver.outerRevision());
+        const after = driver.omission() orelse return error.MissingOmission;
+        try std.testing.expectEqual(omission, after);
+    }
     const publication = try driver.drive(a, .none, 0);
     defer a.free(publication.outcome);
     const used = publication.certified orelse return error.MissingPair;
@@ -4005,6 +4021,8 @@ fn splitTurn(service: anytype, guest: *evaluator.Program, comptime probationary:
     try std.testing.expectEqual(0, pair.selected);
     if (probationary) {
         try std.testing.expectEqual(.no_program_slot, used.missing);
+        try std.testing.expectEqual(1, pair.ordinal);
+        try std.testing.expectEqual(0, pair.refusals);
         try std.testing.expectEqual(1, pair.omitted_publications);
         try std.testing.expectEqual(0, pair.mandatory);
     } else {
@@ -4086,16 +4104,21 @@ fn omittedRefusal(service: anytype, guest: *evaluator.Program) !void {
     );
     defer expectCleanup(driver.destroy());
     defer expectCleanup(driver.discard());
-    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
-    try std.testing.expect(try (try driver.pumpCut(std.math.maxInt(u64))).value(driver));
     switch (try driver.publish(a, .{ .reply = "unsolicited" }, 0)) {
         .published => |publication| {
             a.free(publication.outcome);
             return error.ExpectedSemanticRefusal;
         },
         .refused => |refused| {
-            try std.testing.expect(!certification.retryable(refused.cause()));
             const settlement = refused.settlement orelse return error.MissingSettlement;
+            if (settlement == .captured) {
+                driver.settling().?.free(settlement);
+                return error.UnexpectedCapture;
+            }
+            try std.testing.expectEqual(error.InvalidState, refused.cause());
+            try std.testing.expect(!certification.retryable(refused.cause()));
+            try std.testing.expect(refused.settles());
+            try std.testing.expectEqual(.no_program_slot, settlement.missing.reason);
             const owner = service.certifier.?;
             try settleRefusal(owner, omitted_subject, 1, settlement, try driver.source());
         },
@@ -4130,6 +4153,55 @@ fn omittedRefusal(service: anytype, guest: *evaluator.Program) !void {
 
 test "native_certification. an unarmed probation refusal keeps its ordinal and omission" {
     try withGuestProgram(omittedRefusal);
+}
+
+fn omittedSplitRefusal(service: anytype, guest: *evaluator.Program) !void {
+    const a = std.testing.allocator;
+    try pinProgramSlots(service);
+    const input = try protean.contracts.encodeOwned(Types.Input, a, text("split-refusal"));
+    defer a.free(input);
+    const driver = try evaluator.Driver.start(
+        a,
+        guest,
+        .{ .initial_args = input },
+        service.execution(omitted_subject, 1),
+    );
+    defer expectCleanup(driver.destroy());
+    defer expectCleanup(driver.discard());
+    _ = try (try driver.beginAdvance(.none, 256)).value(driver);
+    try freeProgramSlots(service, a);
+    try std.testing.expect(try (try driver.pumpCut(std.math.maxInt(u64))).value(driver));
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    switch (try driver.publish(a, .none, 0)) {
+        .published => |publication| {
+            a.free(publication.outcome);
+            return error.ExpectedSemanticRefusal;
+        },
+        .refused => |refused| {
+            const settlement = refused.settlement orelse return error.MissingSettlement;
+            if (settlement == .captured) {
+                driver.settling().?.free(settlement);
+                return error.UnexpectedCapture;
+            }
+            try std.testing.expectEqual(error.InvalidInput, refused.cause());
+            try std.testing.expect(refused.settles());
+            try std.testing.expectEqual(.no_program_slot, settlement.missing.reason);
+            const owner = service.certifier.?;
+            try settleRefusal(owner, omitted_subject, 1, settlement, try driver.source());
+        },
+    }
+    const owner = service.certifier.?;
+    const pair = try rewrittenPair(a, owner);
+    const state = try owner.pairState(pair);
+    try std.testing.expectEqual(1, state.ordinal);
+    try std.testing.expectEqual(1, state.refusals);
+    try std.testing.expectEqual(1, state.omitted_refusals);
+    try std.testing.expectEqual(0, state.selected);
+}
+
+test "native_certification. a split unarmed probation refusal keeps its ordinal and omission" {
+    try withGuestProgram(omittedSplitRefusal);
 }
 
 fn pinVacantSlots(service: anytype) !void {

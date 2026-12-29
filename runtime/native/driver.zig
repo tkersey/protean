@@ -1291,19 +1291,40 @@ pub const Driver = opaque {
     fn raised(self: *Driver, refused: Refused) anyerror {
         return self.failed(refused);
     }
-    fn clearReceipt(self: *Driver) !void {
-        if (self.storage().attempt == .handed) try self.releaseHanded();
-        self.freeReceipt();
-    }
-    fn freeReceipt(self: *Driver) void {
+    const RetiredReceipt = struct {
+        evidence: ?[]u8 = null,
+        checkpoint: ?kosmos.Checkpoint = null,
+        capsule: ?kosmos.CapsuleReceipt = null,
+
+        fn free(self: RetiredReceipt, a: std.mem.Allocator) void {
+            if (self.evidence) |record| a.free(record);
+            if (self.checkpoint) |previous| a.free(previous.state);
+            if (self.capsule) |previous| a.free(previous.capsule);
+        }
+    };
+    fn takeReceipt(self: *Driver) RetiredReceipt {
         const owner = self.storage();
-        if (owner.evidence) |record| owner.parent.free(record);
+        const prior: RetiredReceipt = .{
+            .evidence = owner.evidence,
+            .checkpoint = owner.checkpoint,
+            .capsule = owner.capsule,
+        };
         owner.evidence = null;
-        if (owner.checkpoint) |previous| owner.parent.free(previous.state);
         owner.checkpoint = null;
-        if (owner.capsule) |previous| owner.parent.free(previous.capsule);
         owner.capsule = null;
         owner.capsule_provenance = null;
+        return prior;
+    }
+    fn detachReceipt(self: *Driver) !RetiredReceipt {
+        if (self.storage().attempt == .handed) try self.releaseHanded();
+        return self.takeReceipt();
+    }
+    fn clearReceipt(self: *Driver) !void {
+        const prior = try self.detachReceipt();
+        prior.free(self.storage().parent);
+    }
+    fn freeReceipt(self: *Driver) void {
+        self.takeReceipt().free(self.storage().parent);
     }
     pub fn bindSegmentOrigin(
         self: *Driver,
@@ -1342,7 +1363,8 @@ pub const Driver = opaque {
         }
         const origin_revision = try std.math.sub(u64, try self.outerRevision(), 1);
         if (origin_revision < baseline) return error.Overflow;
-        try self.clearReceipt();
+        const prior = try self.detachReceipt();
+        defer prior.free(owner.parent);
         owner.advance = .{ .advancing = .{ .origin = origin_revision, .baseline = baseline } };
         const control_digest = recordDigest(data.invocation.Control, control);
         owner.handed_control = control_digest;
@@ -1535,7 +1557,17 @@ pub const Driver = opaque {
         floor: u64,
     ) !*Driver {
         const prepared = try program.executable(execution);
-        return startPrepared(a, program, prepared, instance, execution.owned(), floor);
+        return startPrepared(a, program, prepared, instance, execution.owned(), floor, true);
+    }
+    fn startProgramFloored(
+        a: std.mem.Allocator,
+        program: *Program,
+        instance: data.invocation.Instance,
+        execution: Execution,
+        floor: u64,
+    ) !*Driver {
+        const prepared = try program.executable(execution);
+        return startPrepared(a, program, prepared, instance, execution.owned(), floor, false);
     }
     fn startReference(
         a: std.mem.Allocator,
@@ -1552,11 +1584,29 @@ pub const Driver = opaque {
         execution: Execution,
         floor: u64,
     ) !*Driver {
+        return startReferenceWith(a, program, instance, execution, floor, true);
+    }
+    fn startReferenceWith(
+        a: std.mem.Allocator,
+        program: *Program,
+        instance: data.invocation.Instance,
+        execution: Execution,
+        floor: u64,
+        floor_resident: bool,
+    ) !*Driver {
         const prepared = switch (execution) {
             .certified, .parked => program.reference(),
             .reference => try program.base(),
         };
-        return startPrepared(a, program, prepared, instance, execution.owned(), floor);
+        return startPrepared(
+            a,
+            program,
+            prepared,
+            instance,
+            execution.owned(),
+            floor,
+            floor_resident,
+        );
     }
     fn startPrepared(
         a: std.mem.Allocator,
@@ -1565,6 +1615,7 @@ pub const Driver = opaque {
         instance: data.invocation.Instance,
         owned: ?Owned,
         floor: u64,
+        floor_resident: bool,
     ) !*Driver {
         const owner = try a.create(Storage);
         errdefer a.destroy(owner);
@@ -1574,12 +1625,19 @@ pub const Driver = opaque {
         });
         const host = program.storage().host;
         const producer = program.storage().approval.producer;
+        const resident_floor = if (floor_resident) floor else 0;
         owner.* = .{
             .parent = a,
             .program = program,
             .resident = switch (instance) {
                 .initial_args => |args| try host.start(prepared, a, args),
-                .state => |state| try host.restoreFloored(prepared, a, state, producer, floor),
+                .state => |state| try host.restoreFloored(
+                    prepared,
+                    a,
+                    state,
+                    producer,
+                    resident_floor,
+                ),
             },
             .advance = .{ .ready = if (instance == .state) floor else 0 },
             .checkpoint = null,
@@ -1692,11 +1750,13 @@ pub const Driver = opaque {
         };
         errdefer self.fenceResident();
         const checkpoint = published.checkpoint.?;
-        self.clearReceipt() catch |err| {
+        const prior = self.detachReceipt() catch |err| {
             output.free(published.outcome.encoded);
             if (published.checkpoint) |held| owner.parent.free(held.state);
+            if (published.evidence) |held| owner.parent.free(held.record);
             return err;
         };
+        defer prior.free(owner.parent);
         owner.checkpoint = checkpoint;
         errdefer output.free(published.outcome.encoded);
         if (comptime watching) try rewriteOutcome(output, &published);
@@ -2862,7 +2922,7 @@ pub const Roots = opaque {
         const owner = try a.create(RootStorage);
         errdefer a.destroy(owner);
         const program = self.storage().program;
-        const driver = try Driver.startFloored(a, program, instance, execution, floor);
+        const driver = try Driver.startProgramFloored(a, program, instance, execution, floor);
         return self.adopt(a, owner, driver, subject, originOf(
             program,
             program.storage().image,
@@ -2896,7 +2956,7 @@ pub const Roots = opaque {
         const identity = try self.storage().host.artifactIdentity(runtime);
         const derived = originOf(program, capsuleReference(image), identity);
         const driver = switch (derived) {
-            .program => try Driver.startFloored(a, program, instance, execution, floor),
+            .program => try Driver.startProgramFloored(a, program, instance, execution, floor),
             .selected => try Driver.openFloored(
                 a,
                 self.host(),
@@ -3074,10 +3134,10 @@ pub const Root = opaque {
     pub fn carryDropped(self: *Root, saved: Omission) !void {
         const owner = self.storage();
         if (saved.dropped != null and owner.driver.storage().owned != null) {
-            if (try owner.driver.realization() != .core or
-                (owner.origin == .program and owner.driver.needsReopen()))
-            {
-                try self.prepareCoreRequest();
+            const rebase_program = owner.origin == .program and
+                (owner.driver.needsReopen() or owner.core_episode);
+            if (try owner.driver.realization() != .core or rebase_program) {
+                try self.prepareCoreRequestWith(false);
             } else if (owner.driver.needsReopen()) {
                 if (try self.rehome()) |refused| return owner.driver.raised(refused);
             }
@@ -3175,7 +3235,7 @@ pub const Root = opaque {
         if (current.phase != .requested) return null;
         try self.observeHome();
         if (owner.origin == .program) {
-            if (try self.rebase()) |refused| return refused;
+            if (try self.rebase(true)) |refused| return refused;
         } else if (owner.driver.needsReopen() and !owner.driver.hasActiveAttempt()) {
             if (try self.rehome()) |refused| return refused;
         }
@@ -3269,26 +3329,30 @@ pub const Root = opaque {
         return decision;
     }
     fn prepareCoreRequest(self: *Root) !void {
+        return self.prepareCoreRequestWith(true);
+    }
+    fn prepareCoreRequestWith(self: *Root, floor_resident: bool) !void {
         try self.observeHome();
         const owner = self.storage();
         if (owner.origin == .program) {
-            if (try self.rebase()) |refused| return owner.driver.raised(refused);
+            if (try self.rebase(floor_resident)) |refused| return owner.driver.raised(refused);
         }
         owner.core_episode = true;
     }
-    fn rebase(self: *Root) !?Driver.Refused {
+    fn rebase(self: *Root, floor_resident: bool) !?Driver.Refused {
         const owner = self.storage();
         const state = switch (try owner.driver.snapshot(owner.allocator)) {
             .ok => |value| value,
             .refused => |refused| return refused,
         };
         defer owner.allocator.free(state);
-        const next = try Driver.startReferenceFloored(
+        const next = try Driver.startReferenceWith(
             owner.allocator,
             owner.roots.program,
             .{ .state = state },
             self.execution(),
             try owner.driver.checkpointFloor(),
+            floor_resident,
         );
         return self.swap(next, true);
     }
@@ -3328,7 +3392,10 @@ pub const Root = opaque {
     }
     fn settle(self: *Root) !?Driver.Refused {
         const owner = self.storage();
-        if (try owner.driver.realization() == homeOf(owner) and !owner.driver.needsReopen()) {
+        const at_home = try owner.driver.realization() == homeOf(owner) and
+            !owner.driver.needsReopen() and
+            !(owner.origin == .program and owner.core_episode);
+        if (at_home) {
             owner.core_episode = false;
             owner.fallback_observed = false;
             return null;
@@ -3345,17 +3412,23 @@ pub const Root = opaque {
             .refused => |refused| return refused,
         };
         defer owner.allocator.free(state);
-        const program = if (owner.origin == .program)
-            owner.roots.program
+        const floor = try owner.driver.checkpointFloor();
+        const next = if (owner.origin == .program)
+            try Driver.startProgramFloored(
+                owner.allocator,
+                owner.roots.program,
+                .{ .state = state },
+                self.execution(),
+                floor,
+            )
         else
-            owner.driver.storage().program;
-        const next = try Driver.startFloored(
-            owner.allocator,
-            program,
-            .{ .state = state },
-            self.execution(),
-            try owner.driver.checkpointFloor(),
-        );
+            try Driver.startFloored(
+                owner.allocator,
+                owner.driver.storage().program,
+                .{ .state = state },
+                self.execution(),
+                floor,
+            );
         return self.swap(next, false);
     }
     fn observeHome(self: *Root) !void {
@@ -3562,6 +3635,150 @@ test "turn progress keeps observations and excludes late plan adoption" {
             try std.testing.expectEqual(expected, try turn.position(origin + 3 + delta));
         }
     }
+}
+
+const BorrowedControlObserver = struct {
+    digest: ?[32]u8 = null,
+    seen: usize = 0,
+
+    fn observer(self: *BorrowedControlObserver) Observer {
+        return .{ .context = self, .handoff = record };
+    }
+    fn record(context: *anyopaque, _: [16]u8, event: Handoff) void {
+        const self: *BorrowedControlObserver = @ptrCast(@alignCast(context));
+        const handed = switch (event) {
+            .advance => |value| value,
+            .publish => |published| if (published.closes) return else published.handed,
+            .start => return,
+        };
+        self.digest = recordDigest(data.invocation.Control, handed.control);
+        self.seen += 1;
+    }
+};
+
+const BorrowedSource = enum { checkpoint, capsule, evidence };
+
+fn borrowedReceiptSlice(
+    driver: *Driver,
+    first: Driver.Publication,
+    source: BorrowedSource,
+) ![]const u8 {
+    return switch (source) {
+        .checkpoint => first.checkpoint[1..9],
+        .capsule => (try (try driver.retainCapsule(.{
+            .execution = @splat(1),
+            .custody = @splat(2),
+            .publication = null,
+        })).value(driver))[1..9],
+        .evidence => (first.certified orelse return error.CaptureNotHanded)
+            .attempt.?.record[1..9],
+    };
+}
+
+fn checkBorrowedControl(
+    a: std.mem.Allocator,
+    image: []const u8,
+    source: BorrowedSource,
+    split: bool,
+    refuse_first: bool,
+) !void {
+    const launched = try launch(a, .of(image), .core);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    const roots = launched.roots.storage();
+    const host = roots.program.storage().host;
+    if (source == .evidence) try Certification.attach(host, 9);
+    defer if (source == .evidence) Certification.detach(host) catch |err| @panic(@errorName(err));
+    var capture: CountedCapture = .{};
+    const execution: Execution = if (source == .evidence) .{ .certified = .{
+        .certifier = capture.certifier(),
+        .subject = .{ .task = @splat(5) },
+        .revision = 1,
+    } } else .reference;
+    const driver = try Driver.startReference(
+        a,
+        roots.program,
+        .{ .initial_args = &.{ 1, 42 } },
+        execution,
+    );
+    defer driver.destroy() catch |err| @panic(@errorName(err));
+    defer driver.discard() catch |err| @panic(@errorName(err));
+    driver.watch(roots, @splat(5));
+    const first = try driver.drive(a, .none, 256);
+    defer a.free(first.outcome);
+    const control: data.invocation.Control = .{
+        .cancel = .{ .bytes = try borrowedReceiptSlice(driver, first, source) },
+    };
+    const expected = recordDigest(data.invocation.Control, control);
+    var obs: BorrowedControlObserver = .{};
+    launched.witness.observe(obs.observer());
+    defer launched.witness.observe(null);
+    if (refuse_first) {
+        const site: RefusalSite = if (split) .advance else .publish;
+        kosmos_refusals = .{ .err = error.Busy, .site = site, .times = 1 };
+        defer kosmos_refusals = .{};
+        if (split) {
+            const res = try driver.beginAdvance(control, 256);
+            try std.testing.expect(res == .refused);
+        } else {
+            try std.testing.expectError(error.Busy, driver.drive(a, control, 256));
+        }
+        try std.testing.expectEqual(@as(usize, 0), obs.seen);
+    }
+    if (split) {
+        _ = try (try driver.beginAdvance(control, 256)).value(driver);
+        try std.testing.expect(try (try driver.pumpCut(std.math.maxInt(u64))).value(driver));
+    }
+    const next = if (split)
+        try driver.drive(a, .none, 0)
+    else
+        try driver.drive(a, control, 256);
+    defer a.free(next.outcome);
+    try std.testing.expectEqual(expected, next.applied_control.?);
+    try std.testing.expectEqual(expected, next.segment.?.control);
+    try std.testing.expectEqual(expected, obs.digest.?);
+    try std.testing.expectEqual(@as(usize, 1), obs.seen);
+    try std.testing.expectEqual(@as(u64, 256), next.segment.?.quantum);
+}
+
+test "a drive finishes reading controls borrowed from prior receipts" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    for ([_]BorrowedSource{ .checkpoint, .capsule, .evidence }) |source| {
+        for ([_]bool{ false, true }) |split| {
+            for ([_]bool{ false, true }) |refuse_first| {
+                try checkBorrowedControl(a, &image, source, split, refuse_first);
+            }
+        }
+    }
+}
+
+test "borrowed control digest keeps zero extra driver allocations" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    const driver = try Driver.open(
+        a,
+        host.package(),
+        .of(&image),
+        .{ .initial_args = &.{ 1, 42 } },
+        .reference,
+    );
+    defer driver.destroy() catch |err| @panic(@errorName(err));
+    defer driver.discard() catch |err| @panic(@errorName(err));
+    const first = try driver.drive(a, .none, 256);
+    defer a.free(first.outcome);
+    const control: data.invocation.Control = .{ .cancel = .{ .bytes = first.checkpoint[1..9] } };
+    const expected = recordDigest(data.invocation.Control, control);
+    var exhausted = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    const parent = driver.storage().parent;
+    driver.storage().parent = exhausted.allocator();
+    defer driver.storage().parent = parent;
+    const next = try driver.drive(a, control, 256);
+    defer a.free(next.outcome);
+    try std.testing.expect(!exhausted.has_induced_failure);
+    try std.testing.expectEqual(expected, next.applied_control.?);
+    try std.testing.expectEqual(expected, next.segment.?.control);
 }
 
 test "a drive's segment digests allocate nothing from the driver" {

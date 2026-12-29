@@ -1977,3 +1977,278 @@ fn realizationHistory(tape: *History.Tape, steps: u8) !void {
 test "executor transcripts agree through interrupted turns across launches" {
     try History.check(realizationHistory, .realization, 16, &.{2055});
 }
+
+const MaxFloorOutcome = struct {
+    outcome: []u8,
+    checkpoint: []u8,
+    revision: u64,
+};
+
+fn yieldedCheckpoint(a: std.mem.Allocator, scratch: std.mem.Allocator) ![]const u8 {
+    const launched = try evaluator.launch(a, .of(&yielding_image), .core);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    const args: protocol.Instance = .{ .initial_args = start_args };
+    const start = try launched.roots.start(a, @splat(1), args, .reference);
+    defer discardFlooredRoot(start);
+    const first = try start.complete(scratch, req(.none, 256).value());
+    return scratch.dupe(u8, first.checkpoint);
+}
+
+fn expectSameMaxFloor(want: MaxFloorOutcome, have: MaxFloorOutcome) !void {
+    try std.testing.expectEqualSlices(u8, want.outcome, have.outcome);
+    try std.testing.expectEqualSlices(u8, want.checkpoint, have.checkpoint);
+    try std.testing.expectEqual(want.revision, have.revision);
+}
+
+fn runMaxFloorResume(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    form: evaluator.Realization,
+    checkpoint: []const u8,
+    floor: u64,
+    via_selected: bool,
+) !MaxFloorOutcome {
+    const launched = try evaluator.launch(a, .of(&yielding_image), form);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    const root = if (via_selected) blk: {
+        const runtime = try launched.roots.retainRuntime();
+        defer launched.roots.host().releaseRuntime(runtime) catch |err| @panic(@errorName(err));
+        break :blk try launched.roots.startSelectedFloored(
+            a,
+            @splat(1),
+            .of(&yielding_image),
+            .{ .state = checkpoint },
+            runtime,
+            .reference,
+            floor,
+        );
+    } else try launched.roots.startFloored(
+        a,
+        @splat(1),
+        .{ .state = checkpoint },
+        .reference,
+        floor,
+    );
+    defer discardFlooredRoot(root);
+    try std.testing.expectEqual(floor, try root.outerRevision());
+    const published = try root.complete(scratch, req(.resume_yield, 256).value());
+    return .{
+        .outcome = try scratch.dupe(u8, published.outcome),
+        .checkpoint = try scratch.dupe(u8, published.checkpoint),
+        .revision = try root.outerRevision(),
+    };
+}
+
+test "executor transcripts agree across maximal revision floors" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const checkpoint = try yieldedCheckpoint(a, scratch);
+    for ([_]bool{ false, true }) |via_selected| {
+        for (0..9) |gap| {
+            const floor: u64 = std.math.maxInt(u64) - gap;
+            const want = try runMaxFloorResume(
+                a,
+                scratch,
+                forms[0],
+                checkpoint,
+                floor,
+                via_selected,
+            );
+            for (forms[1..]) |form| {
+                const have = try runMaxFloorResume(
+                    a,
+                    scratch,
+                    form,
+                    checkpoint,
+                    floor,
+                    via_selected,
+                );
+                try expectSameMaxFloor(want, have);
+            }
+        }
+    }
+}
+
+const MaxFloorEpisode = enum { parked, failed_retain, handed_complete, restored };
+
+fn maxFloorOutcome(
+    scratch: std.mem.Allocator,
+    root: *evaluator.Root,
+    turned: evaluator.Turned,
+) !MaxFloorOutcome {
+    return .{
+        .outcome = try scratch.dupe(u8, turned.outcome),
+        .checkpoint = try scratch.dupe(u8, turned.checkpoint),
+        .revision = try root.outerRevision(),
+    };
+}
+
+fn acceptMaxFloorCapsule(
+    _: *anyopaque,
+    _: kosmos.Capsule.Reference,
+    _: kosmos.Capsule.Record,
+    _: kosmos.Capsule.Reference,
+) kosmos.Capsule.ClaimError!void {}
+
+fn runMaxFloorRestored(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    launched: evaluator.Launched,
+    root: *evaluator.Root,
+) !MaxFloorOutcome {
+    try root.begin(req(.resume_yield, 256).value());
+    var held = try retainedTurn(root, scratch, provenance);
+    defer held.deinit(scratch);
+    var ctx: u8 = 0;
+    const restored = try launched.roots.restore(
+        a,
+        @splat(2),
+        .of(&yielding_image),
+        null,
+        held.capsule,
+        .{ .context = &ctx, .claim = acceptMaxFloorCapsule },
+        .{
+            .control = held.control,
+            .origin = held.origin,
+            .quantum = held.quantum,
+            .cut_ready = false,
+        },
+        .reference,
+    );
+    defer discardFlooredRoot(restored);
+    _ = try finished(restored, scratch);
+    const next = try restored.complete(scratch, req(.none, 0).value());
+    return maxFloorOutcome(scratch, restored, next);
+}
+
+fn runMaxFloorEpisode(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    form: evaluator.Realization,
+    checkpoint: []const u8,
+    episode: MaxFloorEpisode,
+) !MaxFloorOutcome {
+    const launched = try evaluator.launch(a, .of(&yielding_image), form);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    const max = std.math.maxInt(u64);
+    const floor: u64 = if (episode == .handed_complete or episode == .restored) max - 8 else max;
+    const root = try launched.roots.startFloored(
+        a,
+        @splat(1),
+        .{ .state = checkpoint },
+        .reference,
+        floor,
+    );
+    defer discardFlooredRoot(root);
+    switch (episode) {
+        .parked => {
+            _ = try root.parkCapsule(scratch, provenance);
+            return maxFloorOutcome(
+                scratch,
+                root,
+                try root.complete(scratch, req(.resume_yield, 256).value()),
+            );
+        },
+        .failed_retain => {
+            try root.begin(req(.resume_yield, 256).value());
+            try std.testing.expectError(error.Limit, retainedTurn(root, scratch, provenance));
+            return maxFloorOutcome(scratch, root, try finished(root, scratch));
+        },
+        .handed_complete => {
+            try root.begin(req(.resume_yield, 256).value());
+            var held = try retainedTurn(root, scratch, provenance);
+            defer held.deinit(scratch);
+            _ = try finished(root, scratch);
+            return maxFloorOutcome(
+                scratch,
+                root,
+                try root.complete(scratch, req(.none, 0).value()),
+            );
+        },
+        .restored => return runMaxFloorRestored(a, scratch, launched, root),
+    }
+}
+
+test "executor transcripts agree after core episodes at maximal floors" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const checkpoint = try yieldedCheckpoint(a, scratch);
+    const episodes = [_]MaxFloorEpisode{ .parked, .failed_retain, .handed_complete, .restored };
+    for (episodes) |episode| {
+        const want = try runMaxFloorEpisode(a, scratch, forms[0], checkpoint, episode);
+        for (forms[1..]) |form| {
+            const have = try runMaxFloorEpisode(a, scratch, form, checkpoint, episode);
+            try expectSameMaxFloor(want, have);
+        }
+    }
+}
+
+const MaxFloorCertifier = struct {
+    fn certifier(self: *MaxFloorCertifier) evaluator.Certifier {
+        return .{ .context = self, .select = select };
+    }
+    fn select(
+        _: *anyopaque,
+        _: evaluator.Subject,
+        _: evaluator.Certification.Pair,
+        _: evaluator.Source,
+    ) anyerror!evaluator.CaptureSelection {
+        return .skipped;
+    }
+};
+
+fn runMaxFloorCarryDropped(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    form: evaluator.Realization,
+    checkpoint: []const u8,
+    park_first: bool,
+) !MaxFloorOutcome {
+    const launched = try evaluator.launch(a, .of(&yielding_image), form);
+    defer launched.close() catch |err| @panic(@errorName(err));
+    var cert: MaxFloorCertifier = .{};
+    const execution: evaluator.Execution = .{ .certified = .{
+        .certifier = cert.certifier(),
+        .subject = .{ .task = @splat(3) },
+        .revision = 1,
+    } };
+    const root = try launched.roots.startFloored(
+        a,
+        @splat(3),
+        .{ .state = checkpoint },
+        execution,
+        std.math.maxInt(u64),
+    );
+    defer discardFlooredRoot(root);
+    if (park_first) _ = try root.parkCapsule(scratch, provenance);
+    try root.carryDropped(.{
+        .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+        .reason = .evidence_unavailable,
+        .dropped = .{ .key = .{ .issuer = 9, .sequence = 7 }, .bytes = 32 },
+    });
+    const done = try root.complete(scratch, req(.resume_yield, 256).value());
+    return .{
+        .outcome = try scratch.dupe(u8, done.outcome),
+        .checkpoint = try scratch.dupe(u8, done.checkpoint),
+        .revision = try root.outerRevision(),
+    };
+}
+
+test "executor transcripts agree on carried drops at maximal floors" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const checkpoint = try yieldedCheckpoint(a, scratch);
+    for ([_]bool{ false, true }) |park_first| {
+        const want = try runMaxFloorCarryDropped(a, scratch, forms[0], checkpoint, park_first);
+        for (forms[1..]) |form| {
+            const have = try runMaxFloorCarryDropped(a, scratch, form, checkpoint, park_first);
+            try expectSameMaxFloor(want, have);
+        }
+    }
+}
