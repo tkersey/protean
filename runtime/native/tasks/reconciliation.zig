@@ -86,7 +86,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return selectedAction(self, a, value, child.value);
             }
             if (subject.residual) |id| {
-                var residual = try recoveryRecord(self, state.ControllerResidual, a, task_id, id);
+                var residual = try Records.findResidual(self, a, task_id, id) orelse
+                    return error.NotFound;
                 defer residual.deinit();
                 if (!residual.value.cancellation_applied) return .none;
                 return selectedAction(self, a, value, residual.value);

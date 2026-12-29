@@ -22586,6 +22586,74 @@ test "WORK-C09 operator disposes the refused cleanup attempt and resumes its own
     try reconstructionContinuity(null, .refused_cleanup);
 }
 
+test "WORK-C09 task status distinguishes a missing residual from corrupt recovery records" {
+    try withContextOwner(checkResidualSelector);
+}
+
+fn checkResidualSelector(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "status-subject", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    var connection: native.testing.Connection(ContextTypes) = .{
+        .application = fixture.application,
+        .instance = "status-subject",
+        .artifact_identity = @splat(0),
+        .initialized = true,
+        .client = &client,
+    };
+    const id: [32]u8 = @splat(0);
+    const json = native.json;
+    const owner = json.string(try a.dupe(u8, &std.fmt.bytesToHex(task, .lower)));
+    const subject = json.string(try a.dupe(u8, &std.fmt.bytesToHex(id, .lower)));
+    const kinds = [_][]const u8{ "NotFound", "ArtifactUnavailable" };
+    for ([_][]const u8{ "residual_id", "work_id" }, kinds) |field, expected| {
+        var query = json.object();
+        try json.put(a, &query, "task_id", owner);
+        try json.put(a, &query, field, subject);
+        const response = try connection.call(a, .{
+            .id = json.string(field),
+            .method = .@"task.status",
+            .params = query,
+        });
+        const fault = response.object.get("error") orelse return error.UnexpectedStatus;
+        const details = fault.object.get("data").?;
+        try std.testing.expectEqualStrings(expected, details.object.get("kind").?.string);
+        const recovery = details.object.get("recovery").?.string;
+        try std.testing.expectEqualStrings("correct_request", recovery);
+    }
+    try std.testing.expectError(error.NotFound, service.subjectRecoveryAvailability(a, task, id));
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const ref = try store.putObject("status-subject");
+    const Residual = native.testing.state.ControllerResidual;
+    var row: Residual = .{
+        .task = task,
+        .id = id,
+        .controller = @splat(1),
+        .succession = @splat(2),
+        .initial_checkpoint = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .yielded,
+        .execution_revision = 2,
+        .current_occurrence = null,
+    };
+    const other: [32]u8 = @splat(3);
+    try store.createRecord(Residual, "controller_residual", other, task, row);
+    row.cancellation_applied = true;
+    row.current_occurrence = @as([32]u8, @splat(4));
+    try store.createRecord(Residual, "controller_residual", id, task, row);
+    for ([_][32]u8{ other, id }) |key| try std.testing.expectError(
+        error.CorruptState,
+        service.subjectAction(a, .{ .task = task, .residual = key }),
+    );
+}
+
 const RefusingCleanup = struct {
     var interpretations: usize = 0;
     fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {

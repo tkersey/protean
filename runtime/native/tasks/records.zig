@@ -67,6 +67,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (T == placement.Snapshot) return placement.decodeSnapshot(a, bytes);
             return contracts.decodeOwned(T, a, bytes);
         }
+        pub fn findResidual(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            id: state.Digest,
+        ) !?contracts.Decoded(state.ControllerResidual) {
+            const bytes = try store(self).recordBytes(a, "controller_residual", id, task) orelse
+                return null;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(state.ControllerResidual, a, bytes);
+            errdefer saved.deinit();
+            if (!contracts.eql(saved.value.id, id) or !contracts.eql(saved.value.task, task))
+                return error.CorruptState;
+            return saved;
+        }
         pub fn replay(
             self: *Self,
             a: std.mem.Allocator,

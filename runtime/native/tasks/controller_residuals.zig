@@ -423,14 +423,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             try compatible(self, parent.value);
-            const bytes = try store(self).recordBytes(a, "controller_residual", id, task_id) orelse
+            var saved = try Records.findResidual(self, a, task_id, id) orelse
                 return error.NotFound;
-            defer a.free(bytes);
-            var saved = try contracts.decodeOwned(state.ControllerResidual, a, bytes);
             defer saved.deinit();
             var value = saved.value;
-            if (!contracts.eql(value.id, id) or !contracts.eql(value.task, task_id))
-                return error.CorruptState;
             if (execution != value.execution_revision or control != value.control_revision)
                 return error.StaleRevision;
             if (value.outcome_kind == .completed or value.outcome_kind == .failed or

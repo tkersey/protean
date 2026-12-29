@@ -27,7 +27,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const parkWorkspaceOnClose = control_ops.parkWorkspaceOnClose;
         const pendingRecovery = reconciliation_ops.pendingRecovery;
         const persist = Records.persist;
-        const record = Records.record;
         const settleRemoteWork = RemoteWork.settleRemoteWork;
         const stopRemoteObserverOne = RemoteWork.stopRemoteObserverOne;
         const store = Lifecycle.store;
@@ -158,11 +157,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             id: state.Digest,
         ) !contracts.Decoded(T) {
             if (T == workspace.Work) return Programs.retainedWorkspaceWork(self, a, task, id);
-            var saved = try record(self, T, a, "controller_residual", id, task);
-            errdefer saved.deinit();
-            if (!contracts.eql(saved.value.id, id) or !contracts.eql(saved.value.task, task))
-                return error.CorruptState;
-            return saved;
+            return try Records.findResidual(self, a, task, id) orelse error.CorruptState;
         }
         fn recoverControllerResidual(
             self: *Self,
