@@ -152,6 +152,34 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try matchesReceipt(self, a, key.bytes(), bytes, value)) return error.CorruptState;
             return decoded;
         }
+        const placement_prefix = "placement-import:";
+
+        pub fn placementName(archive: state.Digest) [placement_prefix.len + 64]u8 {
+            return placement_prefix.* ++ std.fmt.bytesToHex(archive, .lower);
+        }
+        fn matchesPlacement(self: *Self, a: std.mem.Allocator, value: state.Receipt) !bool {
+            const id = value.client_operation_id.bytes;
+            if (id.len != placement_prefix.len + 64 or
+                !std.mem.startsWith(u8, id, placement_prefix)) return false;
+            var archive: state.Digest = undefined;
+            const suffix = id[placement_prefix.len..];
+            _ = std.fmt.hexToBytes(&archive, suffix) catch return false;
+            if (!std.mem.eql(u8, id, &placementName(archive))) return false;
+            const bytes = try store(self).recordBytes(a, "origin", archive, value.task) orelse
+                return false;
+            defer a.free(bytes);
+            var saved = try contracts.decodeOwned(state.Origin, a, bytes);
+            defer saved.deinit();
+            const origin = saved.value;
+            const transfer = origin.transfer orelse return false;
+            return contracts.eql(origin.task, value.task) and contracts.eql(origin.id, archive) and
+                value.revision > 0 and origin.source_revision == value.revision - 1 and
+                contracts.eql(value.request_digest, try task_types.placementImportDigest(
+                    a,
+                    archive,
+                    transfer,
+                ));
+        }
         pub fn matchesReceipt(
             self: *Self,
             a: std.mem.Allocator,
@@ -164,9 +192,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => return err,
             };
             key.owner = stored.len == key.tagged.len;
-            if (key.owner and ((value.method != .workspace and value.method != .cancel) or
-                !contracts.eql(key.identity(value.request_digest), value.id)))
-                return false;
+            if (key.owner) {
+                if (!contracts.eql(key.identity(value.request_digest), value.id)) return false;
+                switch (value.method) {
+                    .workspace, .cancel => {},
+                    .import_checkpoint => if (!try matchesPlacement(self, a, value)) return false,
+                    else => return false,
+                }
+            }
             if (!std.mem.eql(u8, stored, key.bytes()) and
                 (stored.len != 64 or value.method != .respond or
                     value.disposition != .answer_acquired or value.question == null or

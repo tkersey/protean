@@ -723,7 +723,10 @@ transport copy. Restart completes interrupted retirement from retained decisions
 while undecided transfers preserve resumable bytes.
 
 `placement.retry` continues a retained transfer. `placement.withdraw` cancels an
-unsent transfer locally or asks the destination for its signed decision. A lost
+unsent transfer locally or asks the destination for its signed decision. Before
+releasing an unsent freeze, the source removes the outgoing spool copy only
+if it matches the frozen archive. An interrupted withdrawal can reconstruct the
+copy from the retained snapshot while the freeze remains in effect. A lost
 reply or a disconnected process never releases frozen source custody. If the
 destination already accepted, withdrawal returns that acceptance. Reusing the
 same operation with changed parameters rejects. Imported copies cannot activate

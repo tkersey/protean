@@ -58,11 +58,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const directory = try placementDirectory(self, a);
             if (contracts.eql(site, decision.value.destination)) {
                 const offer = decision.value.offer_digest;
-                try stage.retire(a, self.io, self.namespace, directory, .placement, offer);
+                try stage.retire(a, self.io, self.namespace, directory, .placement, offer, null);
             }
             if (contracts.eql(site, decision.value.source)) {
                 const transfer = decision.value.transfer;
-                try stage.retire(a, self.io, self.namespace, directory, .outgoing, transfer);
+                try stage.retire(a, self.io, self.namespace, directory, .outgoing, transfer, null);
             }
         }
         pub fn recoverPlacementFiles(self: *Self, a: std.mem.Allocator) !void {
@@ -302,7 +302,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return values.toJson(
                 p.Signed(p.Decision),
                 a,
-                try self.placementAccept(a, v.operation.bytes, v.peer.bytes, v.offer, path),
+                try Checkpoint.placementAccept(
+                    self,
+                    a,
+                    if (v.operation.bytes.len == 0) null else v.operation.bytes,
+                    v.peer.bytes,
+                    v.offer,
+                    path,
+                ),
             );
         }
         pub fn placementDirectory(self: *Self, a: std.mem.Allocator) ![]const u8 {

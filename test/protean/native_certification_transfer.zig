@@ -975,6 +975,16 @@ fn failOffer(_: *@FieldType(native.Namespace, "store"), transition: []const u8) 
     if (std.mem.eql(u8, transition, "placement.offer")) return error.OutOfMemory;
 }
 
+fn interruptOffer(route: *Route, subject: p.Subject, path: []const u8) !void {
+    const a = route.fixture.arena.allocator();
+    route.site.namespace.store.observe_transition = failOffer;
+    defer route.site.namespace.store.observe_transition = null;
+    try std.testing.expectError(
+        error.OutOfMemory,
+        route.site.service.placementOffer(a, subject, "away", path),
+    );
+}
+
 fn interruptedOutgoing(foreign: bool) !void {
     var fixture: Fixture = undefined;
     try fixture.init(std.testing.allocator, &.{});
@@ -996,14 +1006,7 @@ fn interruptedOutgoing(foreign: bool) !void {
     const source = &route.site.service;
     const cut = try source.placementCut(a, subject);
     _ = try source.placementFreeze(a, subject, "away", cut, transfer);
-    {
-        route.site.namespace.store.observe_transition = failOffer;
-        defer route.site.namespace.store.observe_transition = null;
-        try std.testing.expectError(
-            error.OutOfMemory,
-            source.placementOffer(a, subject, "away", path),
-        );
-    }
+    try interruptOffer(&route, subject, path);
     route.close();
     const temporary = "spool/.protean-archive-0123456789abcdef0123456789abcdef";
     const other = "spool/.protean-archive-00000000000000000000000000000000";
@@ -1071,7 +1074,7 @@ fn expectOutboundAcceptance(
     try std.testing.expectEqualDeep(signed, move.value.decision orelse return error.LostDecision);
 }
 
-fn queuedDeparture(route: *Route, task: [16]u8) !p.Signed(p.Decision) {
+fn queueDeparture(route: *Route, task: [16]u8) !p.Digest {
     const fixture = route.fixture;
     const a = fixture.arena.allocator();
     const spool = try fixture.path("outgoing");
@@ -1090,6 +1093,86 @@ fn queuedDeparture(route: *Route, task: [16]u8) !p.Signed(p.Decision) {
         },
     } });
     try std.testing.expectEqual(.observed, reply.disposition);
+    return transfer;
+}
+
+fn unsentOutgoing(action: enum { abort, withdraw, foreign }) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const io = std.testing.io;
+    const dir = fixture.temporary.dir;
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const transfer: p.Digest = if (action == .withdraw) try queueDeparture(&route, task) else blk: {
+        try dir.createDir(io, "outgoing", .fromMode(0o700));
+        route.configs[0].transport_directory = try fixture.path("outgoing");
+        break :blk @splat(19);
+    };
+    const subject: p.Subject = .{ .task = task };
+    const source = &route.site.service;
+    const cut = try source.placementCut(a, subject);
+    _ = try source.placementFreeze(a, subject, "away", cut, transfer);
+    const name = try std.fmt.allocPrint(a, "outgoing/outgoing-{s}.par", .{
+        std.fmt.bytesToHex(transfer, .lower),
+    });
+    const temporary = "outgoing/.protean-archive-0123456789abcdef0123456789abcdef";
+    const other = "outgoing/.protean-archive-00000000000000000000000000000000";
+    const external = std.fs.path.basename(name);
+    try dir.writeFile(io, .{ .sub_path = other, .data = "another export" });
+    try interruptOffer(&route, subject, try fixture.path(external));
+    if (action == .foreign) {
+        try dir.writeFile(io, .{
+            .sub_path = name,
+            .data = "unrelated",
+            .flags = .{ .permissions = .fromMode(0o600) },
+        });
+    } else {
+        try interruptOffer(&route, subject, try fixture.path(name));
+        try dir.access(io, name, .{});
+        if (action == .abort) try dir.hardLink(name, dir, temporary, io, .{});
+    }
+    if (action == .withdraw)
+        try source.placementWithdraw(a, task, transfer)
+    else
+        try source.placementAbortUnsent(a, subject, transfer);
+    if (action != .foreign)
+        try std.testing.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, temporary, .{}));
+    route.close();
+    const reopened = &(try route.at(0)).service;
+    try reopened.recoverPlacementFiles(a);
+    const local = (try reopened.placementStatus(a, subject)).?;
+    try local.requireLocal(route.peers[0].site);
+    try std.testing.expectEqual(null, local.intent);
+    if (action == .foreign) {
+        const contents = try dir.readFileAlloc(io, name, a, .limited(32));
+        try std.testing.expectEqualStrings("unrelated", contents);
+    } else try std.testing.expectError(error.FileNotFound, dir.access(io, name, .{}));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, temporary, .{}));
+    try dir.access(io, other, .{});
+    try dir.access(io, external, .{});
+}
+
+test "native_certification. aborting an unsent offer retires both outgoing names" {
+    try unsentOutgoing(.abort);
+}
+
+test "native_certification. withdrawing a frozen move retires its unsent archive" {
+    try unsentOutgoing(.withdraw);
+}
+
+test "native_certification. unsent abort preserves unrelated bytes at the outgoing name" {
+    try unsentOutgoing(.foreign);
+}
+
+fn queuedDeparture(route: *Route, task: [16]u8) !p.Signed(p.Decision) {
+    const fixture = route.fixture;
+    const a = fixture.arena.allocator();
+    const transfer = try queueDeparture(route, task);
+    const source = &(try route.at(0)).service;
     const subject = p.Subject{ .task = task };
     const cut = try source.placementCut(a, subject);
     const head = source.namespace.store.head;

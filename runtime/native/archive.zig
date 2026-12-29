@@ -243,7 +243,7 @@ pub const Reader = struct {
             frame.grant,
         );
         try validateArchiveObjects(manifest.value, objects, count, body_len);
-        const identity = try archiveDigest(fd, prefix, length);
+        const identity = try archiveDigest(fd, prefix, prefix.len, length);
         return .{
             .allocator = a,
             .fd = fd,
@@ -415,11 +415,11 @@ fn validateArchiveObjects(
     if (total != body_len) return error.InvalidArchive;
 }
 
-fn archiveDigest(fd: c_int, prefix: []const u8, length: u64) !state.Digest {
+fn archiveDigest(fd: c_int, prefix: []const u8, start: u64, length: u64) !state.Digest {
     var hash = Sha256.init(.{});
     hash.update(prefix);
     var buffer: [64 * 1024]u8 = undefined;
-    var offset: u64 = prefix.len;
+    var offset = start;
     while (offset < length) {
         const size: usize = @intCast(@min(buffer.len, length - offset));
         try readAt(fd, offset, buffer[0..size]);
@@ -429,6 +429,45 @@ fn archiveDigest(fd: c_int, prefix: []const u8, length: u64) !state.Digest {
     var identity: state.Digest = undefined;
     hash.final(&identity);
     return identity;
+}
+
+pub fn matchesUnsent(
+    allocator: std.mem.Allocator,
+    store: *storage.Store,
+    fd: c_int,
+    custody: placement.Custody,
+) !bool {
+    const length = try privateFile(fd);
+    if (length < 32) return false;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const intent = custody.intent orelse return error.InvalidTransfer;
+    const bytes = try store.recordBytes(a, "placement_snapshot", custody.id, custody.task) orelse
+        return error.CorruptState;
+    var snapshot = try placement.decodeSnapshot(a, bytes);
+    defer snapshot.deinit();
+    const frozen = snapshot.value.frozen orelse return error.CorruptState;
+    if (!contracts.eql(frozen.intent, intent)) return error.CorruptState;
+    const grant = try @import("adaptive_transfer.zig").read(a, store, intent.transfer);
+    const encoded = try encodeManifest(a, frozen.manifest);
+    const frame = try encodeGrant(a, grant);
+    const objects = try transportObjects(a, frozen.manifest, grant);
+    const header = try archiveHeader(objects, encoded.schema.len, encoded.bytes.len, frame.len);
+    var offset: u64 = 0;
+    for ([_][]const u8{ &header, encoded.schema, encoded.bytes, frame }) |part| {
+        if (part.len > length - offset) return false;
+        const end = offset + part.len;
+        if (!same(&try archiveDigest(fd, "", offset, end), &storage.digest(part))) return false;
+        offset = end;
+    }
+    for (objects) |ref| {
+        if (ref.bytes > length - offset) return false;
+        const end = offset + ref.bytes;
+        if (!same(&try archiveDigest(fd, "", offset, end), &ref.digest)) return false;
+        offset = end;
+    }
+    return offset == length;
 }
 
 pub fn record(archive: state.Archive, kind: state.RecordKind, id: state.Digest) ?state.Reference {

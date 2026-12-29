@@ -987,6 +987,22 @@ pub fn name(bytes: []const u8) !state.Name {
         return error.InvalidParams;
     return .{ .bytes = bytes };
 }
+pub fn placementImportDigest(
+    a: std.mem.Allocator,
+    archive: state.Digest,
+    transfer: state.Digest,
+) !state.Digest {
+    const Request = struct {
+        method: state.Method,
+        archive: state.Digest,
+        transfer: state.Digest,
+    };
+    return operation(Request, a, .{
+        .method = .import_checkpoint,
+        .archive = archive,
+        .transfer = transfer,
+    });
+}
 pub fn answerDigest(
     a: std.mem.Allocator,
     task_id: state.TaskId,
@@ -1115,6 +1131,7 @@ pub const ControllerAdoption = struct {
 };
 
 pub const PlacementImport = struct {
+    automatic: bool,
     offer: @import("../placement.zig").Signed(@import("../placement.zig").Offer),
     decision: @import("../placement.zig").Signed(@import("../placement.zig").Decision),
     peer: @import("../placement.zig").Peer,

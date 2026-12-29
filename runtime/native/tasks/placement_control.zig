@@ -787,6 +787,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             std.debug.assert(frozen.phase == .frozen and frozen.offer == null);
             const intent = frozen.intent.?;
+            if (self.profile.placement.?.transport_directory != null)
+                try @import("../placement_stage.zig").retire(
+                    a,
+                    self.io,
+                    self.namespace,
+                    try Transport.placementDirectory(self, a),
+                    .outgoing,
+                    intent.transfer,
+                    frozen,
+                );
             if (self.certifier) |owner|
                 try @import("../adaptive_transfer.zig").closeEscrow(owner, intent, .restore);
             var local = frozen;

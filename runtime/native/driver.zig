@@ -847,6 +847,16 @@ fn retireResident(
     a: std.mem.Allocator,
     custody: Custody,
 ) !Retirement {
+    const issued = if (custody.capsule) |receipt|
+        receipt.ticket.outer_revision
+    else if (custody.checkpoint) |receipt|
+        receipt.ticket.outer_revision
+    else
+        null;
+    if (issued) |revision| {
+        const current = try host.residentRevision(resident);
+        if (revision < current) return projectResident(host, resident, a, custody.provenance);
+    }
     if (custody.capsule) |receipt| {
         try host.transferCapsule(resident, receipt, .outer_execution);
         return .transferred;
@@ -3579,6 +3589,48 @@ test "a drive's segment digests allocate nothing from the driver" {
         try std.testing.expectEqual(expected, segment.control);
     }
     try std.testing.expect(!exhausted.has_induced_failure);
+}
+
+test "driver retires the current cut after refusal with a prior outer revision" {
+    const a = std.testing.allocator;
+    const image = try yieldingImage();
+    const host = try testHost(a);
+    defer destroyHost(host);
+    for ([_]bool{ false, true }) |capsule| {
+        const driver = try Driver.open(
+            a,
+            host.package(),
+            .of(&image),
+            .{ .initial_args = &.{ 1, 42 } },
+            .reference,
+        );
+        defer driver.destroy() catch |err| @panic(@errorName(err));
+        errdefer driver.discard() catch |err| @panic(@errorName(err));
+        const initial = try driver.drive(a, .none, 256);
+        defer a.free(initial.outcome);
+        const expected = referenceOf(initial.checkpoint);
+        const held = driver.storage();
+        if (capsule) _ = try (try driver.retainCapsule(.{
+            .execution = @splat(1),
+            .custody = @splat(2),
+            .publication = null,
+        })).value(driver);
+        const ticket = if (capsule) &held.capsule.?.ticket else &held.checkpoint.?.ticket;
+        const revision = try driver.outerRevision();
+        try std.testing.expectEqual(revision, ticket.outer_revision.?);
+        ticket.outer_revision = revision - 1;
+        var failed = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try std.testing.expectError(
+            error.OutOfMemory,
+            driver.drive(failed.allocator(), .resume_yield, 256),
+        );
+        try std.testing.expectEqual(revision, try driver.outerRevision());
+        const current = try (try driver.snapshot(a)).value(driver);
+        defer a.free(current);
+        try std.testing.expectEqualDeep(expected, referenceOf(current));
+        try std.testing.expectEqualDeep(expected, referenceOf(held.checkpoint.?.state));
+        try driver.retire();
+    }
 }
 
 test "driver retains publication across failed drive and transfers without allocation" {

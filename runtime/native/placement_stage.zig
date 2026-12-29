@@ -109,6 +109,7 @@ pub fn retire(
     directory: []const u8,
     comptime kind: enum { placement, outgoing },
     identity: p.Digest,
+    unsent: ?p.Custody,
 ) !void {
     const dir = try namespace.openDirectory(a, directory, false, true);
     defer _ = c.close(dir);
@@ -121,10 +122,17 @@ pub fn retire(
     );
     defer a.free(name);
     const fd = c.openat(dir, name.ptr, c.O_RDONLY | c.O_NONBLOCK | c.O_NOFOLLOW | c.O_CLOEXEC);
-    if (fd < 0) return if (std.c.errno(fd) == .NOENT) {} else error.StorageUnavailable;
+    if (fd < 0) {
+        if (std.c.errno(fd) != .NOENT) return error.StorageUnavailable;
+        if (unsent != null) try space.persist(dir);
+        return;
+    }
     defer _ = c.close(fd);
     if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) return error.Busy;
     const stat = try privateFile(fd);
+    if (unsent) |frozen| {
+        if (!try @import("archive.zig").matchesUnsent(a, &space.store, fd, frozen)) return;
+    }
     if (kind == .outgoing and stat.st_nlink == 2) {
         try retireTemporary(a, io, dir, stat);
         _ = try size(fd);
@@ -294,8 +302,8 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, limits, first, 2, "ef"));
     try std.testing.expectError(error.Capacity, put(&space, directory, limits, second, 2, "gh"));
     try std.testing.expectEqual(@as(u64, 2), try put(&space, directory, limits, second, 0, ""));
-    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, first));
-    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, first));
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, first), null);
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, first), null);
     try std.testing.expectEqual(@as(u64, 4), try put(&space, directory, limits, second, 2, "gh"));
     try std.testing.expectEqual(@as(u64, 0), try put(&space, directory, limits, third, 0, ""));
     const filename = try path(a, directory, second);
@@ -308,8 +316,8 @@ test "placement staging bounds aggregate bytes and files and retires exact archi
     try std.testing.expectEqual(@as(c_int, 0), c.flock(dir, c.LOCK_EX | c.LOCK_NB));
     try std.testing.expectError(error.Busy, put(&space, directory, limits, third, 0, ""));
     try std.testing.expectEqual(@as(c_int, 0), c.flock(dir, c.LOCK_UN));
-    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, second));
-    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, third));
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, second), null);
+    try retire(a, io, &space, directory, .placement, try p.digest(p.Offer, a, third), null);
     const spool: std.Io.Dir = .{ .handle = dir };
     var iterator = spool.iterate();
     try std.testing.expectEqual(null, try iterator.next(io));

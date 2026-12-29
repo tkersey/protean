@@ -1128,8 +1128,11 @@ Application 9.0.0 starts in a new namespace with state format 40, adaptive
 invocation v13, context v8, and output v5. This executable refuses older
 namespaces, including format 22 and development formats through 39, before
 opening the database. Archive manifests and placement grants require version 11.
-Recovery uses a distinct receipt key for owner-issued workspace and cancellation
-operations. A client receipt with the same operation ID cannot satisfy that lookup.
+Recovery uses distinct receipt keys for owner-issued workspace operations,
+cancellations and automatic placement imports. A client receipt with the same
+operation ID cannot satisfy an owner lookup. Automatic transport sends an empty
+`accept_staged.operation` and retries through the signed transfer decision.
+A nonempty operation remains a client ID, even if it spells the transfer digest.
 Placement reports use signing domain `protean-placement/3/report`.
 Keep each existing task's original namespace, image and exact executable.
 Continue the task with that executable. Do not migrate its continuation

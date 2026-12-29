@@ -118,7 +118,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn placementAccept(
             self: *Self,
             a: std.mem.Allocator,
-            operation_id: []const u8,
+            operation_id: ?[]const u8,
             peer_name: []const u8,
             offered: @import("../placement.zig").Signed(@import("../placement.zig").Offer),
             path: []const u8,
@@ -156,7 +156,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .epoch = try std.math.add(u64, intent.epoch, 1),
                 .verdict = .accepted,
             });
-            _ = try importCheckpointFrom(self, a, operation_id, path, .{
+            const automatic = Records.placementName(offered.value.archive_digest);
+            _ = try importCheckpointFrom(self, a, operation_id orelse &automatic, path, .{
+                .automatic = operation_id == null,
                 .offer = offered,
                 .decision = signed,
                 .peer = peer,
@@ -175,7 +177,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var reader = try archive_api.Reader.open(self.allocator, path);
             defer reader.deinit();
             const request = try importCheckpointRequest(self, a, &reader, placement);
-            if (try replay(self, a, id, request)) |prior| return prior;
+            if (placement == null or !placement.?.automatic)
+                if (try replay(self, a, id, request)) |prior| return prior;
             var compiler_facts: Compiler.CompilerFacts = .{ .allocator = self.allocator };
             defer compiler_facts.deinit();
             const prior_compiler_facts = self.compiler_facts;
@@ -226,8 +229,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 value,
                 original_runtime,
-                reader.identity,
-                manifest.build,
+                &reader,
                 placement,
             );
             if (departure != null)
@@ -613,16 +615,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return error.InvalidTransfer;
                 try transfer.peer.admitArchive(reader.bytes);
                 try reader.disclose(a, transfer.peer, transfer.offer.value.intent.subject);
-                const Request = struct {
-                    method: state.Method,
-                    archive: state.Digest,
-                    transfer: state.Digest,
-                };
-                break :blk try operation(Request, a, .{
-                    .method = .import_checkpoint,
-                    .archive = reader.identity,
-                    .transfer = transfer.offer.value.intent.transfer,
-                });
+                break :blk try task_types.placementImportDigest(
+                    a,
+                    reader.identity,
+                    transfer.offer.value.intent.transfer,
+                );
             } else blk: {
                 const Request = struct { method: state.Method, archive: state.Digest };
                 break :blk try operation(Request, a, .{
@@ -811,17 +808,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             imported: state.Task,
             original_runtime: state.Digest,
-            archive_identity: state.Digest,
-            build_reference: state.Reference,
+            reader: *const archive_api.Reader,
             placement: ?PlacementImport,
         ) !Admission {
             var value = imported;
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
             const origin: state.Origin = .{
-                .id = archive_identity,
+                .id = reader.identity,
                 .task = value.id,
-                .build = build_reference,
+                .build = reader.manifest.value.build,
                 .native_identity = original_runtime,
                 .source_revision = previous,
                 .transfer = if (placement) |transfer|
@@ -835,11 +831,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 &event_data,
                 "archive_sha256",
-                json.string(try a.dupe(u8, &std.fmt.bytesToHex(archive_identity, .lower))),
+                json.string(try a.dupe(u8, &std.fmt.bytesToHex(origin.id, .lower))),
             );
             try event(self, &value, .imported, try json.canonical(a, event_data));
-            const admitted =
-                try receipt(self, a, .import_checkpoint, id, request, value, .imported, null, null);
+            const admitted = admission: {
+                const prior = self.owner_operation;
+                defer self.owner_operation = prior;
+                if (placement != null and placement.?.automatic) _ = Records.issue(self, id);
+                break :admission try receipt(
+                    self,
+                    a,
+                    .import_checkpoint,
+                    id,
+                    request,
+                    value,
+                    .imported,
+                    null,
+                    null,
+                );
+            };
             try persist(self, a, value, previous, "checkpoint.import", .preserve);
             // Imported pending lookups have no live worker in this owner.
             // A crash before this ordinary transition is handled on reopen.

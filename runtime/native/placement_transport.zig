@@ -675,9 +675,8 @@ pub const Connection = struct {
     ) !p.Signed(p.Decision) {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
-        const operation_name = std.fmt.bytesToHex(offer.value.intent.transfer, .lower);
         const response = self.request(scratch.allocator(), .{ .accept_staged = .{
-            .operation = .{ .bytes = &operation_name },
+            .operation = .{ .bytes = "" },
             .peer = .{ .bytes = self.channel.remote_name },
             .offer = offer,
         } }) catch |err| {

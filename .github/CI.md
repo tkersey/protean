@@ -378,7 +378,10 @@ owners and timing.
   the capture and makes the refusal transient. For a live, owned driver mid-turn,
   `progressPair` also uses `readExecutingPair` when no saved pair applies.
 - `certified` runs after publication hands off or clears the attempt.
-  `tearDown` runs after `end` clears it.
+  `tearDown` runs after `end` clears it. Retirement checks the outer revision
+  of a checkpoint or capsule ticket against the resident. If plan adoption
+  advanced the revision before a failed publication, retirement obtains the
+  current cut from Kosmos. A current ticket still transfers without allocation.
 - `realization`, `description` and `rewritten` read the leased resident without
   allocating. `Root.realize` reads the runtime artifact identity without allocating.
 - `injected` supplies the refusal test hook. `observeStatistics`, `retiring`,

@@ -75,8 +75,10 @@ try {
   const [source, destination] = sites;
   active = await launch(source);
   const description = await active.call('describe');
-  const submitted = await active.call('task.submit', {client_operation_id: 'placement-process-submit', application_id: 'adaptive-agent', profile_id: description.profile.id,
-    input: {schema_id: 'adaptive-agent.input.v2', value: {task: 'Retain this offline continuation for native process transfer.'}}}, 120_000);
+  const transfer = Array(32).fill(31);
+  const submission = {client_operation_id: hex(transfer), application_id: 'adaptive-agent', profile_id: description.profile.id,
+    input: {schema_id: 'adaptive-agent.input.v2', value: {task: 'Retain this offline continuation for native process transfer.'}}};
+  const submitted = await active.call('task.submit', submission, 120_000);
   await active.close(); active = null;
   active = await launch(source);
   const subject = {task: [...Buffer.from(submitted.task_id, 'hex')], work: null};
@@ -90,7 +92,6 @@ try {
   config(source, [peer(source, destination)]);
   config(destination, [{...peer(destination, source), archive_limit: 1}]);
   active = await launch(source);
-  const transfer = Array(32).fill(31);
   const move = {subject, peer: 'destination', expected: cut, transfer};
   await request(active, 'freeze', move);
   const outgoing = join(source.spool, `outgoing-${hex(transfer)}.par`);
@@ -121,6 +122,10 @@ try {
   active = await launch(destination);
   const acquired = await request(active, 'status', subject);
   assert.equal(acquired.phase, 'local');
+  const replay = await active.call('task.submit', submission, 120_000);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.receipt_id, submitted.receipt_id);
+  assert.equal(replay.receipt_revision, submitted.receipt_revision);
   await assertTransferOrigin(destination, acquired, active);
   assert.deepEqual(acquired.owner, destination.identity.site);
   assert.equal(acquired.epoch, '1');
