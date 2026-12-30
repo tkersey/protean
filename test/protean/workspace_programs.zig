@@ -17972,6 +17972,14 @@ test "WORK-14 advance preserves rearmed natural cleanup with pending cancellatio
     try reconstructionContinuity(null, .rearmed_exit);
 }
 
+test "WORK-14 fresh child cancellation rearms unsent cleanup across a refused guest cut" {
+    try reconstructionContinuity(null, .unsent_exit_cut);
+}
+
+test "WORK-14 fresh parent cancellation rearms unsent cleanup across a refused guest cut" {
+    try reconstructionContinuity(null, .unsent_parent_cut);
+}
+
 test "WORK-14 observed unsent cleanup accepts an already consumed observation" {
     try reconstructionContinuity(null, .unsent_eager);
 }
@@ -18170,6 +18178,7 @@ fn preservesTrialRequest(scenario: ReconstructionCase) bool {
 fn pendingExitCase(scenario: ReconstructionCase) bool {
     return switch (scenario) {
         .unknown_exit, .unknown_unwind, .refused_exit, .unknown_exit_cut, .refused_exit_cut => true,
+        .unsent_exit_cut, .unsent_parent_cut => true,
         else => preservesTrialRequest(scenario),
     };
 }
@@ -18275,10 +18284,92 @@ fn preserveTrialCleanup(
     return error.UnfinishedTrialCleanup;
 }
 
+fn retryUnsentCleanup(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    parent: bool,
+) !native.tasks.Admission {
+    if (parent) return service.requestCancel(a, "retry", before.task, "again");
+    return service.workspaceControl(
+        a,
+        "retry",
+        before.task,
+        before.id,
+        before.execution_revision,
+        before.control_revision,
+        .{ .cancel = .{ .bytes = "again" } },
+    );
+}
+
+fn unsentExitCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    body: native.tasks.Work,
+    parent: bool,
+) !void {
+    const ready = try readyTrialCleanup(service, a, body);
+    const task = ready.task;
+    const id = ready.id;
+    const original = try trialOccurrence(service, a, task, ready.current_occurrence.?);
+    try std.testing.expect(ready.cancellation == null and !ready.cancellation_applied);
+    const first = try dispatchTrialCleanup(service, a);
+    try std.testing.expectEqualDeep(original.id, first.occurrence);
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "signal");
+    try service.notSent(a, first);
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try refuseGuestCut(service, a, held, "unsent-cut", error.Busy);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const cut = before.cut orelse return error.MissingRetryCut;
+    try std.testing.expectEqual(.transient, cut.class.?);
+    try std.testing.expect(!cut.cancel and before.outer_operation == null);
+    const unsent = try trialOccurrence(service, a, task, original.id);
+    try std.testing.expect(unsent.state == .not_sent);
+    try std.testing.expectEqualDeep(first.attempt, unsent.state.not_sent.id);
+    try service.validateWorkspace(a, task);
+    try awaitWorkRetry(service, before);
+    const receipt = try retryUnsentCleanup(service, a, before, parent);
+    try std.testing.expect(!receipt.replayed);
+    if (parent) try std.testing.expectEqual(.progressed, try service.pump(a));
+    const next = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(next.cut == null and next.blocker == null);
+    try std.testing.expectEqualDeep(ready.checkpoint, next.checkpoint);
+    try std.testing.expectEqualDeep(ready.current_occurrence, next.current_occurrence);
+    try std.testing.expectEqualStrings("stop", next.cancellation.?.bytes);
+    try std.testing.expect(!next.cancellation_applied);
+    try std.testing.expectEqual(before.execution_revision + 1, next.execution_revision);
+    try std.testing.expectEqual(before.control_revision + 1, next.control_revision);
+    try std.testing.expectEqual(.queued, next.schedule);
+    const rearmed = try trialOccurrence(service, a, task, original.id);
+    try std.testing.expectEqual(.ready, std.meta.activeTag(rearmed.state));
+    try std.testing.expectEqualDeep(original, rearmed);
+    try exportGuestWorkspace(service, a, task);
+    const second = try dispatchTrialCleanup(service, a);
+    try std.testing.expectEqualDeep(original.id, second.occurrence);
+    try std.testing.expect(!contracts.eql(first.attempt, second.attempt));
+    try service.notSent(a, second);
+    const stopped = (try service.workspaceWork(a, task, id)).value;
+    const replay = try retryUnsentCleanup(service, a, before, parent);
+    try std.testing.expect(replay.replayed);
+    try std.testing.expectEqualDeep(receipt.receipt, replay.receipt);
+    for (0..16) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    } else return error.RepeatedCleanup;
+    try std.testing.expectEqualDeep(stopped, (try service.workspaceWork(a, task, id)).value);
+    const saved = try trialOccurrence(service, a, task, original.id);
+    try std.testing.expect(saved.state == .not_sent);
+    try std.testing.expectEqualDeep(second.attempt, saved.state.not_sent.id);
+    try exportGuestWorkspace(service, a, task);
+}
+
 fn pendingExitTrial(service: anytype, a: std.mem.Allocator, scenario: anytype) !void {
     errdefer if (service.attempts.first()) |pending|
         support.expectCleanup(service.notSent(a, pending));
     const body = try beginTrialExit(service, a, scenario);
+    if (scenario == .unsent_exit_cut or scenario == .unsent_parent_cut)
+        return unsentExitCut(service, a, body, scenario == .unsent_parent_cut);
     if (preservesTrialRequest(scenario)) return preserveTrialCleanup(service, a, body, scenario);
     const task = body.task;
     const id = body.subject_work.?;
@@ -20036,6 +20127,8 @@ pub const ReconstructionCase = enum {
     unsent_consumed,
     unsent_consumed_direct,
     rearmed_exit,
+    unsent_exit_cut,
+    unsent_parent_cut,
     refused_exit,
     refused_trial,
     advance_unknown_trial,

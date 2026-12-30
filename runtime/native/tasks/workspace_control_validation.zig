@@ -343,7 +343,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (record == null or record.?.class == null) {
                         const replaces = ctx.replacesTurn(before, unknown) or
                             (!unknown and try ctx.pendingNonCancel(before));
-                        return replaces and ctx.cancelAbandoned(before, control);
+                        return replaces and try ctx.cancelAbandoned(before, control);
                     }
                     const can_cancel = turn_verdict.cancelReplaces(
                         before.control,
@@ -356,7 +356,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return false;
                     if (ctx.item.outer_operation != null or
                         ctx.actual.blocker == .observation_blocked) return false;
-                    if (!ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
+                    if (!try ctx.cancelAbandoned(before, control)) return error.InvalidArchive;
                     return true;
                 }
                 fn replacesTurn(ctx: *@This(), before: state.WorkPublication, unknown: bool) bool {
@@ -395,13 +395,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: *@This(),
                     before: state.WorkPublication,
                     control: @FieldType(workspace.PublicationCommand, "control"),
-                ) bool {
+                ) !bool {
                     if (control.execution != before.execution_revision or
                         control.control != before.control_revision or
                         ctx.item.outer_operation != null or
                         ctx.item.control_revision != before.control_revision +| 1 or
                         !ctx.abandonKeeps(before)) return false;
                     var expected = before.control;
+                    if (control.command == .cancel and expected.cancellation != null and
+                        expected.delivery == .not_sent and try ctx.pendingCleanup())
+                    {
+                        var pending = ctx.initial.?.occurrence.?;
+                        pending.state = .ready;
+                        if (!contracts.eql(ctx.observed.occurrence, pending))
+                            return error.InvalidArchive;
+                        expected.delivery = .ready;
+                    }
                     if (expected.cancellation == null)
                         expected.cancellation = switch (control.command) {
                             .cancel => |reason| reason,

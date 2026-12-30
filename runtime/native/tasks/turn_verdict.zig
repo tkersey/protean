@@ -849,6 +849,7 @@ const CutCommand = struct {
     request: state.Digest = @splat(0),
     command: ?workspace.PublicationCommand = null,
     work: ?workspace.Work = null,
+    rearm: ?@import("../occurrence.zig").Binding = null,
     execution: ?certification.request_stage.Basis = null,
     had_refusal: bool = false,
     clear_drop: bool = false,
@@ -2130,6 +2131,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else if (moment == .refusal and !heldTurn(turn))
                     try retryRequest(self, turn, task.id, command);
             }
+            if (command.rearm) |binding| _ = try store(self).change(binding, .rearm);
             try putRow(self, a, task, turn);
             if (v != .abandons and staged.settlement == null) if (staged.live_drop) |dropped| {
                 if (self.certifier) |owner| try owner.stagePendingDropScoped(
@@ -2387,6 +2389,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .ready;
         }
 
+        fn cleanupRearm(
+            self: *Self,
+            a: std.mem.Allocator,
+            prior: workspace.Work,
+            command: ?workspace.PublicationCommand,
+        ) !?@import("../occurrence.zig").Binding {
+            const issued = command orelse return null;
+            if (issued != .control or issued.control.command != .cancel or
+                prior.cancellation == null) return null;
+            const id = prior.current_occurrence orelse return null;
+            var pending = try Records.read(self, a, .occurrence, id, prior.task);
+            defer pending.deinit();
+            if (pending.value.state != .not_sent) return null;
+            const Execution = @import("workspace_execution.zig").Operations(Types, Self);
+            const next = try Execution.continueCleanup(self, prior, pending.value) orelse
+                return null;
+            return if (next.rearm) pending.value.binding(prior.task) else null;
+        }
+
         pub fn abandonWork(
             self: *Self,
             a: std.mem.Allocator,
@@ -2407,6 +2428,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const v: Verdict = .abandons;
             const empty: state.CutRecord = .{ .premises = @splat(0) };
             var cmd = issued;
+            cmd.rearm = try cleanupRearm(self, a, initial, issued.command);
             cmd.had_refusal = initial.cut != null and initial.cut.?.class != null;
             const done = try commit(
                 self,
