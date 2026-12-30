@@ -969,8 +969,11 @@ key was never committed, captures again what was dropped, and nothing is
 recorded. Every driver end (retire, discard, close or lose) first marks the
 driver ended. It then surrenders a key the driver holds unless a committed row
 holds it, releases the program, and tears down the resident. If a step fails,
-the driver stays lost and keeps its key and resident, the end is retried, and
-the namespace is fenced while the resident remains. If Kosmos has already
+the driver stays lost and retries the unfinished steps. It retains any key it
+has yet to surrender. While it still holds the resident, it fences the
+resident's namespace, including for a suspended controller boot. The private
+resident of a realization job has no namespace. Retrying its cleanup leaves
+the owner's switch decision intact. If Kosmos has already
 published and the driver fails before handing the publication to the owner,
 the resident fences its namespace before returning the error. A refusal is recorded in
 the same commit that removes its key from the turn's row. If that commit fails

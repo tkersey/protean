@@ -352,6 +352,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work.terminal()) return false;
             if (try Access.workspaceStoppedAt(self, a, parent.id, watermark)) return false;
             if (try Recovery.workspaceExplicitlyParkedAt(self, a, work, watermark)) return false;
+            // A change of premises publishes a lift before any automatic progress.
+            if (work.cut) |cut| if (turn_verdict.publicationVerdict(cut, .reopen) == .blocks)
+                return false;
             var saved = try conversionSuccession(self, a, parent.id, work.id) orelse return false;
             defer saved.deinit();
             const operation_value = saved.value;
@@ -442,15 +445,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             conversion.value,
                             parent.event_high,
                         )) return .idle;
-                    const subject: workspace.Subject = .{
-                        .task = parent.id,
-                        .work = conversion.value.id,
-                    };
-                    if (self.runnable.find(subject, 0)) |index| {
-                        if (index < self.runnable.len) return .idle;
+                    // A refused client cut keeps the certification hold even when
+                    // the child can no longer reopen the turn the owner would queue.
+                    const turn: turn_verdict.Turn = .{ .work = &conversion.value };
+                    if (conversion.value.cut == null or turn_verdict.Verdict.plan(
+                        try Refusals.current(self, a, parent, turn, .{}),
+                        .reopen,
+                    ) != .blocks) {
+                        const subject: workspace.Subject = .{
+                            .task = parent.id,
+                            .work = conversion.value.id,
+                        };
+                        if (self.runnable.find(subject, 0)) |index| {
+                            if (index < self.runnable.len) return .idle;
+                        }
+                        try Scheduling.subjectAdd(self, subject);
+                        return .progressed;
                     }
-                    try Scheduling.subjectAdd(self, subject);
-                    return .progressed;
                 }
                 if (conversion.value.blocker != null or conversion.value.current_occurrence != null)
                     return controllerPreparationFailure(
@@ -765,6 +776,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     pending.destroy();
                     held.* = null;
+                    if (store(self).fenced) return error.StorageUnavailable;
                 }
                 const driver = try boot.open(self, a);
                 Lifecycle.install(self, .{

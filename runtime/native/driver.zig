@@ -580,7 +580,10 @@ pub fn endOrReap(driver: *Driver, teardown: Teardown, reaper: *Reaper) !void {
 }
 
 pub fn discardOrReap(driver: *Driver, reaper: *Reaper) void {
-    endOrReap(driver, .discard, reaper) catch std.debug.assert(reaper.holds(driver));
+    endOrReap(driver, .discard, reaper) catch {
+        std.debug.assert(reaper.holds(driver));
+        if (driver.storage().life.ending.resident) driver.fenceResident();
+    };
 }
 
 const SegmentOrigin = struct {

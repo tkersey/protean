@@ -7319,6 +7319,85 @@ fn authoredGuard(fixture: anytype) !void {
     try service.validateWorkspace(a, task);
 }
 
+test "workspace commands reject a compiled prior for an authored pending turn" {
+    try withContextOwner(authoredPendingTurn);
+}
+
+fn authoredPendingTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    const identity = native.testing.digest(authored);
+    try validatedPolicy(service, identity);
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "pair-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const plain = try startedWork(service, a, task, start, "pair-plain");
+    const guard = try startedWork(service, a, task, start, "pair-guard");
+    try guardCandidate(service, a, task, guard, start.work.start.runtime.selected, "pair-bind");
+    try e18PumpCandidateSegment(service, a, task, guard, "pair");
+    try pumpQuantum(service, a, task, guard, "pair-reference", 1);
+    try pumpQuantum(service, a, task, plain, "pair-ordinary", 1);
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    for ([_][32]u8{ guard, plain }, 0..) |id, i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(i == 0, work.guard != null);
+        try checkAuthoredPrior(checks, work, identity);
+    }
+    try service.park(a);
+    const finished = try pumpFinished(service, a, task, plain, 1048576);
+    const agreed = try pumpGuarded(service, a, task, guard);
+    try expectSameRun(finished.work, agreed);
+    try std.testing.expect(agreed.guard.?.agreed_segments != 0);
+    try service.validateWorkspace(a, task);
+}
+
+fn checkAuthoredPrior(checks: anytype, work: native.workspace.Work, identity: [32]u8) !void {
+    var modified = work;
+    const turn = if (modified.guard) |*g| &g.reference_operation.? else &modified.outer_operation.?;
+    try std.testing.expectEqual(null, native.testing.turn_verdict.pendingPair(turn.*));
+    const pair: native.certification.Pair = .{
+        .artifact = identity,
+        .compiler = @splat(71),
+        .code = @splat(82),
+    };
+    var drop = e18DummyDrop(pair, 27);
+    drop.reason = .unpaired_drop;
+    turn.omission = drop;
+    try validateAuthoredPrior(checks, modified);
+    turn.omission = null;
+    turn.pair = native.testing.turn_verdict.pairOf(pair);
+    try std.testing.expectError(error.InvalidArchive, validateAuthoredPrior(checks, modified));
+    turn.pair = null;
+    turn.omission = .{ .pair = pair, .reason = .evidence_unavailable };
+    try std.testing.expectError(error.InvalidArchive, validateAuthoredPrior(checks, modified));
+}
+
+fn validateAuthoredPrior(checks: anytype, work: native.workspace.Work) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastWork(service, a, work);
+    if (work.guard != null) {
+        var publication = try publicationAt(service, a, work);
+        publication.guard = work.guard;
+        try replacePublicationAt(service, a, work, publication);
+    }
+    try validateCutHistory(checks, work.task);
+}
+
 fn guardCandidate(
     service: anytype,
     a: std.mem.Allocator,
@@ -20007,6 +20086,8 @@ pub const ReconstructionCase = enum {
     operator_failure_plain,
     adopt_body,
     adopt_boot,
+    adopt_boot_teardown,
+    adopt_boot_private,
     adopt_denied_offer,
     adopt_question,
     adopt_inbox,
@@ -20034,6 +20115,14 @@ pub const ReconstructionCase = enum {
 
     fn interaction(self: ReconstructionCase) bool {
         return self.asksQuestion() or self == .adopt_inbox;
+    }
+
+    fn bootFault(self: ReconstructionCase) ?native.evaluator.EndEffect {
+        return switch (self) {
+            .adopt_boot_teardown => .teardown,
+            .adopt_boot_private => .private,
+            else => null,
+        };
     }
 
     fn missingView(self: ReconstructionCase) bool {
@@ -22987,6 +23076,11 @@ test "WORK-C07 authored controller boot yields across restart and allows a peer 
     try reconstructionContinuity(null, .adopt_boot);
 }
 
+test "WORK-C07 cancelling a sliced boot fences only while its resident remains" {
+    try reconstructionContinuity(null, .adopt_boot_private);
+    try reconstructionContinuity(null, .adopt_boot_teardown);
+}
+
 test "WORK-C09 a denied residual offer parks without preventing successor progress" {
     try reconstructionContinuity(null, .adopt_denied_offer);
 }
@@ -23026,12 +23120,17 @@ fn deniedBootCase(scenario: ReconstructionCase) bool {
     };
 }
 
+fn bodyAdoption(scenario: ReconstructionCase) bool {
+    return scenario == .adopt_body or scenario == .adopt_denied_offer or
+        scenario == .adopt_boot or scenario.bootFault() != null or
+        deniedBootCase(scenario) or scenario.interaction();
+}
+
 fn adoptionDuringExit(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .adopt_body, .adopt_boot, .adopt_denied_offer => true,
         .adopt_unsent_failed, .adopt_ready_failed, .adopt_unsent, .adopt_ready => true,
         .adopt_handoff, .adopt_handoff_reopen, .adopt_handoff_again, .adopt_handoff_full => true,
-        else => scenario.interaction() or deniedBootCase(scenario),
+        else => bodyAdoption(scenario),
     };
 }
 
@@ -23154,7 +23253,7 @@ fn beginAdoption(
     const scenario = environment.scenario.*;
     const code = if (deniedBootCase(scenario))
         try tracedControllerRuntime(service, owner, a)
-    else if (scenario == .adopt_boot or
+    else if (scenario == .adopt_boot or scenario.bootFault() != null or
         (environment.guest != null and environment.guest.?.authored()))
         try authoredSuccessor(service, owner, a, .usual)
     else
@@ -23206,8 +23305,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     const guest = environment.guest;
     const rearm = scenario == .adopt_ready_failed or scenario == .adopt_ready or
         (guest != null and guest.?.rearm);
-    const body = scenario == .adopt_body or scenario == .adopt_denied_offer or
-        scenario == .adopt_boot or deniedBootCase(scenario) or scenario.interaction();
+    const body = bodyAdoption(scenario);
     const first = try adoptionHandoff(service, a, task, !body);
     const by_model = scenario == .adopt_handoff or scenario == .adopt_handoff_reopen or
         scenario == .adopt_handoff_again or scenario == .adopt_handoff_full;
@@ -23226,6 +23324,7 @@ fn adoptOnExit(service: anytype, open: *bool, owner: anytype) !void {
     if (guest != null and guest.?.direct_cancel)
         return refusedRootCancellation(fixture, open, owner, before, pending);
     const params = try reconstructionOperatorCommand(fixture, a, command);
+    if (scenario.bootFault()) |effect| return cancelAuthoredBoot(fixture, open, owner, effect);
     if (scenario == .adopt_boot) try restartAuthoredBoot(fixture, open, owner);
     if (deniedBootCase(scenario)) try deniedBoot(fixture, scenario);
     const current = if (guest) |g| try g.resumeAdoption(fixture, open, owner, pending) else pending;
@@ -23283,6 +23382,51 @@ fn convertedController(f: anytype) !native.testing.state.ControllerSuccession {
         try std.testing.expect(try service.pump(a) != .work);
     }
     return error.MissingControllerConversion;
+}
+
+fn cancelAuthoredBoot(
+    f: anytype,
+    open: *bool,
+    owner: anytype,
+    effect: native.evaluator.EndEffect,
+) !void {
+    const service = f.service;
+    const a = f.scratch;
+    const initial = try convertedController(f);
+    const pace = service.roots.baseQuantum();
+    service.roots.pace(1);
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    service.roots.pace(pace);
+    const queue = service.runnable;
+    const index = queue.find(.{ .task = f.task }, 0) orelse return error.MissingRunnable;
+    const boot = queue.items(.boot)[index] orelse return error.MissingPendingBoot;
+    try std.testing.expectEqualDeep(initial.id, boot.active.subject.preparation);
+    const driver = boot.active.driver.work;
+    try std.testing.expect(driver.sliced() and driver.advancing());
+    const reaper = service.roots.reaper();
+    try std.testing.expect(reaper.empty() and !f.namespace.store.fenced);
+    const faults = native.evaluator.teardownFaults();
+    defer faults.* = .{};
+    faults.* = .{ .effect = effect, .times = 1 };
+    const id = "cancel-sliced-boot";
+    const admitted = try service.requestCancel(a, id, f.task, "stop");
+    try std.testing.expect(!admitted.replayed);
+    try std.testing.expectEqual(.cancellation_requested, admitted.receipt.disposition);
+    try std.testing.expectEqual(1, faults.fired);
+    try std.testing.expectEqual(.discard, faults.requested_teardown.?);
+    try std.testing.expect(reaper.holds(driver) and driver.ending());
+    const fenced = effect == .teardown;
+    try std.testing.expectEqual(fenced, f.namespace.store.fenced);
+    if (fenced) try std.testing.expectError(error.StorageUnavailable, service.pump(a));
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+    try std.testing.expectEqual(fenced, f.namespace.store.fenced);
+    try reopenAdoption(f, open, owner);
+    const replay = try service.requestCancel(a, id, f.task, "stop");
+    try std.testing.expect(replay.replayed);
+    try std.testing.expectEqualDeep(admitted.receipt, replay.receipt);
+    const after = (try service.task(a, f.task)).value;
+    try std.testing.expectEqualStrings("stop", after.cancellation.?.bytes);
 }
 
 fn restartAuthoredBoot(f: anytype, open: *bool, owner: anytype) !void {
@@ -26092,6 +26236,7 @@ fn expectDistinctReason(diagnostic: anytype) !void {
 
 const ConversionDeferred = struct {
     const Stage = enum { start, yield };
+    const Cut = struct { failure: native.kosmos.Error, count: u8 = 1 };
     const Action = enum {
         single,
         repeat_paced,
@@ -26108,6 +26253,7 @@ const ConversionDeferred = struct {
         stage: Stage,
         fault: anyerror,
         action: Action,
+        cut: ?Cut = null,
         injected: bool = false,
         verified: bool = false,
     };
@@ -26146,6 +26292,70 @@ const DeferredConversionWork = struct {
     schedule: native.testing.state.Schedule,
     blocker: ?native.testing.state.Blocker,
 };
+
+test "WORK-C07 a refused guest cut on a deferred conversion retries only while reopenable" {
+    try conversionCut(.start, error.Busy, .single, .{ .failure = error.Busy });
+    try conversionCut(.yield, error.Busy, .single, .{ .failure = error.Busy, .count = 3 });
+    try conversionCut(.yield, error.Busy, .reopen, .{ .failure = error.InvalidInput });
+    try conversionCut(.start, error.RegistryFull, .single, .{ .failure = error.Busy, .count = 8 });
+}
+
+fn conversionCut(
+    stage: ConversionDeferred.Stage,
+    fault: anyerror,
+    action: ConversionDeferred.Action,
+    cut: ConversionDeferred.Cut,
+) !void {
+    ConversionDeferred.state = .{ .stage = stage, .fault = fault, .action = action, .cut = cut };
+    defer ConversionDeferred.state = null;
+    try reconstructionContinuity(null, .conversion_deferred);
+    try std.testing.expect(ConversionDeferred.state.?.verified);
+}
+
+fn refuseConversionCut(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    work: DeferredConversionWork,
+    cut: ConversionDeferred.Cut,
+) !void {
+    const service = fixture.service;
+    const services = &fixture.namespace.services;
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .work, work.id),
+        .execution_revision = work.execution_revision,
+        .control_revision = work.control_revision,
+    };
+    for (0..cut.count) |index| {
+        probe.* = .{ .err = cut.failure, .site = .capsule, .times = 1 };
+        const before = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        const result = service.workspaceRequestCut(frame, "conversion-cut", fixture.task, .{
+            .expected = expected,
+            .level = .guest_cut,
+        });
+        const after = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        try std.testing.expectError(cut.failure, result);
+        try std.testing.expectEqual(1, probe.fired);
+        const count = index + 1;
+        const delay = services.delayed(.{ .task = fixture.task, .work = work.id });
+        const paced = cut.failure == error.Busy and count < 8 and count % 3 != 0;
+        try std.testing.expectEqual(paced, delay != null);
+        if (delay) |i| {
+            const wait = (@as(i96, 100) << @intCast(index % 3)) * std.time.ns_per_ms;
+            const until = &services.delays.items[i].until;
+            try std.testing.expect(until.* >= before + wait and until.* <= after + wait);
+            until.* = 0;
+        }
+    }
+    const held = (try service.workspaceWork(frame, fixture.task, work.id)).value;
+    try std.testing.expectEqual(work.execution_revision, held.execution_revision);
+    try std.testing.expectEqual(work.control_revision, held.control_revision);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(cut.count, held.cut.?.refusals);
+    try service.validateWorkspace(frame, fixture.task);
+}
 
 fn pumpUntilConversionDeferred(
     fixture: anytype,
@@ -26549,6 +26759,7 @@ fn applyConversionDeferral(
         }
         break :blk held;
     };
+    if (cfg.cut) |cut| try refuseConversionCut(fixture, frame, deferred, cut);
     if (cfg.action == .reopen) {
         try reconstructionBootRestart(fixture, frame);
         const task = (try fixture.service.task(frame, fixture.task)).value;
@@ -26571,6 +26782,12 @@ fn applyConversionDeferral(
         return true;
     }
     cfg.verified = true;
+    if (cfg.cut) |cut| if (cut.failure != error.Busy or cut.count == 8) {
+        const code = "ControllerConversionBlocked";
+        try checkConversionTerminalOutcome(fixture, frame, id, .failed, code);
+        try expectConversionCancelledSettled(fixture, frame, deferred.id);
+        return true;
+    };
     return false;
 }
 
