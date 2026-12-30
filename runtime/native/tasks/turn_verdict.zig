@@ -620,6 +620,23 @@ fn supersedes(row: anytype, delivery: ?Delivery) bool {
     return row.cancellation != null and !row.cancellation_applied and deliveryCanCancel(delivery);
 }
 
+pub fn mayWaitForPort(
+    work: workspace.Work,
+    schedule: state.Schedule,
+    blocker: ?state.Blocker,
+) bool {
+    if (schedule != .queued and !(schedule == .parked and blocker == .observation_blocked))
+        return false;
+    if (work.current_port == null or work.outer_operation != null or work.cancellation == null)
+        return false;
+    // An observer may defer retirement of a refused turn. Once retired or
+    // lifted, only an answer can advance a protected port.
+    return Verdict.validate(work.cut, .{
+        .cancelling = supersedes(work, .ready),
+        .cancel = false,
+    }, .reopen) != .abandons;
+}
+
 pub fn cleanupRecorded(
     a: std.mem.Allocator,
     event: state.Event,

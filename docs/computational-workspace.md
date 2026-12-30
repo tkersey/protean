@@ -128,7 +128,10 @@ Host shutdown preserves admitted child scheduling intent; reopening alone does
 not resume execution, and explicit controller parks remain parked. Task
 cancellation also reaches unfinished children after the root has completed,
 without replacing its saved result. A new cancellation request after reopening
-can continue already admitted cleanup.
+can continue already admitted cleanup. A request after the task and all its
+children finish can leave the cancellation reason unset. If a later child
+move requires cleanup, the first request that installs a reason owns it.
+Lookup and replay still return each request's original receipt.
 A fresh parent cancellation resumes cleanup that was explicitly parked or
 held for certification. A pending cancellation can reach the child once even
 if a certification hold intervenes. After acknowledgement, a later park or

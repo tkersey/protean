@@ -3578,6 +3578,100 @@ const PendingCleanupPort = struct {
     }
 };
 
+test "WORK-14 observed cleanup port waits for an answer after observer stop" {
+    try withContextOwner(ObservedCleanupPort.stop);
+}
+
+test "WORK-14 observed cleanup port waits for an answer after observation" {
+    try withContextOwner(ObservedCleanupPort.consume);
+}
+
+test "WORK-14 observed cleanup port retires a refused cut after observer stop" {
+    try withContextOwner(ObservedCleanupPort.refused);
+}
+
+const ObservedCleanupPort = struct {
+    fn stop(fixture: anytype) !void {
+        try check(fixture, false, false);
+    }
+
+    fn consume(fixture: anytype) !void {
+        try check(fixture, true, false);
+    }
+
+    fn refused(fixture: anytype) !void {
+        try check(fixture, false, true);
+    }
+
+    fn check(fixture: anytype, consumed: bool, cut: bool) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const task = (try service.submit(a, "port-parent", .{ .program = .{ .describe = .{
+            .section = .runtimes,
+            .page = .{},
+        } } })).receipt.task;
+        try service.park(a);
+        const work = try startPendingPort(fixture, task, true);
+        const ready = try trialOccurrence(service, a, task, work.current_occurrence.?);
+        try std.testing.expect(ready.state == .ready);
+        const live = try observeCleanup(service, a, work, false);
+        try std.testing.expect(live.observer.?.consumed_revision == null);
+        if (cut) {
+            try refuseGuestCut(service, a, work, "port-cut", error.Busy);
+            try awaitWorkRetry(service, work);
+        }
+        const before = (try service.workspaceWork(a, task, work.id)).value;
+        const command: native.workspace.Command = .{ .cancel = .{ .bytes = "stop" } };
+        const receipt = try PendingCleanupPort.issue(fixture, before, command);
+        try std.testing.expect(!receipt.replayed);
+        const held = (try service.workspaceWork(a, task, work.id)).value;
+        if (cut) {
+            try std.testing.expect(held.blocker == .observation_blocked);
+            try std.testing.expectEqual(.queued, held.schedule);
+            try std.testing.expect(held.cut.?.class == .transient and !held.cut.?.cancel);
+        }
+        try std.testing.expectEqualDeep(before.cut, held.cut);
+        try std.testing.expectEqualDeep(work.current_port, held.current_port);
+        if (consumed) {
+            const done = native.workspace.Work.terminal;
+            const fold = try explicitPumps(service, a, task, live.id, done);
+            try std.testing.expectEqual(.completed, fold.outcome_kind);
+            const revision = fold.observer.?.consumed_revision.?;
+            try std.testing.expectEqual(work.execution_revision, revision);
+        } else try stopTrialObserver(service, a, live);
+        for (0..32) |_| {
+            const step = try service.pump(a);
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        } else return error.ExpectedIdle;
+        const next = (try service.workspaceWork(a, task, work.id)).value;
+        try std.testing.expectEqualDeep(work.current_port, next.current_port);
+        try std.testing.expectEqualDeep(work.current_occurrence, next.current_occurrence);
+        try std.testing.expectEqualDeep(work.checkpoint, next.checkpoint);
+        try std.testing.expectEqual(work.guest_work, next.guest_work);
+        try std.testing.expectEqualDeep(ready, try trialOccurrence(service, a, task, ready.id));
+        try std.testing.expectEqual(.parked, next.schedule);
+        try std.testing.expect(next.cut == null and next.blocker == null);
+        const bump: u64 = @intFromBool(cut);
+        try std.testing.expectEqual(before.execution_revision + bump, next.execution_revision);
+        try std.testing.expectEqual(before.control_revision + 1, next.control_revision);
+        try std.testing.expectEqualStrings("stop", next.cancellation.?.bytes);
+        try std.testing.expect(!next.cancellation_applied);
+        try exportGuestWorkspace(service, a, task);
+        try retainedWorkDisposalReply(fixture, a, next);
+        const answered = (try service.workspaceWork(a, task, work.id)).value;
+        try std.testing.expectEqual(.queued, answered.schedule);
+        const replay = try PendingCleanupPort.issue(fixture, before, command);
+        try std.testing.expect(replay.replayed);
+        try std.testing.expectEqualDeep(receipt.receipt, replay.receipt);
+        const saved = (try service.workspaceWork(a, task, work.id)).value;
+        try std.testing.expectEqualDeep(answered, saved);
+        const settled = try trialOccurrence(service, a, task, ready.id);
+        try std.testing.expect(settled.state == .settled_reply);
+        try service.validateWorkspace(a, task);
+    }
+};
+
 fn startPendingPort(fixture: anytype, task: [16]u8, comptime cleanup: bool) !native.workspace.Work {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -18102,12 +18196,12 @@ fn exportGuestWorkspace(service: anytype, a: std.mem.Allocator, task: [16]u8) !v
     _ = try service.exportCheckpoint(a, task, name);
 }
 
-fn observeUnsentTrial(
+fn observeCleanup(
     service: anytype,
     a: std.mem.Allocator,
     work: native.workspace.Work,
-    scenario: ReconstructionCase,
-) !void {
+    eager: bool,
+) !native.workspace.Work {
     const task = work.task;
     const seed = try reconstructionValue(u64, service, a, task, "capture-seed", 0);
     var builder = source.Builder.init(a);
@@ -18117,7 +18211,7 @@ fn observeUnsentTrial(
         a,
         task,
         "cleanup-fold",
-        if (scenario == .unsent_eager)
+        if (eager)
             try @import("workspace_sources.zig").cutObserver(&builder, false)
         else
             try @import("workspace_sources.zig").yieldingCutObserver(&builder),
@@ -18132,8 +18226,19 @@ fn observeUnsentTrial(
         .guest_cut,
         .{ .delivery = .lossless, .granularity = .one_guest_step },
     );
-    const live = (try service.workspaceWork(a, task, id)).value;
+    return (try service.workspaceWork(a, task, id)).value;
+}
+
+fn observeUnsentTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    scenario: ReconstructionCase,
+) !void {
+    const task = work.task;
     const eager = scenario == .unsent_eager;
+    const live = try observeCleanup(service, a, work, eager);
+    const id = live.id;
     try std.testing.expectEqual(eager, live.observer.?.consumed_revision != null);
     try controlWork(service, a, task, work.id, .{ .cancel = .{ .bytes = "stop" } }, "cancel-work");
     const deferred = (try service.workspaceWork(a, task, work.id)).value;

@@ -123,7 +123,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 id,
                 request,
                 value,
-                .cancellation_requested,
+                if (value.terminal() and !had_cancel and value.cancellation != null)
+                    .accepted
+                else
+                    .cancellation_requested,
                 null,
                 null,
             );

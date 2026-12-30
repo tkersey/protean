@@ -146,6 +146,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !contracts.Decoded(state.Receipt) {
             var decoded = try contracts.decodeOwned(state.Receipt, a, bytes);
             errdefer decoded.deinit();
+            decoded.value.disposition = decoded.value.publicDisposition();
             const value = decoded.value;
             if (std.mem.eql(u8, value.client_operation_id.bytes, id)) return decoded;
             if (key.owner or value.method != .respond) return error.CorruptState;
@@ -264,7 +265,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (key.owner) {
                 identity = key.identity(request);
             } else try self.io.randomSecure(&identity);
-            const saved: state.Receipt = .{
+            var saved: state.Receipt = .{
                 .id = identity,
                 .client_operation_id = try name(id),
                 .method = method,
@@ -279,6 +280,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = try contracts.encodeOwned(state.Receipt, a, saved);
             defer a.free(bytes);
             try store(self).putReceipt(key.bytes(), request, bytes);
+            saved.disposition = saved.publicDisposition();
             return .{ .receipt = saved, .replayed = false };
         }
         pub fn event(

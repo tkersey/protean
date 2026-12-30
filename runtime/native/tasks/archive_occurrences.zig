@@ -116,10 +116,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer admission.ordinals.deinit();
             for (index.operations.items) |row| try admission.operation(row);
             if (!admission.submitted) return error.InvalidArchive;
-            if (value.cancellation) |reason| if (admission.first_cancel) |admitted| {
-                const expected = try cancelDigest(a, value.id, reason);
-                if (!same(&admitted.request, &expected)) return error.InvalidArchive;
-            };
+            try admission.validateCancellation();
             for (index.records.items) |row| try admission.message(row);
             if (value.next_message != admission.count + 1 or
                 admission.receipts.count() != admission.count) return error.InvalidArchive;
@@ -135,7 +132,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ordinals: std.AutoHashMap(u64, void),
                 submitted: bool = false,
                 first_cancel: ?struct { revision: u64, request: state.Digest } = null,
+                terminal_cancel: ?state.Digest = null,
                 count: u64 = 0,
+                fn validateCancellation(admission: *@This()) !void {
+                    const value = admission.value;
+                    if (admission.terminal_cancel != null and
+                        (!value.terminal() or value.cancellation_applied or
+                            value.cancellation == null))
+                        return error.InvalidArchive;
+                    const reason = value.cancellation orelse return;
+                    const first = admission.first_cancel orelse return error.InvalidArchive;
+                    const request = admission.terminal_cancel orelse first.request;
+                    const expected = try cancelDigest(admission.a, value.id, reason);
+                    if (!same(&request, &expected)) return error.InvalidArchive;
+                }
+
                 fn operation(admission: *@This(), row: state.ArchiveOperation) !void {
                     var arena = std.heap.ArenaAllocator.init(admission.service.allocator);
                     defer arena.deinit();
@@ -145,6 +156,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var decoded = try contracts.decodeOwned(state.Receipt, temporary, bytes);
                     defer decoded.deinit();
                     const receipt_value = decoded.value;
+                    if (receipt_value.startsTerminalCancellation()) {
+                        if (admission.terminal_cancel != null) return error.InvalidArchive;
+                        admission.terminal_cancel = receipt_value.request_digest;
+                    }
                     if (receipt_value.method == .cancel and (admission.first_cancel == null or
                         receipt_value.revision < admission.first_cancel.?.revision))
                     {
@@ -207,7 +222,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .workspace => .accepted,
                         .adopt => .accepted,
                     };
-                    if (receipt_value.disposition != expected or
+                    if (receipt_value.publicDisposition() != expected or
                         (receipt_value.message != null) != (receipt_value.method == .message) or
                         (receipt_value.question != null) != (receipt_value.method == .respond))
                         return error.InvalidArchive;

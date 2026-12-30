@@ -963,6 +963,7 @@ const Inspection = struct {
     admissions: AdmissionFacts,
     message_admissions: std.AutoHashMap(state.Digest, u64),
     last_nonterminal_revision: u64 = 0,
+    terminal_cancel: bool = false,
     terminal: ?EventPosition = null,
     nonterminal_event: bool = false,
     pending_refusal: ?state.Digest = null,
@@ -1265,6 +1266,7 @@ const Inspection = struct {
             !self.value.terminal() and
             self.value.cancellation == null)
             return error.InvalidArchive;
+        if (receipt.startsTerminalCancellation()) self.terminal_cancel = true;
         const needs_root = switch (receipt.method) {
             .submit, .message, .@"resume", .adopt => true,
             .respond => root: {
@@ -1509,6 +1511,13 @@ const Inspection = struct {
         var omitted: u64 = 0;
         var facts = self.admissions.iterator();
         while (facts.next()) |fact| {
+            if (self.terminal_cancel and fact.value_ptr.method == .cancel) {
+                const ended = if (self.terminal) |terminal|
+                    terminal.revision
+                else
+                    self.last_nonterminal_revision +| 1;
+                if (fact.key_ptr.* <= ended) return error.InvalidArchive;
+            }
             if (!fact.value_ptr.event_seen) {
                 if (fact.key_ptr.* > first_revision) return error.InvalidArchive;
                 omitted += 1;

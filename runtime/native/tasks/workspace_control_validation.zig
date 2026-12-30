@@ -309,6 +309,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const prior = ctx.initial.?;
                     const record = ctx.observed.work.cut orelse return error.InvalidArchive;
                     var unlifted = ctx.observed.*;
+                    if (try ctx.waitsForPort(before.control)) {
+                        if (unlifted.work.schedule != .parked) return error.InvalidArchive;
+                        unlifted.work.schedule = prior.work.schedule;
+                        if (prior.work.blocker == .observation_blocked) {
+                            if (unlifted.work.blocker != null) return error.InvalidArchive;
+                            unlifted.work.blocker = prior.work.blocker;
+                        }
+                    }
                     unlifted.work.cut = prior.work.cut;
                     unlifted.work.event_watermark = prior.work.event_watermark;
                     if (prior.work.blocker == .publication_refused and
@@ -1205,13 +1213,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return turn_verdict.Verdict.validate(record, facts, moment) == .blocks;
                 }
 
+                fn waitsForPort(ctx: *@This(), control: workspace.ControlObservation) !bool {
+                    const work = ctx.observed.work;
+                    return control.delivery == .ready and
+                        turn_verdict.mayWaitForPort(work, control.schedule, control.blocker) and
+                        try Cleanup.active(store(ctx.self), work);
+                }
+
                 fn equalObservation(ctx: *@This()) !void {
-                    if (ctx.expected.schedule == .queued and ctx.expected.cancellation != null and
-                        ctx.expected.port and ctx.expected.delivery == .ready and
-                        ctx.expected.blocker != .observation_blocked and
-                        ctx.item.outer_operation == null and
-                        try Cleanup.active(store(ctx.self), ctx.observed.work))
+                    if (try ctx.waitsForPort(ctx.expected)) {
                         ctx.expected.schedule = .parked;
+                        if (ctx.expected.blocker == .observation_blocked)
+                            ctx.expected.blocker = null;
+                    }
                     if (ctx.prior == null and state.Blocker.certification(ctx.actual.blocker)) {
                         if (ctx.actual.outcome != .progressed or ctx.item.guest_work != 0 or
                             ctx.actual.delivery != null) return error.InvalidArchive;

@@ -967,6 +967,78 @@ fn placementHistory(tape: *History.Tape, legs: u8) !void {
     );
 }
 
+test "native_certification. terminal cancellation binds its first effective receipt across moves" {
+    try terminalCancelHistory(true);
+    try terminalCancelHistory(false);
+}
+
+fn terminalCancelHistory(historical: bool) !void {
+    var fixture: Fixture = undefined;
+    try fixture.init(std.testing.allocator, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var route: Route = undefined;
+    const task = try route.start(&fixture);
+    defer route.close();
+    const site = try route.at(0);
+    const home = &site.service;
+    var builder = @import("horos").source.Builder.init(a);
+    defer builder.deinit();
+    const unit = try builder.scalar(void);
+    const entry = try builder.declare(&.{unit}, unit, &.{}, &.{});
+    try builder.define(entry, try builder.pure(try builder.constant(void, {})));
+    const document = try native.source_records.encode(a, builder.module(entry, unit));
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built = try home.workspaceBuild(a, "build", task, document, &diagnostic);
+    const started = try home.workspaceStart(a, "start", task, built.receipt.workspace.?, &.{}, .{});
+    const child: p.Subject = .{ .task = task, .work = started.receipt.workspace.? };
+    const work = (try home.workspaceWork(a, task, child.work.?)).value;
+    try std.testing.expectEqual(.completed, work.outcome_kind);
+    try base.finish(home, fixture.parent, task);
+    try std.testing.expectEqual(.completed, (try home.task(a, task)).value.outcome_kind);
+    try std.testing.expect(try home.associatedWorkDisposed(a, task));
+    const first = if (historical) try home.requestCancel(a, "first", task, "A") else null;
+    try std.testing.expect((try home.task(a, task)).value.cancellation == null);
+    route.peers[1].compatibility = try home.placementCompatibility(a, child);
+    const cut = try home.placementCut(a, child);
+    _ = try home.placementFreeze(a, child, "away", cut, @splat(25));
+    try std.testing.expect(!try home.associatedWorkDisposed(a, task));
+    const initial = first orelse try home.requestCancel(a, "first", task, "A");
+    const second = try home.requestCancel(a, "second", task, "B");
+    const reason = if (historical) "B" else "A";
+    try std.testing.expectEqualStrings(reason, (try home.task(a, task)).value.cancellation.?.bytes);
+    try home.placementAbortUnsent(a, child, @splat(25));
+    try std.testing.expect(try home.associatedWorkDisposed(a, task));
+    _ = try home.requestCancel(a, "third", task, "C");
+    const bundle = try exportTask(&fixture, site, task, "thawed.bundle");
+    const next = try home.placementCut(a, child);
+    _ = try home.placementFreeze(a, child, "away", next, @splat(26));
+    try home.placementAbortUnsent(a, child, @splat(26));
+    route.close();
+    var copy: Site = undefined;
+    try copy.open(&fixture, "offline", false);
+    defer copy.close(&fixture);
+    try importTask(&fixture, &copy, bundle);
+    const restored = &copy.service;
+    for ([_]native.tasks.Admission{ initial, second }, [_][]const u8{ "A", "B" }) |prior, text| {
+        const id = prior.receipt.client_operation_id.bytes;
+        const replay = try restored.requestCancel(a, id, task, text);
+        try std.testing.expect(replay.replayed);
+        try std.testing.expectEqual(.cancellation_requested, prior.receipt.disposition);
+        const lookup = (try restored.operationLookup(a, id)).?;
+        try std.testing.expectEqualDeep(prior.receipt, lookup.value);
+        try std.testing.expectEqualDeep(prior.receipt, replay.receipt);
+        try std.testing.expectError(
+            error.OperationConflict,
+            restored.requestCancel(a, id, task, "C"),
+        );
+    }
+    const saved = (try restored.task(a, task)).value;
+    try std.testing.expectEqual(.completed, saved.outcome_kind);
+    try std.testing.expectEqualStrings(reason, saved.cancellation.?.bytes);
+    _ = try exportTask(&fixture, &copy, task, "restored.bundle");
+}
+
 test "native_certification. generated placement histories preserve execution custody" {
     try History.check(placementHistory, .placement, 3, &.{44675});
 }

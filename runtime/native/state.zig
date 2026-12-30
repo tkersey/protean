@@ -540,6 +540,16 @@ pub const Receipt = struct {
     workspace: ?Digest = null,
     workspace_kind: ?@FieldType(contracts.workspace.Ref, "kind") = null,
     workspace_observation: ?Reference = null,
+
+    // A child move can make cleanup necessary after a terminal cancel did nothing.
+    // Only the receipt installing that late intent records acceptance.
+    pub fn startsTerminalCancellation(self: Receipt) bool {
+        return self.method == .cancel and self.disposition == .accepted;
+    }
+
+    pub fn publicDisposition(self: Receipt) Disposition {
+        return if (self.startsTerminalCancellation()) .cancellation_requested else self.disposition;
+    }
 };
 
 pub const Question = struct {

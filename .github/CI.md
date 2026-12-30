@@ -497,14 +497,13 @@ accepted:
   `Driver.drive` returning `Driver.Publication`).
 - Coverage. PAREDROS's R2 drives only the core in its qualification.
 
-`runtime/native/executor.zig` checks the result types at compile time: every
-public function of `Root` and `Roots` must appear in its table with exactly the
-declared result; optional and boolean results are restricted to the declared
-`pending` entries (`step`, `stepped`, `awaitingPublication`, `attemptOpen`,
-`hasActiveAttempt`, `needsReopen`, `live`, `rejected`, `settling`, `progressPair`,
-`custodyKey`, `slotKey`); and
-no non-`core_only` declared result may contain a realization, `Driver`,
-`Driver.Segment`, `Driver.Publication`, a runtime binding, a capsule receipt or
+`runtime/native/executor.zig` checks the result types at compile time. Every
+public function of `Root` and `Roots` must appear in `root_outward` or
+`roots_outward`, respectively, with exactly the declared result. These tables
+mark every optional or boolean result with `pending = true` and reserve that
+flag for those results. No non-`core_only` declared result may contain a
+realization, `Driver`, `Driver.Segment`, `Driver.Publication`, a runtime
+binding, a capsule receipt or
 statistics (`Roots.prepare`, `Roots.deriveProgram`, and `Roots.reference` are
 marked `core_only` because their realization is the core by construction). On
 certified executions, `Turned.certified` (including `Certified.executor`) is

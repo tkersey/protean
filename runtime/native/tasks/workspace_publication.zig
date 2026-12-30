@@ -212,15 +212,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         fn parkCleanupPort(self: *Self, work: *workspace.Work) !void {
-            if (work.schedule != .queued or work.cancellation == null or
-                work.current_port == null or work.outer_operation != null or
-                work.blocker == .observation_blocked) return;
+            const verdict = @import("turn_verdict.zig");
+            if (!verdict.mayWaitForPort(work.*, work.schedule, work.blocker)) return;
             const id = work.current_occurrence orelse return error.CorruptState;
             var pending = try Records.read(self, self.allocator, .occurrence, id, work.task);
             defer pending.deinit();
             if (pending.value.state != .ready) return;
             const next = try Execution.continueCleanup(self, work.*, pending.value) orelse return;
             work.schedule = next.schedule;
+            if (work.blocker == .observation_blocked) work.blocker = null;
         }
 
         pub fn writeWorkspaceWork(
