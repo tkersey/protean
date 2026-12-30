@@ -601,6 +601,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     null,
             };
+            const had_refusal = operation.cut != null and operation.cut.?.class != null;
             const turn: turn_verdict.Turn = .{ .root = &operation };
             const ends = operation.cut != null and
                 try Refusals.cancellationTakesOver(self, a, value, control, kept.?.pending);
@@ -616,7 +617,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 previous = value.revision;
                 value.revision = try std.math.add(u64, previous, 1);
                 try turn_verdict.abandon(&value, turn, operation.floor);
-                try Refusals.cancelRoot(self, a, &value, &operation, true);
+                try Refusals.cancelRoot(self, a, &value, &operation, had_refusal);
             } else try putRootOperation(self, a, operation);
             try persist(self, a, value, previous, "task.blocked", .preserve);
             runnableRemove(self, value.id);

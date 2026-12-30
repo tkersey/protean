@@ -56,6 +56,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try store(self).begin();
             defer store(self).rollback();
+            if (initial.cancellation == null or abandons)
+                try Execution.clearWorkPendingDrop(self, value.task, value.id);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -79,6 +81,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
             pending: occurrence.Occurrence,
             continuation: ?Execution.Continuation,
+            clear_drop: bool,
             operation_id: []const u8,
             request: state.Digest,
             publication_command: workspace.PublicationCommand,
@@ -106,6 +109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try self.runnable.ensureUnusedCapacity(self.allocator, 2);
                 try store(self).begin();
                 defer store(self).rollback();
+                if (clear_drop) try Execution.clearWorkPendingDrop(self, value.task, value.id);
                 if (continuation) |next| {
                     if (next.rearm) _ = try store(self).change(pending.binding(value.task), .rearm);
                     if (next.schedule == .queued) value.blocker = null;
@@ -146,6 +150,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             publication_command: workspace.PublicationCommand,
         ) !Admission {
             var value = initial;
+            const clear_drop = initial.cancellation == null;
             value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
             value.guard = null;
             try task_types.validReason(reason);
@@ -161,6 +166,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     value,
                     pending.value,
                     try Execution.continueCleanup(self, initial, pending.value),
+                    clear_drop,
                     operation_id,
                     request,
                     publication_command,
@@ -172,24 +178,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         null,
                     );
                     defer a.free(reply);
-                    return try workspaceAdvance(
+                    return try Execution.workspaceAdvanceCancel(
                         self,
                         a,
                         parent,
                         value,
                         .{ .reply = reply },
+                        clear_drop,
                         operation_id,
                         request,
                         publication_command,
                     ) orelse error.InvalidState;
                 }
             }
-            return try workspaceAdvance(
+            return try Execution.workspaceAdvanceCancel(
                 self,
                 a,
                 parent,
                 value,
                 .{ .cancel = .{ .text = value.cancellation.?.bytes } },
+                clear_drop,
                 operation_id,
                 request,
                 publication_command,
@@ -431,12 +439,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             child.guard = null;
             if (child.cancellation == null) child.cancellation = reason;
             child.control_revision = try std.math.add(u64, child.control_revision, 1);
-            return try workspaceAdvance(
+            return try Execution.workspaceAdvanceCancel(
                 self,
                 a,
                 parent,
                 child,
                 .{ .cancel = .{ .text = child.cancellation.?.bytes } },
+                initial.cancellation == null,
                 operation_id,
                 request,
                 command,

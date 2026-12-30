@@ -433,14 +433,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         pub fn dropTurn(self: *Self, subject: workspace.Subject) !void {
-            const held = if (self.residents.active) |active|
-                (active.turn != null or active.root_control != null) and
-                    task_types.owns(active, subject)
-            else
-                false;
-            if (held) return endActive(self, .discard);
-            const index = self.residents.owner(subject) orelse return;
-            if (self.residents.entries[index].active.turn != null) try retireParked(self, index);
+            const local = self.residents;
+            defer self.residents = local;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                self.residents = pool;
+                const held = if (pool.active) |active|
+                    (active.turn != null or active.root_control != null) and
+                        task_types.owns(active, subject)
+                else
+                    false;
+                if (held) {
+                    try endActive(self, .discard);
+                } else if (pool.owner(subject)) |index| {
+                    if (pool.entries[index].active.turn != null) try retireParked(self, index);
+                }
+            }
         }
         fn hasSlotKey(
             items: []const ?state.OpenAttempt,
@@ -452,30 +460,45 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
+        fn displacedAttempt(
+            active: task_types.Active,
+            before: []const ?state.OpenAttempt,
+            after: []const ?state.OpenAttempt,
+        ) bool {
+            if (!active.driver.attemptOpen()) return false;
+            const key = active.driver.slotKey() orelse return false;
+            return hasSlotKey(before, key) and !hasSlotKey(after, key);
+        }
         pub fn discardDisplaced(
             self: *Self,
             subject: workspace.Subject,
             before: []const ?state.OpenAttempt,
             after: []const ?state.OpenAttempt,
         ) !void {
-            if (self.residents.active) |active| if (task_types.owns(active, subject) and
-                active.driver.attemptOpen())
-            {
-                if (active.driver.slotKey()) |key| if (hasSlotKey(before, key) and
-                    !hasSlotKey(after, key)) return endActive(self, .discard);
-            };
-            const index = self.residents.owner(subject) orelse return;
-            const parked = self.residents.entries[index].active;
-            if (parked.driver.attemptOpen()) if (parked.driver.slotKey()) |key| {
-                if (hasSlotKey(before, key) and !hasSlotKey(after, key))
-                    try endParked(self, index, .discard);
-            };
+            const local = self.residents;
+            defer self.residents = local;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                self.residents = pool;
+                if (pool.active) |active| if (task_types.owns(active, subject) and
+                    displacedAttempt(active, before, after)) try endActive(self, .discard);
+                if (pool.owner(subject)) |index| if (displacedAttempt(
+                    pool.entries[index].active,
+                    before,
+                    after,
+                )) try endParked(self, index, .discard);
+            }
         }
         pub fn discardSubject(self: *Self, subject: workspace.Subject) !void {
-            if (self.residents.active) |active| if (task_types.owns(active, subject))
-                return endActive(self, .discard);
-            const index = self.residents.owner(subject) orelse return;
-            try endParked(self, index, .discard);
+            const local = self.residents;
+            defer self.residents = local;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                self.residents = pool;
+                if (pool.active) |active| if (task_types.owns(active, subject))
+                    try endActive(self, .discard);
+                if (pool.owner(subject)) |index| try endParked(self, index, .discard);
+            }
         }
         pub fn resident(self: *Self, a: std.mem.Allocator, parent: *state.Task) !*evaluator.Root {
             return switch (try acquireRoot(self, a, parent, .realization)) {
@@ -667,9 +690,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             row: state.RootOperation,
             pending: ?state.OuterOperation,
             floor: ?u64,
+            dropped: ?evaluator.Omission,
         ) !void {
             try store(self).begin();
             defer store(self).rollback();
+            if (dropped) |report| if (self.certifier) |owner| try owner.stagePendingDropScoped(
+                .{ .task = value.id },
+                report,
+                .forTask(value, false),
+            );
             try Controller.putRootOperation(self, a, .{
                 .id = Controller.rootIdentity(value.id),
                 .task = value.id,
@@ -728,13 +757,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const keep_control = row.cut != null and
                 try Refusals.cancellationTakesOver(self, a, value, control.value, operation);
             if (dropped == null and !keep_control) {
-                try persistRootRestart(self, a, value, row, null, floor);
+                try persistRootRestart(self, a, value, row, null, floor, null);
             } else if (dropped != null and persisted == null) {
                 var updated = operation;
                 updated.attempt = null;
                 updated.omission = dropped;
-                try persistRootRestart(self, a, value, row, updated, row.floor);
-            }
+                try persistRootRestart(self, a, value, row, updated, row.floor, dropped);
+            } else if (dropped != null) if (self.certifier) |owner| {
+                try owner.persistPendingDropScoped(
+                    .{ .task = value.id },
+                    dropped.?,
+                    .forTask(value, false),
+                );
+            };
             const root = try startRestartedRoot(
                 self,
                 a,

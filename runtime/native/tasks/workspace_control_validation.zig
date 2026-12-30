@@ -823,7 +823,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } else if (ctx.guarded_progress) {
                         if (ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        if (ctx.expected.blocker == .publication_refused)
+                        if (ctx.expected.blocker == .publication_refused or
+                            state.Blocker.certification(ctx.expected.blocker))
                             ctx.expected.blocker = null;
                         ctx.expected.schedule = guardSchedule(
                             ctx.item.guard.?,
@@ -888,6 +889,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         before,
                         decoded,
                     );
+                    if (decoded == .unguard and
+                        state.Blocker.certification(ctx.expected.blocker))
+                        ctx.expected.blocker = null;
                 }
 
                 fn spontaneous(ctx: *@This()) !void {
@@ -908,7 +912,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        if (ctx.expected.blocker == .publication_refused)
+                        if (ctx.expected.blocker == .publication_refused or
+                            state.Blocker.certification(ctx.expected.blocker))
                             ctx.expected.blocker = null;
                         ctx.expected.schedule = guardSchedule(
                             ctx.item.guard.?,
@@ -1211,7 +1216,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
-                        if (ctx.expected.blocker == .publication_refused)
+                        if (ctx.expected.blocker == .publication_refused or
+                            state.Blocker.certification(ctx.expected.blocker))
                             ctx.expected.blocker = null;
                         ctx.expected.schedule = guardSchedule(
                             ctx.item.guard.?,

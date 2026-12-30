@@ -84,7 +84,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
-            const denied = value.blocker == .denied;
+            const had_cancel = value.cancellation != null;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
             const queue_root = self.namespace.services.find(.{ .task = task_id }) == null;
@@ -108,9 +108,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
-            if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value, denied);
-            if (self.certifier) |owner|
+            if (root) |*held|
+                try Refusals.cancelRoot(self, a, &value, &held.value, held.had_refusal);
+            if (self.certifier) |owner| {
+                if (!had_cancel and value.cancellation != null)
+                    try owner.clearPendingDrop(.{ .task = task_id });
                 try @import("request_stage.zig").retireStopped(owner, task_id, .stop);
+            }
             try event(self, &value, .cancellation_requested, "{}");
             const admitted = try receipt(
                 self,
@@ -126,13 +130,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try persistScheduled(self, a, value, previous, "task.cancel", .preserve, cleanup.items);
             if (value.controller_succession != null or (root != null and root.?.value.cut == null))
                 Scheduling.unpace(self, .{ .task = task_id });
-            return applyPublishedCancellation(
-                self,
-                a,
-                task_id,
-                needs_cancellation,
-                admitted,
-            );
+            return applyPublishedCancellation(self, a, task_id, needs_cancellation, admitted);
         }
         fn applyPublishedCancellation(
             self: *Self,
@@ -145,6 +143,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // fails, only restart recovery may resume this owner's work.
             errdefer self.namespace.fence();
             self.namespace.services.cancel(task_id);
+            self.namespace.services.endPreparations(task_id);
             // A new cancellation can also interrupt admitted recovery before
             // it acquires the worker. Prior cancellation intent does not abort
             // a later explicit recovery needed to settle unknown delivery.

@@ -1193,30 +1193,115 @@ pub const Overflow = extern struct {
     }
 };
 
+pub const DropScope = struct {
+    execution_revision: u64 = 0,
+    realization_revision: u64 = 0,
+    next_message: u64 = 0,
+    cancelled: bool = false,
+    scoped: bool = false,
+
+    pub fn forTask(task: state.Task, settling: bool) ?DropScope {
+        if (!settling and task.terminal()) return null;
+        return .{
+            .execution_revision = task.execution_revision,
+            .realization_revision = task.realization_revision,
+            .cancelled = task.cancellation != null,
+            .scoped = true,
+        };
+    }
+
+    pub fn forWork(work: @import("workspace_state.zig").Work, settling: bool) ?DropScope {
+        if (!settling and work.terminal()) return null;
+        return .{
+            .execution_revision = work.execution_revision,
+            .realization_revision = work.realization_revision,
+            .cancelled = work.cancellation != null,
+            .scoped = true,
+        };
+    }
+
+    pub fn forResidual(residual: state.ControllerResidual, settling: bool) ?DropScope {
+        if (!settling and Owner.residualTerminal(residual)) return null;
+        return .{
+            .execution_revision = residual.execution_revision,
+            .cancelled = residual.cancellation_applied,
+            .scoped = true,
+        };
+    }
+
+    pub fn forBoot(
+        task: state.Task,
+        succ: state.ControllerSuccession,
+        settling: bool,
+    ) ?DropScope {
+        if (!settling) {
+            if (task.terminal() or task.cancellation != null or
+                !contracts.eql(task.controller_succession, @as(?state.Digest, succ.id)) or
+                succ.phase != .preparing or succ.next_message != task.next_message) return null;
+        } else if (succ.phase != .preparing and succ.phase != .ready) return null;
+        return .{
+            .execution_revision = task.execution_revision,
+            .realization_revision = task.realization_revision,
+            .next_message = succ.next_message,
+            .cancelled = task.cancellation != null,
+            .scoped = true,
+        };
+    }
+};
+
 const PendingDrop = extern struct {
     key: Id,
     pair: Code,
     bytes: u64,
     reason: u64,
+    execution_revision: u64,
+    realization_revision: u64,
+    next_message: u64,
+    cancelled: u8,
+    scoped: u8,
+    pad: [6]u8 = @splat(0),
 
-    fn encode(omitted: evaluator.Omission) ?PendingDrop {
+    fn encode(omitted: evaluator.Omission, scope: DropScope) ?PendingDrop {
         const dropped = omitted.dropped orelse return null;
         return .{
             .key = dropped.key,
             .pair = .of(omitted.pair),
             .bytes = dropped.bytes,
             .reason = @backingInt(omitted.reason),
+            .execution_revision = scope.execution_revision,
+            .realization_revision = scope.realization_revision,
+            .next_message = scope.next_message,
+            .cancelled = @intFromBool(scope.cancelled),
+            .scoped = @intFromBool(scope.scoped),
         };
     }
 
-    fn decodeOmission(raw: []const u8) !evaluator.Omission {
+    fn decodeRow(raw: []const u8) !PendingDrop {
         const row = try decode(PendingDrop, raw);
-        const reason = std.enums.fromInt(evaluator.MissingCapture, row.reason) orelse
+        if (row.cancelled > 1 or row.scoped > 1 or !std.mem.allEqual(u8, &row.pad, 0))
+            return error.CorruptState;
+        if (std.enums.fromInt(evaluator.MissingCapture, row.reason) == null)
+            return error.CorruptState;
+        return row;
+    }
+
+    fn matches(self: PendingDrop, cur: DropScope, settling_revision: ?u64) bool {
+        if (self.scoped == 0 or !cur.scoped) return true;
+        if (self.realization_revision != cur.realization_revision or
+            self.next_message != cur.next_message or
+            (self.cancelled != 0) != cur.cancelled) return false;
+        if (self.execution_revision == cur.execution_revision) return true;
+        if (settling_revision) |rev| return self.execution_revision == rev -| 1;
+        return false;
+    }
+
+    fn omission(self: PendingDrop) !evaluator.Omission {
+        const reason = std.enums.fromInt(evaluator.MissingCapture, self.reason) orelse
             return error.CorruptState;
         return .{
-            .pair = row.pair.toPair(),
+            .pair = self.pair.toPair(),
             .reason = reason,
-            .dropped = .{ .key = row.key, .bytes = row.bytes },
+            .dropped = .{ .key = self.key, .bytes = self.bytes },
         };
     }
 };
@@ -1681,9 +1766,15 @@ pub const Owner = struct {
         return .{
             .context = self,
             .select = Selector.select,
+            .hold = holdFor,
             .surrender = surrender,
             .release = releaseCustody,
         };
+    }
+
+    fn holdFor(context: *anyopaque, subject: Subject) anyerror!bool {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        return self.currentHold(subject.task);
     }
 
     pub fn settleIn(
@@ -1706,14 +1797,107 @@ pub const Owner = struct {
         try self.settleTurn(publisher, revision, settlement, image, .release);
     }
 
+    fn dropScope(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        settling: bool,
+    ) !?DropScope {
+        const store = &self.namespace.store;
+        var root = store.decodedTask(self.allocator, publisher.task) catch |err|
+            return if (err == error.UnknownTask) .{} else err;
+        defer root.deinit();
+        const task = root.value;
+        const child = publisher.child orelse return DropScope.forTask(task, settling);
+        return self.childDropScope(task, child, settling);
+    }
+
+    fn childDropScope(
+        self: *Owner,
+        task: state.Task,
+        child: state.ArchivePublisher,
+        settling: bool,
+    ) !?DropScope {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const item = child.work;
+        return switch (child.role) {
+            .work => blk: {
+                const Work = @import("workspace_state.zig").Work;
+                var held = try parkRecord(Work, "workspace_work", store, a, item, task.id) orelse
+                    break :blk .{};
+                defer held.deinit();
+                break :blk DropScope.forWork(held.value, settling);
+            },
+            .residual => blk: {
+                const Res = state.ControllerResidual;
+                var held = try parkRecord(
+                    Res,
+                    "controller_residual",
+                    store,
+                    a,
+                    item,
+                    task.id,
+                ) orelse break :blk .{};
+                defer held.deinit();
+                break :blk DropScope.forResidual(held.value, settling);
+            },
+            .boot => self.bootDropScope(task, item, settling),
+        };
+    }
+
+    fn bootDropScope(
+        self: *Owner,
+        task: state.Task,
+        item: state.Digest,
+        settling: bool,
+    ) !?DropScope {
+        const Succ = state.ControllerSuccession;
+        var held = try parkRecord(
+            Succ,
+            "controller_succession",
+            &self.namespace.store,
+            self.allocator,
+            item,
+            task.id,
+        ) orelse return .{};
+        defer held.deinit();
+        return DropScope.forBoot(task, held.value, settling);
+    }
+
+    pub fn stagePendingDropScoped(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+        scope: ?DropScope,
+    ) !void {
+        const held = scope orelse return;
+        const row = PendingDrop.encode(omitted, held) orelse return;
+        const addr = PublisherAddress.of(publisher);
+        try self.put(.pending_drop, addr.slice(), row);
+    }
+
     pub fn stagePendingDrop(
         self: *Owner,
         publisher: request_stage.Publisher,
         omitted: evaluator.Omission,
     ) !void {
-        const row = PendingDrop.encode(omitted) orelse return;
+        try self.stagePendingDropScoped(publisher, omitted, try self.dropScope(publisher, false));
+    }
+
+    pub fn persistPendingDropScoped(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+        scope: ?DropScope,
+    ) !void {
+        const held = scope orelse return;
+        const row = PendingDrop.encode(omitted, held) orelse return;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
         const addr = PublisherAddress.of(publisher);
         try self.put(.pending_drop, addr.slice(), row);
+        try self.namespace.commit("certification.pending-drop");
     }
 
     pub fn persistPendingDrop(
@@ -1725,7 +1909,10 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
-        try self.stagePendingDrop(publisher, omitted);
+        const scope = try self.dropScope(publisher, false) orelse return;
+        const row = PendingDrop.encode(omitted, scope) orelse return;
+        const addr = PublisherAddress.of(publisher);
+        try self.put(.pending_drop, addr.slice(), row);
         try self.namespace.commit("certification.pending-drop");
     }
 
@@ -1737,7 +1924,28 @@ pub const Owner = struct {
         const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse
             return null;
         defer self.allocator.free(raw);
-        return try PendingDrop.decodeOmission(raw);
+        const row = try PendingDrop.decodeRow(raw);
+        const cur = try self.dropScope(publisher, false) orelse return null;
+        if (!row.matches(cur, null)) return null;
+        return try row.omission();
+    }
+
+    fn pendingDropSettling(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        outcome: Outcome,
+    ) !?evaluator.Omission {
+        const addr = PublisherAddress.of(publisher);
+        const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse
+            return null;
+        defer self.allocator.free(raw);
+        const row = try PendingDrop.decodeRow(raw);
+        const cur = try self.dropScope(publisher, true) orelse return null;
+        const settling_revision: ?u64 = if (outcome == .publication and
+            (publisher.child == null or publisher.roleOf() != .boot)) revision else null;
+        if (!row.matches(cur, settling_revision)) return null;
+        return try row.omission();
     }
 
     pub fn clearPendingDrop(self: *Owner, publisher: request_stage.Publisher) !void {
@@ -1752,7 +1960,9 @@ pub const Owner = struct {
         self: *Owner,
         publisher: request_stage.Publisher,
     ) !void {
-        if (try self.pendingDrop(publisher) == null) return;
+        const addr = PublisherAddress.of(publisher);
+        const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse return;
+        self.allocator.free(raw);
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
@@ -2591,6 +2801,11 @@ pub const Owner = struct {
         const store = &self.namespace.store;
         const a = self.allocator;
         if (subject.work == null) {
+            if (store.decodedTask(a, subject.task)) |found_root| {
+                var root = found_root;
+                defer root.deinit();
+                if (root.value.terminal()) return false;
+            } else |err| if (err != error.UnknownTask) return err;
             const id = state.controllerExecutionIdentity(subject.task);
             var found = try parkRecord(
                 state.RootOperation,
@@ -2616,7 +2831,7 @@ pub const Owner = struct {
                     subject.task,
                 ) orelse return true;
                 defer held.deinit();
-                if (!try self.workLive(subject.task, held.value)) return false;
+                if (!try self.workTaskLive(subject.task, held.value)) return false;
                 const guard = held.value.guard;
                 return !operationNamesKey(held.value.outer_operation, key) and
                     !(guard != null and operationNamesKey(guard.?.reference_operation, key));
@@ -2631,10 +2846,32 @@ pub const Owner = struct {
                     subject.task,
                 ) orelse return true;
                 defer held.deinit();
+                if (residualTerminal(held.value)) return false;
                 return !operationNamesKey(held.value.outer_operation, key);
             },
-            .boot => return true,
+            .boot => return self.bootCustodyLive(subject.task, item),
         }
+    }
+
+    fn bootCustodyLive(self: *Owner, task: state.TaskId, item: state.Digest) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        var root = store.decodedTask(a, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        if (root.value.terminal() or root.value.cancellation != null or
+            state.Blocker.certificationDecided(root.value.blocker)) return false;
+        var held = try parkRecord(
+            state.ControllerSuccession,
+            "controller_succession",
+            store,
+            a,
+            item,
+            task,
+        ) orelse return root.value.controller_succession == null or
+            contracts.eql(root.value.controller_succession, @as(?state.Digest, item));
+        defer held.deinit();
+        return request_stage.bootMatches(root.value, held.value);
     }
 
     fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
@@ -2665,16 +2902,25 @@ pub const Owner = struct {
         return self.workSelection(subject, key);
     }
 
+    fn workTaskLive(
+        self: *Owner,
+        task: state.TaskId,
+        item: @import("workspace_state.zig").Work,
+    ) !bool {
+        if (item.terminal()) return false;
+        var root = self.namespace.store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return !root.value.terminal() or item.cancellation != null;
+    }
+
     fn workLive(
         self: *Owner,
         task: state.TaskId,
         item: @import("workspace_state.zig").Work,
     ) !bool {
-        if (item.terminal() or state.Blocker.certificationDecided(item.blocker)) return false;
-        var root = self.namespace.store.decodedTask(self.allocator, task) catch |err|
-            return if (err == error.UnknownTask) false else err;
-        defer root.deinit();
-        return !root.value.terminal() or item.cancellation != null;
+        if (state.Blocker.certificationDecided(item.blocker)) return false;
+        return self.workTaskLive(task, item);
     }
 
     fn workSelection(self: *Owner, subject: Subject, key: Id) !bool {
@@ -2687,11 +2933,12 @@ pub const Owner = struct {
         var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse
             return self.stagedSelection(publisher, key);
         defer held.deinit();
-        if (!try self.workLive(task, held.value)) return false;
+        if (!try self.workTaskLive(task, held.value)) return false;
         const guard = held.value.guard;
-        if (!try self.opens(held.value.outer_operation, key) and
-            !(guard != null and try self.opens(guard.?.reference_operation, key)) and
-            !try self.stagedSelection(publisher, key)) return false;
+        const open_attempt = try self.opens(held.value.outer_operation, key) or
+            (guard != null and try self.opens(guard.?.reference_operation, key));
+        if (!open_attempt and (state.Blocker.certificationDecided(held.value.blocker) or
+            !try self.stagedSelection(publisher, key))) return false;
         var remote = try @import("placement_journal.zig").remoteWorkState(store, a, task, item);
         defer remote.deinit();
         const latest = remote.latest orelse return true;
@@ -2885,15 +3132,18 @@ pub const Owner = struct {
             return;
         };
         defer held.deinit();
-        if (!try self.workLive(subject.task, held.value)) {
+        if (!try self.workTaskLive(subject.task, held.value)) {
             try self.forfeit(subject.task, chosen.key);
             return;
         }
         const guard = held.value.guard;
-        const local = try self.opens(held.value.outer_operation, chosen.key) or
-            (guard != null and try self.opens(guard.?.reference_operation, chosen.key)) or
-            try self.stagedSelection(publisher, chosen.key);
-        const held_here = local or try self.carriedRemoteWork(subject, chosen.key, held.value);
+        const open_attempt = try self.opens(held.value.outer_operation, chosen.key) or
+            (guard != null and try self.opens(guard.?.reference_operation, chosen.key));
+        const decided = state.Blocker.certificationDecided(held.value.blocker);
+        const staged_or_carried = !decided and
+            (try self.stagedSelection(publisher, chosen.key) or
+                try self.carriedRemoteWork(subject, chosen.key, held.value));
+        const held_here = open_attempt or staged_or_carried;
         const remote_ok = remoteHoldsSelection(observed, held.value.execution_revision, chosen.key);
         if (!held_here or !remote_ok)
             try self.forfeit(subject.task, chosen.key);
@@ -3430,6 +3680,36 @@ pub const Owner = struct {
         compared: struct { held: Held, verdict: ?Verdict },
     };
 
+    pub fn settledHoldMismatch(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        saved: request_stage.Stage,
+    ) bool {
+        const key = saved.key orelse return false;
+        const requests = &self.namespace.store.request_holds;
+        if (requests.changes.get(publisher)) |change| if (change == null) return false;
+        const held = requests.stages.get(publisher) orelse return false;
+        if (!contracts.eql(held.key, key)) return false;
+        const verdict = held.verdict orelse return false;
+        return ruling(verdict) == .mismatch and
+            matchesAttempt(verdict, key, saved.pair.toPair());
+    }
+
+    fn stagedMismatch(self: *Owner, publisher: request_stage.Publisher) !bool {
+        const store = &self.namespace.store;
+        if (publisher.child == null and !try store.root_stages.contains(store, publisher.task))
+            return false;
+        const raw = try request_stage.bytesFor(self.allocator, store, publisher) orelse
+            return false;
+        defer self.allocator.free(raw);
+        if (request_stage.isMarker(raw))
+            return (try request_stage.markerBlockerOf(raw)) == .certification_mismatch;
+        var decoded = try contracts.decodeBorrowed(RequestStage, self.allocator, raw);
+        defer decoded.deinit();
+        return try self.fenced(decoded.value.pair.toPair()) or
+            self.settledHoldMismatch(publisher, decoded.value);
+    }
+
     fn foregroundOutcome(
         self: *Owner,
         publisher: request_stage.Publisher,
@@ -3444,9 +3724,14 @@ pub const Owner = struct {
         const certified = used orelse return .{ .decided = try self.baseGate(publisher, holding) };
         if (try self.fenced(certified.pair)) return .{ .decided = .fenced };
         if (!holding) return .{ .decided = .{ .release = null } };
-        _ = self.namespace.sealedHead() catch return .{ .decided = .incomplete };
+        _ = self.namespace.sealedHead() catch return .{ .decided = if (try self.stagedMismatch(
+            publisher,
+        )) .mismatch else .incomplete };
         const stage = try self.matchingStage(publisher, certified, source.image.digest, head) orelse
-            return .{ .decided = .incomplete };
+            return .{ .decided = if (try self.stagedMismatch(publisher))
+                .mismatch
+            else
+                .incomplete };
         defer self.allocator.free(stage.bytes);
         if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
         const attempt = stage.attempt;
@@ -3667,11 +3952,24 @@ pub const Owner = struct {
         if (!holding) return .{ .release = null };
         if (publisher.child == null and !try store.root_stages.contains(store, publisher.task))
             return .{ .release = null };
-        if (try request_stage.bytesFor(self.allocator, store, publisher)) |saved| {
-            self.allocator.free(saved);
+        const raw = try request_stage.bytesFor(self.allocator, store, publisher) orelse
+            return .{ .release = null };
+        defer self.allocator.free(raw);
+        if (request_stage.isMarker(raw)) {
+            if (try request_stage.markerBlockerOf(raw)) |blocker| {
+                return switch (blocker) {
+                    .certification_mismatch => .mismatch,
+                    .certification_suspect => .suspect,
+                    else => .incomplete,
+                };
+            }
             return .incomplete;
         }
-        return .{ .release = null };
+        var decoded = try contracts.decodeBorrowed(RequestStage, self.allocator, raw);
+        defer decoded.deinit();
+        if (try self.fenced(decoded.value.pair.toPair()) or
+            self.settledHoldMismatch(publisher, decoded.value)) return .mismatch;
+        return .incomplete;
     }
 
     const StagedAttempt = struct { bytes: []u8, attempt: Attempt, binding: StageBinding };
@@ -3839,6 +4137,17 @@ pub const Owner = struct {
             return error.InvalidState;
     }
 
+    pub fn fenceGuardMismatch(self: *Owner, pair: Pair) !void {
+        if (!self.quiescent()) return error.InvalidState;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.namespace.refusals.flush(self.namespace);
+        var value = try self.pairState(pair);
+        try self.fenceAndCover(&value, .{});
+        try self.namespace.commit("certification.fence");
+    }
+
     fn reject(self: *Owner, key: Key, pair: Pair, verdict: Verdict) !void {
         try validateMismatch(key, pair, verdict);
         if (!self.quiescent()) return error.InvalidState;
@@ -3898,11 +4207,13 @@ pub const Owner = struct {
     fn resolveArrival(
         self: *Owner,
         publisher: request_stage.Publisher,
+        revision: u64,
+        outcome: Outcome,
         arrival: Arrival,
     ) !Arrival {
         var resolved = arrival;
         if (resolved == .missing and resolved.missing.dropped == null) {
-            if (try self.pendingDrop(publisher)) |saved|
+            if (try self.pendingDropSettling(publisher, revision, outcome)) |saved|
                 resolved.missing.dropped = saved.dropped;
         }
         try self.clearPendingDrop(publisher);
@@ -3930,7 +4241,7 @@ pub const Owner = struct {
         outcome: Outcome,
         held: ?Held,
     ) !?Key {
-        const resolved = try self.resolveArrival(publisher, arrival);
+        const resolved = try self.resolveArrival(publisher, revision, outcome, arrival);
         const subject = publisher.subject();
         try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
@@ -4463,15 +4774,23 @@ pub const Owner = struct {
         }
     }
 
-    fn suspect(self: *Owner, value: *PairState, verdict: Verdict) !void {
-        const witness: Witness = if (value.fenced != 0) value.witness else switch (verdict) {
-            .mismatch => witnessOf(verdict),
-            else => value.witness,
-        };
-        try self.fenceRow(value, witness);
+    fn fenceAndCover(self: *Owner, value: *PairState, witness: Witness) !void {
+        try self.fenceRow(value, if (value.fenced != 0) value.witness else witness);
+        try self.coverUncovered();
+    }
+
+    fn coverUncovered(self: *Owner) !void {
         var candidates = try self.uncovered(self.allocator);
         defer candidates.deinit(self.allocator);
         try self.coverStored(&candidates);
+    }
+
+    fn suspect(self: *Owner, value: *PairState, verdict: Verdict) !void {
+        const witness: Witness = switch (verdict) {
+            .mismatch => witnessOf(verdict),
+            else => value.witness,
+        };
+        try self.fenceAndCover(value, witness);
     }
 
     fn fenceRow(self: *Owner, value: *PairState, witness: Witness) !void {
@@ -4531,9 +4850,7 @@ pub const Owner = struct {
             var value = try self.pairState(carried.pair);
             if (value.fenced == 0) try self.fenceRow(&value, carried.witness);
         }
-        var candidates = try self.uncovered(self.allocator);
-        defer candidates.deinit(self.allocator);
-        try self.coverStored(&candidates);
+        try self.coverUncovered();
     }
 
     fn coverStored(self: *Owner, candidates: *std.ArrayList(Exposure)) !void {

@@ -241,6 +241,28 @@ pub fn begin(
     );
 }
 
+fn stagedMismatchHold(
+    service: anytype,
+    a: std.mem.Allocator,
+    publisher: stage.Publisher,
+    basis: stage.Basis,
+    requested: bool,
+) !?state.Blocker {
+    if (basis.foundation or (basis.cancel and !requested)) return null;
+    const owner = service.certifier orelse return null;
+    const store = &service.namespace.store;
+    var saved = (stage.loadFor(a, store, publisher) catch |err| {
+        if (err == error.PrivateStageUnavailable) return null;
+        return err;
+    }) orelse return null;
+    defer saved.deinit();
+    if (saved.value.superseded(publisher, basis)) return null;
+    if (try owner.suspected(publisher.subject())) return .certification_suspect;
+    if (try owner.fenced(saved.value.pair.toPair()) or
+        owner.settledHoldMismatch(publisher, saved.value)) return .certification_mismatch;
+    return null;
+}
+
 pub fn beginCut(
     comptime Types: type,
     service: anytype,
@@ -257,7 +279,16 @@ pub fn beginCut(
     const requested = if (decided.outcome) |held| held.value == .requested else false;
     var cut = Released.init(publication);
     defer cut.deinit();
-    const prepared = if (decided.cause != null) Staging.absent else if (basis) |b|
+    const prepared = if (decided.cause != null) blk: {
+        if (basis) |b| {
+            const hold = stagedMismatchHold(service, a, publisher, b, requested) catch |err| {
+                if (certification.deferrable(err)) return .retry;
+                return err;
+            };
+            if (hold) |blocker| return .{ .hold = blocker };
+        }
+        break :blk Staging.absent;
+    } else if (basis) |b|
         prepare(service, a, publisher, &cut, b, source, requested) catch |err| {
             if (certification.deferrable(err)) return .retry;
             return err;
@@ -277,7 +308,7 @@ pub fn beginCut(
         custody,
         cut.publication.certified,
         source,
-        requested and storable,
+        requested,
         guarded,
         if (basis) |b| .{
             .revision = b.revision,
@@ -335,6 +366,9 @@ fn recoverPrepared(
     const subject = publisher.subject();
     const store = &service.namespace.store;
     if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
+    if (try owner.fenced(saved.value.pair.toPair()) or
+        owner.settledHoldMismatch(publisher, saved.value))
+        return .{ .hold = .certification_mismatch };
     if (store.batch != null) try owner.namespace.barrier();
     if (requested) if (try captureOuter(service, a, subject, cut)) |why|
         return .{ .refused = why };
@@ -437,10 +471,10 @@ pub fn beginGate(
         publisher,
         certified,
         source,
-        requested,
+        requested and open,
         head,
     ) else .{ .release = null };
-    const checked = if (gate == .fenced and guarded and !requested)
+    const checked = if (gate == .fenced and guarded and !requested and open)
         certification.Gate{ .release = null }
     else
         gate;

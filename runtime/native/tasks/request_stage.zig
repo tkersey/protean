@@ -404,7 +404,7 @@ fn decidedFromTag(tag: u8) !state.Blocker {
     };
 }
 
-fn markerBlockerOf(raw: []const u8) !?state.Blocker {
+pub fn markerBlockerOf(raw: []const u8) !?state.Blocker {
     if (raw.len == 1) return try decidedFromTag(raw[0]);
     if (raw.len == @sizeOf(cert.Id) + 1) return try decidedFromTag(raw[@sizeOf(cert.Id)]);
     return null;
@@ -532,6 +532,21 @@ pub fn supersedeStaged(namespace: *Namespace, owner: ?*cert.Owner, publisher: Pu
     try discardStaged(namespace, owner, publisher);
 }
 
+pub fn abandonStaged(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    publisher: Publisher,
+    had_refusal: bool,
+) !void {
+    const a = namespace.allocator;
+    const raw = try bytesFor(a, &namespace.store, publisher) orelse return;
+    defer a.free(raw);
+    if (!isMarker(raw)) return discardStaged(namespace, owner, publisher);
+    if (!had_refusal or (try markerBlockerOf(raw)) != null)
+        return detachMarker(namespace, owner, publisher, raw);
+    return discardStaged(namespace, owner, publisher);
+}
+
 pub fn supersedeHeld(
     namespace: *Namespace,
     owner: ?*cert.Owner,
@@ -620,6 +635,17 @@ fn reconcileRootStage(
         try discardStaged(namespace, owner, publisher);
 }
 
+pub fn bootMatches(task: state.Task, row: state.ControllerSuccession) bool {
+    return !task.terminal() and task.cancellation == null and
+        contracts.eql(task.controller_succession, @as(?state.Digest, row.id)) and
+        row.phase == .preparing and
+        row.next_message == task.next_message and
+        contracts.eql(@as(?state.Digest, row.predecessor), task.controller) and
+        contracts.eql(@as(?state.Digest, row.handoff), task.current_occurrence) and
+        contracts.eql(row.checkpoint, task.checkpoint) and
+        contracts.eql(row.policy, task.profile);
+}
+
 pub fn bootCurrent(
     a: std.mem.Allocator,
     store: *storage.Store,
@@ -632,13 +658,7 @@ pub fn bootCurrent(
     defer a.free(raw);
     var decoded = try contracts.decodeOwned(state.ControllerSuccession, a, raw);
     defer decoded.deinit();
-    const row = decoded.value;
-    return row.phase == .preparing and
-        row.next_message == task.next_message and
-        contracts.eql(@as(?state.Digest, row.predecessor), task.controller) and
-        contracts.eql(@as(?state.Digest, row.handoff), task.current_occurrence) and
-        contracts.eql(row.checkpoint, task.checkpoint) and
-        contracts.eql(row.policy, task.profile);
+    return bootMatches(task, decoded.value);
 }
 
 fn reconcileBootStages(

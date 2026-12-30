@@ -6,6 +6,7 @@ const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const kosmos = @import("kosmos");
 const evaluator = @import("protean_evaluator");
+const certification = @import("../certification.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -1177,7 +1178,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !realization.Input {
             const work = view.work.value;
             const driver = try workspaceResident(self, a, &view.parent.value, work);
-            if (driver.hasActiveAttempt()) return error.GuestCutUnavailable;
+            if (driver.attemptOpen()) return error.GuestCutUnavailable;
             const provenance = runtimeProvenance(work);
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
@@ -1229,6 +1230,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
             next.control_revision = try std.math.add(u64, next.control_revision, 1);
             next.event_watermark = view.parent.value.event_high + 1;
+            if (self.certifier) |owner| try owner.clearPendingDrop(
+                certification.request_stage.Publisher.of(
+                    .{ .task = next.task, .work = next.id },
+                    .work,
+                ),
+            );
             try writeWorkspaceWork(self, &next, .replace);
             const dependencies = [_]state.Reference{
                 source_code,
@@ -1399,7 +1406,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             eligible: Eligibility,
         ) !realization.Input {
             const root = try resident(self, a, &view.parent.value);
-            if (root.hasActiveAttempt()) return error.GuestCutUnavailable;
+            if (root.attemptOpen()) return error.GuestCutUnavailable;
             const provenance = rootProvenance(view.parent.value);
             const image = try store(self).objectContent(a, view.image, null);
             errdefer a.free(image.bytes);
@@ -1454,6 +1461,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var next = parent;
             next.controller_runtime = view.target;
             next.realization_revision = try std.math.add(u64, next.realization_revision, 1);
+            if (self.certifier) |owner| try owner.clearPendingDrop(.{ .task = next.id });
             const admitted = try workspaceCommit(
                 self,
                 a,

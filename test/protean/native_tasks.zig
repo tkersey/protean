@@ -22587,3 +22587,337 @@ test "root cut refusal: E17 F20 cancel after reopen keeps imported PrivateStageU
     try e17F20CancelPreservesMarker(true);
     try e17F20CancelPreservesMarker(false);
 }
+
+fn e18Drop(pair: native.certification.Pair, sequence: u64) evaluator.Omission {
+    return .{
+        .pair = pair,
+        .reason = .evidence_unavailable,
+        .dropped = .{ .key = .{ .issuer = 1, .sequence = sequence }, .bytes = 64 },
+    };
+}
+
+test "root cut refusal: E18 F04 F14 fresh cancel drops pending_drop and repeat cancel keeps own" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    const Cert = native.kosmos.Diagnostics.Certification;
+    const planned = try Cert.planned(owner.host, service.roots.source().prepared) orelse
+        return error.PairNotPlanned;
+    const id1 = (try service.submit(frame, "e18-f04-fresh", 10)).receipt.task;
+    try owner.persistPendingDrop(.{ .task = id1 }, e18Drop(planned, 91));
+    try std.testing.expect(try owner.pendingDrop(.{ .task = id1 }) != null);
+    _ = try service.requestCancel(frame, "e18-f04-cancel", id1, "stop");
+    try std.testing.expectEqual(null, try owner.pendingDrop(.{ .task = id1 }));
+    const drop_kind = @backingInt(native.certification.Kind.pending_drop);
+    try std.testing.expectEqual(
+        null,
+        try fixture.namespace.store.certification(frame, drop_kind, &id1),
+    );
+    service.roots.pace(microprogress_pace);
+    for (0..64) |_| {
+        if (try service.pump(frame) == .idle) break;
+    } else return error.TurnNotSettled;
+    const ended1 = (try service.task(frame, id1)).value;
+    try std.testing.expectEqual(.cancelled, ended1.outcome_kind);
+    try std.testing.expectEqual(null, ended1.blocker);
+    try std.testing.expectEqual(@as(usize, 0), (try s6cOmitted(&fixture, id1)).rows);
+    try service.validateWorkspace(frame, id1);
+    const id2 = (try service.submit(frame, "e18-f14-repeat", 10)).receipt.task;
+    _ = try service.requestCancel(frame, "e18-f14-cancel-1", id2, "stop");
+    const own_drop = e18Drop(planned, 92);
+    try owner.persistPendingDrop(.{ .task = id2 }, own_drop);
+    try std.testing.expect(try owner.pendingDrop(.{ .task = id2 }) != null);
+    _ = try service.requestCancel(frame, "e18-f14-cancel-2", id2, "stop");
+    const kept = (try owner.pendingDrop(.{ .task = id2 })) orelse return error.MissingPendingDrop;
+    try std.testing.expect(contracts.eql(own_drop.dropped.?.key, kept.dropped.?.key));
+    try std.testing.expectEqual(own_drop.dropped.?.bytes, kept.dropped.?.bytes);
+    try service.validateWorkspace(frame, id2);
+}
+
+test "root cut refusal: E18 F05 F07 F18 realize_controller succeeds with pending_drop and clears" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fairRealizationOwner(&fixture, .direct);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    const store = &fixture.namespace.store;
+    const id = try directYielder(&fixture, "e18-f05-root");
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+    try Lifecycle.retire(service, frame);
+    const drop = e18Drop(.{
+        .artifact = fixture.application.image_identity,
+        .compiler = @splat(0x55),
+        .code = @splat(0x66),
+    }, 93);
+    try owner.persistPendingDrop(.{ .task = id }, drop);
+    try std.testing.expect(try owner.pendingDrop(.{ .task = id }) != null);
+    const kind = @backingInt(native.certification.Kind.pending_drop);
+    const raw = (try store.certification(frame, kind, &id)) orelse return error.MissingPendingDrop;
+    var saved = try service.task(frame, id);
+    defer saved.deinit();
+    _ = try service.workspaceRealizeController(frame, "e18-f05-realize", id, .{
+        .expected = .{ .cut = .{
+            .epoch = saved.value.controller_epoch,
+            .execution_revision = saved.value.execution_revision,
+            .realization_revision = saved.value.realization_revision,
+        } },
+        .runtime = .{ .packaged = .{} },
+    });
+    try std.testing.expect(service.residents.active.?.driver.root.hasActiveAttempt());
+    try std.testing.expect(!service.residents.active.?.driver.root.attemptOpen());
+    try std.testing.expectEqual(null, try owner.pendingDrop(.{ .task = id }));
+    try std.testing.expectEqual(null, try store.certification(frame, kind, &id));
+    {
+        try store.begin();
+        defer store.rollback();
+        try store.putCertification(kind, &id, raw);
+        try std.testing.expectEqual(null, try owner.pendingDrop(.{ .task = id }));
+    }
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    var advanced = try service.task(frame, id);
+    defer advanced.deinit();
+    try std.testing.expectEqual(
+        saved.value.execution_revision + 1,
+        advanced.value.execution_revision,
+    );
+    try std.testing.expectEqual(
+        saved.value.realization_revision + 1,
+        advanced.value.realization_revision,
+    );
+    const overflow_kind = @backingInt(native.certification.Kind.overflow);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        (try store.certifications(frame, overflow_kind)).len,
+    );
+    try service.validateWorkspace(frame, id);
+}
+
+fn e18RewriteOmissionPair(
+    namespace: *native.Namespace,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !native.certification.Pair {
+    var row = try rootRow(namespace, a, task);
+    var pair = row.pending.?.omission.?.pair;
+    pair.compiler[0] ^= 0x5c;
+    row.pending.?.omission.?.pair = pair;
+    const store = &namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.putTurnRecord(
+        native.testing.state.RootOperation,
+        "root_operation",
+        row.id,
+        task,
+        row,
+    );
+    try namespace.commit("test.e18-f17-pair");
+    return pair;
+}
+
+test "root cut refusal: E18 F17 root fenced restart with drop clears pending and advances floor" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    fixture.submitted = try service.submit(frame, "e18-f17", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(&fixture, id);
+    service.roots.pace(1);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    const armed_key = service.residents.active.?.driver.root.custodyKey() orelse
+        return error.MissingAttempt;
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 1, .site = .pump };
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+    try Lifecycle.release(service, frame, .retire);
+    const pair1 = try e18RewriteOmissionPair(&fixture.namespace, frame, id);
+    const before = try rootRow(&fixture.namespace, frame, id);
+    const pending = before.pending orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, pending.attempt);
+    const omission = pending.omission orelse return error.MissingOmission;
+    const dropped = omission.dropped orelse return error.MissingDroppedReport;
+    try std.testing.expect(contracts.eql(armed_key, dropped.key));
+    try std.testing.expect(dropped.bytes > 0);
+    try std.testing.expectEqual(null, before.floor);
+    try std.testing.expectEqual(null, before.cut);
+    try fencePair(&fixture, pair1);
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .publish };
+    for (0..16) |_| {
+        _ = try service.pump(frame);
+        if (evaluator.kosmos_refusals.fired != 0) break;
+    } else return error.RefusalNotFired;
+    clearInjections();
+    const after = try rootRow(&fixture.namespace, frame, id);
+    try std.testing.expectEqual(null, after.pending);
+    const floor = after.floor orelse return error.MissingFloor;
+    const kept = ((try owner.pendingDrop(.{ .task = id })) orelse
+        return error.MissingPendingDrop).dropped orelse return error.MissingDroppedReport;
+    try std.testing.expect(contracts.eql(armed_key, kept.key));
+    try std.testing.expectEqual(dropped.bytes, kept.bytes);
+    const at = (after.cut orelse return error.MissingCut).at orelse return error.MissingCutAt;
+    try std.testing.expectEqual(null, at.capsule);
+    try std.testing.expect(at.revision >= floor and at.origin >= floor);
+    service.roots.pace(microprogress_pace);
+    const settled = try settleRefusal(&fixture, id);
+    try std.testing.expectEqual(@as(u64, 1), settled.execution_revision);
+    try std.testing.expectEqual(null, try owner.pendingDrop(.{ .task = id }));
+    const reported = try s6cOmitted(&fixture, id);
+    try std.testing.expectEqual(@as(usize, 1), reported.rows);
+    try std.testing.expectEqual(.publication, reported.outcome.?);
+    try std.testing.expect(contracts.eql(armed_key, reported.key.?));
+    try std.testing.expectEqual(dropped.bytes, reported.bytes);
+    try workspace_test_support.expectKeyLinearity(service, frame);
+    try service.validateWorkspace(frame, id);
+}
+
+fn e18F10ResumeThenCancel() !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    const id = try e17F20SeedHeldMarker(&fixture);
+    const a = fixture.frame;
+    const service = &fixture.service;
+    const stages = native.certification.request_stage;
+    const denied = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.denied, denied.blocker.?);
+    _ = try service.resumeTask(a, "e18-f10-resume", id, denied.revision);
+    const resumed = (try service.task(a, id)).value;
+    try std.testing.expectEqual(null, resumed.blocker);
+    _ = try service.requestCancel(a, "e18-f10-cancel", id, "stop");
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        stages.load(a, &fixture.namespace.store, .{ .task = id }),
+    );
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        stages.requireParked(a, &fixture.namespace.store, id),
+    );
+    for (0..64) |_| {
+        if (try service.pump(a) == .idle) break;
+    } else return error.TurnNotSettled;
+    try std.testing.expectEqual(.cancelled, (try service.task(a, id)).value.outcome_kind);
+    try std.testing.expectEqual(
+        null,
+        try stages.load(a, &fixture.namespace.store, .{ .task = id }),
+    );
+    try stages.requireParked(a, &fixture.namespace.store, id);
+    try service.validateWorkspace(a, id);
+}
+
+fn e18F33PreHoldTransientCancel() !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    defer clearInjections();
+    try fixture.initAssetsWith(E17SlowLeafApp);
+    try fixture.initHandlers();
+    fixture.launch = .{ .selection = .core, .pace = 1 };
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    service.certifier.?.hold = true;
+    const id = (try service.submit(a, "e18-f33-root", 1)).receipt.task;
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .publish };
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        if (evaluator.kosmos_refusals.fired != 0) break;
+    } else return error.RefusalNotFired;
+    clearInjections();
+    service.certifier.?.probe.verdict = e17IncompleteVerdict;
+    defer service.certifier.?.probe.verdict = null;
+    service.roots.pace(microprogress_pace);
+    for (0..64) |_| {
+        for (service.runnable.items(.until)) |*until| until.* = 0;
+        _ = try service.pump(a);
+        const cur = (try service.task(a, id)).value;
+        if (cur.blocker == .denied and cur.schedule == .parked) break;
+    } else return error.TurnNotBlocked;
+    const held_row = try rootRow(&fixture.namespace, a, id);
+    try std.testing.expectEqual(null, held_row.pending);
+    try std.testing.expectEqual(.transient, held_row.cut.?.class.?);
+    try std.testing.expectEqual(@as(u32, 1), held_row.cut.?.refusals);
+    try std.testing.expect(!held_row.cut.?.cancel);
+    const store = &fixture.namespace.store;
+    const stage_kind = @backingInt(native.certification.Kind.request_stage);
+    {
+        try store.begin();
+        defer store.rollback();
+        try store.putCertification(stage_kind, &id, &.{1});
+        try fixture.namespace.commit("test.e18-f33-marker");
+    }
+    service.profile.runtime_identity[0] ^= 1;
+    _ = try service.requestCancel(a, "e18-f33-cancel", id, "stop");
+    const parked = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.incompatible_profile, parked.blocker.?);
+    service.profile.runtime_identity[0] ^= 1;
+    _ = try service.resumeTask(a, "e18-f33-resume", id, parked.revision);
+    const stages = native.certification.request_stage;
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        stages.load(a, store, .{ .task = id }),
+    );
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        stages.requireParked(a, store, id),
+    );
+    for (0..64) |_| {
+        if (try service.pump(a) == .idle) break;
+    } else return error.TurnNotSettled;
+    try std.testing.expectEqual(.cancelled, (try service.task(a, id)).value.outcome_kind);
+    try std.testing.expectEqual(null, try stages.load(a, store, .{ .task = id }));
+    try stages.requireParked(a, store, id);
+    try service.validateWorkspace(a, id);
+}
+
+test "root cut refusal: E18 F10 F22 F33 resume and incompatible cancel keep imported marker" {
+    try e18F10ResumeThenCancel();
+    try e18F33PreHoldTransientCancel();
+}
+
+test "root cut refusal: E18 F32 refuseCut failure after discard with live_drop fences namespace" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(1);
+    fixture.submitted = try service.submit(frame, "e18-f32-root", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(&fixture, id);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expect(!try rootPending(&fixture.namespace, frame, id));
+    const armed_key = service.residents.active.?.driver.custodyKey() orelse
+        return error.MissingKey;
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 1, .site = .pump };
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const live_drop = service.residents.active.?.driver.root.droppedOmission() orelse
+        return error.MissingDroppedReport;
+    try std.testing.expect(contracts.eql(armed_key, live_drop.dropped.?.key));
+    try std.testing.expect(live_drop.dropped.?.bytes > 0);
+    try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = id }));
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .pump };
+    refusal_fault = .{ .transition = "controller.cut-refused" };
+    defer refusal_fault = .{};
+    fixture.namespace.store.observe_transition = failRefusalTransition;
+    defer fixture.namespace.store.observe_transition = null;
+    try std.testing.expectError(error.InjectedFault, service.pump(frame));
+    try std.testing.expectEqual(@as(u32, 1), refusal_fault.fired);
+    try std.testing.expectEqual(@as(u32, 1), injectedFired());
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try std.testing.expect(service.residents.active == null);
+    try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = id }));
+}

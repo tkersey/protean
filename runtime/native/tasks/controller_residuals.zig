@@ -583,6 +583,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = if (command == .park or refused or waiting) .parked else .queued;
             value.blocker = controlledBlocker(initial.blocker, command, refused);
             const subject: workspace.Subject = .{ .task = task_id, .residual = id };
+            const had_refusal = value.cut != null and value.cut.?.class != null;
             if (command == .cancel and verdict == .abandons) {
                 var task = parent;
                 const turn: turn_verdict.Turn = .{ .residual = &value };
@@ -594,7 +595,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.execution_revision != execution) try Refusals.abandonRequest(
                 self,
                 subject,
-                state.Blocker.certification(initial.blocker),
+                had_refusal,
             );
             try persistResidualControl(self, value, execution, command, rearmed);
             const admitted = try workspaceCommit(
@@ -767,6 +768,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending_drop,
             );
         }
+        fn commitResidualRestart(
+            self: *Self,
+            task_id: state.TaskId,
+            residual: state.ControllerResidual,
+            dropped: ?evaluator.Omission,
+        ) !void {
+            try store(self).begin();
+            defer store(self).rollback();
+            if (dropped) |report| if (self.certifier) |owner| {
+                const publisher = request_stage.Publisher.of(
+                    .{ .task = task_id, .work = residual.id },
+                    .residual,
+                );
+                try owner.stagePendingDropScoped(
+                    publisher,
+                    report,
+                    .forResidual(residual, false),
+                );
+            };
+            try ControllerState.putResidual(self, residual);
+            try self.namespace.commit("controller.residual-restart");
+        }
         fn restoreResidualCapsule(
             self: *Self,
             a: std.mem.Allocator,
@@ -780,16 +803,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ready: *bool,
         ) !*evaluator.Driver {
             if (try Refusals.fencedOperation(self, pending)) {
-                const dropped = if (pending.omission) |om| om.dropped else null;
+                const dropped = pending.droppedOmission();
                 if (dropped == null) {
                     var cleared = value;
                     cleared.floor = try Refusals.floorOf(self, a, value.floor, pending);
                     cleared.outer_operation = null;
-                    try store(self).begin();
-                    defer store(self).rollback();
-                    try ControllerState.putResidual(self, cleared);
-                    try self.namespace.commit("controller.residual-restart");
+                    try commitResidualRestart(self, parent.id, cleared, null);
+                    return restartResidual(self, a, parent, cleared, image, runtime);
                 }
+                if (self.certifier) |owner| try owner.persistPendingDropScoped(
+                    request_stage.Publisher.of(.{ .task = parent.id, .work = value.id }, .residual),
+                    dropped.?,
+                    .forResidual(value, false),
+                );
                 return restartResidual(self, a, parent, value, image, runtime);
             }
             const capsule = try store(self).object(a, pending.capsule, null);
@@ -1244,21 +1270,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 null;
             const dropped = live_dropped orelse persisted;
             if (dropped == null and initial.outer_operation != null) {
-                try store(self).begin();
-                defer store(self).rollback();
-                try ControllerState.putResidual(self, residual);
-                try self.namespace.commit("controller.residual-restart");
+                try commitResidualRestart(self, parent.id, residual, null);
             } else if (dropped != null and persisted == null and
                 initial.outer_operation != null)
             {
                 var updated = initial;
                 updated.outer_operation.?.attempt = null;
                 updated.outer_operation.?.omission = dropped;
-                try store(self).begin();
-                defer store(self).rollback();
-                try ControllerState.putResidual(self, updated);
-                try self.namespace.commit("controller.residual-restart");
-            }
+                try commitResidualRestart(self, parent.id, updated, dropped);
+            } else if (dropped != null) if (self.certifier) |owner| {
+                const publisher = request_stage.Publisher.of(
+                    .{ .task = parent.id, .work = initial.id },
+                    .residual,
+                );
+                try owner.persistPendingDropScoped(
+                    publisher,
+                    dropped.?,
+                    .forResidual(initial, false),
+                );
+            };
             _ = try residualResident(self, a, parent, residual);
             return .progressed;
         }

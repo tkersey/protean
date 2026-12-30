@@ -36,6 +36,18 @@ const RestoredWorkAttempt = struct {
     omission: ?evaluator.Omission,
 };
 
+const AdvanceOp = struct {
+    issued: GuardOperation = .{ .operation_id = null, .request = @splat(0), .command = null },
+    clear_drop: bool = false,
+    carried_drop: ?evaluator.Omission = null,
+};
+
+const HoldDrop = struct {
+    clear_drop: bool = false,
+    live_drop: ?evaluator.Omission = null,
+    recaptured: bool = false,
+};
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const agreedGuard = Guards.agreedGuard;
@@ -421,19 +433,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: *state.Task,
             value: workspace.Work,
         ) !*evaluator.Driver {
+            return workspaceResidentIn(self, a, parent, value, false, null);
+        }
+        fn reusableWorkResident(
+            self: *Self,
+            active: task_types.Active,
+            value: workspace.Work,
+            capsule: ?state.Reference,
+            skip_drop: bool,
+        ) !bool {
+            if (!contracts.eql(active.task, value.task) or active.subject != .work or
+                !contracts.eql(active.subject.work, value.id) or
+                active.execution_revision != value.execution_revision or
+                active.realization_revision != value.realization_revision or
+                !contracts.eql(active.outer_operation, capsule)) return false;
+            if (skip_drop and active.driver.work.droppedOmission() != null) return false;
+            return capsule != null or
+                try readyForTurn(self, active, value.floor, value.runtime_trace != null);
+        }
+        fn workspaceResidentIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: *state.Task,
+            value: workspace.Work,
+            skip_drop: bool,
+            carried_drop: ?evaluator.Omission,
+        ) !*evaluator.Driver {
             if (!contracts.eql(value.task, parent.id)) return error.InvalidState;
             const subject: workspace.Subject = .{ .task = value.task, .work = value.id };
             try Lifecycle.dropTurn(self, subject);
             try Lifecycle.focus(self, a, subject, parent);
             const capsule: ?state.Reference = if (value.outer_operation) |op| op.capsule else null;
             if (self.residents.active) |active| {
-                const traced = value.runtime_trace != null;
-                if (std.meta.eql(active.task, value.task) and active.subject == .work and
-                    std.meta.eql(active.subject.work, value.id) and
-                    active.execution_revision == value.execution_revision and
-                    active.realization_revision == value.realization_revision and
-                    contracts.eql(active.outer_operation, capsule) and
-                    (capsule != null or try readyForTurn(self, active, value.floor, traced)))
+                if (try reusableWorkResident(self, active, value, capsule, skip_drop))
                     return active.driver.work;
                 try Lifecycle.displaceFor(self, a, parent, .retire);
             }
@@ -481,7 +513,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .outer_operation = capsule,
                 .driver = .{ .work = driver },
             });
-            try carryWorkDrop(self, value, driver);
+            if (carried_drop) |report| {
+                errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
+                try driver.carryDropped(report);
+            } else if (!skip_drop) try carryWorkDrop(self, value, driver);
             return driver;
         }
         fn workspaceResultValue(
@@ -1321,8 +1356,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control_bytes: ?[]const u8,
             guest_quantum: u64,
             elapsed: u64,
-            issued: GuardOperation,
+            op: AdvanceOp,
         ) !Suspended {
+            const issued = op.issued;
             const provenance = runtimeProvenance(initial);
             const retained = switch (try driver.retainOperation(self.allocator, provenance)) {
                 .ok => |image| image,
@@ -1356,9 +1392,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.schedule = suspendedSchedule(value, driver.sliced(), issued.command);
             value.floor = null;
             try Refusals.progressTurn(self, a, .{ .work = &value }, capsule);
-            if (attempt != null) if (self.certifier) |owner| try owner.clearPendingDrop(
-                request_stage.Publisher.of(.{ .task = value.task, .work = value.id }, .work),
-            );
+            if (attempt != null or op.clear_drop)
+                try clearWorkPendingDrop(self, value.task, value.id);
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
                 self,
@@ -1394,14 +1429,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             operation_value: GuardOperation,
         ) !Stepped {
+            return refuseWorkIn(self, a, initial, refused, control, .{ .issued = operation_value });
+        }
+        fn refuseWorkIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: workspace.Work,
+            refused: evaluator.Driver.Refused,
+            control: data.invocation.Control,
+            op: AdvanceOp,
+        ) !Stepped {
             const subject: workspace.Subject = .{ .task = initial.task, .work = initial.id };
-            return (try Refusals.refuseCut(self, a, subject, refused, control == .cancel, .{
-                .operation_id = operation_value.operation_id,
-                .request = operation_value.request,
-                .command = operation_value.command,
+            const had_live_drop = if (self.residents.active) |active|
+                active.subject == .work and contracts.eql(active.task, initial.task) and
+                    contracts.eql(active.subject.work, initial.id) and
+                    active.driver.work.droppedOmission() != null
+            else
+                false;
+            if (op.clear_drop and refused.settlement != null and !had_live_drop)
+                try dropWorkPendingDrop(self, initial.task, initial.id);
+            const outcome = try Refusals.refuseCut(self, a, subject, refused, control == .cancel, .{
+                .operation_id = op.issued.operation_id,
+                .request = op.issued.request,
+                .command = op.issued.command,
                 .work = initial,
                 .execution = .forWork(initial, control),
-            })).admitted;
+            });
+            if (op.clear_drop and outcome.admitted != null and refused.settlement == null and
+                !had_live_drop)
+                try dropWorkPendingDrop(self, initial.task, initial.id);
+            return outcome.admitted;
         }
         fn unsavedWorkDrop(driver: *evaluator.Driver, initial: workspace.Work) bool {
             if (driver.droppedOmission() == null) return false;
@@ -1434,24 +1491,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest_quantum: u64,
             base_quantum: u64,
             native_started: anytype,
-            issued: GuardOperation,
+            op: AdvanceOp,
         ) !Stepped {
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             const progress = switch (try driver.pump(base_quantum)) {
                 .ok => |value| value,
-                .refused => |why| return refuseWork(self, a, initial, why, control, issued),
+                .refused => |why| return refuseWorkIn(self, a, initial, why, control, op),
             };
             const elapsed = task_types.elapsedSince(self.io, native_started);
             if (progress == .cut) {
                 var publication = switch (try driver.publish(a, .none, 0)) {
                     .published => |value| value,
-                    .refused => |why| return refuseWork(self, a, initial, why, control, issued),
+                    .refused => |why| return refuseWorkIn(self, a, initial, why, control, op),
                 };
                 defer a.free(publication.outcome);
                 publication.guest_work = progress.cut.guest_work;
-                return workspaceFinish(
-                    Publish,
+                return workspaceFinishIn(
                     self,
                     a,
                     parent,
@@ -1459,11 +1515,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     publication,
                     elapsed,
-                    issued,
+                    op,
                 );
             }
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            const automatic = issued.command == null and !issued.replaced_outer and
+            const automatic = op.issued.command == null and !op.issued.replaced_outer and
                 !unsavedWorkDrop(driver, initial);
             if (automatic and driver.sliced() and self.residents.holds()) {
                 try storeAutomaticTurn(self, initial, control, guest_quantum, elapsed);
@@ -1478,11 +1534,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control_bytes,
                 guest_quantum,
                 elapsed,
-                issued,
+                op,
             );
             return switch (suspended) {
                 .admitted => |admitted| admitted,
-                .refused => |why| refuseWork(self, a, initial, why, control, issued),
+                .refused => |why| refuseWorkIn(self, a, initial, why, control, op),
             };
         }
         const Suspended = union(enum) { admitted: Admission, refused: evaluator.Driver.Refused };
@@ -1556,7 +1612,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 turn.quantum,
                 evaluator.turn_slice,
                 started,
-                .{ .operation_id = null, .request = @splat(0), .command = null },
+                .{},
             );
             consumed = true;
             return true;
@@ -1607,7 +1663,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     turn.control,
                     turn.quantum,
                     turn.elapsed,
-                    .{ .operation_id = null, .request = @splat(0), .command = null },
+                    .{},
                 );
                 if (suspended == .refused) {
                     const cancel = control.value == .cancel;
@@ -1700,7 +1756,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest_quantum,
                 base_quantum,
                 native_started,
-                issued,
+                .{ .issued = issued },
             );
         }
         fn abandonPendingOuter(
@@ -1755,7 +1811,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             guest_quantum: u64,
             base_quantum: u64,
             native_started: anytype,
-            issued: GuardOperation,
+            op: AdvanceOp,
         ) !Stepped {
             var control = explicit;
             var decoded: ?contracts.Decoded(data.invocation.Control) = null;
@@ -1776,23 +1832,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     pending,
                     control,
                     base_quantum,
-                    issued,
+                    op.issued,
                 )) |abandoned| return abandoned;
             } else {
                 control_bytes = try contracts.encodeOwned(data.invocation.Control, a, control);
-                const command = issued.command;
+                const command = op.issued.command;
                 _ = try workspaceConsumed(self, a, parent, initial, control, command);
             }
             const quantum = if (initial.outer_operation) |pending|
                 pending.guest_quantum
             else
                 guest_quantum;
-            var next = issued;
+            var next = op;
             if (initial.outer_operation != null and !driver.advancing())
-                next.replaced_outer = true;
+                next.issued.replaced_outer = true;
             if (!driver.advancing()) switch (try driver.beginAdvance(control, quantum)) {
                 .ok => {},
-                .refused => |why| return refuseWork(self, a, initial, why, control, next),
+                .refused => |why| return refuseWorkIn(self, a, initial, why, control, next),
             };
             return workspacePumpDriver(
                 self,
@@ -1938,9 +1994,31 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: ?workspace.PublicationCommand,
         ) !Stepped {
             return workspaceAdvanceIn(self, a, parent, initial, control, .{
-                .operation_id = operation_id,
-                .request = request,
-                .command = command,
+                .issued = .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                },
+            });
+        }
+        pub fn workspaceAdvanceCancel(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            clear_drop: bool,
+            operation_id: ?[]const u8,
+            request: state.Digest,
+            command: ?workspace.PublicationCommand,
+        ) !Stepped {
+            return workspaceAdvanceIn(self, a, parent, initial, control, .{
+                .issued = .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                },
+                .clear_drop = clear_drop,
             });
         }
         fn workspaceAdvanceIn(
@@ -1949,7 +2027,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             initial: workspace.Work,
             control: data.invocation.Control,
-            issued: GuardOperation,
+            op: AdvanceOp,
         ) !Stepped {
             if (initial.cancellation == null)
                 try requireRuntimePolicy(self, a, initial.task, initial.runtime);
@@ -1964,7 +2042,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control,
                     try advanceQuantum(self, a, initial, control),
                     evaluator.turn_slice,
-                    issued,
+                    op.issued,
                 );
             if (initial.outer_operation != null) return workspacePumpWorkIn(
                 self,
@@ -1972,11 +2050,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent,
                 initial,
                 evaluator.turn_slice,
-                issued,
+                op.issued,
             );
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var latest = parent;
-            const driver = try workspaceResident(self, a, &latest, initial);
+            const driver = try workspaceResidentIn(
+                self,
+                a,
+                &latest,
+                initial,
+                op.clear_drop,
+                op.carried_drop,
+            );
+            errdefer if (op.clear_drop)
+                Lifecycle.discardSubject(self, .{ .task = initial.task, .work = initial.id }) catch
+                    self.namespace.fence();
             if (driver.sliced()) return workspaceTurn(
                 self,
                 a,
@@ -1987,9 +2075,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try advanceQuantum(self, a, initial, control),
                 evaluator.turn_slice,
                 std.Io.Clock.awake.now(self.io),
-                issued,
+                op,
             );
-            return workspaceOneCall(self, a, latest, initial, driver, control, issued);
+            return workspaceOneCall(self, a, latest, initial, driver, control, op);
         }
         fn workspaceOneCall(
             self: *Self,
@@ -1998,23 +2086,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
             driver: *evaluator.Driver,
             control: data.invocation.Control,
-            operation_value: GuardOperation,
+            op: AdvanceOp,
         ) !Stepped {
-            _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
+            _ = try workspaceConsumed(self, a, parent, initial, control, op.issued.command);
             const native_started = std.Io.Clock.awake.now(self.io);
             const quantum = try advanceQuantum(self, a, initial, control);
             const publication = switch (try driver.publish(a, control, quantum)) {
                 .published => |value| value,
                 .refused => |refused| {
-                    return refuseWork(self, a, initial, refused, control, operation_value);
+                    return refuseWorkIn(self, a, initial, refused, control, op);
                 },
             };
             defer a.free(publication.outcome);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             const elapsed = task_types.elapsedSince(self.io, native_started);
-            return workspaceFinish(
-                Publish,
+            return workspaceFinishIn(
                 self,
                 a,
                 parent,
@@ -2022,7 +2109,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 publication,
                 elapsed,
-                operation_value,
+                op,
             );
         }
 
@@ -2112,17 +2199,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 released.comparison,
             );
         }
-        fn syncWorkCertified(
-            self: *Self,
-            task_id: state.TaskId,
-            work_id: state.Digest,
-            certified: ?evaluator.Certified,
-        ) !void {
-            const dropped = if (certified) |held| held.droppedOmission() else null;
-            const recaptured = if (certified) |held| held.evidence() != null else false;
-            try syncWorkDrop(self, task_id, work_id, dropped, recaptured);
-        }
-        fn syncWorkDrop(
+        pub fn syncWorkDrop(
             self: *Self,
             task_id: state.TaskId,
             work_id: state.Digest,
@@ -2136,7 +2213,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             try owner.syncPendingDrop(publisher, dropped, recaptured);
         }
-        fn clearWorkPendingDrop(
+        pub fn clearWorkPendingDrop(
             self: *Self,
             task_id: state.TaskId,
             work_id: state.Digest,
@@ -2175,6 +2252,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             command: ?workspace.PublicationCommand,
         ) !Stepped {
+            return holdWorkspaceIn(
+                self,
+                a,
+                parent,
+                initial,
+                control,
+                blocker,
+                .{ .operation_id = operation_id, .request = request, .command = command },
+                .{},
+            );
+        }
+        fn stageHoldDrop(
+            self: *Self,
+            value: workspace.Work,
+            blocker: state.Blocker,
+            drop: HoldDrop,
+        ) !void {
+            if (blocker != .certification_deferred)
+                return clearWorkPendingDrop(self, value.task, value.id);
+            if (drop.live_drop) |dropped| {
+                if (self.certifier) |owner| try owner.stagePendingDropScoped(
+                    request_stage.Publisher.of(.{ .task = value.task, .work = value.id }, .work),
+                    dropped,
+                    .forWork(value, false),
+                );
+            } else if (drop.recaptured or drop.clear_drop)
+                try clearWorkPendingDrop(self, value.task, value.id);
+        }
+        fn holdWorkspaceIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            blocker: state.Blocker,
+            issued: GuardOperation,
+            drop: HoldDrop,
+        ) !Stepped {
             var latest = parent;
             try Lifecycle.displaceFor(self, a, &latest, .retire);
             var saved = try self.workspaceWork(a, initial.task, initial.id);
@@ -2202,12 +2317,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             value.schedule = .parked;
             value.blocker = blocker;
-            if (operation_id == null and command == null and blocker == .certification_deferred and
-                contracts.eql(value, saved.value) and
+            if (issued.operation_id == null and issued.command == null and
+                blocker == .certification_deferred and contracts.eql(value, saved.value) and
                 (value.cancellation != null or
                     try Succession.deferredConversion(self, a, latest, value)))
             {
                 try requireCustody(self, a, value.task, value.id);
+                try syncWorkDrop(self, value.task, value.id, drop.live_drop, drop.recaptured);
                 Scheduling.deferComparison(self, .{ .task = value.task, .work = value.id });
                 return null;
             }
@@ -2215,19 +2331,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.task, value.id);
-            if (blocker != .certification_deferred)
-                try clearWorkPendingDrop(self, value.task, value.id);
             try writeWorkspaceWork(self, &value, .hold);
+            try stageHoldDrop(self, value, blocker, drop);
             return try workspaceCommit(
                 self,
                 a,
                 latest,
-                operation_id,
-                request,
+                issued.operation_id,
+                issued.request,
                 value.id,
                 .work,
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
-                command,
+                issued.command,
             );
         }
         pub fn workspaceFinish(
@@ -2243,6 +2358,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Stepped {
             if (comptime !publishes(T) and !@import("workspace_guards.zig").publishes(T))
                 @compileError("workspace cut required");
+            return workspaceFinishIn(
+                self,
+                a,
+                parent,
+                initial,
+                control,
+                publication,
+                elapsed,
+                .{ .issued = issued },
+            );
+        }
+        fn workspaceFinishIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            publication: evaluator.Driver.Publication,
+            elapsed: u64,
+            op: AdvanceOp,
+        ) !Stepped {
             const reason = cuts.cancellationAfter(initial, control);
             var decision = try cuts.begin(Types, self, a, .{
                 .task = initial.task,
@@ -2251,18 +2387,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer decision.deinit();
             defer store(self).rollback();
             if (decision == .hold or decision == .retry) {
-                if (decision == .retry)
-                    try syncWorkCertified(self, initial.task, initial.id, publication.certified);
-                return try holdWorkspace(
+                const live_dropped = if (publication.certified) |held|
+                    held.droppedOmission()
+                else
+                    null;
+                const recaptured = if (publication.certified) |held|
+                    held.evidence() != null
+                else
+                    false;
+                return try holdWorkspaceIn(
                     self,
                     a,
                     parent,
                     initial,
                     control,
                     if (decision == .hold) decision.hold else .certification_deferred,
-                    issued.operation_id,
-                    issued.request,
-                    issued.command,
+                    op.issued,
+                    .{
+                        .clear_drop = op.clear_drop,
+                        .live_drop = if (decision == .retry) live_dropped else null,
+                        .recaptured = decision == .retry and recaptured,
+                    },
                 );
             }
             if (decision == .refused) {
@@ -2271,17 +2416,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const driver = self.residents.active.?.driver.work;
                     refused.settlement = driver.rejected(publication.certified);
                 }
-                return refuseWork(self, a, initial, refused, control, issued);
+                return refuseWorkIn(self, a, initial, refused, control, op);
             }
-            if (decision == .restart) return restartWorkspaceFinish(
+            if (decision == .restart) return restartWorkspaceFinishIn(
                 self,
                 a,
                 parent,
                 initial,
                 control,
-                issued.operation_id,
-                issued.request,
-                issued.command,
+                op,
                 publication.certified,
             );
             return try commitWorkspaceCut(
@@ -2292,9 +2435,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 decision.release,
                 elapsed,
-                issued.operation_id,
-                issued.request,
-                issued.command,
+                op,
             );
         }
         pub fn restartWorkspaceFinish(
@@ -2308,12 +2449,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: ?workspace.PublicationCommand,
             live_certified: ?evaluator.Certified,
         ) !Stepped {
+            return restartWorkspaceFinishIn(self, a, parent, initial, control, .{
+                .issued = .{
+                    .operation_id = operation_id,
+                    .request = request,
+                    .command = command,
+                },
+            }, live_certified);
+        }
+        fn restartWorkspaceFinishIn(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            op: AdvanceOp,
+            live_certified: ?evaluator.Certified,
+        ) !Stepped {
             const pending = initial.outer_operation orelse
                 if (initial.guard) |guard| guard.reference_operation else null;
             const live_dropped = if (live_certified) |held| held.droppedOmission() else null;
             const recaptured = if (live_certified) |held| held.evidence() != null else false;
             const persisted = if (pending) |held| held.droppedOmission() else null;
-            try syncWorkDrop(
+            if (!op.clear_drop) try syncWorkDrop(
                 self,
                 initial.task,
                 initial.id,
@@ -2323,19 +2481,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var latest = parent;
             try Lifecycle.displaceFor(self, a, &latest, .retire);
             const restarted = try workspaceRestarted(self, a, initial);
-            return workspaceAdvanceIn(
-                self,
-                a,
-                latest,
-                restarted,
-                control,
-                .{
-                    .operation_id = operation_id,
-                    .request = request,
-                    .command = command,
+            return workspaceAdvanceIn(self, a, latest, restarted, control, .{
+                .issued = .{
+                    .operation_id = op.issued.operation_id,
+                    .request = op.issued.request,
+                    .command = op.issued.command,
                     .replaced_outer = pending != null,
                 },
-            );
+                .clear_drop = op.clear_drop,
+                .carried_drop = if (op.clear_drop) live_dropped else null,
+            });
         }
         fn refuseCutPublication(
             self: *Self,
@@ -2344,7 +2499,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             released: cuts.Released,
             why: evaluator.Driver.Refused,
-            issued: GuardOperation,
+            op: AdvanceOp,
         ) !Stepped {
             store(self).rollback();
             if (released.fresh_stage) {
@@ -2356,7 +2511,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try stages.discardFor(self.namespace, self.certifier, publisher);
             }
             const refused = released.reject(self.residents.active.?.driver.work, why);
-            return refuseWork(self, a, initial, refused, control, issued);
+            return refuseWorkIn(self, a, initial, refused, control, op);
         }
         fn commitWorkspaceCut(
             self: *Self,
@@ -2366,11 +2521,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             released: cuts.Released,
             elapsed: u64,
-            operation_id: ?[]const u8,
-            request: state.Digest,
-            command: ?workspace.PublicationCommand,
+            op: AdvanceOp,
         ) !Stepped {
-            const consumed = try workspaceConsumed(self, a, parent, initial, control, command);
+            const issued = op.issued;
+            const consumed =
+                try workspaceConsumed(self, a, parent, initial, control, issued.command);
             var value = initial;
             if (value.cancellation != null) value.guard = null;
             if (value.guard) |guard| value.guard = try agreedGuard(guard);
@@ -2390,19 +2545,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 consumed,
                 released.publication,
             );
-            const issued: GuardOperation = .{
-                .operation_id = operation_id,
-                .request = request,
-                .command = command,
-            };
             value.checkpoint = advance.checkpoint;
             value.outcome = advance.outcome;
             if (try workspacePublication(self, a, &value, released)) |why|
-                return refuseCutPublication(self, a, initial, control, released, why, issued);
+                return refuseCutPublication(self, a, initial, control, released, why, op);
             defer if (value.runtime_trace) |trace| a.free(trace.dependencies.items);
             if (parent.observers_present) if (try retainObservedOuter(self, a, &value)) |why|
-                return refuseCutPublication(self, a, initial, control, released, why, issued);
+                return refuseCutPublication(self, a, initial, control, released, why, op);
             defer if (value.runtime_capsule != null) a.free(value.runtime_dependencies.items);
+            if (op.clear_drop) try clearWorkPendingDrop(self, value.task, value.id);
             try workspaceCertify(self, value, released);
             if (value.outcome_kind == .completed and value.delegation != null)
                 try workspaceDelegatedResult(self, a, parent, &value);
@@ -2411,12 +2562,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self,
                 a,
                 parent,
-                operation_id,
-                request,
+                issued.operation_id,
+                issued.request,
                 value.id,
                 .work,
                 try snapshotRecord(self, workspace.Work, a, "workspace_work", value.id, value.task),
-                command,
+                issued.command,
             );
             self.residents.active.?.execution_revision = value.execution_revision;
             self.residents.active.?.outer_operation = null;
