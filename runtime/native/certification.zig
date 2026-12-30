@@ -1871,7 +1871,7 @@ pub const Owner = struct {
     pub fn restoreDrop(self: *Owner, task: state.TaskId, drop: state.ArchiveDrop) !void {
         const publisher: request_stage.Publisher = .{ .task = task, .child = drop.child };
         const scope = try self.dropScope(publisher, false) orelse return error.InvalidArchive;
-        if (!scope.scoped or !std.meta.eql(scope, drop.scope)) return error.InvalidArchive;
+        if (!scope.scoped or !contracts.eql(scope, drop.scope)) return error.InvalidArchive;
         try self.stagePendingDropScoped(publisher, drop.report, scope);
     }
 
