@@ -26236,7 +26236,8 @@ fn expectDistinctReason(diagnostic: anytype) !void {
 
 const ConversionDeferred = struct {
     const Stage = enum { start, yield };
-    const Cut = struct { failure: native.kosmos.Error, count: u8 = 1 };
+    const Resume = enum { advance, pump };
+    const Cut = struct { failure: native.kosmos.Error, count: u8 = 1, lift: bool = false };
     const Action = enum {
         single,
         repeat_paced,
@@ -26254,6 +26255,7 @@ const ConversionDeferred = struct {
         fault: anyerror,
         action: Action,
         cut: ?Cut = null,
+        resume_command: ?Resume = null,
         injected: bool = false,
         verified: bool = false,
     };
@@ -26292,6 +26294,62 @@ const DeferredConversionWork = struct {
     schedule: native.testing.state.Schedule,
     blocker: ?native.testing.state.Blocker,
 };
+
+test "WORK-C07 a deferred conversion remains paced after a refusal lift" {
+    try conversionCut(.start, error.Busy, .single, .{
+        .failure = error.InvalidInput,
+        .lift = true,
+    });
+}
+
+fn checkLiftedConversion(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    const refused = (try service.workspaceWork(frame, task, id)).value;
+    _ = try service.workspaceRealize(frame, "realize-conversion", task, .{
+        .expected = .{
+            .work = try workspaceRef(frame, .work, id),
+            .execution_revision = refused.execution_revision,
+            .control_revision = refused.control_revision,
+        },
+        .realization_revision = refused.realization_revision,
+        .runtime = .{ .packaged = .{} },
+    });
+    const realized = (try service.workspaceWork(frame, task, id)).value;
+    try std.testing.expectEqualDeep(refused.cut, realized.cut);
+    try std.testing.expectEqual(refused.realization_revision + 1, realized.realization_revision);
+    const owner = service.certifier.?;
+    ConversionDeferred.remaining = 1;
+    owner.probe.releasing = ConversionDeferred.failRelease;
+    defer owner.probe.releasing = null;
+    const before = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+    _ = try service.pump(frame);
+    _ = try service.pump(frame);
+    const after = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+    try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    const held = (try service.workspaceWork(frame, task, id)).value;
+    try std.testing.expectEqual(realized.event_watermark + 1, held.event_watermark);
+    const lifted = held.cut orelse return error.MissingLiftedCut;
+    try std.testing.expectEqual(null, lifted.class);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.parked, held.schedule);
+    const wait = ConversionDeferred.clearComparisonWait(service, task, id) orelse
+        return error.MissingLiftedComparisonWait;
+    const delay = 100 * std.time.ns_per_ms;
+    try std.testing.expect(wait.* >= before + delay and wait.* <= after + delay);
+    wait.* = std.math.maxInt(i96);
+    try std.testing.expect(service.shutdownWaiting());
+    try std.testing.expectEqual(.idle, try service.pump(frame));
+    try std.testing.expectEqualDeep(held, (try service.workspaceWork(frame, task, id)).value);
+    try service.validateWorkspace(frame, task);
+    const pending = ConversionDeferred.clearComparisonWait(service, task, id) orelse
+        return error.MissingLiftedComparisonWait;
+    pending.* = 0;
+}
 
 test "WORK-C07 a refused guest cut on a deferred conversion retries only while reopenable" {
     try conversionCut(.start, error.Busy, .single, .{ .failure = error.Busy });
@@ -26467,6 +26525,8 @@ fn checkConversionExplicitPark(
     const parked = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
     try std.testing.expectEqual(.parked, parked.schedule);
     try std.testing.expectEqual(.certification_deferred, parked.blocker.?);
+    if (ConversionDeferred.state.?.resume_command) |command|
+        return resumeParkedConversion(fixture, frame, id, parked, command);
     _ = try fixture.service.workspaceControl(
         frame,
         "advance-parked-conversion",
@@ -26478,6 +26538,91 @@ fn checkConversionExplicitPark(
     );
     const advanced = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
     try checkForgedSpontaneousAfterPark(fixture, frame, advanced.event_watermark);
+}
+
+test "WORK-C07 a resumed conversion retries through a fresh certification deferral" {
+    try parkedConversion(.advance, .start, error.Busy);
+    try parkedConversion(.pump, .yield, error.RegistryFull);
+}
+
+fn parkedConversion(
+    command: ConversionDeferred.Resume,
+    stage: ConversionDeferred.Stage,
+    fault: anyerror,
+) !void {
+    ConversionDeferred.state = .{
+        .stage = stage,
+        .fault = fault,
+        .action = .explicit_park,
+        .resume_command = command,
+    };
+    defer ConversionDeferred.state = null;
+    try reconstructionContinuity(null, .conversion_deferred);
+    try std.testing.expect(ConversionDeferred.state.?.verified);
+}
+
+fn resumeParkedConversion(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    parked: native.workspace.Work,
+    command: ConversionDeferred.Resume,
+) !void {
+    const service = fixture.service;
+    var expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .work, parked.id),
+        .execution_revision = parked.execution_revision,
+        .control_revision = parked.control_revision,
+    };
+    _ = try service.workspaceRequestCut(frame, "parked-cut", fixture.task, .{
+        .expected = expected,
+        .level = .guest_cut,
+    });
+    try std.testing.expectEqual(.idle, try service.pump(frame));
+    const cut = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try std.testing.expectEqual(.parked, cut.schedule);
+    try std.testing.expectEqual(parked.execution_revision, cut.execution_revision);
+    expected.control_revision = cut.control_revision;
+
+    const later = ConversionDeferred.state.?.stage == .start;
+    const owner = service.certifier.?;
+    owner.probe.releasing = ConversionDeferred.failRelease;
+    defer owner.probe.releasing = null;
+    ConversionDeferred.remaining = if (later) 0 else 1;
+    _ = switch (command) {
+        .advance => try service.workspaceControl(
+            frame,
+            "resume-conversion",
+            fixture.task,
+            parked.id,
+            expected.execution_revision,
+            expected.control_revision,
+            .advance,
+        ),
+        .pump => try service.workspacePump(frame, "pump-conversion", fixture.task, .{
+            .expected = expected,
+        }),
+    };
+    const resumed = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try checkForgedSpontaneousAfterPark(fixture, frame, resumed.event_watermark);
+    if (later) {
+        try std.testing.expectEqual(.yielded, resumed.outcome_kind);
+        try std.testing.expectEqual(.queued, resumed.schedule);
+        ConversionDeferred.remaining = 1;
+        _ = try pumpUntilConversionDeferred(fixture, frame, id, parked.id);
+    }
+    try std.testing.expectEqual(0, ConversionDeferred.remaining);
+    const held = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.owner_scheduled, held.policy.continuation);
+    try std.testing.expectEqual(null, held.cancellation);
+    try service.validateWorkspace(frame, fixture.task);
+    if (try service.pump(frame) == .idle) return error.ConversionStayedParked;
+    _ = try service.pump(frame);
+    const done = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try std.testing.expectEqual(.completed, done.outcome_kind);
+    try service.validateWorkspace(frame, fixture.task);
 }
 
 fn checkConversionTerminalOutcome(
@@ -26759,7 +26904,14 @@ fn applyConversionDeferral(
         }
         break :blk held;
     };
-    if (cfg.cut) |cut| try refuseConversionCut(fixture, frame, deferred, cut);
+    if (cfg.cut) |cut| {
+        try refuseConversionCut(fixture, frame, deferred, cut);
+        if (cut.lift) {
+            try checkLiftedConversion(fixture, frame, deferred.id);
+            cfg.verified = true;
+            return false;
+        }
+    }
     if (cfg.action == .reopen) {
         try reconstructionBootRestart(fixture, frame);
         const task = (try fixture.service.task(frame, fixture.task)).value;
@@ -32068,7 +32220,8 @@ fn reconstructionPrograms(
                 try yieldingSuccessor(&b, try yieldingSuccessor(&b, module))
             else if (i == 1 and scenario == .conversion_deferred and
                 ConversionDeferred.state != null and
-                ConversionDeferred.needsYieldingWork(ConversionDeferred.state.?))
+                (ConversionDeferred.needsYieldingWork(ConversionDeferred.state.?) or
+                    ConversionDeferred.state.?.resume_command != null))
                 try yieldingSuccessor(&b, module)
             else
                 module,

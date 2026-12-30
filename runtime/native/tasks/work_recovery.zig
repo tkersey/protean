@@ -456,8 +456,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer a.free(bytes);
                 var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
                 defer command.deinit();
+                if (command.value == .pump and child.cancellation == null) return false;
                 if (command.value != .control) continue;
                 const issued = command.value.control.command;
+                if (issued == .advance and child.cancellation == null) return false;
                 if (issued == .park) return true;
                 if (issued == .delegate) return child.cancellation != null and
                     issued.delegate.continuation == .explicit_only;

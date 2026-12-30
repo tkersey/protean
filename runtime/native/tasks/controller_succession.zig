@@ -352,6 +352,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work.terminal()) return false;
             if (try Access.workspaceStoppedAt(self, a, parent.id, watermark)) return false;
             if (try Recovery.workspaceExplicitlyParkedAt(self, a, work, watermark)) return false;
+            // A change of premises publishes a lift before any automatic progress.
             if (work.cut) |cut| if (turn_verdict.publicationVerdict(cut, .reopen) == .blocks)
                 return false;
             var saved = try conversionSuccession(self, a, parent.id, work.id) orelse return false;
@@ -444,6 +445,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             conversion.value,
                             parent.event_high,
                         )) return .idle;
+                    // A refused client cut keeps the certification hold even when
+                    // the child can no longer reopen the turn the owner would queue.
                     const turn: turn_verdict.Turn = .{ .work = &conversion.value };
                     if (conversion.value.cut == null or turn_verdict.Verdict.plan(
                         try Refusals.current(self, a, parent, turn, .{}),
@@ -787,8 +790,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .{ .task = boot.task, .work = boot.operation_id },
                         .boot,
                     );
+                    errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
                     if (try owner.pendingDrop(publisher)) |saved| {
-                        errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
                         try driver.carryDropped(saved);
                     }
                 }

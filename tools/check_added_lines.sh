@@ -160,7 +160,7 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         }
     }
     function classify(kind, row,   body, i, n) {
-        if (comment[row]) record(kind, row, "comment", text[row])
+        if (comment[row] != "") record(kind, row, comment[row], original[row])
         body = code[row]
         if (body !~ /meta|error|cut|blocker|@field/) return
         i = row
@@ -188,12 +188,17 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
                     continue
                 }
                 rule = substr(key, 1, index(key, SUBSEP) - 1)
+                if (rule == "comment") {
+                    printf "review\t%s:%d: review comment: %s\n", path, number[i], original[i]
+                    continue
+                }
                 printf "%d\t%s\t%s:%d: added %s: %s\n",
-                    serial, check[i,k], path, number[i], rule, text[i]
+                    serial, check[i,k], path, number[i], rule, original[i]
             }
         }
         delete check
         rows = 0
+        delete original
         delete text
         delete code
         delete comment
@@ -228,13 +233,17 @@ git diff --diff-algorithm=minimal --default-prefix --no-relative --inter-hunk-co
         row = ++rows
         side[row] = substr($0, 1, 1)
         sub(/\r$/, "", $0)
-        text[row] = trim(substr($0, 2))
+        original[row] = text[row] = trim(substr($0, 2))
         code[row] = scanned_row == NR ? scan : text[row]
         at = index(code[row], "//")
         if (at) {
             body = substr(code[row], at + 2)
-            comment[row] = body !~ /^ *(zig fmt: (on|off)|tiger: event-loop -- [^[:space:]].*)$/
-            code[row] = substr(code[row], 1, at - 1)
+            if (body !~ /^ *(zig fmt: (on|off)|tiger: event-loop -- [^[:space:]].*)$/) {
+                directive = body ~ /^[ \t]*(zig fmt:|tiger: event-loop)/
+                comment[row] = directive ? "malformed directive" : "comment"
+            }
+            text[row] = trim(substr(original[row], 1, at - 1))
+            code[row] = substr(code[row], 1, length(text[row]))
         }
         if (side[row] != "+") append("-", row)
         if (side[row] != "-") {

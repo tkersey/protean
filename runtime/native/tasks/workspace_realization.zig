@@ -1559,6 +1559,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer releaseRuntime(host, selected);
             try validateProducer(self, a, selected, record_value);
             const approval = try host.approval(selected, a);
+            // Kosmos always runs an authored root on the base evaluator. A saved
+            // pair would incorrectly attribute the resumed turn to compiled code.
             if (approval.producer == .authored and
                 turn_verdict.pendingPair(pending_operation) != null) return error.InvalidArchive;
             const policy = approval.policy();

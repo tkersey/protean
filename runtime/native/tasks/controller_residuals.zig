@@ -885,10 +885,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try owner.pendingDrop(publisher)
             else
                 null;
-            if (saved) |report| {
-                errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
-                try driver.carryDropped(report);
-            }
+            if (saved) |report| try driver.carryDropped(report);
         }
         fn residualResident(
             self: *Self,
@@ -952,6 +949,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .outer_operation = if (restored) value.outer_operation.?.capsule else null,
             });
             root_control = null;
+            errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
             if (!restored) try carryResidualDrop(self, parent.id, value, driver);
             return driver;
         }

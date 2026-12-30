@@ -83,6 +83,10 @@ with mandatory legal notices and required machine directives. Record behavioral
 change rationale in commit messages so it remains durable in `git blame`, rather
 than relying only on ephemeral pull request descriptions.
 
+The added-lines check lists new comments for review. Reviewers check that
+they explain a constraint or decision. Malformed formatting and event-loop
+directives fail the check. A trailing comment cannot exempt the code before it.
+
 For a new data path, identify relevant CPU work, allocation, copying and retained
 storage. Measure before adding caches; define their key, invalidation and owner.
 Keep build inputs tracked so cached builds observe changed source.

@@ -667,8 +667,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self.residents.active.?.root_quantum = operation_value.guest_quantum;
                 self.residents.active.?.outer_operation = operation_value.capsule;
             } else if (self.certifier) |owner| {
+                errdefer endActive(self, .discard) catch self.namespace.fence();
                 if (try owner.pendingDrop(.{ .task = value.id })) |drop| {
-                    errdefer endActive(self, .discard) catch self.namespace.fence();
                     try root.carryDropped(drop);
                 }
             }

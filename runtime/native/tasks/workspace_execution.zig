@@ -422,10 +422,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try owner.pendingDrop(publisher)
             else
                 null;
-            if (saved) |report| {
-                errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
-                try driver.carryDropped(report);
-            }
+            if (saved) |report| try driver.carryDropped(report);
         }
         pub fn workspaceResident(
             self: *Self,
@@ -513,8 +510,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .outer_operation = capsule,
                 .driver = .{ .work = driver },
             });
+            errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
             if (carried_drop) |report| {
-                errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
                 try driver.carryDropped(report);
             } else if (!skip_drop) try carryWorkDrop(self, value, driver);
             return driver;
@@ -2278,7 +2275,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             {
                 try requireCustody(self, a, value.task, value.id);
                 try syncWorkDrop(self, value.task, value.id, drop.live_drop, drop.recaptured);
-                Scheduling.deferComparison(self, .{ .task = value.task, .work = value.id });
+                const subject: workspace.Subject = .{ .task = value.task, .work = value.id };
+                try Scheduling.subjectAdd(self, subject);
+                Scheduling.deferComparison(self, subject);
                 return null;
             }
             value.event_watermark = try std.math.add(u64, latest.event_high, 1);

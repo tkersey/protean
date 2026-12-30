@@ -39,7 +39,7 @@ jobs:
         run: zig run tools/tiger_style.zig -- audit --head "$TIGER_HEAD"
       - name: Verify TigerStyle runner tests
         run: zig test tools/tiger_style.zig
-      - name: Reject added comments, std.meta.eql and stray PublicationRefused raisers
+      - name: List comments for review and check directives, equality calls and refusal sites
         env:
           TIGER_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           TIGER_BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}

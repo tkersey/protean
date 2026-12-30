@@ -22382,6 +22382,42 @@ fn submitDroppedRoot(fixture: *ControllerMicroprogressFixture, input: u32) !eval
     return saved;
 }
 
+test "root cut refusal: failed drop lookup cannot publish a reusable resident" {
+    try retryDroppedRoot(10, 1);
+}
+
+fn retryDroppedRoot(input: u32, failures: u8) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    const saved = try submitDroppedRoot(&fixture, input);
+    const task = fixture.submitted.receipt.task;
+    const service = &fixture.service;
+    const Lifecycle = native.testing.lifecycle.Operations(FairTypes, @TypeOf(service.*));
+    try Lifecycle.retire(service, fixture.frame);
+    const owner = service.certifier.?;
+    for (0..failures) |_| {
+        const opens = service.scheduling.resident_opens;
+        {
+            const prior = owner.allocator;
+            var failing = std.testing.FailingAllocator.init(prior, .{ .fail_index = 0 });
+            owner.allocator = failing.allocator();
+            defer owner.allocator = prior;
+            try std.testing.expectError(error.OutOfMemory, s6bOpenedRoot(&fixture, task));
+            try std.testing.expect(failing.has_induced_failure);
+        }
+        try std.testing.expectEqual(opens + 1, service.scheduling.resident_opens);
+        try std.testing.expect(!fixture.namespace.store.fenced);
+        try std.testing.expectEqualDeep(saved, (try owner.pendingDrop(.{ .task = task })).?);
+        try std.testing.expect(service.residents.active == null);
+    }
+    const reopened = try s6bOpenedRoot(&fixture, task);
+    const carried = reopened.droppedOmission() orelse return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(saved, carried);
+    try workspace_test_support.expectKeyLinearity(service, fixture.frame);
+    try service.validateWorkspace(fixture.frame, task);
+}
+
 fn reopenRootDestination(fixture: *ControllerMicroprogressFixture) !void {
     try fixture.closeDestination();
     try fixture.destination_launch.select(

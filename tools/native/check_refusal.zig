@@ -239,7 +239,12 @@ pub fn main(init: std.process.Init) !void {
     var found: usize = 0;
     while (lines.next()) |line| {
         var fields = std.mem.splitScalar(u8, line, '\t');
-        const row = try std.fmt.parseInt(usize, fields.next().?, 10);
+        const first = fields.next().?;
+        if (std.mem.eql(u8, first, "review")) {
+            try output.interface.print("{s}\n", .{fields.rest()});
+            continue;
+        }
+        const row = try std.fmt.parseInt(usize, first, 10);
         if (last == row) continue;
         const target = fields.next() orelse return error.MissingTarget;
         const expression = fields.next() orelse return error.MissingExpression;
@@ -255,9 +260,8 @@ pub fn main(init: std.process.Init) !void {
         last = row;
         found += 1;
     }
-    if (found != 0) {
+    if (found != 0)
         try output.interface.print("{d} added lines break the added-lines rules.\n", .{found});
-        try output.interface.flush();
-        std.process.exit(1);
-    }
+    try output.interface.flush();
+    if (found != 0) std.process.exit(1);
 }

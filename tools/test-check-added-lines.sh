@@ -31,9 +31,9 @@ git commit --quiet -m head
 
 status=0
 bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
-expected='runtime/native/new.zig:3: added comment: // explains b
+expected='runtime/native/new.zig:3: review comment: // explains b
 runtime/native/new.zig:6: added std.meta.eql: if (std.meta.eql(x, 1)) return error.PublicationRefused;
-2 added lines break the added-lines rules.'
+1 added lines break the added-lines rules.'
 if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     printf 'check_added_lines.sh missed or misreported a break (status %s):\n' "$status" >&2
     cat report >&2
@@ -168,13 +168,12 @@ git commit --quiet -m literals
 status=0
 bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
 expected=$(cat <<'REPORT'
-test/literals.zig:8: added comment: const x = "//"; // unwanted
-test/literals.zig:9: added comment: const y = '\''; // unwanted
-test/literals.zig:10: added comment: const z = "\\"; // unwanted
-3 added lines break the added-lines rules.
+test/literals.zig:8: review comment: const x = "//"; // unwanted
+test/literals.zig:9: review comment: const y = '\''; // unwanted
+test/literals.zig:10: review comment: const z = "\\"; // unwanted
 REPORT
 )
-if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+if [[ $status != 0 || "$(cat report)" != "$expected" ]]; then
     printf 'check_added_lines.sh misclassified a trailing comment or literal (status %s):\n' "$status" >&2
     cat report >&2
     exit 1
@@ -675,4 +674,45 @@ if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
     exit 1
 fi
 
-printf 'check_added_lines.sh rejects added comments, std.meta.eql calls, stray raisers and refusal writers per file.\n'
+cat > runtime/native/reason.zig <<'ZIG'
+const same = std.meta.eql("//", a);
+@"row".@"cut" = null;
+ZIG
+git add runtime/native/reason.zig
+git commit --quiet -m original
+cat > runtime/native/reason.zig <<'ZIG'
+// Reopening a newer turn would drop the previous receipt.
+const same = std.meta.eql("//", a); // Compare against the recorded turn.
+@"row".@"cut" = null; // A retired turn cannot retain a cut.
+ZIG
+git commit --quiet -am rationale
+bash "$check" HEAD~1 HEAD > report
+expected='runtime/native/reason.zig:1: review comment: // Reopening a newer turn would drop the previous receipt.
+runtime/native/reason.zig:2: review comment: const same = std.meta.eql("//", a); // Compare against the recorded turn.
+runtime/native/reason.zig:3: review comment: @"row".@"cut" = null; // A retired turn cannot retain a cut.'
+if [[ "$(cat report)" != "$expected" ]]; then
+    cat report >&2
+    exit 1
+fi
+cat > runtime/native/reason.zig <<'ZIG'
+const same = std.meta.eql("ab", a); // Compare against the recorded turn.
+other.cut = null; // A retired turn cannot retain a cut.
+// tiger: event-loop
+// zig fmt: maybe
+ZIG
+git commit --quiet -am violations
+status=0
+bash "$check" HEAD~1 HEAD > report 2>&1 || status=$?
+expected='runtime/native/reason.zig:1: review comment: const same = std.meta.eql("ab", a); // Compare against the recorded turn.
+runtime/native/reason.zig:1: added std.meta.eql: const same = std.meta.eql("ab", a); // Compare against the recorded turn.
+runtime/native/reason.zig:2: review comment: other.cut = null; // A retired turn cannot retain a cut.
+runtime/native/reason.zig:2: added refusal writer: other.cut = null; // A retired turn cannot retain a cut.
+runtime/native/reason.zig:3: added malformed directive: // tiger: event-loop
+runtime/native/reason.zig:4: added malformed directive: // zig fmt: maybe
+4 added lines break the added-lines rules.'
+if [[ $status != 1 || "$(cat report)" != "$expected" ]]; then
+    printf 'check_added_lines.sh lost a code or directive violation (status %s):\n' "$status" >&2
+    cat report >&2
+    exit 1
+fi
+printf 'check_added_lines.sh lists comments and rejects malformed directives, equality calls, stray raisers and refusal writers.\n'
