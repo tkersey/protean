@@ -40887,6 +40887,16 @@ fn e18F09FinishGuardBaseFences(fixture: anytype) !void {
     try pumpQuantum(service, a, task, w_id, "e18-f09-ref", 1048576);
     try std.testing.expect(try owner.fenced(pair));
     try std.testing.expect(try owner.suspected(exp_subject));
+    const guard_witness: native.certification.Witness = .{};
+    try std.testing.expectEqualDeep(guard_witness, (try owner.pairState(pair)).witness);
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try owner.importFence(pair, .{ .issuer = 1, .sequence = 8 });
+    try service.namespace.commit("test.guard-first-witness");
+    try std.testing.expectEqualDeep(guard_witness, (try owner.pairState(pair)).witness);
+    const covered = (try owner.exposure(exp_subject, pair)).?;
+    try std.testing.expectEqualDeep(guard_witness, covered.witness);
     const after = (try service.workspaceWork(a, task, w_id)).value;
     try std.testing.expectEqual(.agreed, after.guard.?.disposition);
     try std.testing.expectEqual(.requested, after.outcome_kind);

@@ -400,6 +400,12 @@ needs before disposing of a held request. Unknown
 external delivery cannot be automatically retried or declared cancelled. Cleanup failure and incomplete
 shutdown remain distinct from application failure.
 
+When a guard detects a mismatch by running the reference on the base evaluator
+without a replay record, the witness has zeroes in all four fields. This
+identifies a guard comparison. There is no attempt key, replay step or field
+to inspect. Issued attempts always have a positive sequence. A later mismatch
+does not replace the first witness.
+
 A fence marks every unchecked exposure whose pair Kosmos then reports fenced,
 not only the fenced pair's own: a fence on a root's compiled pair also covers
 that root's ahead-of-time pair. Each exposure keeps its own pair, use and
@@ -1181,6 +1187,14 @@ invoke an adapter. A captured response still needs its original interpretation
 before reply settlement, or a cancellation that disposes it after its adapter
 refuses it; an unknown attempt still needs explicit reconciliation.
 Export refuses an occurrence with an active environmental dispatch.
+Checkpoint export and placement freeze preserve a pending dropped-capture
+report separately from the saved attempt. The report follows the publisher
+and its turn, even when the turn has no outer capsule. Import checks the
+execution and realization revisions, cancellation state and applicable boot
+inbox position before restoring it. The report grants no execution or replay
+rights. Re-adopting the original capture can still discharge it without an
+omission.
+
 The archive lists every subject of the task that holds a request stage. Export
 refuses a stage whose subject is not parked under a certification hold; a
 root's newest blocked event decides whether it is. A refusal published with

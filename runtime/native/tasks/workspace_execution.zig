@@ -1394,7 +1394,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try Refusals.progressTurn(self, a, .{ .work = &value }, capsule);
             if (attempt != null or op.clear_drop)
                 try clearWorkPendingDrop(self, value.task, value.id);
-            try writeWorkspaceWork(self, &value, .replace);
+            try writeWorkspaceWork(self, &value, .retained);
             const admitted = try workspaceCommit(
                 self,
                 a,
@@ -2138,17 +2138,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => return err,
             }) orelse return null;
             defer pending.deinit();
-            const saved = &pending.value;
             const digest = evaluator.recordDigest(data.invocation.Control, control);
-            if (saved.stale(work.control_revision) or saved.revision != work.execution_revision or
-                !contracts.eql(saved.control, digest))
-                return null;
-            const segment = saved.segment orelse return null;
-            if (segment.initial or !contracts.eql(segment.control, saved.control) or
-                !contracts.eql(segment.input.digest, work.checkpoint.digest) or
-                segment.input.bytes != work.checkpoint.bytes) return null;
-            return switch (segment.quantum) {
-                1, 256 => segment.quantum,
+            const quantum = pending.value.workQuantum(&work, digest) orelse return null;
+            return switch (quantum) {
+                1, 256 => quantum,
                 else => null,
             };
         }

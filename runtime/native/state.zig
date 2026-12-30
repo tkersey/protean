@@ -1218,11 +1218,17 @@ pub const ArchiveStage = struct {
     key: ?@import("certification.zig").Id = null,
 };
 pub const ArchivePublisher = struct { work: Digest, role: enum { work, boot, residual } };
+pub const ArchiveDrop = struct {
+    child: ?ArchivePublisher,
+    scope: @import("certification.zig").DropScope,
+    report: @import("protean_evaluator").Omission,
+};
 pub const ArchiveCertification = struct {
     hold: bool,
     stages: contracts.Vector(ArchiveStage, null),
     fences: contracts.Vector(ArchiveFence, null),
     exposures: contracts.Vector(ArchiveExposure, null),
+    drops: contracts.Vector(ArchiveDrop, null) = .{ .items = &.{} },
 
     pub fn stagesHeld(self: ArchiveCertification) bool {
         return self.hold or self.stages.items.len == 0;

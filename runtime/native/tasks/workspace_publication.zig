@@ -214,7 +214,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn writeWorkspaceWork(
             self: *Self,
             work: *workspace.Work,
-            mode: enum { create, replace, hold, refusal },
+            mode: enum { create, replace, retained, hold, refusal },
         ) !void {
             try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
@@ -227,6 +227,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.*,
                 ),
                 .replace => try putWorkspaceWork(self, work.*, .ordinary),
+                .retained => try putWorkspaceWork(self, work.*, .retained),
                 .hold => try putWorkspaceWork(self, work.*, .hold),
                 .refusal => try putWorkspaceWork(self, work.*, .refusal),
             }
@@ -234,7 +235,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn putWorkspaceWork(
             self: *Self,
             work: workspace.Work,
-            mode: enum { ordinary, hold, refusal },
+            mode: enum { ordinary, retained, hold, refusal },
         ) !void {
             const Row = workspace.Work;
             const a = self.allocator;
@@ -245,16 +246,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (prior) |*held| held.deinit();
             try store(self).putTurnRecord(Row, "workspace_work", work.id, work.task, work);
             const stored = prior orelse return;
-            const superseded = switch (mode) {
-                .ordinary => stored.value.control_revision != work.control_revision,
-                .hold => state.Blocker.certificationDecided(work.blocker),
-                .refusal => false,
-            };
-            if (superseded) try certification.request_stage.supersedeWork(
-                self.namespace,
-                self.certifier,
-                work,
-            );
+            const advanced = stored.value.control_revision != work.control_revision;
+            const stage = certification.request_stage;
+            switch (mode) {
+                .ordinary => if (advanced)
+                    try stage.supersedeWork(self.namespace, self.certifier, work),
+                .retained => try stage.retainWork(self.namespace, self.certifier, &work, advanced),
+                .hold => if (state.Blocker.certificationDecided(work.blocker))
+                    try stage.supersedeWork(self.namespace, self.certifier, work),
+                .refusal => {},
+            }
             const owner = self.certifier orelse return;
             const keys = certification.workAttempts;
             const before = keys(stored.value);

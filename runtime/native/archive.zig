@@ -1831,6 +1831,7 @@ test "archive admits only version eleven with explicit publishers and shared exp
         },
     };
     const empty = try expectManifest(a, manifest);
+    try expectArchivedDrops(a, manifest);
     const malformed = try a.dupe(u8, empty.bytes);
     @memset(malformed[malformed.len - 4 ..], 0xff);
     try std.testing.expectError(error.InvalidArchive, decodeManifest(a, empty.schema, malformed));
@@ -1867,6 +1868,50 @@ test "archive admits only version eleven with explicit publishers and shared exp
     child.shared = 1;
     facts.exposures.items = &.{ root, child };
     try std.testing.expectError(error.InvalidArchive, encodeManifest(a, manifest));
+}
+
+fn expectArchivedDrops(a: std.mem.Allocator, initial: state.Archive) !void {
+    var manifest = initial;
+    const root: state.ArchiveDrop = .{
+        .child = null,
+        .scope = .{ .scoped = true, .execution_revision = 3 },
+        .report = .{
+            .reason = .evidence_unavailable,
+            .pair = .{ .artifact = @splat(1), .compiler = @splat(2), .code = @splat(3) },
+            .dropped = .{
+                .key = .{ .issuer = 1, .sequence = 9, .origin = @splat(1) },
+                .bytes = 1024,
+            },
+        },
+    };
+    var rows: [4]state.ArchiveDrop = @splat(root);
+    for (rows[1..], 0..) |*row, i| {
+        row.child = .{ .work = @splat(0), .role = @fromBackingInt(@intCast(i)) };
+        row.report.dropped.?.key.origin = @splat(@intCast(i + 2));
+    }
+    rows[1].scope.cancelled = true;
+    rows[2].scope.next_message = 4;
+    rows[3].report.reason = .unpaired_drop;
+    rows[3].report.dropped.?.bytes = 0;
+    manifest.certification.drops.items = &rows;
+    _ = try expectManifest(a, manifest);
+    for (0..6) |fault| {
+        var altered = rows;
+        switch (fault) {
+            0 => altered[1].child = null,
+            1 => std.mem.swap(state.ArchiveDrop, &altered[1], &altered[2]),
+            2 => altered[1].report.dropped = null,
+            3 => altered[2].scope.scoped = false,
+            4 => altered[3].report.dropped.?.key.sequence = 0,
+            5 => altered[0].report.reason = .no_program_slot,
+            else => unreachable,
+        }
+        manifest.certification.drops.items = &altered;
+        try std.testing.expectError(error.InvalidArchive, encodeManifest(a, manifest));
+        const bytes = try contracts.encodeOwned(state.Archive, a, manifest);
+        const schema = try values.schemaBytes(state.Archive, a);
+        try std.testing.expectError(error.InvalidArchive, decodeManifest(a, schema, bytes));
+    }
 }
 
 fn expectManifest(a: std.mem.Allocator, manifest: state.Archive) !EncodedManifest {

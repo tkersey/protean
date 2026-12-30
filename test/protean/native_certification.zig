@@ -19231,6 +19231,80 @@ fn refuseExplicitPump(
     try std.testing.expectEqual(1, row.cut.?.refusals);
 }
 
+fn interruptGuardPump(
+    owned: *Owned,
+    a: std.mem.Allocator,
+    roots: *[1][32]u8,
+) !native.workspace.Work {
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    service.certifier.?.hold = true;
+    const started = try guardedQuestion(&service, a, roots);
+    service.certifier.?.probe.staged = failDrive;
+    for (0..16) |round| {
+        const row = (try service.workspaceWork(a, started.task, started.work)).value;
+        requestPump(&service, a, try label(a, "interrupt-guard", round), row, 1048576) catch |err| {
+            if (err != error.InjectedOwnerFailure) return err;
+            return row;
+        };
+    }
+    return error.MissingStagedEvidence;
+}
+
+fn retryShorterPump(guarded: bool) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var roots: [1][32]u8 = .{@splat(0)};
+    const work = if (guarded)
+        try interruptGuardPump(&owned, a, &roots)
+    else
+        (try interruptObservedPump(&owned, a)).source;
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    if (guarded) selectedPolicy(&service, &roots);
+    const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+    const stage = certification.request_stage;
+    const raw = try stage.bytes(a, &ns.store, subject) orelse return error.MissingStage;
+    const original = (try contracts.decodeOwned(certification.RequestStage, a, raw)).value;
+    const key = original.key orelse return error.MissingStagedEvidence;
+    try std.testing.expectEqual(work.control_revision + 1, original.control_revision);
+    observeComparison(service.certifier.?);
+    try requestPump(&service, a, "shorter", work, 1);
+    const after = (try service.workspaceWork(a, work.task, work.id)).value;
+    const pending = if (guarded) after.guard.?.reference_operation.? else after.outer_operation.?;
+    try std.testing.expectEqual(original.control, pending.control.digest);
+    try std.testing.expectEqual(original.segment.?.quantum, pending.guest_quantum);
+    try std.testing.expectEqual(work.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(original.control_revision, after.control_revision);
+    try std.testing.expectEqual(null, compared_key);
+    const kept = try stage.bytes(a, &ns.store, subject);
+    try advanceWork(&service, a, .{ .task = work.task, .work = work.id }, 1);
+    try std.testing.expectEqual(key, compared_key);
+    try std.testing.expectEqualSlices(u8, raw, kept orelse return error.MissingStage);
+    const final = (try service.workspaceWork(a, work.task, work.id)).value;
+    try std.testing.expect(final.current_occurrence != null);
+    try std.testing.expectEqual(work.execution_revision + 1, final.execution_revision);
+    try std.testing.expectEqual(null, try stage.bytes(a, &ns.store, subject));
+    try service.validateWorkspace(a, work.task);
+}
+
+test "native_certification. shorter pump preserves interrupted work comparison" {
+    try retryShorterPump(false);
+}
+
+test "native_certification. shorter pump preserves interrupted guard comparison" {
+    try retryShorterPump(true);
+}
+
 test "native_certification. a refused retry of an interrupted pump keeps the matching attempt" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
@@ -21054,5 +21128,152 @@ fn deferredGuardRefusal(mode: GuardRetry, bad_bytes: bool) !void {
 test "native_certification. guarded refusals keep suspect or mismatched stages on retry" {
     for (std.enums.values(GuardRetry)) |mode| for ([_]bool{ false, true }) |bad_bytes| {
         try deferredGuardRefusal(mode, bad_bytes);
+    };
+}
+
+const GuardHistory = enum {
+    absent,
+    undecided,
+    fenced,
+    suspect,
+    settled,
+    imported,
+    retired,
+    miscompiled,
+};
+
+fn alterReference(observation: *native.kosmos.RuntimeObservation) void {
+    native.testing.workspace_guards.observe_reference = null;
+    observation.guest_work ^= 1;
+}
+
+fn guardDisagreementSetup(fixture: *SwitchFixture, history: GuardHistory) !Started {
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    const store = &fixture.namespace.store;
+    const a = fixture.arena.allocator();
+    const started = try guardedQuestion(service, a, &fixture.roots);
+    if (history != .suspect) _ = try drain(service);
+    _ = try suspendGuardReference(service, a, started);
+    owner.hold = true;
+    if (history == .absent) return started;
+    {
+        owner.probe.replay_allocator = std.testing.failing_allocator;
+        defer owner.probe.replay_allocator = null;
+        try advanceWork(service, a, started, 1);
+    }
+    const held = try fixture.work(started);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    const subject: certification.Subject = .{ .task = started.task, .work = started.work };
+    const stage = certification.request_stage;
+    var saved = try stage.load(a, store, subject) orelse return error.MissingStage;
+    defer saved.deinit();
+    try std.testing.expectEqual(held.control_revision, saved.value.control_revision);
+    e18ClearWorkBackoff(service, started.task, started.work);
+    switch (history) {
+        .absent => unreachable,
+        .undecided => {},
+        .miscompiled => owner.probe.verdict = mismatched,
+        .fenced, .suspect, .retired, .imported => {
+            try store.begin();
+            defer store.rollback();
+            if (history == .imported) {
+                const parked = try stage.parkedStages(a, store, started.task);
+                try stage.importParked(a, store, started.task, parked);
+            } else try owner.importFence(saved.value.pair.toPair(), .{});
+            try fixture.namespace.commit("test.guard-retry");
+            try std.testing.expectEqual(history == .suspect, try owner.suspected(subject));
+            if (history == .retired) {
+                try advanceWork(service, a, started, 2);
+                const row = try fixture.work(started);
+                try std.testing.expectEqual(.certification_mismatch, row.blocker.?);
+            }
+        },
+        .settled => {
+            const publisher = stage.Publisher.of(subject, .work);
+            const run = store.request_holds.stages.getPtr(publisher) orelse
+                return error.MissingComparison;
+            try std.testing.expect(run.started and run.verdict == null);
+            try std.testing.expectEqual(saved.value.key, run.key);
+            run.verdict = .{ .mismatch = .{
+                .key = run.key.raw(),
+                .pair = saved.value.pair.toPair(),
+                .step = 0,
+                .field = .outcome,
+            } };
+            try std.testing.expect(owner.settledHoldMismatch(publisher, saved.value));
+        },
+    }
+    return started;
+}
+
+fn guardedDisagreement(history: GuardHistory, supersede: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const store = &fixture.namespace.store;
+    const a = fixture.arena.allocator();
+    const started = try guardDisagreementSetup(&fixture, history);
+    defer service.certifier.?.probe.verdict = null;
+    const before = try fixture.work(started);
+    const subject: certification.Subject = .{ .task = started.task, .work = started.work };
+    const stages = certification.request_stage;
+    const prior = try stages.parkedStages(a, store, started.task);
+    const guards = native.testing.workspace_guards;
+    guards.observe_reference = alterReference;
+    defer guards.observe_reference = null;
+    if (supersede) {
+        _ = try pumpGuarded(service, a, started, "supersede", 1048576);
+    } else try advanceWork(service, a, started, 3);
+    try std.testing.expectEqual(null, guards.observe_reference);
+    const after = try fixture.work(started);
+    try std.testing.expectEqual(null, after.current_occurrence);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    const revision = before.control_revision + @intFromBool(supersede);
+    try std.testing.expectEqual(revision, after.control_revision);
+    const expected: ?native.testing.state.Blocker = if (supersede and history != .imported)
+        null
+    else switch (history) {
+        .absent, .retired => null,
+        .suspect => .certification_suspect,
+        .undecided, .imported => .certification_incomplete,
+        .fenced, .settled, .miscompiled => .certification_mismatch,
+    };
+    try std.testing.expectEqual(expected, after.blocker);
+    const parked = try stages.parkedStages(a, store, started.task);
+    try std.testing.expectEqual(@intFromBool(expected != null), parked.len);
+    if (expected == null) {
+        try std.testing.expectEqual(.diverged, after.guard.?.disposition);
+    } else {
+        try std.testing.expectEqual(.incomplete, after.guard.?.disposition);
+        try std.testing.expectEqual(null, after.guard.?.reference_operation);
+        try std.testing.expect(prior.len == 1);
+        if (history == .imported) {
+            try std.testing.expectError(
+                error.PrivateStageUnavailable,
+                stages.load(a, store, subject),
+            );
+        } else {
+            var kept = try stages.load(a, store, subject) orelse return error.MissingStage;
+            defer kept.deinit();
+            try std.testing.expectEqual(null, kept.value.control_revision);
+            try std.testing.expectEqual(prior[0].key, kept.value.key);
+            if (history == .miscompiled)
+                try std.testing.expect(try service.certifier.?.fenced(kept.value.pair.toPair()));
+        }
+    }
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. guarded disagreement preserves the current request decision" {
+    for (std.enums.values(GuardHistory)) |history| for ([_]bool{ false, true }) |supersede| {
+        if (history == .miscompiled and supersede) continue;
+        errdefer std.debug.print("guard history {s}, supersede={}\n", .{
+            @tagName(history),
+            supersede,
+        });
+        try guardedDisagreement(history, supersede);
     };
 }

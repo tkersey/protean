@@ -45,6 +45,7 @@ pub fn collect(
         .stages = .{ .items = parked },
         .fences = .{ .items = try fenced.toOwnedSlice(a) },
         .exposures = .{ .items = try exposures.toOwnedSlice(a) },
+        .drops = .{ .items = try certification.Owner.archiveDrops(a, store, task) },
     };
     if (!facts.stagesHeld()) return error.UnsettledOccurrence;
     try matchPublication(facts, publication);
@@ -60,9 +61,11 @@ pub fn admitTransfer(
 ) !void {
     const store = &owner.namespace.store;
     if (!store.transaction or store.fenced) return error.InvalidState;
+    try validateDrops(facts.drops.items);
     const job = if (grant) |g| g.publication() else null;
     if (job) |active| if (!contracts.eql(active.task, task)) return error.InvalidTransfer;
     const active = if (placed) job else null;
+    for (facts.drops.items) |drop| try owner.restoreDrop(task, drop);
     var root = false;
     for (facts.exposures.items) |row| {
         var carried = row;
@@ -263,8 +266,28 @@ fn rootFor(
     return error.InvalidArchive;
 }
 
+fn validateDrops(drops: []const state.ArchiveDrop) error{InvalidArchive}!void {
+    const Address = certification.request_stage.Address;
+    var previous: ?Address = null;
+    for (drops) |drop| {
+        const id = Address.of(.{ .task = @splat(0), .child = drop.child });
+        if (previous) |prior| {
+            if (std.mem.order(u8, prior.slice(), id.slice()) != .lt) return error.InvalidArchive;
+        }
+        const report = drop.report.dropped orelse return error.InvalidArchive;
+        if (!drop.scope.scoped or report.key.issuer == 0 or report.key.empty())
+            return error.InvalidArchive;
+        switch (drop.report.reason) {
+            .evidence_unavailable, .unpaired_drop => {},
+            .no_program_slot, .key_lease_unavailable => return error.InvalidArchive,
+        }
+        previous = id;
+    }
+}
+
 pub fn validate(facts: state.ArchiveCertification) error{InvalidArchive}!void {
     if (!facts.stagesHeld()) return error.InvalidArchive;
+    try validateDrops(facts.drops.items);
     const rows = facts.exposures.items;
     for (rows, 0..) |row, i| {
         if (i != 0 and std.mem.order(u8, &orderedKey(rows[i - 1]), &orderedKey(row)) != .lt)

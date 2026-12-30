@@ -109,11 +109,11 @@ pub const Publisher = struct {
     }
 };
 
-const Address = struct {
+pub const Address = struct {
     bytes: [49]u8,
     len: usize,
 
-    fn of(publisher: Publisher) Address {
+    pub fn of(publisher: Publisher) Address {
         const subject = publisher.subject();
         const work = subject.work orelse @as(state.Digest, @splat(0));
         const tag: u8 = switch (publisher.roleOf()) {
@@ -127,7 +127,7 @@ const Address = struct {
         };
     }
 
-    fn slice(self: *const Address) []const u8 {
+    pub fn slice(self: *const Address) []const u8 {
         return self.bytes[0..self.len];
     }
 };
@@ -256,6 +256,20 @@ pub const Stage = struct {
 
     pub fn stale(self: Stage, control_revision: ?u64) bool {
         return !contracts.eql(self.control_revision, control_revision);
+    }
+
+    pub fn workQuantum(
+        self: *const Stage,
+        work: *const @import("../workspace_state.zig").Work,
+        control: state.Digest,
+    ) ?u64 {
+        if (self.stale(work.control_revision) or self.revision != work.execution_revision or
+            !contracts.eql(self.control, control)) return null;
+        const segment = self.segment orelse return null;
+        if (segment.initial or !contracts.eql(segment.control, self.control) or
+            !contracts.eql(segment.input.digest, work.checkpoint.digest) or
+            segment.input.bytes != work.checkpoint.bytes) return null;
+        return segment.quantum;
     }
 
     pub fn superseded(self: *const Stage, publisher: Publisher, basis: Basis) bool {
@@ -580,6 +594,33 @@ pub fn supersedeWork(
     const publisher: Publisher = .of(subject, .work);
     if (work.terminal()) return discardStaged(namespace, owner, publisher);
     return supersedeHeld(namespace, owner, publisher, work.blocker);
+}
+
+pub fn retainWork(
+    namespace: *Namespace,
+    owner: ?*cert.Owner,
+    work: *const @import("../workspace_state.zig").Work,
+    advanced: bool,
+) !void {
+    if (!namespace.hasHold(work.task)) return;
+    if (!advanced and state.Blocker.certification(work.blocker)) return;
+    const publisher: Publisher = .of(.{ .task = work.task, .work = work.id }, .work);
+    const a = namespace.allocator;
+    const raw = try bytesFor(a, &namespace.store, publisher) orelse return;
+    defer a.free(raw);
+    if (isMarker(raw)) {
+        if (advanced) try detachMarker(namespace, owner, publisher, raw);
+        return;
+    }
+    const operation = work.outer_operation orelse
+        if (work.guard) |guard| guard.reference_operation else null;
+    if (operation) |pending| {
+        var saved = try contracts.decodeBorrowed(Stage, a, raw);
+        defer saved.deinit();
+        try checkSubject(&saved.value, publisher);
+        if (saved.value.workQuantum(work, pending.control.digest) == pending.guest_quantum) return;
+    }
+    try supersedeWork(namespace, owner, work.*);
 }
 
 pub fn supersedeStale(

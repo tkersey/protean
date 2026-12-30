@@ -241,26 +241,49 @@ pub fn begin(
     );
 }
 
-fn stagedMismatchHold(
+fn stagedMismatch(
+    owner: *certification.Owner,
+    publisher: stage.Publisher,
+    saved: stage.Stage,
+) !?state.Blocker {
+    if (try owner.suspected(publisher.subject())) return .certification_suspect;
+    if (try owner.fenced(saved.pair.toPair()) or
+        owner.settledHoldMismatch(publisher, saved)) return .certification_mismatch;
+    return null;
+}
+
+fn unavailableHold(
+    a: std.mem.Allocator,
+    store: *@import("../store.zig").Store,
+    publisher: stage.Publisher,
+    basis: stage.Basis,
+) !state.Blocker {
+    if (try stage.markerBlocker(a, store, publisher)) |held| return held;
+    if (state.Blocker.certificationDecided(basis.blocker)) return basis.blocker.?;
+    return .certification_incomplete;
+}
+
+pub fn stagedHold(
     service: anytype,
     a: std.mem.Allocator,
     publisher: stage.Publisher,
     basis: stage.Basis,
-    requested: bool,
+    cut: union(enum) { refusal: bool, disagreement: state.Blocker },
 ) !?state.Blocker {
-    if (basis.foundation or (basis.cancel and !requested)) return null;
-    const owner = service.certifier orelse return null;
+    if (basis.foundation) return null;
+    if (cut == .refusal and (service.certifier == null or (basis.cancel and !cut.refusal)))
+        return null;
     const store = &service.namespace.store;
     var saved = (stage.loadFor(a, store, publisher) catch |err| {
-        if (err == error.PrivateStageUnavailable) return null;
-        return err;
+        if (err != error.PrivateStageUnavailable) return err;
+        if (cut == .refusal) return null;
+        return try unavailableHold(a, store, publisher, basis);
     }) orelse return null;
     defer saved.deinit();
     if (saved.value.superseded(publisher, basis)) return null;
-    if (try owner.suspected(publisher.subject())) return .certification_suspect;
-    if (try owner.fenced(saved.value.pair.toPair()) or
-        owner.settledHoldMismatch(publisher, saved.value)) return .certification_mismatch;
-    return null;
+    if (service.certifier) |owner|
+        if (try stagedMismatch(owner, publisher, saved.value)) |blocker| return blocker;
+    return if (cut == .disagreement) cut.disagreement else null;
 }
 
 pub fn beginCut(
@@ -281,7 +304,9 @@ pub fn beginCut(
     defer cut.deinit();
     const prepared = if (decided.cause != null) blk: {
         if (basis) |b| {
-            const hold = stagedMismatchHold(service, a, publisher, b, requested) catch |err| {
+            const hold = stagedHold(service, a, publisher, b, .{
+                .refusal = requested,
+            }) catch |err| {
                 if (certification.deferrable(err)) return .retry;
                 return err;
             };
@@ -365,10 +390,8 @@ fn recoverPrepared(
     const saved = cut.recovered.?;
     const subject = publisher.subject();
     const store = &service.namespace.store;
-    if (try owner.suspected(subject)) return .{ .hold = .certification_suspect };
-    if (try owner.fenced(saved.value.pair.toPair()) or
-        owner.settledHoldMismatch(publisher, saved.value))
-        return .{ .hold = .certification_mismatch };
+    if (try stagedMismatch(owner, publisher, saved.value)) |blocker|
+        return .{ .hold = blocker };
     if (store.batch != null) try owner.namespace.barrier();
     if (requested) if (try captureOuter(service, a, subject, cut)) |why|
         return .{ .refused = why };
@@ -415,10 +438,7 @@ fn prepare(
     }
     const decided = state.Blocker.certificationDecided(basis.blocker);
     const work = publisher.child != null and publisher.roleOf() == .work;
-    if (missing) {
-        const held = try stage.markerBlocker(a, store, publisher);
-        return .{ .hold = held orelse if (decided) basis.blocker.? else .certification_incomplete };
-    }
+    if (missing) return .{ .hold = try unavailableHold(a, store, publisher, basis) };
     var staged = cut.recovered != null or stale;
     if (service.certifier) |owner| if (!basis.foundation) {
         if (cut.recovered != null) {

@@ -32,6 +32,11 @@ fn freeSegment(a: std.mem.Allocator, segment: kosmos.ExperimentSegment) void {
     a.free(segment.observation);
 }
 
+pub threadlocal var observe_reference: if (@import("builtin").is_test)
+    ?*const fn (*kosmos.RuntimeObservation) void
+else
+    void = if (@import("builtin").is_test) null else {};
+
 const Publish = opaque {};
 
 pub fn publishes(comptime T: type) bool {
@@ -826,7 +831,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,
             );
-            try Publication.putWorkspaceWork(self, work, .ordinary);
+            try Publication.putWorkspaceWork(self, work, .retained);
             return workspaceCommit(
                 self,
                 a,
@@ -913,11 +918,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             const started = std.Io.Clock.awake.now(self.io);
             const refuse = Execution.refuseWork;
-            const observed = switch (try driver.runtimeObservation(a)) {
+            var observed = switch (try driver.runtimeObservation(a)) {
                 .ok => |value| value,
                 .refused => |why| return refuse(self, a, initial, why, control, operation_value),
             };
             defer a.free(observed.observation);
+            if (@import("builtin").is_test) if (observe_reference) |probe| probe(&observed);
             var publication = switch (try driver.publish(a, .none, 0)) {
                 .published => |value| value,
                 .refused => |why| return refuse(self, a, initial, why, control, operation_value),
@@ -1018,9 +1024,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             op: GuardOperation,
         ) !Stepped {
             const held = certified orelse
-                return divergeGuard(self, a, parent, work, encoded, op, false);
+                return finishGuardDisagreement(self, a, parent, work, control, encoded, op, null);
             const owner = self.certifier orelse
-                return divergeGuard(self, a, parent, work, encoded, op, false);
+                return finishGuardDisagreement(self, a, parent, work, control, encoded, op, null);
             if (held.evidence()) |attempt| return resolveGuardEvidence(
                 self,
                 a,
@@ -1067,33 +1073,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 attempt,
                 try driver.source(),
             );
-            return switch (checked) {
-                .agreement => divergeGuard(self, a, parent, work, encoded, op, true),
-                .mismatch => Execution.restartWorkspaceFinish(
-                    self,
-                    a,
-                    parent,
-                    work,
-                    control,
-                    op.operation_id,
-                    op.request,
-                    op.command,
-                    held,
-                ),
-                .deferred, .incomplete => |tag| Execution.holdWorkspace(
-                    self,
-                    a,
-                    parent,
-                    work,
-                    control,
-                    if (tag == .deferred)
-                        .certification_deferred
-                    else
-                        .certification_incomplete,
-                    op,
-                    .{ .recaptured = true },
-                ),
-            };
+            if (checked == .mismatch) return Execution.restartWorkspaceFinish(
+                self,
+                a,
+                parent,
+                work,
+                control,
+                op.operation_id,
+                op.request,
+                op.command,
+                held,
+            );
+            return finishGuardDisagreement(self, a, parent, work, control, encoded, op, checked);
         }
         fn openGuardBase(
             self: *Self,
@@ -1256,7 +1247,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (decided.cause == null) {
                 const segment = work.guard.?.candidate_segment.?;
                 if (!segmentAgrees(segment, base_pub.checkpoint, observed))
-                    return divergeGuard(self, a, parent, work, encoded, operation_value, false);
+                    return finishGuardDisagreement(
+                        self,
+                        a,
+                        parent,
+                        work,
+                        control,
+                        encoded,
+                        operation_value,
+                        null,
+                    );
                 if (self.certifier) |owner| try owner.fenceGuardMismatch(proven_pair);
             }
             const fallback = Refusals.guardPublication(self);
@@ -1279,15 +1279,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return stepped;
         }
-        fn divergeGuard(
+        fn finishGuardDisagreement(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             initial: workspace.Work,
+            control: data.invocation.Control,
             encoded: []const u8,
             operation_value: GuardOperation,
-            clear_drop: bool,
+            checked: ?certification.Owner.GuardDivergenceCheck,
         ) !Stepped {
+            std.debug.assert(checked != .mismatch);
+            const fallback: state.Blocker = if (checked == .deferred)
+                .certification_deferred
+            else
+                .certification_incomplete;
+            const held = cuts.stagedHold(
+                self,
+                a,
+                .of(.{ .task = initial.task, .work = initial.id }, .work),
+                .forWork(initial, control),
+                .{ .disagreement = fallback },
+            ) catch |err| if (certification.deferrable(err))
+                state.Blocker.certification_deferred
+            else
+                return err;
+            if (held != null or checked == .deferred or checked == .incomplete)
+                return Execution.holdWorkspace(
+                    self,
+                    a,
+                    parent,
+                    initial,
+                    control,
+                    held orelse fallback,
+                    operation_value,
+                    .{ .recaptured = checked != null },
+                );
             var work = initial;
             const guard = &work.guard.?;
             var latest = parent;
@@ -1301,7 +1328,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 latest,
                 work,
                 encoded,
-                .{ .clear_drop = clear_drop },
+                .{ .clear_drop = checked != null },
                 operation_value,
             );
         }

@@ -19099,9 +19099,13 @@ const S6cOmitted = struct {
 };
 
 fn s6cOmitted(fixture: *ControllerMicroprogressFixture, id: [16]u8) !S6cOmitted {
+    return rootOmissions(&fixture.namespace, fixture.frame, id);
+}
+
+fn rootOmissions(namespace: *native.Namespace, frame: std.mem.Allocator, id: [16]u8) !S6cOmitted {
     var found: S6cOmitted = .{};
     const kind = @backingInt(native.certification.Kind.overflow);
-    for (try fixture.namespace.store.certifications(fixture.frame, kind)) |raw| {
+    for (try namespace.store.certifications(frame, kind)) |raw| {
         const row = std.mem.bytesToValue(native.certification.Overflow, raw);
         if (!contracts.eql(row.task, id)) continue;
         try std.testing.expect(row.bytes > 0);
@@ -22321,6 +22325,203 @@ test "root cut refusal: E17 F03 fresh turn restart drop survives transient refus
     try std.testing.expectEqual(seeded.bytes, reported.bytes);
     try workspace_test_support.expectKeyLinearity(&fixture.service, frame);
     try fixture.service.validateWorkspace(frame, seeded.id);
+}
+
+const RootPublishFailures = struct {
+    service: *native.tasks.Service(FairTypes),
+    backing: std.mem.Allocator,
+    key: ?native.certification.Key = null,
+    failures: usize = 0,
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocate,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = release,
+        } };
+    }
+
+    fn allocate(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.service.residents.active) |active| {
+            if (self.failures == 0 and active.driver.root.attemptOpen())
+                self.key = active.driver.custodyKey();
+            if (self.key != null and self.failures < 2) {
+                self.failures += 1;
+                return null;
+            }
+        }
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn release(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ra);
+    }
+};
+
+fn submitDroppedRoot(fixture: *ControllerMicroprogressFixture, input: u32) !evaluator.Omission {
+    try legacyOwner(fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    fixture.submitted = try service.submit(frame, "root-drop", input);
+    const task = fixture.submitted.receipt.task;
+    var failures: RootPublishFailures = .{ .service = service, .backing = frame };
+    _ = try service.pump(failures.allocator());
+    try std.testing.expectEqual(2, failures.failures);
+    const row = try rootRow(&fixture.namespace, frame, task);
+    try std.testing.expectEqual(null, row.pending);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    const saved = try service.certifier.?.pendingDrop(.{ .task = task }) orelse
+        return error.MissingDrop;
+    const report = saved.dropped orelse return error.CaptureNotStarted;
+    try std.testing.expectEqualDeep(failures.key.?, report.key);
+    try std.testing.expect(report.bytes > 0);
+    try std.testing.expectEqual(0, (try s6cOmitted(fixture, task)).rows);
+    return saved;
+}
+
+fn reopenRootDestination(fixture: *ControllerMicroprogressFixture) !void {
+    try fixture.closeDestination();
+    try fixture.destination_launch.select(
+        fixture.a,
+        fixture.application.image,
+        &fixture.destination_profile,
+        .core,
+    );
+    try fixture.openDestination(fixture.copy_path, fixture.destination_profile);
+}
+
+const RootTransfer = enum { publication, refusal, base, checkpoint };
+
+fn transferDroppedRoot(mode: RootTransfer, seed: u64) !void {
+    var tape = ScheduleHistory.Tape.init(seed);
+    errdefer tape.report();
+    const input: u32 = @intCast(try tape.choose(255));
+    var fixture: ControllerMicroprogressFixture = .{ .moving = mode != .checkpoint };
+    defer fixture.deinit();
+    defer clearInjections();
+    const saved = try submitDroppedRoot(&fixture, input);
+    const task = fixture.submitted.receipt.task;
+    const frame = fixture.frame;
+    if (try tape.choose(2) == 1) try fixture.service.park(frame);
+    if (fixture.moving) {
+        try fixture.configurePlacement();
+        try moveOwner(&fixture, .core, false);
+    } else {
+        try fixture.exportOwner();
+        try fixture.importOwner();
+        _ = try fixture.imported.importCheckpoint(frame, "root-drop-copy", fixture.bundle);
+    }
+    try reopenRootDestination(&fixture);
+    const service = &fixture.imported;
+    const reopened = try service.certifier.?.pendingDrop(.{ .task = task });
+    if (mode == .checkpoint) {
+        try std.testing.expectError(
+            error.CustodyNotLocal,
+            service.requestCancel(frame, "offline-cancel", task, "interrupted"),
+        );
+    } else {
+        if (mode == .base)
+            try workspace_test_support.requireUnpairedReference(
+                service,
+                service.roots.source().prepared,
+            );
+        try resumeParked(service, frame, task);
+        if (mode == .refusal)
+            evaluator.kosmos_refusals = .{
+                .err = error.InvalidInput,
+                .times = 1,
+                .site = .publish,
+            };
+        _ = try service.pump(frame);
+        const settled = (try service.task(frame, task)).value;
+        if (mode == .refusal) {
+            try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+            try std.testing.expectEqual(.publication_refused, settled.blocker.?);
+        } else try std.testing.expectEqual(1, settled.execution_revision);
+        try reopenRootDestination(&fixture);
+        try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = task }));
+    }
+    const reported = try rootOmissions(&fixture.destination, frame, task);
+    if (mode == .refusal or mode == .publication) {
+        try std.testing.expectEqual(1, reported.rows);
+        try std.testing.expectEqualDeep(saved.dropped.?.key, reported.key.?);
+        try std.testing.expectEqual(saved.dropped.?.bytes, reported.bytes);
+        try std.testing.expectEqualDeep(saved.pair, reported.pair.?);
+        const expected: native.certification.Outcome = if (mode == .refusal)
+            .refusal
+        else
+            .publication;
+        try std.testing.expectEqual(expected, reported.outcome.?);
+    } else try std.testing.expectEqual(0, reported.rows);
+    try std.testing.expectEqualDeep(saved, reopened orelse return error.DropLostOnTransfer);
+    try workspace_test_support.expectKeyLinearity(service, frame);
+    try service.validateWorkspace(frame, task);
+}
+
+test "root cut refusal: E20 transferred drop settles on paired publication" {
+    try transferDroppedRoot(.publication, 10);
+    try transferDroppedRoot(.publication, std.testing.random_seed);
+}
+
+test "root cut refusal: E20 transferred drop settles on paired refusal" {
+    try transferDroppedRoot(.refusal, 12);
+}
+
+test "root cut refusal: E20 transferred drop settles silently on base" {
+    try transferDroppedRoot(.base, 13);
+}
+
+test "root cut refusal: E20 transferred drop survives offline checkpoint without custody" {
+    try transferDroppedRoot(.checkpoint, 14);
+}
+
+test "root cut refusal: E20 mismatch of archived publisher or drop scope rolls back admission" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    const saved = try submitDroppedRoot(&fixture, 17);
+    const task = fixture.submitted.receipt.task;
+    const frame = fixture.frame;
+    try fixture.exportOwner();
+    try fixture.importOwner();
+    var reader = try native.testing.archive.Reader.open(frame, fixture.bundle);
+    defer reader.deinit();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(
+        fixture.io,
+        fixture.bundle,
+        frame,
+        .limited(@intCast(reader.bytes + 1)),
+    );
+    const start = 32 + std.mem.readInt(u32, bytes[8..12], .little);
+    const invalid = try std.fmt.allocPrint(frame, "{s}.invalid", .{fixture.bundle});
+    var manifest = reader.manifest.value;
+    const drops = manifest.certification.drops.items;
+    try std.testing.expectEqual(1, drops.len);
+    try std.testing.expectEqualDeep(saved, drops[0].report);
+    const service = &fixture.imported;
+    for (0..3) |fault| {
+        var drop = drops[0];
+        switch (fault) {
+            0 => drop.scope.cancelled = !drop.scope.cancelled,
+            1 => drop.scope.execution_revision += 1,
+            2 => drop.child = .{ .work = @splat(1), .role = .work },
+            else => unreachable,
+        }
+        manifest.certification.drops.items = &.{drop};
+        const body = bytes[reader.prefix.len..];
+        try writeArchive(frame, fixture.io, manifest, bytes, start, body, invalid);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            service.importCheckpoint(frame, "root-drop-admit", invalid),
+        );
+        try std.testing.expectError(error.UnknownTask, service.task(frame, task));
+        try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = task }));
+    }
+    _ = try service.importCheckpoint(frame, "root-drop-admit", fixture.bundle);
+    const restored = try service.certifier.?.pendingDrop(.{ .task = task });
+    try std.testing.expectEqualDeep(saved, restored orelse return error.MissingDrop);
 }
 
 const E17SlowLeafApp = struct {

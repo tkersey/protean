@@ -3328,10 +3328,12 @@ fn refuseMovedStage(
     try std.testing.expectError(error.UnsettledOccurrence, parked);
 }
 
-fn moveDeferred(case: DeferredCase) !void {
-    var fixture: base.DeferredQuestion = undefined;
-    try fixture.prepare();
-    defer fixture.deinit();
+const DeferredDestination = struct {
+    path: []const u8,
+    identity: native.testing.state.Digest,
+};
+
+fn launchDeferredMove(fixture: *base.DeferredQuestion) !DeferredDestination {
     const a = fixture.arena.allocator();
     const path = try std.fmt.allocPrint(a, "{s}.destination", .{fixture.owned.path});
     const target = target: {
@@ -3340,24 +3342,51 @@ fn moveDeferred(case: DeferredCase) !void {
         break :target namespace.identity;
     };
     try fixture.launch();
-    const id = try deferredWork(&fixture, case);
-    const unstaged = case == .start or case == .request;
-    const source = if (unstaged) null else try stagedAttempt(&fixture, id);
-    if (unstaged) try fixture.expectSettled();
-    var placed: Placed = undefined;
-    try placed.configure(&fixture, target, fixture.task);
-    const subject: p.Subject = .{ .task = fixture.task, .work = id };
+    return .{ .path = path, .identity = target };
+}
+
+fn offerDeferredMove(
+    fixture: *base.DeferredQuestion,
+    placed: *Placed,
+    target: DeferredDestination,
+    subject: p.Subject,
+) !Offered {
+    const a = fixture.arena.allocator();
+    try placed.configure(fixture, target.identity, fixture.task);
     const bundle = try std.fmt.allocPrint(a, "{s}.bundle", .{fixture.owned.path});
     const cut = try fixture.service.placementCut(a, subject);
     _ = try fixture.service.placementFreeze(a, subject, "destination", cut, @splat(34));
     const offered = try fixture.service.placementOffer(a, subject, "destination", bundle);
     fixture.shut();
+    return .{ .offer = offered, .bundle = bundle };
+}
+
+fn moveDeferred(case: DeferredCase) !void {
+    var fixture: base.DeferredQuestion = undefined;
+    try fixture.prepare();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try launchDeferredMove(&fixture);
+    const id = try deferredWork(&fixture, case);
+    const unstaged = case == .start or case == .request;
+    const source = if (unstaged) null else try stagedAttempt(&fixture, id);
+    if (unstaged) try fixture.expectSettled();
+    var placed: Placed = undefined;
+    const subject: p.Subject = .{ .task = fixture.task, .work = id };
+    const sent = try offerDeferredMove(&fixture, &placed, target, subject);
+    const path = target.path;
     var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
     defer expectCleanup(namespace.close());
     var destination = try fixture.owned.service(&namespace);
     defer expectCleanup(destination.close(std.testing.allocator));
     destination.profile.placement = &placed.destination_config;
-    const decision = try destination.placementAccept(a, "accept", "source", offered, bundle);
+    const decision = try destination.placementAccept(
+        a,
+        "accept",
+        "source",
+        sent.offer,
+        sent.bundle,
+    );
     try std.testing.expectEqual(.accepted, decision.value.verdict);
     const before = (try destination.workspaceWork(a, fixture.task, id)).value;
     if (case == .suspended or case == .refused_cut) {
@@ -3390,6 +3419,177 @@ fn moveDeferred(case: DeferredCase) !void {
     const kind = @backingInt(certification.Kind.request_stage);
     const rows = try namespace.store.certifications(a, kind);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
+}
+
+fn dropAtDeferral(
+    fixture: *base.DeferredQuestion,
+    sliced: bool,
+    fault: native.kosmos.Error,
+) !native.workspace.Work {
+    const a = fixture.arena.allocator();
+    const id = try fixture.start("drop-start");
+    if (sliced) try base.pumpOneSlice(&fixture.service, a, try fixture.work(id), "drop-slice");
+    const current = try fixture.work(id);
+    try std.testing.expectEqual(sliced, current.outer_operation != null);
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = fault, .site = .pump, .times = 1 };
+    base.release_failures = 1;
+    defer base.release_failures = 0;
+    try base.pumpWork(&fixture.service, a, current);
+    try std.testing.expectEqual(1, probe.fired);
+    const work = try fixture.work(id);
+    try base.expectDeferredAt(work, current.execution_revision);
+    try std.testing.expectEqualDeep(current.outer_operation, work.outer_operation);
+    try fixture.expectSettled();
+    return work;
+}
+
+fn checkDropSettlement(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    prior: native.evaluator.Omission,
+    outcome: certification.Outcome,
+) !void {
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    if (outcome == .refusal) {
+        probe.* = .{ .site = .publish, .err = error.InvalidInput, .times = 1 };
+    }
+    const result = try service.workspaceControl(
+        a,
+        "moved-advance",
+        before.task,
+        before.id,
+        before.execution_revision,
+        before.control_revision,
+        .advance,
+    );
+    try std.testing.expectEqual(.accepted, result.receipt.disposition);
+    try std.testing.expect(!result.replayed);
+    const after = (try service.workspaceWork(a, before.task, before.id)).value;
+    if (outcome == .refusal) {
+        try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+        try std.testing.expectEqual(1, probe.fired);
+        try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+        try std.testing.expectEqual(1, after.cut.?.refusals);
+    } else {
+        try base.expectPublishedAt(after, before.execution_revision + 1);
+        try std.testing.expectEqual(.requested, after.outcome_kind);
+    }
+    const lost = prior.dropped.?;
+    const store = &service.namespace.store;
+    const rows = try store.certifications(a, @backingInt(certification.Kind.overflow));
+    const jobs = try service.certifier.?.jobs(a);
+    if (before.outer_operation != null or (outcome == .publication and jobs.len != 0)) {
+        try std.testing.expectEqual(0, rows.len);
+        try std.testing.expectEqual(1, jobs.len);
+        const job = jobs[0];
+        if (before.outer_operation != null) {
+            try std.testing.expectEqual(lost.key, job.key);
+        } else try std.testing.expect(!job.key.empty() and !Wire.eql(lost.key, job.key));
+        try std.testing.expect(job.bytes > 0);
+        try std.testing.expectEqual(outcome, job.outcome);
+        try std.testing.expectEqual(certification.Code.of(prior.pair), job.pair);
+        try std.testing.expectEqual(before.task, job.task);
+        try std.testing.expectEqual(1, job.has_work);
+        try std.testing.expectEqual(before.id, job.work);
+    } else {
+        try std.testing.expectEqual(0, jobs.len);
+        try std.testing.expectEqual(1, rows.len);
+        const row = std.mem.bytesToValue(certification.Overflow, rows[0]);
+        try std.testing.expectEqual(lost.bytes, row.bytes);
+        try std.testing.expectEqual(lost.key, row.key);
+        try std.testing.expectEqual(certification.Code.of(prior.pair), row.pair);
+        try std.testing.expectEqual(before.task, row.task);
+        try std.testing.expectEqual(1, row.has_work);
+        try std.testing.expectEqual(before.id, row.work);
+        try std.testing.expectEqual(before.execution_revision + 1, row.revision);
+        try std.testing.expectEqual(outcome, row.outcome);
+        try std.testing.expectEqual(.evidence_unavailable, row.boundary);
+    }
+    const pending = try store.certifications(a, @backingInt(certification.Kind.pending_drop));
+    try std.testing.expectEqual(0, pending.len);
+    try service.validateWorkspace(a, before.task);
+}
+
+fn moveDeferredDrop(
+    sliced: bool,
+    fault: native.kosmos.Error,
+    outcome: certification.Outcome,
+) !void {
+    var fixture: base.DeferredQuestion = undefined;
+    try fixture.prepare();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const target = try launchDeferredMove(&fixture);
+    const work = try dropAtDeferral(&fixture, sliced, fault);
+    const publisher = certification.request_stage.Publisher.of(
+        .{ .task = work.task, .work = work.id },
+        .work,
+    );
+    const prior = try fixture.service.certifier.?.pendingDrop(publisher) orelse
+        return error.MissingSourceDrop;
+    const lost = prior.dropped orelse return error.MissingDroppedReport;
+    try std.testing.expect(lost.bytes > 0);
+    if (work.outer_operation) |pending| {
+        try std.testing.expectEqual(lost.key, pending.attempt.?.key);
+        try std.testing.expectEqual(null, pending.omission);
+    }
+    var placed: Placed = undefined;
+    const subject: p.Subject = .{ .task = work.task, .work = work.id };
+    const sent = try offerDeferredMove(&fixture, &placed, target, subject);
+    var arrival: ?native.evaluator.Omission = null;
+    const decision = accept_drop: {
+        const path = target.path;
+        var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.owned.service(&namespace);
+        defer expectCleanup(service.close(std.testing.allocator));
+        service.profile.placement = &placed.destination_config;
+        const signed = try service.placementAccept(a, "accept", "source", sent.offer, sent.bundle);
+        try std.testing.expectEqual(.accepted, signed.value.verdict);
+        arrival = try service.certifier.?.pendingDrop(publisher);
+        break :accept_drop signed;
+    };
+    {
+        const path = fixture.owned.path;
+        var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, path);
+        defer expectCleanup(namespace.close());
+        var service = try fixture.owned.service(&namespace);
+        defer expectCleanup(service.close(std.testing.allocator));
+        service.profile.placement = &placed.source_config;
+        try service.placementApplyDecision(a, subject, decision);
+        const status = (try service.placementStatus(a, subject)).?;
+        try std.testing.expectEqual(.away, status.phase);
+    }
+    var namespace = try native.Namespace.open(std.testing.allocator, std.testing.io, target.path);
+    defer expectCleanup(namespace.close());
+    var service = try fixture.owned.service(&namespace);
+    defer expectCleanup(service.close(std.testing.allocator));
+    service.profile.placement = &placed.destination_config;
+    const owner = service.certifier.?;
+    const before = (try service.workspaceWork(a, work.task, work.id)).value;
+    try base.expectDeferredAt(before, work.execution_revision);
+    try std.testing.expectEqualDeep(work.outer_operation, before.outer_operation);
+    try std.testing.expect(!owner.holds(work.task));
+    const reopened = try owner.pendingDrop(publisher);
+    try std.testing.expectEqual(null, try owner.pendingDrop(.{ .task = work.task }));
+    try std.testing.expectEqual(null, try owner.pendingDrop(.of(publisher.subject(), .boot)));
+    try std.testing.expectEqual(null, try owner.pendingDrop(.of(publisher.subject(), .residual)));
+    const zero: certification.Subject = .{ .task = work.task, .work = @splat(0) };
+    try std.testing.expectEqual(null, try owner.pendingDrop(.of(zero, .work)));
+    try checkDropSettlement(&service, a, before, prior, outcome);
+    try std.testing.expectEqualDeep(prior, arrival orelse return error.MissingArrivalDrop);
+    try std.testing.expectEqualDeep(prior, reopened orelse return error.MissingReopenedDrop);
+}
+
+test "native_certification. placement carries a deferred work drop through settlement" {
+    for ([_]certification.Outcome{ .refusal, .publication }) |outcome| {
+        try moveDeferredDrop(false, error.Capacity, outcome);
+        try moveDeferredDrop(true, error.OutOfMemory, outcome);
+    }
 }
 
 test "native_certification. refused suspended cut keeps a stage without an open key" {

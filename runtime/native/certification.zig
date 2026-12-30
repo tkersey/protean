@@ -1306,28 +1306,7 @@ const PendingDrop = extern struct {
     }
 };
 
-const PublisherAddress = struct {
-    bytes: [49]u8,
-    len: usize,
-
-    fn of(publisher: request_stage.Publisher) PublisherAddress {
-        const subject = publisher.subject();
-        const work = subject.work orelse @as(state.Digest, @splat(0));
-        const tag: u8 = switch (publisher.roleOf()) {
-            .work => 1,
-            .boot => 2,
-            .residual => 3,
-        };
-        return .{
-            .bytes = subject.task ++ work ++ [1]u8{tag},
-            .len = if (subject.work == null) 16 else 49,
-        };
-    }
-
-    fn slice(self: *const PublisherAddress) []const u8 {
-        return self.bytes[0..self.len];
-    }
-};
+const PublisherAddress = request_stage.Address;
 
 const Pending = struct {
     owner: *Owner,
@@ -1802,23 +1781,20 @@ pub const Owner = struct {
         publisher: request_stage.Publisher,
         settling: bool,
     ) !?DropScope {
-        const store = &self.namespace.store;
-        var root = store.decodedTask(self.allocator, publisher.task) catch |err|
+        return readDropScope(self.allocator, &self.namespace.store, publisher, settling);
+    }
+
+    fn readDropScope(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        publisher: request_stage.Publisher,
+        settling: bool,
+    ) !?DropScope {
+        var root = store.decodedTask(a, publisher.task) catch |err|
             return if (err == error.UnknownTask) .{} else err;
         defer root.deinit();
         const task = root.value;
         const child = publisher.child orelse return DropScope.forTask(task, settling);
-        return self.childDropScope(task, child, settling);
-    }
-
-    fn childDropScope(
-        self: *Owner,
-        task: state.Task,
-        child: state.ArchivePublisher,
-        settling: bool,
-    ) !?DropScope {
-        const store = &self.namespace.store;
-        const a = self.allocator;
         const item = child.work;
         return switch (child.role) {
             .work => blk: {
@@ -1841,12 +1817,13 @@ pub const Owner = struct {
                 defer held.deinit();
                 break :blk DropScope.forResidual(held.value, settling);
             },
-            .boot => self.bootDropScope(task, item, settling),
+            .boot => bootDropScope(a, store, task, item, settling),
         };
     }
 
     fn bootDropScope(
-        self: *Owner,
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
         task: state.Task,
         item: state.Digest,
         settling: bool,
@@ -1855,13 +1832,47 @@ pub const Owner = struct {
         var held = try parkRecord(
             Succ,
             "controller_succession",
-            &self.namespace.store,
-            self.allocator,
+            store,
+            a,
             item,
             task.id,
         ) orelse return .{};
         defer held.deinit();
         return DropScope.forBoot(task, held.value, settling);
+    }
+
+    pub fn archiveDrops(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        task: state.TaskId,
+    ) ![]state.ArchiveDrop {
+        var drops: std.ArrayList(state.ArchiveDrop) = .empty;
+        errdefer drops.deinit(a);
+        var query = try store.database.prepare(
+            "SELECT id,body FROM certification WHERE kind=? AND substr(id,1,16)=? ORDER BY id",
+            &.{ .{ .integer = @backingInt(Kind.pending_drop) }, .{ .blob = &task } },
+        );
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const publisher = try request_stage.publisherOf(try query.bytes(0));
+            const row = try PendingDrop.decodeRow(try query.bytes(1));
+            const scope = try readDropScope(store.allocator, store, publisher, false) orelse
+                continue;
+            if (!scope.scoped or !row.matches(scope, null)) continue;
+            try drops.append(a, .{
+                .child = publisher.child,
+                .scope = scope,
+                .report = try row.omission(),
+            });
+        }
+        return drops.toOwnedSlice(a);
+    }
+
+    pub fn restoreDrop(self: *Owner, task: state.TaskId, drop: state.ArchiveDrop) !void {
+        const publisher: request_stage.Publisher = .{ .task = task, .child = drop.child };
+        const scope = try self.dropScope(publisher, false) orelse return error.InvalidArchive;
+        if (!scope.scoped or !std.meta.eql(scope, drop.scope)) return error.InvalidArchive;
+        try self.stagePendingDropScoped(publisher, drop.report, scope);
     }
 
     pub fn stagePendingDropScoped(
