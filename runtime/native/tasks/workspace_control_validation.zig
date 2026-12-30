@@ -419,7 +419,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         };
                     expected.cancellation_applied = false;
                     expected.blocker = null;
-                    expected.schedule = .queued;
+                    expected.schedule = try ctx.abandonedSchedule(before);
                     return contracts.eql(expected, ctx.item.control);
                 }
 
@@ -457,8 +457,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                     var expected = before.control;
                     expected.blocker = null;
-                    expected.schedule = .queued;
+                    expected.schedule = try ctx.abandonedSchedule(before);
                     return contracts.eql(expected, ctx.item.control);
+                }
+
+                fn abandonedSchedule(ctx: *@This(), before: state.WorkPublication) !state.Schedule {
+                    if (!before.control.port or before.control.delivery != .ready) return .queued;
+                    const prior = ctx.initial.?;
+                    if (!contracts.eql(prior.work.current_port, ctx.observed.work.current_port) or
+                        !contracts.eql(prior.occurrence, ctx.observed.occurrence))
+                        return error.InvalidArchive;
+                    return if (try ctx.pendingCleanup()) .parked else .queued;
                 }
 
                 fn abandonKeeps(ctx: *@This(), before: state.WorkPublication) bool {
@@ -1197,6 +1206,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn equalObservation(ctx: *@This()) !void {
+                    if (ctx.expected.schedule == .queued and ctx.expected.cancellation != null and
+                        ctx.expected.port and ctx.expected.delivery == .ready and
+                        ctx.expected.blocker != .observation_blocked and
+                        ctx.item.outer_operation == null and
+                        try Cleanup.active(store(ctx.self), ctx.observed.work))
+                        ctx.expected.schedule = .parked;
                     if (ctx.prior == null and state.Blocker.certification(ctx.actual.blocker)) {
                         if (ctx.actual.outcome != .progressed or ctx.item.guest_work != 0 or
                             ctx.actual.delivery != null) return error.InvalidArchive;

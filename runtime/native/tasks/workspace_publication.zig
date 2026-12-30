@@ -211,11 +211,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
             );
         }
+        fn parkCleanupPort(self: *Self, work: *workspace.Work) !void {
+            if (work.schedule != .queued or work.cancellation == null or
+                work.current_port == null or work.outer_operation != null or
+                work.blocker == .observation_blocked) return;
+            const id = work.current_occurrence orelse return error.CorruptState;
+            var pending = try Records.read(self, self.allocator, .occurrence, id, work.task);
+            defer pending.deinit();
+            if (pending.value.state != .ready) return;
+            const next = try Execution.continueCleanup(self, work.*, pending.value) orelse return;
+            work.schedule = next.schedule;
+        }
+
         pub fn writeWorkspaceWork(
             self: *Self,
             work: *workspace.Work,
             mode: enum { create, replace, retained, hold, refusal },
         ) !void {
+            try parkCleanupPort(self, work);
             try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
             work.outer_cursor = try workspaceOuterCursor(work.*);
             switch (mode) {

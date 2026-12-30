@@ -3486,6 +3486,98 @@ test "WORK-14 cancellation preempts an ordinary port and preserves a natural cle
     try withContextOwner(cancelPendingPorts);
 }
 
+test "WORK-14 unanswered cleanup port stays parked when cancellation retires a refused cut" {
+    try withContextOwner(PendingCleanupPort.cancel);
+}
+
+test "WORK-14 unanswered cleanup port stays parked on owner delegation after cancellation" {
+    try withContextOwner(PendingCleanupPort.delegate);
+}
+
+const PendingCleanupPort = struct {
+    const owner: native.workspace.Command = .{ .delegate = .{
+        .continuation = .owner_scheduled,
+        .stop = .terminal,
+    } };
+
+    fn cancel(fixture: anytype) !void {
+        try check(fixture, .{ .cancel = .{ .bytes = "again" } });
+    }
+
+    fn delegate(fixture: anytype) !void {
+        try check(fixture, owner);
+    }
+
+    fn issue(
+        fixture: anytype,
+        before: native.workspace.Work,
+        command: native.workspace.Command,
+    ) !native.tasks.Admission {
+        return fixture.service.workspaceControl(
+            fixture.scratch,
+            "retry-port",
+            before.task,
+            before.id,
+            before.execution_revision,
+            before.control_revision,
+            command,
+        );
+    }
+
+    fn check(fixture: anytype, command: native.workspace.Command) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const task = (try service.submit(a, "port-parent", .{ .program = .{ .describe = .{
+            .section = .runtimes,
+            .page = .{},
+        } } })).receipt.task;
+        const work = try startPendingPort(fixture, task, true);
+        const id = work.id;
+        const ready = try trialOccurrence(service, a, task, work.current_occurrence.?);
+        try std.testing.expect(ready.state == .ready);
+        try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "signal");
+        const held = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.parked, held.schedule);
+        if (command == .cancel) {
+            try refuseGuestCut(service, a, held, "port-cut", error.Busy);
+            const refused = (try service.workspaceWork(a, task, id)).value;
+            const cut = refused.cut orelse return error.MissingRetryCut;
+            try std.testing.expect(cut.class == .transient and !cut.cancel);
+            try awaitWorkRetry(service, refused);
+        }
+        const before = (try service.workspaceWork(a, task, id)).value;
+        const admitted = try issue(fixture, before, command);
+        try std.testing.expect(!admitted.replayed);
+        const next = (try service.workspaceWork(a, task, id)).value;
+        const bump: u64 = @intFromBool(command == .cancel);
+        if (command == .delegate) try std.testing.expectEqualDeep(owner.delegate, next.policy);
+        try std.testing.expectEqual(before.execution_revision + bump, next.execution_revision);
+        try std.testing.expectEqual(before.control_revision + 1, next.control_revision);
+        try std.testing.expect(next.cut == null and next.outer_operation == null);
+        try std.testing.expectEqualStrings("stop", next.cancellation.?.bytes);
+        try std.testing.expect(!next.cancellation_applied);
+        try std.testing.expectEqual(work.guest_work, next.guest_work);
+        try std.testing.expectEqualDeep(work.checkpoint, next.checkpoint);
+        try std.testing.expectEqualDeep(work.current_port, next.current_port);
+        try std.testing.expectEqualDeep(work.current_occurrence, next.current_occurrence);
+        try std.testing.expectEqualDeep(ready, try trialOccurrence(service, a, task, ready.id));
+        try std.testing.expectEqual(.parked, next.schedule);
+        try exportGuestWorkspace(service, a, task);
+        try retainedWorkDisposalReply(fixture, a, next);
+        const settled = try trialOccurrence(service, a, task, ready.id);
+        try std.testing.expect(settled.state == .settled_reply);
+        try controlWork(service, a, task, id, owner, "delegate-answer");
+        const answered = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.queued, answered.schedule);
+        const replay = try issue(fixture, before, command);
+        try std.testing.expect(replay.replayed);
+        try std.testing.expectEqualDeep(admitted.receipt, replay.receipt);
+        try std.testing.expectEqualDeep(answered, (try service.workspaceWork(a, task, id)).value);
+        try std.testing.expectEqualDeep(settled, try trialOccurrence(service, a, task, ready.id));
+        try service.validateWorkspace(a, task);
+    }
+};
+
 fn startPendingPort(fixture: anytype, task: [16]u8, comptime cleanup: bool) !native.workspace.Work {
     const a = fixture.scratch;
     const service = fixture.service;
