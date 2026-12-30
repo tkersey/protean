@@ -976,12 +976,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         held,
                     );
             };
-            if (decided.cause != null) {
-                var refused = cuts.refusal(&decided, publication, .absent).?;
-                if (refused.settles()) refused.settlement = driver.rejected(publication.certified);
-                return Execution.refuseWork(self, a, initial, refused, control, operation_value);
-            }
-            if (!agreed) return resolveGuardDisagreement(
+            if (decided.cause == null and !agreed) return resolveGuardDisagreement(
                 self,
                 a,
                 parent,
@@ -1004,8 +999,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work,
                 control,
                 publication,
+                &decided,
                 elapsed,
-                operation_value,
+                .{ .issued = operation_value },
             );
         }
         fn resolveGuardDisagreement(
@@ -1071,9 +1067,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 attempt,
                 try driver.source(),
             );
-            if (checked == .deferred) try owner.persistClearPendingDrop(
-                certification.request_stage.Publisher.of(subject, .work),
-            );
             return switch (checked) {
                 .agreement => divergeGuard(self, a, parent, work, encoded, op, true),
                 .mismatch => Execution.restartWorkspaceFinish(
@@ -1097,9 +1090,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .certification_deferred
                     else
                         .certification_incomplete,
-                    op.operation_id,
-                    op.request,
-                    op.command,
+                    op,
+                    .{ .recaptured = true },
                 ),
             };
         }
@@ -1233,7 +1225,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 self,
                 a,
                 parent,
-                initial,
                 work,
                 control,
                 encoded,
@@ -1249,7 +1240,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
-            initial: workspace.Work,
             work: workspace.Work,
             control: data.invocation.Control,
             encoded: []const u8,
@@ -1263,13 +1253,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const reason = cuts.cancellationAfter(work, control);
             var decided = try cuts.decide(Types, self, a, base_pub, reason, base_driver.sliced());
             defer decided.deinit();
-            if (decided.cause != null) {
-                const refused = cuts.refusal(&decided, base_pub, .absent).?;
-                return Execution.refuseWork(self, a, initial, refused, control, operation_value);
+            if (decided.cause == null) {
+                const segment = work.guard.?.candidate_segment.?;
+                if (!segmentAgrees(segment, base_pub.checkpoint, observed))
+                    return divergeGuard(self, a, parent, work, encoded, operation_value, false);
+                if (self.certifier) |owner| try owner.fenceGuardMismatch(proven_pair);
             }
-            if (!segmentAgrees(work.guard.?.candidate_segment.?, base_pub.checkpoint, observed))
-                return divergeGuard(self, a, parent, work, encoded, operation_value, false);
-            if (self.certifier) |owner| try owner.fenceGuardMismatch(proven_pair);
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             const stepped = try workspaceFinish(
@@ -1280,8 +1269,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work,
                 control,
                 base_pub,
+                &decided,
                 elapsed,
-                operation_value,
+                .{ .issued = operation_value },
             );
             if (self.residents.active) |active| {
                 if (active.driver == .work and active.driver.work == base_driver)

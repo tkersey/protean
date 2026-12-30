@@ -851,6 +851,7 @@ const CutCommand = struct {
     work: ?workspace.Work = null,
     execution: ?certification.request_stage.Basis = null,
     had_refusal: bool = false,
+    clear_drop: bool = false,
 
     fn kind(self: CutCommand) ?std.meta.Tag(workspace.PublicationCommand) {
         return std.meta.activeTag(self.command orelse return null);
@@ -2025,26 +2026,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.droppedOmission() != null and value.settlement == null
             else
                 false;
-            const restarted_floor: ?u64 = if (turn != .work and fenced_pending and
-                pending_turn.?.droppedOmission() != null and
-                (record.pair != null or value.settlement != null))
-            blk: {
-                const next = try floorOf(self, a, floorOfTurn(turn), pending_turn) orelse
-                    break :blk null;
-                const now = revision_now orelse break :blk null;
-                break :blk if (now.origin >= next) next else null;
-            } else null;
-            if (turn != .succession) record.at = if (pending_turn != null and
-                restarted_floor == null)
+            const retire = record.class != .transient and !keep_dropped;
+            const transfer = turn != .work and keep_dropped and value.pair != null;
+            const next_floor = if (fenced_pending and (retire or transfer))
+                try floorOf(self, a, floorOfTurn(turn), pending_turn)
+            else
+                null;
+            const restarted = !request and next_floor != null and
+                revision_now != null and revision_now.?.origin >= next_floor.?;
+            if (turn != .succession) record.at = if (pending_turn != null and !restarted)
                 try stampTurn(self, a, record.at, pending_turn.?)
             else
                 try stamp(self, a, record.at, revision_now orelse return error.CorruptState, null);
-            const retire = record.class != .transient and !keep_dropped;
-            if (restarted_floor) |next_floor| {
-                try clearPending(turn, next_floor);
-            } else if (retire and fenced_pending) {
-                try clearPending(turn, try floorOf(self, a, floorOfTurn(turn), pending_turn));
-            }
+            if (next_floor != null and (retire or restarted)) try clearPending(turn, next_floor);
             if (retire) settle(turn, value.settlement, request);
             var task = parent;
             var cmd = command;
@@ -2119,8 +2113,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             staged: Staged,
             command: Command,
         ) !?task_types.Admission {
-            try staged.stage(self.certifier, if (heldTurn(turn)) .hold else .release);
             const publisher = stagePublisher(turn, task.id);
+            if (command.clear_drop) if (self.certifier) |owner|
+                try owner.clearPendingDrop(publisher);
+            try staged.stage(self.certifier, if (heldTurn(turn)) .hold else .release);
             if (v == .abandons) switch (turn) {
                 .root => {},
                 .succession, .work, .residual => try abandonStage(

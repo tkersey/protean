@@ -7580,10 +7580,16 @@ fn checkPeerTurn(
     const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
     if (plan.cached) try Lifecycle.shelve(service, a);
     const other = if (plan.same_work) id else try startedWork(&peer, a, task, start, "sibling");
+    try std.testing.expect(holdsTurn(service, task, id));
     try controlWork(&peer, a, task, other, .park, "peer-park");
     const parked = (try service.workspaceWork(a, task, other)).value;
     try std.testing.expectEqual(.parked, parked.schedule);
-    try std.testing.expect(holdsTurn(service, task, id));
+    try std.testing.expectEqual(!plan.same_work, holdsTurn(service, task, id));
+    if (plan.same_work) {
+        try std.testing.expectEqualDeep(held.checkpoint, parked.checkpoint);
+        try std.testing.expectEqual(held.execution_revision, parked.execution_revision);
+        try std.testing.expectEqual(null, parked.outer_operation);
+    }
     if (plan.requeue) {
         const policy = native.workspace.RunPolicy{
             .continuation = .owner_scheduled,
@@ -27963,6 +27969,10 @@ fn reconstructionParkPreparingChild(
         try std.testing.expect(
             fixture.child.value.current_port != null and !fixture.child.value.terminal(),
         );
+        if (fixture.residual_wait and ResidualWaitTarget.work == null) {
+            ResidualWaitTarget.work = fixture.child_id;
+            ResidualWaitTarget.after = fixture.child.value.event_watermark;
+        }
         fixture.progress.child_parked = true;
         return true;
     }
@@ -29986,6 +29996,11 @@ fn reconstructionWakeResidual(
     residual_id: [32]u8,
 ) !void {
     try std.testing.expect(residual.cancellation_applied);
+    try std.testing.expectEqual(.waiting_workspace, residual.blocker.?);
+    try std.testing.expect(fixture.service.runnable.awaits(
+        .{ .task = fixture.task, .residual = residual_id },
+        residual.current_occurrence.?,
+    ));
     fixture.stage.* = "parked residual read";
     try reconstructionPumpParkedResidual(fixture, frame);
     const expected: contracts.workspace.Expected = .{
@@ -30155,7 +30170,11 @@ fn pumpCancellationSubject(fixture: anytype, a: std.mem.Allocator, id: ?[32]u8) 
         return error.MissingRunnable;
     if (pos >= queue.len) return error.SubjectSuspended;
     queue.cursor = pos;
-    if (try fixture.service.pump(a) == .work) return error.UnexpectedDispatch;
+    const step = try fixture.service.pump(a);
+    if (step == .work) {
+        try fixture.service.notSent(a, step.work);
+        return error.UnexpectedDispatch;
+    }
 }
 
 fn readyUnownedTrial(fixture: anytype, a: std.mem.Allocator) !void {
@@ -31980,15 +31999,13 @@ fn startResidualWaitTrial(
     return id;
 }
 
-fn bindResidualWaitTarget(
+fn bindResidualWaitTrial(
     service: anytype,
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
     scenario: ReconstructionCase,
     task: [16]u8,
     original: contracts.workspace.Ref,
-    child_id: [32]u8,
-    child_watermark: u64,
 ) !void {
     if (scenario == .residual_wait_cancel or doubleYieldWait(scenario)) {
         const trial_id = try startResidualWaitTrial(service, scratch, task, original);
@@ -31996,10 +32013,7 @@ fn bindResidualWaitTarget(
         defer trial.deinit();
         ResidualWaitTarget.work = trial_id;
         ResidualWaitTarget.after = trial.value.event_watermark;
-        return;
     }
-    ResidualWaitTarget.work = child_id;
-    ResidualWaitTarget.after = child_watermark;
 }
 
 fn tracedControllerRuntime(
@@ -32243,15 +32257,13 @@ fn reconstructionProgramsOwner(task_owner: anytype) !void {
     );
     defer child.deinit();
     try std.testing.expect(child.value.current_port != null);
-    if (service_owner.residual_wait.*) try bindResidualWaitTarget(
+    if (service_owner.residual_wait.*) try bindResidualWaitTrial(
         &service_owner.service.*,
         service_owner.a.*,
         service_owner.scratch.*,
         service_owner.scenario.*,
         task_owner.task.*,
         task_owner.a_ref.*,
-        child_id,
-        child.value.event_watermark,
     );
     defer ResidualWaitTarget.work = null;
     try reconstructionPlacementOwner(.{
@@ -35012,16 +35024,16 @@ fn checkHeldTurn(
     } else try std.testing.expectEqualDeep(before, held);
     const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
     if (plan.cached) try Lifecycle.shelve(service, a);
-    if (peer) |*other| try observeHeldTurn(other, a, seeded, held, plan);
     try std.testing.expect(holdsTurn(service, task, id));
+    if (peer) |*other| try observeHeldTurn(other, a, seeded, held, plan);
+    const preserved = plan.change == .peer_sibling or plan.change == .lift;
+    try std.testing.expectEqual(preserved, holdsTurn(service, task, id));
     try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
     if (plan.pump_again) {
         const opens = service.scheduling.resident_opens;
         try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
-        const reopened = service.scheduling.resident_opens != opens;
-        if (plan.change == .peer_step and !reopened) return error.StaleObserverTurnResumed;
-        if (plan.change == .lift and reopened) return error.LiftedTurnReopened;
-        try std.testing.expectEqual(plan.change == .peer_step, reopened);
+        const expected_opens = opens + @as(u64, @intFromBool(!preserved));
+        try std.testing.expectEqual(expected_opens, service.scheduling.resident_opens);
     }
     try shutdownStep(service, fixture.application, .park);
     try std.testing.expect(!holdsTurn(service, task, id));
@@ -35096,11 +35108,13 @@ fn expectHeldPublication(
     plan: HeldTurnCase,
 ) !void {
     const changed = plan.change == .peer_step;
-    if (changed and !plan.pump_again) {
-        if (stored.outer_operation != null) return error.StaleObserverTurnFlushed;
+    if ((changed or plan.change == .pending_step) and !plan.pump_again) {
+        if (changed and stored.outer_operation != null) return error.StaleObserverTurnFlushed;
         return std.testing.expectEqualDeep(held, stored);
     }
-    if (plan.pump_again and stored.execution_revision == held.execution_revision + 1) {
+    if (plan.pump_again and held.outer_operation == null and
+        stored.execution_revision == held.execution_revision + 1)
+    {
         try std.testing.expectEqual(null, stored.outer_operation);
         try std.testing.expectEqual(@as(u64, if (changed) 1 else 256), stored.guest_work);
         return;
@@ -35125,6 +35139,7 @@ test "workspace commands peer one step observer restarts a cached fresh turn" {
 
 test "workspace commands peer one step observer preserves a written pending quantum" {
     try heldTurnCase(.{ .change = .pending_step });
+    try heldTurnCase(.{ .change = .pending_step, .pump_again = true });
 }
 
 test "workspace commands peer observer on a sibling preserves the source turn" {
@@ -40361,7 +40376,11 @@ fn e18SwapGuardResident(
     service.residents.active.?.subject = .{ .work = id };
 }
 
-fn e18F03F06GuardDeferredCleanRecapture(fixture: anytype) !void {
+fn failGuardPublication(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "workspace.publish")) return error.InjectedFault;
+}
+
+fn checkGuardRecapture(fixture: anytype, rollback: bool) !void {
     const a = fixture.scratch;
     const service = fixture.service;
     const pol = try E18Policy.enable(service, true);
@@ -40380,15 +40399,27 @@ fn e18F03F06GuardDeferredCleanRecapture(fixture: anytype) !void {
     try owner.persistPendingDrop(pub_work, e18DummyDrop(stale_pair, 77));
     try std.testing.expect((try owner.pendingDrop(pub_work)) != null);
     try e18SwapGuardResident(service, a, task, id, prog, "e18-f03-alt");
+    const before = (try service.workspaceWork(a, task, id)).value;
     owner.hold = true;
     owner.probe.replay_allocator = std.testing.failing_allocator;
-    defer {
-        owner.hold = false;
-        owner.probe.replay_allocator = null;
-    }
-    try pumpQuantum(service, a, task, id, "e18-f03-ref", 1048576);
+    if (rollback) service.namespace.store.observe_transition = failGuardPublication;
+    const result = pumpQuantum(service, a, task, id, "e18-f03-ref", 1048576);
+    service.namespace.store.observe_transition = null;
     owner.hold = false;
     owner.probe.replay_allocator = null;
+    if (rollback) {
+        try std.testing.expectError(error.InjectedFault, result);
+        try reopenSharing(fixture);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expect(contracts.eql(before, after));
+        const current = try service.certifier.?.pendingDrop(pub_work);
+        try std.testing.expect(contracts.eql(
+            e18DummyDrop(stale_pair, 77),
+            current orelse return error.LostGuardDrop,
+        ));
+        return;
+    }
+    try result;
     const held = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqual(.certification_deferred, held.blocker.?);
     try std.testing.expectEqual(.incomplete, held.guard.?.disposition);
@@ -40401,7 +40432,13 @@ fn e18F03F06GuardDeferredCleanRecapture(fixture: anytype) !void {
 }
 
 test "WORK-C07 E18 F03 F06 guarded deferred clean recapture clears stale pending_drop" {
-    try withContextOwner(e18F03F06GuardDeferredCleanRecapture);
+    inline for (.{ false, true }) |rollback| {
+        try withContextOwner(struct {
+            fn run(fixture: anytype) !void {
+                try checkGuardRecapture(fixture, rollback);
+            }
+        }.run);
+    }
 }
 
 const E18ReleaseDefer = struct {
@@ -41232,4 +41269,83 @@ fn e18F33ObserverCancelPreservesMarker(fixture: anytype) !void {
 
 test "WORK-C07 E18 F33 observer-blocked work.cancel and advance preserve imported decided marker" {
     try withContextOwner(e18F33ObserverCancelPreservesMarker);
+}
+
+fn checkCancellationDrop(fixture: anytype, permanent: bool, rollback: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const policy = try E18Policy.enable(service, false);
+    defer policy.deinit(service);
+    const task = (try service.submit(a, "drop-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const prog = try e18BuildDisposal(service, a, task, "drop-disposal");
+    const started = try service.workspaceStart(a, "drop-work", task, prog, &.{}, .{});
+    const id = started.receipt.workspace.?;
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    const publisher = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    const drop = e18DummyDrop(pair, 109);
+    try service.certifier.?.persistPendingDrop(publisher, drop);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{
+        .err = if (permanent) error.InvalidInput else error.Busy,
+        .site = .publish,
+        .times = 1,
+    };
+    work_fault = .{ .transition = if (rollback) "workspace.publish" else "" };
+    defer work_fault = .{};
+    service.namespace.store.observe_transition = failWorkTransition;
+    const result = controlWork(service, a, task, id, .{ .cancel = .{
+        .bytes = "stop",
+    } }, "drop-cancel");
+    service.namespace.store.observe_transition = null;
+    if (rollback) {
+        try std.testing.expectError(error.InjectedFault, result);
+    } else try result;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(@intFromBool(rollback), work_fault.fired);
+    try reopenSharing(fixture);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    const pending = try service.certifier.?.pendingDrop(publisher);
+    if (rollback) {
+        try std.testing.expect(contracts.eql(before, after));
+        try std.testing.expect(contracts.eql(drop, pending orelse return error.LostPendingDrop));
+    } else {
+        try std.testing.expect(after.cancellation != null);
+        const class = after.cut.?.class.?;
+        const expected: @TypeOf(class) = if (permanent) .deterministic else .transient;
+        try std.testing.expectEqual(expected, class);
+        try std.testing.expectEqual(null, pending);
+        const kind = @backingInt(native.certification.Kind.overflow);
+        var missing: usize = 0;
+        for (try service.namespace.store.certifications(a, kind)) |raw| {
+            const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+            if (row.has_work == 0 or !contracts.eql(row.work, id) or
+                !contracts.eql(row.task, task)) continue;
+            try std.testing.expectEqual(.refusal, row.outcome);
+            try std.testing.expectEqual(0, row.bytes);
+            try std.testing.expectEqualDeep(native.certification.Key{}, row.key);
+            missing += 1;
+        }
+        try std.testing.expectEqual(@intFromBool(permanent), missing);
+    }
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 cancellation retires the previous drop exactly with its refusal" {
+    inline for (.{ true, false }) |permanent| {
+        inline for (.{ true, false }) |rollback| {
+            try withContextOwner(struct {
+                fn run(fixture: anytype) !void {
+                    try checkCancellationDrop(fixture, permanent, rollback);
+                }
+            }.run);
+        }
+    }
 }

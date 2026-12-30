@@ -14673,6 +14673,76 @@ test "native_certification. a fenced capsule cannot renew the restarted turn's r
     }
 }
 
+fn fencedWorkRefusal(guarded: bool, site: evaluator.RefusalSite, retry: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const service = &fixture.service;
+    const before = if (guarded) guard: {
+        const started = try guardedQuestion(service, a, &fixture.roots);
+        break :guard try suspendGuardReference(service, a, started);
+    } else try parkedWork(service, a, try parkWorkspaceTurn(service, &fixture.owned));
+    const pending = (if (guarded) before.guard.?.reference_operation else before.outer_operation).?;
+    const Refusals = native.testing.turn_verdict.Operations(OwnerTypes, OwnerService);
+    var pos = try Refusals.position(service, a, pending.capsule, 0);
+    defer pos.deinit();
+    const floor = pos.at.revision + 1;
+    const parked: Parked = .{
+        .task = before.task,
+        .work = before.id,
+        .attempt = pending.attempt.?,
+    };
+    try fenceSuspendedCut(service, parked);
+    try fixture.reopen();
+    defer evaluator.kosmos_refusals = .{};
+    var work = try parkedWork(service, a, parked);
+    if (retry) {
+        evaluator.kosmos_refusals = .{ .site = site, .err = error.Busy, .times = 1 };
+        try pumpOneSlice(service, a, work, "restart-transient");
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        work = try parkedWork(service, a, parked);
+        try std.testing.expectEqual(.transient, work.cut.?.class.?);
+        try std.testing.expectEqual(pending.capsule, work.cut.?.at.?.capsule.?);
+        try waitForWork(service, work);
+    }
+    evaluator.kosmos_refusals = .{ .site = site, .err = error.InvalidInput, .times = 1 };
+    try pumpOneSlice(service, a, work, "restart-permanent");
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    const after = try parkedWork(service, a, parked);
+    try std.testing.expectEqual(before.checkpoint, after.checkpoint);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+    try std.testing.expectEqual(floor, after.floor.?);
+    try expectRetiredCut(after);
+    if (guarded) {
+        try std.testing.expectEqual(null, after.guard.?.reference_operation);
+        try std.testing.expectEqual(before.guard.?.revision + 1, after.guard.?.revision);
+        try std.testing.expect(contracts.eql(
+            before.guard.?.candidate_segment,
+            after.guard.?.candidate_segment,
+        ));
+    }
+    const stamp = after.cut.?.at.?;
+    if (retry) {
+        try std.testing.expectEqual(work.cut.?.at.?, stamp);
+    } else {
+        try std.testing.expectEqual(null, stamp.capsule);
+        try std.testing.expectEqual(floor, stamp.origin);
+        try std.testing.expectEqual(floor + @as(u64, @intFromBool(site == .pump)), stamp.revision);
+    }
+    try service.validateWorkspace(a, parked.task);
+}
+
+test "native_certification. a retired fenced work stamps progress from its restart floor" {
+    for ([_]bool{ false, true }) |guarded| {
+        for ([_]evaluator.RefusalSite{ .advance, .pump }) |site| {
+            try fencedWorkRefusal(guarded, site, false);
+            try fencedWorkRefusal(guarded, site, true);
+        }
+    }
+}
+
 test "native_certification. a reused work resident stamps a refused advance from its checkpoint" {
     var fixture: SwitchFixture = undefined;
     try fixture.init();
@@ -20907,4 +20977,82 @@ fn e18F31RefusedDeferredCancel(use_advance: bool) !void {
 test "native_certification. E18 F31 F34 blocking request_cut on deferred cancel abandons" {
     try e18F31RefusedDeferredCancel(false);
     try e18F31RefusedDeferredCancel(true);
+}
+
+const GuardRetry = enum { deferred, fenced, suspect, superseded };
+
+fn deferredGuardRefusal(mode: GuardRetry, bad_bytes: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const owner = service.certifier.?;
+    const store = &fixture.namespace.store;
+    const started = try guardedQuestion(service, a, &fixture.roots);
+    if (mode == .fenced) _ = try drain(service);
+    _ = try suspendGuardReference(service, a, started);
+    owner.hold = true;
+    E17F18Defer.fired = false;
+    owner.probe.comparing = E17F18Defer.deferOnce;
+    defer owner.probe.comparing = null;
+    try advanceWork(service, a, started, 1);
+    try std.testing.expect(E17F18Defer.fired);
+    const held = try fixture.work(started);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    const subject: certification.Subject = .{ .task = started.task, .work = started.work };
+    const stage = certification.request_stage;
+    var saved = try stage.load(a, store, subject) orelse return error.MissingStage;
+    defer saved.deinit();
+    try std.testing.expectEqual(held.control_revision, saved.value.control_revision);
+    if (mode != .deferred) {
+        try store.begin();
+        defer store.rollback();
+        try owner.importFence(saved.value.pair.toPair(), .{});
+        try fixture.namespace.commit("test.guard-fence");
+    }
+    const suspect = mode == .suspect or mode == .superseded;
+    try std.testing.expectEqual(suspect, try owner.suspected(subject));
+    e18ClearWorkBackoff(service, started.task, started.work);
+    evaluator.outcomes = .{
+        .kind = if (bad_bytes) .undecodable else .needs_capacity,
+        .times = 1,
+    };
+    defer evaluator.outcomes = .{};
+    if (mode == .superseded) {
+        _ = try pumpGuarded(service, a, started, "supersede", 1048576);
+    } else try advanceWork(service, a, started, 2);
+    try std.testing.expectEqual(1, evaluator.outcomes.fired);
+    const after = try fixture.work(started);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(null, after.current_occurrence);
+    try std.testing.expectEqual(held.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(
+        held.control_revision + @intFromBool(mode == .superseded),
+        after.control_revision,
+    );
+    if (mode == .fenced or mode == .suspect) {
+        const expected: native.testing.state.Blocker = if (suspect)
+            .certification_suspect
+        else
+            .certification_mismatch;
+        try std.testing.expectEqual(expected, after.blocker.?);
+        try std.testing.expectEqual(null, after.cut);
+        var kept = try stage.load(a, store, subject) orelse return error.MissingStage;
+        defer kept.deinit();
+        var retired = saved.value;
+        retired.control_revision = null;
+        try std.testing.expect(contracts.eql(retired, kept.value));
+    } else {
+        try std.testing.expectEqual(.publication_refused, after.blocker.?);
+        try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+        try std.testing.expect(!try stage.present(store, .of(subject, .work)));
+    }
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. guarded refusals keep suspect or mismatched stages on retry" {
+    for (std.enums.values(GuardRetry)) |mode| for ([_]bool{ false, true }) |bad_bytes| {
+        try deferredGuardRefusal(mode, bad_bytes);
+    };
 }
