@@ -61,6 +61,43 @@ function readGrant(frame) {
   return grant;
 }
 
+function checkAttempt(attempt) {
+  assert.equal(attempt.length, 3);
+  assert.equal(attempt[2].length, 32);
+  assert(attempt[0] > 0n && attempt[1] > 0n);
+}
+
+function publisherAddress(field) {
+  const child = optional(field);
+  if (!child) return Buffer.alloc(0);
+  assert.equal(child.length, 2);
+  assert.equal(child[0].length, 32);
+  assert([0, 1, 2].includes(child[1]));
+  return Buffer.from([...child[0], child[1] + 1]);
+}
+
+function checkDrops(drops) {
+  let previous = null;
+  for (const drop of drops) {
+    assert.equal(drop.length, 3);
+    const [publisher, scope, report] = drop;
+    const address = publisherAddress(publisher);
+    if (previous !== null) assert(Buffer.compare(previous, address) < 0);
+    previous = address;
+    assert.equal(scope.length, 5);
+    assert.equal(scope[4], true);
+    assert.equal(report.length, 3);
+    const [pair, reason, lost] = report;
+    assert.equal(pair.length, 3);
+    for (const digest of pair) assert.equal(digest.length, 32);
+    assert(reason === 2 || reason === 3);
+    assert.equal(lost.tag, 1);
+    assert.equal(lost.value.length, 2);
+    checkAttempt(lost.value[0]);
+    assert(lost.value[1] >= 0n);
+  }
+}
+
 export function readArchive(bytes) {
   const grantLength = bytes.readUInt32LE(20);
   assert.equal(bytes.subarray(0, 8).toString(), grantLength ? 'AGNX0002' : 'AGNX0001');
@@ -72,23 +109,15 @@ export function readArchive(bytes) {
   assert.equal(manifest.length, 11);
   assert.deepEqual(manifest.slice(0, 3), [11, 0, 0]);
   const [,,, taskReference, buildReference, definitions,,,, references, certification] = manifest;
-  assert.equal(certification.length, 4);
-  const [hold, stages,, exposures] = certification;
+  assert.equal(certification.length, 5);
+  const [hold, stages,, exposures, drops] = certification;
+  checkDrops(drops);
   if (stages.length) assert(hold);
   for (const stage of stages) {
     assert.equal(stage.length, 2);
     const attempt = optional(stage[1]);
-    if (attempt) {
-      assert.equal(attempt.length, 3);
-      assert.equal(attempt[2].length, 32);
-      assert(attempt[0] > 0n && attempt[1] > 0n);
-    }
-    const child = optional(stage[0]);
-    if (child) {
-      assert.equal(child.length, 2);
-      assert.equal(child[0].length, 32);
-      assert([0, 1, 2].includes(child[1]));
-    }
+    if (attempt) checkAttempt(attempt);
+    publisherAddress(stage[0]);
   }
   for (const row of exposures) {
     assert.equal(row.length, 8);

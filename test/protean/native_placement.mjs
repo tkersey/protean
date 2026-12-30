@@ -10,8 +10,38 @@ import {decodeSchema, encodeValue} from '../support/values.mjs';
 import {readArchive} from './native_archive.mjs';
 import {assertTransferOrigin, reapedTransport} from './runtime_placement_fixture.mjs';
 
+function checkTransferDrops(bytes, {schema, manifest}) {
+  const start = 32 + bytes.readUInt32LE(8);
+  const tail = bytes.subarray(start + bytes.readUInt32LE(12));
+  const read = drops => {
+    const cert = [...manifest[10].slice(0, 4), drops];
+    const payload = encodeValue(schema, [...manifest.slice(0, 10), cert]);
+    const prefix = Buffer.from(bytes.subarray(0, start));
+    prefix.writeUInt32LE(payload.length, 12);
+    return readArchive(Buffer.concat([prefix, payload, tail])).manifest[10][4];
+  };
+  const none = {tag: 0, value: null}, some = value => ({tag: 1, value});
+  const digest = n => Array(32).fill(n);
+  const pair = [digest(1), digest(2), digest(3)];
+  const drops = [none, ...[0, 1, 2].map(role => some([digest(0), role]))].map((publisher, i) =>
+    [publisher, [1n, 0n, 0n, false, true], [pair, 2 + i % 2, some([[7n, 3n, digest(i)], BigInt(i)])]]);
+  assert.deepEqual(read(drops), drops);
+  const [root, work] = drops;
+  const [, scope, [, reason, lost]] = root;
+  const bad = [
+    [work, root], [root, root],
+    [[none, [...scope.slice(0, 4), false], root[2]]],
+    [[none, scope, [pair, 0, lost]]],
+    [[none, scope, [pair, reason, none]]],
+    [[none, scope, [pair, reason, some([[7n, 0n, digest(0)], 0n])]]],
+  ];
+  for (const rows of bad) assert.throws(() => read(rows), assert.AssertionError);
+}
+
 function checkTransferGrants(bytes, transfer) {
-  const settled = readArchive(bytes).grant;
+  const archive = readArchive(bytes);
+  checkTransferDrops(bytes, archive);
+  const settled = archive.grant;
   assert.equal(settled.length, 5);
   assert.deepEqual(settled[0], transfer);
   const start = 32 + bytes.readUInt32LE(8) + bytes.readUInt32LE(12);
