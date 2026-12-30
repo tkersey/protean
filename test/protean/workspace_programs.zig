@@ -22741,6 +22741,41 @@ fn emptyView(a: std.mem.Allocator) !contracts.workspace.Ref {
     return workspaceRef(a, .view, native.testing.digest(bytes));
 }
 
+const ResidualWaitTarget = struct {
+    var work: ?[32]u8 = null;
+    var after: u64 = 0;
+
+    fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
+        var command = try contracts.decodeOwned(
+            contracts.workspace.Command,
+            ctx.allocator,
+            bytes,
+        );
+        defer command.deinit();
+        if (command.value == .work and command.value.work == .wait and
+            command.value.work.wait.works.items.len == 0)
+        {
+            if (work) |id| {
+                const hex = std.fmt.bytesToHex(id, .lower);
+                const refs = [_]contracts.workspace.Ref{.{
+                    .kind = .work,
+                    .id = .{ .bytes = &hex },
+                }};
+                command.value.work.wait = .{
+                    .works = .{ .items = &refs },
+                    .after = after,
+                };
+                return contracts.encodeOwned(native.workspace.Authorized, ctx.allocator, .{
+                    .command = command.value,
+                });
+            }
+        }
+        return contracts.encodeOwned(native.workspace.Authorized, ctx.allocator, .{
+            .command = command.value,
+        });
+    }
+};
+
 fn authorizeResidualView(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
     if (ctx.root_workspace_request != null) return WaitApplication.authorize(ctx, bytes);
     const ref = try emptyView(ctx.allocator);
@@ -22750,7 +22785,7 @@ fn authorizeResidualView(ctx: native.registry.ProjectionContext, bytes: []const 
         var command = try contracts.decodeOwned(contracts.workspace.Command, ctx.allocator, bytes);
         defer command.deinit();
         if (command.value == .work and command.value.work == .wait)
-            return WaitApplication.authorize(ctx, bytes);
+            return ResidualWaitTarget.authorize(ctx, bytes);
         return err;
     } orelse return error.UnavailableView;
     defer view.deinit();
@@ -22812,7 +22847,7 @@ fn reconstructionRegistry(
             .workspace = if (scenario.missingView())
                 authorizeResidualView
             else
-                WaitApplication.authorize,
+                ResidualWaitTarget.authorize,
             .payload_schema = WaitApplication.schema,
             .resume_schema = WaitApplication.result,
         }),
@@ -29972,17 +30007,19 @@ fn reconstructionWakeResidual(
         var done = try fixture.service.task(frame, fixture.task);
         defer done.deinit();
         try std.testing.expect(done.value.terminal());
-        _ = try fixture.service.requestCancel(
-            frame,
-            "wake-completed-cleanup",
-            fixture.task,
-            "Continue the retained read after root completion",
-        );
-    } else _ = try fixture.service.message(
+    }
+    const child = (try fixture.service.workspaceWork(frame, fixture.task, fixture.child_id)).value;
+    _ = try fixture.service.workspaceControl(
         frame,
-        "wake-cleanup-read",
+        if (fixture.scenario == .residual_wait_complete)
+            "wake-completed-cleanup"
+        else
+            "wake-cleanup-read",
         fixture.task,
-        .{ .bytes = "Wake the retained read under its original binding." },
+        fixture.child_id,
+        child.execution_revision,
+        child.control_revision,
+        .{ .cancel = .{ .bytes = "Wake the retained read under its original binding." } },
     );
     try reconstructionResumeParkedResidual(fixture, frame, expected, residual_id);
 }
@@ -30085,6 +30122,10 @@ fn reconstructionResidualReplies(
             try std.testing.expectEqual(.authorization, rejected.stage);
             try std.testing.expectEqualStrings("ProjectionUnavailable", rejected.code.bytes);
         }
+        if (fixture.residual_wait) {
+            try std.testing.expect(observed.evidence == .read and observed.evidence.read == .wait);
+            try std.testing.expect(!observed.evidence.read.wait.interrupted);
+        }
         const denied = missing or fixture.scenario == .residual_mutation;
         try std.testing.expectEqual(
             @as(@TypeOf(reply.disposition), if (denied) .rejected else .observed),
@@ -30117,6 +30158,19 @@ fn pumpCancellationSubject(fixture: anytype, a: std.mem.Allocator, id: ?[32]u8) 
     if (try fixture.service.pump(a) == .work) return error.UnexpectedDispatch;
 }
 
+fn readyUnownedTrial(fixture: anytype, a: std.mem.Allocator) !void {
+    const service = fixture.service;
+    const Execution = native.testing.workspace_execution.Operations(
+        Reconstruction.Types,
+        @TypeOf(service.*),
+    );
+    const trial_id = ResidualWaitTarget.work orelse return error.MissingResidualWait;
+    try std.testing.expectEqual(
+        .progressed,
+        try Execution.pumpWorkspace(service, a, fixture.task, trial_id),
+    );
+}
+
 fn wakeWaitingResidual(
     fixture: anytype,
     a: std.mem.Allocator,
@@ -30142,11 +30196,15 @@ fn wakeWaitingResidual(
         if (refusals.fired != 0) break;
         try pumpCancellationSubject(fixture, a, null);
     } else return error.MissingPublicationRefusal;
-    const before = (try service.task(a, task)).value;
-    try std.testing.expectEqual(.publication_refused, before.blocker.?);
-    try std.testing.expectEqual(.yielded, before.outcome_kind);
-    try std.testing.expectEqual(null, before.current_occurrence);
+    const refused_root = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.publication_refused, refused_root.blocker.?);
+    try std.testing.expectEqual(.yielded, refused_root.outcome_kind);
+    try std.testing.expectEqual(null, refused_root.current_occurrence);
     try service.validateWorkspace(a, task);
+    try s6eReopen(fixture);
+    try readyUnownedTrial(fixture, a);
+    try service.owned.append(service.allocator, task);
+    const before = (try service.task(a, task)).value;
     fixture.stage.* = "abandon successor and wake retired controller";
     _ = try service.requestCancel(a, "stop-successor", task, "stop");
     const after = (try service.task(a, task)).value;
@@ -30242,6 +30300,7 @@ fn abandonWaitingResidual(
     const control = try fixture.namespace.store.object(a, row.pending.?.control, null);
     const accepted = (try contracts.decodeOwned(data.invocation.Control, a, control)).value;
     try std.testing.expect(accepted == .resume_yield);
+    try readyUnownedTrial(fixture, a);
 
     const peer = (try service.submit(a, "idle-peer", .{ .items = &.{2} })).receipt.task;
     try service.park(a);
@@ -30290,9 +30349,12 @@ fn commitWaitingResidual(
     const service = fixture.service;
     const task = fixture.task;
     try s6eReopen(fixture);
-    _ = try service.message(a, "unowned-message", task, .{ .bytes = "wake" });
     const queued = (try service.task(a, task)).value;
     _ = try service.resumeTask(a, "claim-wait", task, queued.revision);
+    try s6eReopen(fixture);
+    try readyUnownedTrial(fixture, a);
+    try service.owned.append(service.allocator, task);
+    try service.runnable.append(service.allocator, .{ .subject = .{ .task = task } });
     const before = (try service.task(a, task)).value;
     for (0..256) |_| {
         try pumpCancellationSubject(fixture, a, null);
@@ -30303,7 +30365,7 @@ fn commitWaitingResidual(
     try std.testing.expectEqual(.yielded, after.outcome_kind);
     try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
     try std.testing.expectEqual(before.revision + 1, after.revision);
-    try std.testing.expectEqual(1, after.messages.items.len);
+    try std.testing.expectEqual(0, after.messages.items.len);
     const events = try fixture.namespace.store.eventsAfter(a, task, before.event_high, 3);
     try std.testing.expectEqual(2, events.len);
     const commit = (try contracts.decodeOwned(State.Event, a, events[0])).value;
@@ -30374,14 +30436,23 @@ fn peerWakeAfterResume(
     try std.testing.expectEqual(active.occurrence, before.current_occurrence.?);
     try std.testing.expectEqual(0, before.messages.items.len);
     try std.testing.expectEqual(0, peer.owned.items.len);
-    _ = try peer.message(a, "peer-wake-cleanup", task, .{ .bytes = "wake" });
+    const child = (try peer.workspaceWork(a, task, fixture.child_id)).value;
+    _ = try peer.workspaceControl(
+        a,
+        "peer-wake-cleanup",
+        task,
+        fixture.child_id,
+        child.execution_revision,
+        child.control_revision,
+        .{ .cancel = .{ .bytes = "wake" } },
+    );
     const events = try fixture.namespace.store.eventsAfter(a, task, before.event_high, 3);
     try std.testing.expectEqual(2, events.len);
     const Event = native.testing.state.Event;
-    const message = (try contracts.decodeOwned(Event, a, events[0])).value;
+    const published = (try contracts.decodeOwned(Event, a, events[0])).value;
     const wake = (try contracts.decodeOwned(Event, a, events[1])).value;
-    try std.testing.expectEqual(.message_queued, message.kind);
-    try std.testing.expectEqual(message.revision, wake.revision);
+    try std.testing.expectEqual(.workspace, published.kind);
+    try std.testing.expectEqual(published.revision, wake.revision);
     try expectResidualWake(waiting, wake);
     const index = service.runnable.find(subject, 0) orelse return error.MissingRunnable;
     try std.testing.expect(index < service.runnable.len);
@@ -31872,6 +31943,65 @@ fn reconstructionStartChild(
     return child_id;
 }
 
+fn startResidualWaitTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    original: contracts.workspace.Ref,
+) ![32]u8 {
+    const input = try reconstructionValue(
+        Reconstruction.Types.ControllerInput,
+        service,
+        a,
+        task,
+        "wait-trial-input",
+        .{ .anchor = .{ .task = task }, .private = .{ .initial = .{ .items = &.{2} } } },
+    );
+    const started = try service.workspaceCommand(a, "wait-trial-start", task, .{
+        .work = .{ .start = .{
+            .program = original,
+            .input = .{ .reference = input },
+            .policy = .{ .stop = .terminal, .continuation = .owner_scheduled },
+            .trial = .{ .synthetic = .{
+                .responses = .{ .items = &.{} },
+                .live_inference = false,
+            } },
+        } },
+    });
+    try std.testing.expectEqual(.observed, started.disposition);
+    const parsed = (try native.json.parse(a, started.observation_json.bytes, .{})).value;
+    const work_ref = try native.values.fromJson(
+        contracts.workspace.Ref,
+        a,
+        native.json.get(parsed, "work").?,
+    );
+    const id = try nativeIdentity(work_ref);
+    service.runnable.remove(.{ .task = task, .work = id });
+    return id;
+}
+
+fn bindResidualWaitTarget(
+    service: anytype,
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    scenario: ReconstructionCase,
+    task: [16]u8,
+    original: contracts.workspace.Ref,
+    child_id: [32]u8,
+    child_watermark: u64,
+) !void {
+    if (scenario == .residual_wait_cancel or doubleYieldWait(scenario)) {
+        const trial_id = try startResidualWaitTrial(service, scratch, task, original);
+        var trial = try service.workspaceWork(a, task, trial_id);
+        defer trial.deinit();
+        ResidualWaitTarget.work = trial_id;
+        ResidualWaitTarget.after = trial.value.event_watermark;
+        return;
+    }
+    ResidualWaitTarget.work = child_id;
+    ResidualWaitTarget.after = child_watermark;
+}
+
 fn tracedControllerRuntime(
     service: anytype,
     owner: anytype,
@@ -32113,6 +32243,17 @@ fn reconstructionProgramsOwner(task_owner: anytype) !void {
     );
     defer child.deinit();
     try std.testing.expect(child.value.current_port != null);
+    if (service_owner.residual_wait.*) try bindResidualWaitTarget(
+        &service_owner.service.*,
+        service_owner.a.*,
+        service_owner.scratch.*,
+        service_owner.scenario.*,
+        task_owner.task.*,
+        task_owner.a_ref.*,
+        child_id,
+        child.value.event_watermark,
+    );
+    defer ResidualWaitTarget.work = null;
     try reconstructionPlacementOwner(.{
         .programs = &programs,
         .indexed_source = &indexed_source,
@@ -38197,6 +38338,30 @@ test "WORK-C07 E7 F16 residualCancellationPending retries paused residual when p
     try withContextOwner(checkResidualCancelLift);
 }
 
+fn seedReadyWork(
+    store: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+    ref: native.testing.state.Reference,
+) !contracts.workspace.Ref {
+    try store.createRecord(native.workspace.Work, "workspace_work", work_id, task, .{
+        .id = work_id,
+        .task = task,
+        .program = @splat(3),
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .completed,
+        .execution_revision = 1,
+        .control_revision = 1,
+        .schedule = .parked,
+        .policy = .{},
+        .event_watermark = 1,
+    });
+    return workspaceRef(a, .work, work_id);
+}
+
 fn checkParkedRootWakesWaitingResidual(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -38223,11 +38388,12 @@ fn checkParkedRootWakesWaitingResidual(fixture: anytype) !void {
         try store.database.run("INSERT INTO records VALUES('occurrence',?,?,?)", &.{
             .{ .blob = &wait_id }, .{ .blob = &task }, .{ .blob = &occ_ref.digest },
         });
+        const work_ref = try seedReadyWork(store, a, task, @splat(0x7c), stored);
         try store.createRecord(native.workspace.Wait, "workspace_wait", wait_id, task, .{
             .id = wait_id,
             .task = task,
             .request = stored,
-            .selection = .{ .works = .{ .items = &.{} }, .after = 0 },
+            .selection = .{ .works = .{ .items = &.{work_ref} }, .after = 0 },
         });
         var root = try store.decodedTask(a, task);
         defer root.deinit();
@@ -38235,8 +38401,6 @@ fn checkParkedRootWakesWaitingResidual(fixture: anytype) !void {
         parked.revision += 1;
         parked.schedule = .parked;
         parked.blocker = .publication_refused;
-        const msg_id: [32]u8 = @splat(0xaa);
-        parked.messages = .{ .items = &.{msg_id} };
         try store.putTask(parked, root.value.revision);
         try fixture.namespace.commit("test.e7-f18-seed");
         break :blk stored;
@@ -38310,11 +38474,12 @@ fn seedWaitingFixture(
     try store.database.run("INSERT INTO records VALUES('occurrence',?,?,?)", &.{
         .{ .blob = &ask_id }, .{ .blob = &task }, .{ .blob = &ask_ref.digest },
     });
+    const work_ref = try seedReadyWork(store, a, task, @splat(0x7d), stored);
     try store.createRecord(native.workspace.Wait, "workspace_wait", wait_id, task, .{
         .id = wait_id,
         .task = task,
         .request = stored,
-        .selection = .{ .works = .{ .items = &.{} }, .after = 0 },
+        .selection = .{ .works = .{ .items = &.{work_ref} }, .after = 0 },
     });
     var root = try store.decodedTask(a, task);
     defer root.deinit();
@@ -38323,8 +38488,6 @@ fn seedWaitingFixture(
     queued.schedule = .queued;
     queued.blocker = null;
     queued.current_occurrence = ask_id;
-    const msg_id: [32]u8 = @splat(0xbb);
-    queued.messages = .{ .items = &.{msg_id} };
     try store.putTask(queued, root.value.revision);
     try fixture.namespace.commit("test.e8-f11-seed");
     return stored;
@@ -39311,4 +39474,771 @@ fn e16AutomaticWorkLiveDropSuspend(fixture: anytype) !void {
 
 test "workspace commands E16 F3 automatic sliced work live drop on suspend survives fence" {
     try withContextOwner(e16AutomaticWorkLiveDropSuspend);
+}
+
+fn e17F10Contract(
+    scratch: std.mem.Allocator,
+    imports: *[4]contracts.controller.Signature,
+) !contracts.controller.Contract {
+    const reply_schema = try native.program_construction.controller.replySchema(
+        scratch,
+        try native.values.schemaBytes(Reconstruction.Response, scratch),
+    );
+    imports.* = .{
+        .{ .import = .deliberate, .payload = .{
+            .bytes = try native.values.schemaBytes(Reconstruction.Proposal, scratch),
+        }, .result = .{ .bytes = reply_schema }, .native_result = .{
+            .bytes = try native.values.schemaBytes(Reconstruction.Response, scratch),
+        } },
+        .{ .import = .snapshot, .payload = .{
+            .bytes = try native.values.schemaBytes(u64, scratch),
+        }, .result = .{ .bytes = try native.values.schemaBytes(void, scratch) } },
+        .{ .import = .inbox, .payload = .{
+            .bytes = try native.values.schemaBytes(void, scratch),
+        }, .result = .{ .bytes = try native.values.schemaBytes(CleanupInbox, scratch) } },
+        .{ .import = .workspace, .payload = .{
+            .bytes = try native.values.schemaBytes(contracts.workspace.Command, scratch),
+        }, .result = .{
+            .bytes = try native.values.schemaBytes(contracts.workspace.Reply, scratch),
+        } },
+    };
+    return .{
+        .result = .{ .bytes = try native.values.schemaBytes(Reconstruction.Output, scratch) },
+        .failure = .{ .bytes = try native.values.schemaBytes(void, scratch) },
+        .imports = .{ .items = imports },
+    };
+}
+
+fn e17F10InboxSuccessor(b: *source.Builder) !source.Module {
+    const original = try Reconstruction.controller(b, false, false);
+    const result = try contracts.schema(CleanupInbox, b);
+    const effect = try b.effect(.{
+        .identity = "controller/1/inbox",
+        .payload = original.failure,
+        .result = result,
+        .external = false,
+    });
+    const entry = &b.functions.items[@intCast(original.entry)];
+    const effects = try b.allocator().alloc(Id, entry.effects.len + 1);
+    @memcpy(effects[0..entry.effects.len], entry.effects);
+    effects[entry.effects.len] = effect;
+    entry.effects = effects;
+    entry.body = try b.bind(
+        try b.variable(result),
+        try b.term(.{ .perform = .{
+            .effect = effect,
+            .payload = try b.constant(void, {}),
+        } }),
+        entry.body.?,
+    );
+    return b.module(original.entry, original.failure);
+}
+
+fn e17F10BuildProgram(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    op: []const u8,
+    module: source.Module,
+    role: @FieldType(@FieldType(contracts.workspace.Program, "build"), "role"),
+) !contracts.workspace.Ref {
+    const text = try native.source_records.encode(a, module);
+    const built = try service.workspaceCommand(a, op, task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = text } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{} },
+            .role = role,
+        } },
+    });
+    try std.testing.expectEqual(.observed, built.disposition);
+    return built.program.?;
+}
+
+fn e17F10BuildWaitPrograms(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    child_id: [32]u8,
+    after: u64,
+    inbox_successor: bool,
+) ![4]contracts.workspace.Ref {
+    const wait_ref = try workspaceRef(a, .work, child_id);
+    const c1 = blk: {
+        var b = source.Builder.init(a);
+        defer b.deinit();
+        const mod = try Reconstruction.controllerWithCleanup(&b, true, true, .{
+            .work = .{ .wait = .{ .works = .{ .items = &.{wait_ref} }, .after = after } },
+        }, 0);
+        break :blk try e17F10BuildProgram(service, a, task, "f10-c1", mod, .controller);
+    };
+    const c2 = blk: {
+        var b = source.Builder.init(a);
+        defer b.deinit();
+        const mod = if (inbox_successor)
+            try e17F10InboxSuccessor(&b)
+        else
+            try Reconstruction.controller(&b, false, false);
+        break :blk try e17F10BuildProgram(service, a, task, "f10-c2", mod, .controller);
+    };
+    const conv_idx = blk: {
+        var b = source.Builder.init(a);
+        defer b.deinit();
+        const mod = try Reconstruction.converter(&b, true, .valid);
+        break :blk try e17F10BuildProgram(service, a, task, "f10-conv-idx", mod, .computation);
+    };
+    const conv_dir = blk: {
+        var b = source.Builder.init(a);
+        defer b.deinit();
+        const mod = try Reconstruction.converter(&b, false, .valid);
+        break :blk try e17F10BuildProgram(service, a, task, "f10-conv-dir", mod, .computation);
+    };
+    return .{ c1, c2, conv_idx, conv_dir };
+}
+
+fn expectNoResidualCancelOperation(
+    store: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !void {
+    var ops = try store.database.prepare(
+        "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.receipt WHERE p.task=?",
+        &.{.{ .blob = &task }},
+    );
+    defer ops.deinit();
+    while (try ops.step() == .row) {
+        const receipt = (try contracts.decodeOwned(
+            native.testing.state.Receipt,
+            a,
+            try ops.bytes(0),
+        )).value;
+        try std.testing.expect(!std.mem.startsWith(
+            u8,
+            receipt.client_operation_id.bytes,
+            "residual-cancel-",
+        ));
+    }
+}
+
+fn checkForgedResidualWaitInterrupted(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    residual_id: [32]u8,
+) !void {
+    const store = &service.namespace.store;
+    var replies = try store.database.prepare(
+        "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
+            "WHERE r.task=? AND r.kind='workspace_reply'",
+        &.{.{ .blob = &task }},
+    );
+    defer replies.deinit();
+    var target: ?native.workspace.ReplyObservation = null;
+    while (try replies.step() == .row) {
+        const obs = (try contracts.decodeOwned(
+            native.workspace.ReplyObservation,
+            a,
+            try replies.bytes(0),
+        )).value;
+        const raw = (try store.recordBytes(a, "occurrence", obs.id, task)) orelse continue;
+        const pending = (try contracts.decodeOwned(
+            native.testing.occurrence.Occurrence,
+            a,
+            raw,
+        )).value;
+        if (!contracts.eql(pending.residual, @as(?[32]u8, residual_id))) continue;
+        try std.testing.expect(obs.evidence == .read and obs.evidence.read == .wait);
+        try std.testing.expect(!obs.evidence.read.wait.interrupted);
+        const bound = (try data.invocation.decode(
+            data.invocation.Result,
+            a,
+            try store.acquiredObject(a, pending.state.admitted.reply.reply, null),
+        )).value;
+        const reply = (try contracts.decodeOwned(contracts.workspace.Reply, a, bound.value)).value;
+        try std.testing.expectEqual(.observed, reply.disposition);
+        const parsed = (try native.json.parse(a, reply.observation_json.bytes, .{})).value;
+        try std.testing.expect(parsed.object.get("ready").?.bool);
+        try std.testing.expect(!parsed.object.get("interrupted").?.bool);
+        target = obs;
+    }
+    var forged = target orelse return error.MissingResidualWaitReply;
+    forged.evidence.read.wait.interrupted = true;
+    try store.begin();
+    defer store.rollback();
+    const written = try store.putObject(
+        try contracts.encodeOwned(native.workspace.ReplyObservation, a, forged),
+    );
+    try store.database.run(
+        "UPDATE records SET body=? WHERE kind='workspace_reply' AND id=? AND task=?",
+        &.{ .{ .blob = &written.digest }, .{ .blob = &forged.id }, .{ .blob = &task } },
+    );
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, task));
+}
+
+fn e17F10RetireWaiting(
+    f: anytype,
+    a: std.mem.Allocator,
+    child_id: [32]u8,
+    after: u64,
+    inbox_successor: bool,
+) ![32]u8 {
+    const built = try e17F10BuildWaitPrograms(
+        f.service,
+        a,
+        f.task,
+        child_id,
+        after,
+        inbox_successor,
+    );
+    _ = try ChildResumeWait.adopt(f, "f10-adopt-1", .{ built[0], built[2], built[3] });
+    const second = try ChildResumeWait.adopt(f, "f10-adopt-2", .{ built[1], built[3], built[2] });
+    const res_id = second.residual orelse return error.MissingResidual;
+    for (0..64) |_| {
+        const current = try RetiredCleanup.read(f, res_id);
+        if (current.schedule == .parked and current.blocker == .waiting_workspace) return res_id;
+        try pumpCancellationSubject(f, a, res_id);
+    }
+    return error.MissingWorkspaceWait;
+}
+
+fn e17F10InboxScenario(f: anytype, a: std.mem.Allocator) !void {
+    const service = f.service;
+    const task = f.task;
+    var child_b = source.Builder.init(a);
+    defer child_b.deinit();
+    const prog = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child_b));
+    const child = try gcdWork(service, a, .{ .task = task, .program = prog }, "f10a-work");
+    const res_id = try e17F10RetireWaiting(f, a, child.id, child.event_watermark, true);
+    _ = try service.message(a, "f10a-msg-1", task, .{ .bytes = "for-successor" });
+    try std.testing.expectEqual(.waiting_workspace, (try RetiredCleanup.read(f, res_id)).blocker.?);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        (try service.task(a, task)).value.messages.items.len,
+    );
+    for (0..32) |_| {
+        if ((try service.task(a, task)).value.messages.items.len == 0) break;
+        try pumpCancellationSubject(f, a, null);
+    } else return error.SuccessorDidNotAcquireInbox;
+    try std.testing.expectEqual(.waiting_workspace, (try RetiredCleanup.read(f, res_id)).blocker.?);
+    _ = try service.message(a, "f10a-msg-2", task, .{ .bytes = "queued-at-wake" });
+    try std.testing.expectEqual(.waiting_workspace, (try RetiredCleanup.read(f, res_id)).blocker.?);
+    for (0..16) |step| {
+        const op = try std.fmt.allocPrint(a, "f10a-fin-{d}", .{step});
+        try pumpQuantum(service, a, task, child.id, op, 1048576);
+        if ((try service.workspaceWork(a, task, child.id)).value.outcome_kind == .completed) break;
+    } else return error.UnfinishedWork;
+    for (0..64) |_| {
+        if ((try RetiredCleanup.read(f, res_id)).outcome_kind == .cancelled) break;
+        const step = try service.pump(a);
+        if (step == .work) {
+            if (step.work.subject_residual != null)
+                try service.acquire(a, step.work, &.{})
+            else
+                try service.notSent(a, step.work);
+        }
+    } else return error.ResidualReadDidNotFinish;
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        (try service.task(a, task)).value.messages.items.len,
+    );
+    try service.validateWorkspace(a, task);
+    try checkForgedResidualWaitInterrupted(service, a, task, res_id);
+}
+
+fn e17F10PauseWorkOnCancel(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+) !native.workspace.Work {
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try controlWork(service, a, task, work_id, .{ .cancel = .{ .bytes = "stop" } }, "f10b-w-c1");
+    for (1..3) |attempt| {
+        const cur = (try service.workspaceWork(a, task, work_id)).value;
+        try awaitWorkRetry(service, cur);
+        faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        const op = try std.fmt.allocPrint(a, "f10b-w-a-{d}", .{attempt + 1});
+        try controlWork(service, a, task, work_id, .advance, op);
+    }
+    faults.* = .{};
+    const blocked = (try service.workspaceWork(a, task, work_id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    return blocked;
+}
+
+fn e17F10CancelScenario(f: anytype, a: std.mem.Allocator) !void {
+    const service = f.service;
+    const task = f.task;
+    var child_b = source.Builder.init(a);
+    defer child_b.deinit();
+    const prog = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child_b));
+    const started = try gcdWork(service, a, .{ .task = task, .program = prog }, "f10b-work");
+    const blocked = try e17F10PauseWorkOnCancel(service, a, task, started.id);
+    const res_id = try e17F10RetireWaiting(f, a, blocked.id, blocked.event_watermark, false);
+    const ctrl_before = (try RetiredCleanup.read(f, res_id)).control_revision;
+    _ = try service.requestCancel(a, "f10b-cancel-1", task, "stop");
+    for (0..128) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    } else return error.CancelLoopDidNotSettle;
+    try std.testing.expectEqual(.cancelled, (try service.task(a, task)).value.outcome_kind);
+    const still = try RetiredCleanup.read(f, res_id);
+    try std.testing.expectEqual(.parked, still.schedule);
+    try std.testing.expectEqual(.waiting_workspace, still.blocker.?);
+    try std.testing.expectEqual(ctrl_before, still.control_revision);
+    try expectNoResidualCancelOperation(&f.namespace.store, a, task);
+    _ = try service.requestCancel(a, "f10b-cancel-2", task, "retry");
+    for (0..128) |_| {
+        const done_work = (try service.workspaceWork(a, task, blocked.id)).value;
+        const done_res = try RetiredCleanup.read(f, res_id);
+        if (done_work.terminal() and done_res.outcome_kind == .cancelled) break;
+        const step = try service.pump(a);
+        if (step == .work) {
+            try std.testing.expect(step.work.subject_residual != null);
+            try service.acquire(a, step.work, &.{});
+        }
+    } else return error.ResidualReadDidNotFinish;
+    try std.testing.expectEqual(
+        .cancelled,
+        (try service.workspaceWork(a, task, blocked.id)).value.outcome_kind,
+    );
+    try expectNoResidualCancelOperation(&f.namespace.store, a, task);
+    try service.validateWorkspace(a, task);
+    try checkForgedResidualWaitInterrupted(service, a, task, res_id);
+}
+
+fn e17F10Serve(
+    a: std.mem.Allocator,
+    io: std.Io,
+    scratch: std.mem.Allocator,
+    handlers: native.Registry,
+    application: *native.discovery.Application,
+    assets: native.discovery.Assets,
+    inbox_case: bool,
+) !void {
+    var grants: [4]native.registry.Grant = undefined;
+    const profile = try reconstructionProfile(
+        scratch,
+        &grants,
+        handlers,
+        application.image_identity,
+    );
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var buf: [4096]u8 = undefined;
+    const len = try temp.dir.realPath(io, &buf);
+    var namespace = try native.Namespace.open(
+        a,
+        io,
+        try std.fmt.allocPrint(scratch, "{s}/state", .{buf[0..len]}),
+    );
+    defer support.expectCleanup(namespace.close());
+    var service = try native.tasks.Service(Reconstruction.Types).init(
+        a,
+        io,
+        &namespace,
+        assets,
+        application,
+        handlers,
+        profile,
+    );
+    defer support.expectCleanup(service.close(a));
+    const task = (try service.submit(scratch, "e17-f10-task", .{
+        .items = &.{ 2, 3, 107, 5 },
+    })).receipt.task;
+    const f = .{ .service = &service, .task = task, .scratch = scratch, .namespace = &namespace };
+    if (inbox_case) try e17F10InboxScenario(f, scratch) else try e17F10CancelScenario(f, scratch);
+}
+
+fn runE17F10(inbox_case: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var handlers = try reconstructionRegistry(a, .adopt_inbox, false);
+    defer handlers.deinit();
+    var imports: [4]contracts.controller.Signature = undefined;
+    const contract = try e17F10Contract(scratch, &imports);
+    var sb = source.Builder.init(a);
+    defer sb.deinit();
+    const original_source = try native.source_records.encode(
+        scratch,
+        try Reconstruction.controller(&sb, false, false),
+    );
+    var original = try reconstructionBuild(a, original_source, contract);
+    defer original.deinit();
+    const admitted = try data.program_image.Admitted.decode(a, original.image);
+    defer admitted.deinit();
+    var application = try reconstructionApplication(
+        a,
+        scratch,
+        original_source,
+        &original,
+        admitted.identity(),
+    );
+    defer application.deinit();
+    const manifest = try @import("native_test_support.zig").ownerManifest(
+        scratch,
+        original.image,
+        admitted.identity(),
+        "{}",
+    );
+    application.manifest = (try native.json.parse(scratch, manifest, .{})).value;
+    const assets: native.discovery.Assets = .{
+        .image = original.image,
+        .application = "{}",
+        .manifest = manifest,
+    };
+    try e17F10Serve(a, io, scratch, handlers, &application, assets, inbox_case);
+}
+
+test "workspace commands E17 F10 retired controller work wait ignores inbox and task cancel" {
+    try runE17F10(true);
+    try runE17F10(false);
+}
+
+const E17F20Hold = struct {
+    var active = false;
+
+    fn verdict(value: native.certification.Verdict) native.certification.Verdict {
+        if (!active) return value;
+        active = false;
+        return switch (value) {
+            .agreement => |agreed| .{ .incomplete = .{ .key = agreed.key, .reason = .capture } },
+            else => value,
+        };
+    }
+};
+
+fn e17F20ImportMarker(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    key: native.certification.Key,
+) !StagePublisher {
+    const store = &fixture.namespace.store;
+    const pub_work = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    try store.begin();
+    defer store.rollback();
+    try RequestStages.discardStaged(fixture.namespace, fixture.service.certifier, pub_work);
+    try RequestStages.importParked(a, store, task, &.{.{
+        .child = pub_work.child,
+        .key = key,
+    }});
+    try fixture.namespace.commit("test.e17-f20-marker");
+    try std.testing.expect(try RequestStages.present(store, pub_work));
+    try std.testing.expectEqualDeep(key, (try RequestStages.stagedKey(a, store, pub_work)).?);
+    try RequestStages.requireParked(a, store, task);
+    return pub_work;
+}
+
+fn e17F20ExpectPreservedUnsettled(
+    store: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    pub_work: StagePublisher,
+) !void {
+    try std.testing.expect(try RequestStages.present(store, pub_work));
+    try std.testing.expectEqual(null, try RequestStages.stagedKey(a, store, pub_work));
+    const raw = (try RequestStages.bytesFor(a, store, pub_work)) orelse return error.MissingStage;
+    try std.testing.expectEqual(@as(usize, 1), raw.len);
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        RequestStages.requireParked(a, store, task),
+    );
+}
+
+fn e17F20WorkCancel(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const seeded = try e16SetupSpinRequestWork(service, a, false);
+    const task = seeded.task;
+    const id = seeded.id;
+    try pumpQuantum(service, a, task, id, "f20a-stash", 1);
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "f20a-resume", task, parked.revision);
+    const reopened = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, reopened.cut.?.class);
+    try std.testing.expect(reopened.cut.?.reopens >= 1);
+    const owner = service.certifier.?;
+    owner.hold = true;
+    E17F20Hold.active = true;
+    owner.probe.verdict = E17F20Hold.verdict;
+    defer {
+        owner.hold = false;
+        owner.probe.verdict = null;
+        E17F20Hold.active = false;
+    }
+    try pumpQuantum(service, a, task, id, "f20a-hold", 1048576);
+    owner.hold = false;
+    owner.probe.verdict = null;
+    E17F20Hold.active = false;
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+    try std.testing.expectEqual(null, held.outer_operation);
+    try std.testing.expectEqual(null, held.cut.?.class);
+    try std.testing.expect(held.cut.?.reopens >= 1);
+    const key: native.certification.Key = .{ .origin = @splat(0x20), .issuer = 1, .sequence = 5 };
+    const pub_work = try e17F20ImportMarker(fixture, a, task, id, key);
+    _ = try service.workspaceControl(
+        a,
+        "f20a-cancel",
+        task,
+        id,
+        held.execution_revision,
+        held.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(held.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(null, after.blocker);
+    try e17F20ExpectPreservedUnsettled(&fixture.namespace.store, a, task, pub_work);
+    try service.validateWorkspace(a, task);
+}
+
+fn e17F20SetupHeldCancel(fixture: anytype) !struct {
+    task: [16]u8,
+    id: [32]u8,
+    held: native.workspace.Work,
+} {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "f20b-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const encoded = try native.source_records.encode(
+        a,
+        try @import("workspace_sources.zig").requestingDisposal(&b),
+    );
+    const built = try service.workspaceCommand(a, "f20b-build", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
+        } },
+    });
+    try std.testing.expectEqual(.observed, built.disposition);
+    const started_id = (try service.workspaceStart(
+        a,
+        "f20b-start",
+        task,
+        try nativeIdentity(built.program.?),
+        &.{},
+        .{},
+    )).receipt.workspace.?;
+    const started = (try service.workspaceWork(a, task, started_id)).value;
+    const owner = service.certifier.?;
+    owner.hold = true;
+    E17F20Hold.active = true;
+    owner.probe.verdict = E17F20Hold.verdict;
+    defer {
+        owner.hold = false;
+        owner.probe.verdict = null;
+        E17F20Hold.active = false;
+    }
+    _ = try service.workspaceControl(
+        a,
+        "f20b-cancel",
+        task,
+        started_id,
+        started.execution_revision,
+        started.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const held = (try service.workspaceWork(a, task, started_id)).value;
+    try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+    try std.testing.expect(held.cancellation != null and !held.cancellation_applied);
+    try std.testing.expectEqual(null, held.cut);
+    return .{ .task = task, .id = started_id, .held = held };
+}
+
+fn e17F20RequestCutAdvance(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const seeded = try e17F20SetupHeldCancel(fixture);
+    const task = seeded.task;
+    const id = seeded.id;
+    const held = seeded.held;
+    const key: native.certification.Key = .{ .origin = @splat(0x21), .issuer = 1, .sequence = 6 };
+    const pub_work = try e17F20ImportMarker(fixture, a, task, id, key);
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.Busy, .site = .capsule, .times = 1 };
+    const cut_reply = try service.workspaceCommand(a, "f20b-cut", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = held.execution_revision,
+                .control_revision = held.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    faults.* = .{};
+    try std.testing.expectEqual(.rejected, cut_reply.disposition);
+    const after_cut = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_incomplete, after_cut.blocker.?);
+    try std.testing.expectEqual(.transient, after_cut.cut.?.class.?);
+    try std.testing.expect(!after_cut.cut.?.cancel);
+    try std.testing.expect(try RequestStages.present(&fixture.namespace.store, pub_work));
+    try RequestStages.requireParked(a, &fixture.namespace.store, task);
+    try awaitWorkRetry(service, after_cut);
+    _ = try service.workspaceControl(
+        a,
+        "f20b-advance",
+        task,
+        id,
+        after_cut.execution_revision,
+        after_cut.control_revision,
+        .advance,
+    );
+    const after_adv = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(after_cut.execution_revision + 1, after_adv.execution_revision);
+    try std.testing.expectEqual(null, after_adv.blocker);
+    try e17F20ExpectPreservedUnsettled(&fixture.namespace.store, a, task, pub_work);
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands E17 F20 work cancel and refused request_cut preserve imported marker" {
+    try withContextOwner(e17F20WorkCancel);
+    try withContextOwner(e17F20RequestCutAdvance);
+}
+
+const E17F05Probe = struct {
+    var owner: ?*native.certification.Owner = null;
+    var pair: ?kosmos.Diagnostics.Certification.Pair = null;
+    var phase: u8 = 0;
+
+    fn releasing() anyerror!void {
+        const current = owner orelse return;
+        const target = pair orelse return;
+        if (phase == 0) {
+            current.namespace.fences.committed.?.commit(target);
+            phase = 1;
+            return;
+        }
+        phase = 2;
+        current.probe.releasing = null;
+        return error.OutOfMemory;
+    }
+};
+
+fn e17F05Run(fixture: anytype, guarded: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const seeded = try e16SetupSpinRequestWork(service, a, guarded);
+    const task = seeded.task;
+    const id = seeded.id;
+    try pumpQuantum(service, a, task, id, "e17-f05-park", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const before_op = if (guarded)
+        before.guard.?.reference_operation.?
+    else
+        before.outer_operation.?;
+    const armed_key = before_op.attempt.?.key;
+    const pair1 = try e16RewriteWorkAttempt(service, a, task, id, @splat(0x5c));
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    E17F05Probe.owner = service.certifier.?;
+    E17F05Probe.pair = pair1;
+    E17F05Probe.phase = 0;
+    service.certifier.?.probe.releasing = E17F05Probe.releasing;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        E17F05Probe.owner = null;
+        E17F05Probe.pair = null;
+    }
+    for (0..8) |step| {
+        const op = try std.fmt.allocPrint(a, "e17-f05-go-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+        if (E17F05Probe.phase == 2) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), fault.fired);
+    try std.testing.expectEqual(@as(u8, 2), E17F05Probe.phase);
+    fault.* = .{};
+    try e17F05FinishDeferred(
+        service,
+        a,
+        task,
+        id,
+        guarded,
+        before.execution_revision,
+        armed_key,
+        pair1,
+    );
+}
+
+fn e17F05FinishDeferred(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    guarded: bool,
+    before_rev: u64,
+    armed_key: native.certification.Key,
+    pair1: native.certification.Pair,
+) !void {
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(before_rev, held.execution_revision);
+    const pub_work = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    const pending = (try service.certifier.?.pendingDrop(pub_work)) orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, pending.dropped.?.key);
+    try std.testing.expect(pending.dropped.?.bytes > 0);
+    for (0..16) |step| {
+        const op = try std.fmt.allocPrint(a, "e17-f05-fin-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.execution_revision > before_rev) break;
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(pub_work));
+    try e16AssertWorkLiveDropSettled(service, a, task, id, guarded, before_rev, armed_key, pair1);
+}
+
+fn e17F05Unguarded(fixture: anytype) !void {
+    try e17F05Run(fixture, false);
+}
+
+fn e17F05Guarded(fixture: anytype) !void {
+    try e17F05Run(fixture, true);
+}
+
+test "workspace commands E17 F05 retained work restart drop survives deferred retry" {
+    try withContextOwner(e17F05Unguarded);
+    try withContextOwner(e17F05Guarded);
 }

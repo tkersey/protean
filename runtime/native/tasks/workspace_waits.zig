@@ -43,8 +43,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             selection: @FieldType(wc.Work, "wait"),
+            residual: bool,
         ) !bool {
             const selected = try selectedWorkReady(self, a, parent.id, selection);
+            if (residual) return selected;
             return selected or parent.messages.items.len != 0 or parent.cancellation != null;
         }
         fn selectedWorkReady(
@@ -93,7 +95,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!owned) continue;
                 } else if (!queue.awaits(subject, id)) continue;
                 if (start == wake.items.len and
-                    !try workspaceWaitReadyAt(self, a, parent, id, .all)) return false;
+                    !try workspaceWaitReadyAt(self, a, parent, id)) return false;
                 try wake.append(a, .{ .queue = queue, .subject = subject, .occurrence_id = id });
             }
             return start != wake.items.len;
@@ -135,7 +137,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!try prepareWakeups(self, a, parent.*, subject, current, owned, wake)) {
                     if (ownership != .restore) continue;
                     const ready = !owned and
-                        try workspaceWaitReadyAt(self, a, parent.*, current, .selected_work);
+                        try workspaceWaitReadyAt(self, a, parent.*, current);
                     if (ready or !self.runnable.awaits(subject, current)) try wake.append(a, .{
                         .queue = self.runnable,
                         .subject = subject,
@@ -155,7 +157,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             id: state.Digest,
-            source: enum { all, selected_work },
         ) !bool {
             const bytes = (try store(self).recordBytes(
                 a,
@@ -169,10 +170,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending = try Records.read(self, a, .occurrence, id, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready) return false;
-            return switch (source) {
-                .selected_work => selectedWorkReady(self, a, parent.id, waiting.value.selection),
-                .all => workspaceWaitReady(self, a, parent, waiting.value.selection),
-            };
+            return workspaceWaitReady(
+                self,
+                a,
+                parent,
+                waiting.value.selection,
+                pending.value.residual != null,
+            );
         }
         pub fn settleWorkspaceReply(
             self: *Self,

@@ -185,16 +185,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             operation_id: []const u8,
             request: state.Digest,
         ) !?Admission {
-            const client = replay(self, a, operation_id, request);
-            if (client) |saved| {
-                if (saved != null) return saved;
-            } else |err| {
-                if (err != error.OperationConflict) return err;
-            }
+            if (try replay(self, a, operation_id, request)) |saved| return saved;
             const prior = Records.issue(self, operation_id);
             defer self.owner_operation = prior;
-            if (try replay(self, a, operation_id, request)) |owner| return owner;
-            return client;
+            const owner = replay(self, a, operation_id, request) catch |err| switch (err) {
+                error.OperationConflict => return null,
+                else => return err,
+            };
+            if (owner) |saved| {
+                if (saved.receipt.method == .workspace and saved.receipt.workspace_kind == .view)
+                    return saved;
+                a.free(saved.receipt.client_operation_id.bytes);
+            }
+            return null;
         }
         fn replayContext(
             self: *Self,
@@ -472,7 +475,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
                 .page = .{},
             } } };
-            const basis_bytes = try workspaceReadBasis(self, a, parent, request, null);
+            const basis_bytes = try workspaceReadBasis(self, a, parent, request, null, false);
             defer a.free(basis_bytes);
             var basis = try contracts.decodeOwned(workspace.ReadObservation, a, basis_bytes);
             errdefer basis.deinit();

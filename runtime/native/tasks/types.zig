@@ -1327,6 +1327,7 @@ pub const GuardRetention = struct {
     candidate: ?[]const u8 = null,
     segment: ?kosmos.ExperimentSegment = null,
     reference: ?evaluator.Driver.Retained = null,
+    clear_drop: bool = false,
 };
 
 pub const PlacementPending = struct {

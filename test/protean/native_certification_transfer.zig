@@ -5692,3 +5692,551 @@ test "native_certification. E16 F4 terminal task forfeits non-cancelled work sel
     try expectHeldSelection(owner, task, k3, estimate);
     try site.namespace.commit("test.e16-f4-cancelled");
 }
+
+const RemoteSites = struct {
+    home_key: std.crypto.sign.Ed25519.KeyPair,
+    remote_key: std.crypto.sign.Ed25519.KeyPair,
+    home: p.Site,
+    remote: p.Site,
+
+    fn init(namespace_id: [32]u8) !RemoteSites {
+        const Key = std.crypto.sign.Ed25519.KeyPair;
+        const home_key = try Key.generateDeterministic(@splat(41));
+        const remote_key = try Key.generateDeterministic(@splat(42));
+        return .{
+            .home_key = home_key,
+            .remote_key = remote_key,
+            .home = .{ .key = home_key.public_key.toBytes(), .namespace = namespace_id },
+            .remote = .{ .key = remote_key.public_key.toBytes(), .namespace = @splat(0x52) },
+        };
+    }
+};
+
+fn awayWorkRow(
+    task: [16]u8,
+    id: [32]u8,
+    ref: native.testing.state.Reference,
+    outcome_kind: native.testing.state.Outcome,
+) native.workspace.Work {
+    return .{
+        .id = id,
+        .task = task,
+        .program = @splat(1),
+        .outer_operation = null,
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = outcome_kind,
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .parked,
+        .policy = .{},
+        .cancellation = null,
+        .event_watermark = 1,
+    };
+}
+
+fn seedAwayCarriedWork(
+    site: *Site,
+    task: [16]u8,
+    work_id: [32]u8,
+    key: certification.Key,
+    estimate: u64,
+    sites: RemoteSites,
+    create_controller: bool,
+) !native.testing.state.Reference {
+    const store = &site.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const ref = try store.putObject("e17-f11-work");
+    try store.createRecord(
+        native.workspace.Work,
+        "workspace_work",
+        work_id,
+        task,
+        awayWorkRow(task, work_id, ref, .yielded),
+    );
+    if (create_controller) {
+        const controller = p.Custody.initial(.{ .task = task }, sites.home);
+        try store.createRecord(p.Custody, "placement_custody", controller.id, task, controller);
+    }
+    var away = p.Custody.initial(.{ .task = task, .work = work_id }, sites.remote);
+    away.phase = .away;
+    away.epoch = 1;
+    try store.createRecord(p.Custody, "placement_custody", away.id, task, away);
+    const chosen: certification.Selection = .{ .key = key, .has_work = 1, .work = work_id };
+    var balance = try site.owner().ledger(task);
+    balance.earned = @max(balance.earned, 100 * std.time.ns_per_s);
+    balance.eligible = 1;
+    balance.selections +|= 1;
+    balance.outstanding = key;
+    balance.reserved = estimate;
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_selection),
+        &task,
+        std.mem.asBytes(&chosen),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.adaptive_arrival),
+        &task,
+        std.mem.asBytes(&key),
+    );
+    try store.putCertification(
+        @backingInt(certification.Kind.ledger),
+        &task,
+        std.mem.asBytes(&balance),
+    );
+    try site.namespace.commit("test.e17-f11-seed");
+    return ref;
+}
+
+fn putRemoteWorkReport(
+    site: *Site,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+    sites: RemoteSites,
+    op_name: []const u8,
+    observed_at: u64,
+    attempt: p.ObservedAttempt,
+) !void {
+    const store = &site.namespace.store;
+    const work_hex: [64]u8 = @splat('0');
+    const control: p.Control = .{
+        .subject = .{ .task = task, .work = work_id },
+        .controller = sites.home,
+        .controller_epoch = 0,
+        .executor = sites.remote,
+        .custody_epoch = 1,
+        .operation = .{ .bytes = op_name },
+        .command = .{ .inspect = .{ .work = .{ .kind = .work, .id = .{ .bytes = &work_hex } } } },
+    };
+    const report: p.Report = .{
+        .control = try p.digest(p.Control, a, control),
+        .executor = sites.remote,
+        .custody_epoch = 1,
+        .reply = .{ .disposition = .observed, .observation_json = .{ .bytes = "{}" } },
+        .work_state = .{
+            .observed_at = observed_at,
+            .execution_revision = 2,
+            .control_revision = 1,
+            .outcome = .yielded,
+            .cleanup_complete = false,
+            .cancellation = null,
+            .observed_attempt = attempt,
+        },
+    };
+    const id = p.controlId(control);
+    try store.begin();
+    defer store.rollback();
+    try store.createRecord(p.ControlRecord, "placement_control", id, task, .{
+        .id = id,
+        .task = task,
+        .control = try p.sign(p.Control, a, sites.home_key, control),
+        .report = try p.sign(p.Report, a, sites.remote_key, report),
+    });
+    try site.namespace.commit("test.e17-f11-report");
+}
+
+fn expectAdaptiveBusy(
+    site: *Site,
+    subject: certification.Subject,
+    pair: certification.Pair,
+) !void {
+    const owner = site.owner();
+    const certifier = owner.certifier();
+    const source = site.service.roots.source();
+    for (0..8) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        try std.testing.expectEqual(null, try owner.adaptive(subject, pair, 1, owner.now()));
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        const selected = try certifier.select(certifier.context, subject, pair, source);
+        try std.testing.expect(selected == .skipped);
+    }
+}
+
+fn expectAdaptiveReplaces(
+    site: *Site,
+    subject: certification.Subject,
+    pair: certification.Pair,
+    prior: certification.Key,
+) !certification.Key {
+    const owner = site.owner();
+    const certifier = owner.certifier();
+    const source = site.service.roots.source();
+    for (0..8) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        const picked = try certifier.select(certifier.context, subject, pair, source);
+        if (picked == .selected) {
+            try std.testing.expect(!Wire.eql(picked.selected, prior));
+            certifier.release.?(certifier.context, picked.selected);
+            return picked.selected;
+        }
+    }
+    return error.CarriedSelectionHeld;
+}
+
+test "native_certification. E17 F11 remote away carried work selection stays busy" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var site: Site = undefined;
+    try site.open(&fixture, "e17-f11", false);
+    defer site.close(&fixture);
+    const owner = site.owner();
+    owner.frozen = std.time.ns_per_s;
+    const task = try base.submit(&site.service, parent, "e17-f11", base.text("e17-f11"));
+    const pair = try eligibleRoot(&site);
+    const sites = try RemoteSites.init(site.namespace.identity);
+    const estimate = std.time.ns_per_ms;
+    const w1: [32]u8 = @splat(0xf1);
+    const s1: certification.Subject = .{ .task = task, .work = w1 };
+    const k1: certification.Key = .{ .issuer = 7, .sequence = 11, .origin = @splat(0x11) };
+    _ = try seedAwayCarriedWork(&site, task, w1, k1, estimate, sites, true);
+    try expectAdaptiveBusy(&site, s1, pair);
+    try expectHeldSelection(owner, task, k1, estimate);
+    try putRemoteWorkReport(&site, a, task, w1, sites, "op-open", 2, .{ .open = k1 });
+    try expectAdaptiveBusy(&site, s1, pair);
+    try expectHeldSelection(owner, task, k1, estimate);
+    try putRemoteWorkReport(&site, a, task, w1, sites, "op-none", 3, .none);
+    const k2 = try expectAdaptiveReplaces(&site, s1, pair, k1);
+    try std.testing.expectEqual(k2, (try owner.selection(task)).?.key);
+    const w2: [32]u8 = @splat(0xf2);
+    const s2: certification.Subject = .{ .task = task, .work = w2 };
+    const k3: certification.Key = .{ .issuer = 7, .sequence = 13, .origin = @splat(0x13) };
+    const ref2 = try seedAwayCarriedWork(&site, task, w2, k3, estimate, sites, false);
+    try expectAdaptiveBusy(&site, s2, pair);
+    try expectHeldSelection(owner, task, k3, estimate);
+    {
+        try site.namespace.store.begin();
+        defer site.namespace.store.rollback();
+        try site.namespace.store.putTurnRecord(
+            native.workspace.Work,
+            "workspace_work",
+            w2,
+            task,
+            awayWorkRow(task, w2, ref2, .completed),
+        );
+        try site.namespace.commit("test.e17-f11-term");
+    }
+    const k4 = try expectAdaptiveReplaces(&site, s2, pair, k3);
+    try std.testing.expectEqual(k4, (try owner.selection(task)).?.key);
+}
+
+fn selectShelvedWorkKey(
+    owner: *certification.Owner,
+    subject: certification.Subject,
+    pair: certification.Pair,
+    estimate: u64,
+) !certification.Key {
+    for (0..8) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        if (try owner.adaptive(subject, pair, estimate, owner.now())) |key| return key;
+    }
+    return error.NoSelection;
+}
+
+fn openWorkRowPair(
+    task: [16]u8,
+    id: [32]u8,
+    ref: native.testing.state.Reference,
+    key: certification.Key,
+    pair: certification.Pair,
+    cancellation: ?native.testing.state.Reason,
+) native.workspace.Work {
+    var row = openWorkRow(task, id, ref, key, cancellation);
+    row.outer_operation.?.attempt.?.artifact = pair.artifact;
+    row.outer_operation.?.attempt.?.compiler = pair.compiler;
+    row.outer_operation.?.attempt.?.code = pair.code;
+    return row;
+}
+
+fn seedShelvedWork(
+    site: *Site,
+    task: [16]u8,
+    work_id: [32]u8,
+    pair: certification.Pair,
+    estimate: u64,
+    cancellation: ?native.testing.state.Reason,
+) !certification.Key {
+    const owner = site.owner();
+    const subject: certification.Subject = .{ .task = task, .work = work_id };
+    const key = try selectShelvedWorkKey(owner, subject, pair, estimate);
+    try std.testing.expectEqual(
+        certification.request_stage.Role.work,
+        site.namespace.custody.get(key).?,
+    );
+    const store = &site.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const ref = try store.putObject("e17-f13-work");
+    try store.createRecord(
+        native.workspace.Work,
+        "workspace_work",
+        work_id,
+        task,
+        openWorkRowPair(task, work_id, ref, key, pair, cancellation),
+    );
+    try site.namespace.commit("test.e17-f13-seed");
+    return key;
+}
+
+fn expectFencedShelvedForfeits(
+    site: *Site,
+    task: [16]u8,
+    subject: certification.Subject,
+    k1: certification.Key,
+    live_pair: certification.Pair,
+    estimate: u64,
+) !void {
+    const owner = site.owner();
+    const store = &site.namespace.store;
+    try std.testing.expect(site.namespace.custody.contains(k1));
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.pruneSelection(task);
+        try expectForfeitedSelection(owner, task);
+    }
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.retireAttempt(subject, k1);
+        try expectForfeitedSelection(owner, task);
+    }
+    try expectHeldSelection(owner, task, k1, estimate);
+    const k1_next = for (0..8) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        if (try owner.adaptive(subject, live_pair, 1, owner.now())) |next| break next;
+    } else return error.CarriedSelectionHeld;
+    try std.testing.expect(!Wire.eql(k1_next, k1));
+}
+
+test "native_certification. E17 F13 shelved committed work custody forfeits on close and fence" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var site: Site = undefined;
+    try site.open(&fixture, "e17-f13", false);
+    defer site.close(&fixture);
+    const owner = site.owner();
+    const store = &site.namespace.store;
+    owner.frozen = std.time.ns_per_s;
+    const estimate = std.time.ns_per_ms;
+    var fenced_pair = any_pair;
+    fenced_pair.compiler = @splat(0xa1);
+    var live_pair = any_pair;
+    live_pair.compiler = @splat(0xa2);
+    const t1 = try base.submit(&site.service, parent, "e17-f13-a", base.text("e17-f13-a"));
+    const w1: [32]u8 = @splat(0xd1);
+    const s1: certification.Subject = .{ .task = t1, .work = w1 };
+    const k1 = try seedShelvedWork(&site, t1, w1, fenced_pair, estimate, null);
+    for (0..4) |_| {
+        owner.frozen = owner.now() + 100 * std.time.ns_per_s;
+        try std.testing.expectEqual(null, try owner.adaptive(s1, live_pair, 1, owner.now()));
+    }
+    try site.fence(fenced_pair, .{ .issuer = 1, .sequence = 1, .step = 1, .field = 1 });
+    try expectFencedShelvedForfeits(&site, t1, s1, k1, live_pair, estimate);
+    const t2 = try base.submit(&site.service, parent, "e17-f13-b", base.text("e17-f13-b"));
+    const w2: [32]u8 = @splat(0xd2);
+    const k2 = try seedShelvedWork(&site, t2, w2, live_pair, estimate, null);
+    {
+        try store.begin();
+        defer store.rollback();
+        try completeTaskRecord(&site, parent, t2);
+        try owner.close(t2);
+        try site.namespace.commit("test.e17-f13-close");
+    }
+    try std.testing.expect(site.namespace.custody.contains(k2));
+    try expectForfeitedSelection(owner, t2);
+    try std.testing.expectEqual(@as(u64, 1), (try owner.ledger(t2)).closed);
+    const t3 = try base.submit(&site.service, parent, "e17-f13-c", base.text("e17-f13-c"));
+    const w3: [32]u8 = @splat(0xd3);
+    const reason: native.testing.state.Reason = .{ .bytes = "stop" };
+    const k3 = try seedShelvedWork(&site, t3, w3, live_pair, estimate, reason);
+    try store.begin();
+    defer store.rollback();
+    try completeTaskRecord(&site, parent, t3);
+    try owner.pruneSelection(t3);
+    try owner.close(t3);
+    try site.namespace.commit("test.e17-f13-cancelled");
+    try std.testing.expect(site.namespace.custody.contains(k3));
+    try expectHeldSelection(owner, t3, k3, estimate);
+}
+
+fn expectOverflowMatches(
+    site: *Site,
+    a: std.mem.Allocator,
+    pair: certification.Pair,
+    ordinal: u64,
+    key: certification.Key,
+    bytes: u64,
+) !void {
+    const id = certification.Overflow.id(.of(pair), ordinal);
+    const raw = try site.namespace.store.certification(
+        a,
+        @backingInt(certification.Kind.overflow),
+        &id,
+    ) orelse return error.MissingOverflow;
+    defer a.free(raw);
+    try std.testing.expectEqual(@sizeOf(certification.Overflow), raw.len);
+    const row = std.mem.bytesToValue(certification.Overflow, raw);
+    try std.testing.expectEqual(key, row.key);
+    try std.testing.expectEqual(bytes, row.bytes);
+}
+
+fn settlePendingDropCases(
+    site: *Site,
+    parent: std.mem.Allocator,
+    a: std.mem.Allocator,
+    pub_work: certification.request_stage.Publisher,
+    pair: certification.Pair,
+) !void {
+    const owner = site.owner();
+    const store = &site.namespace.store;
+    const source = site.service.roots.source();
+    const k2 = try owner.lease();
+    const drop2: native.evaluator.Omission = .{
+        .pair = pair,
+        .reason = .unpaired_drop,
+        .dropped = .{ .key = k2, .bytes = 88 },
+    };
+    try owner.persistPendingDrop(pub_work, drop2);
+    const captured = try base.armedRecord(a, owner, source, k2);
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.settlePublication(pub_work, 3, .{
+            .pair = pair,
+            .attempt = .{ .key = k2, .pair = pair, .record = captured },
+        }, source, null);
+        try site.namespace.commit("test.e17-drop-captured");
+    }
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    try std.testing.expectEqual(@as(u64, 1), (try owner.pairState(pair)).overflow);
+    try owner.persistPendingDrop(pub_work, drop2);
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.settleTurn(
+            pub_work,
+            4,
+            .{ .missing = .{ .pair = pair, .reason = .evidence_unavailable } },
+            source.image.digest,
+            .release,
+        );
+        try site.namespace.commit("test.e17-drop-refusal");
+    }
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    const after_ref = try owner.pairState(pair);
+    try std.testing.expectEqual(@as(u64, 2), after_ref.overflow);
+    try expectOverflowMatches(site, parent, pair, after_ref.ordinal, k2, 88);
+    {
+        try store.begin();
+        defer store.rollback();
+        const bad: [48 + 96 + 16]u8 = @splat(0xff);
+        try store.putCertification(
+            @backingInt(certification.Kind.pending_drop),
+            &pub_work.task,
+            &bad,
+        );
+        try std.testing.expectError(
+            error.CorruptState,
+            owner.pendingDrop(.{ .task = pub_work.task }),
+        );
+    }
+}
+
+test "native_certification. E17 pending_drop lifecycle and settlement" {
+    const parent = std.testing.allocator;
+    var fixture: Fixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    var site: Site = undefined;
+    try site.open(&fixture, "e17-drop", false);
+    defer site.close(&fixture);
+    const owner = site.owner();
+    const store = &site.namespace.store;
+    const task = try base.submit(&site.service, parent, "e17-drop", base.text("e17-drop"));
+    const pair = try eligibleRoot(&site);
+    const pub_root: certification.request_stage.Publisher = .{ .task = task };
+    const w1: [32]u8 = @splat(0xc1);
+    const pub_work = certification.request_stage.Publisher.of(
+        .{ .task = task, .work = w1 },
+        .work,
+    );
+    const k1 = try owner.lease();
+    const drop1: native.evaluator.Omission = .{
+        .pair = pair,
+        .reason = .evidence_unavailable,
+        .dropped = .{ .key = k1, .bytes = 77 },
+    };
+    try owner.persistPendingDrop(pub_root, .{ .pair = pair, .reason = .evidence_unavailable });
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_root));
+    try owner.persistPendingDrop(pub_root, drop1);
+    try std.testing.expectEqualDeep(drop1, (try owner.pendingDrop(pub_root)).?);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    const source = site.service.roots.source();
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.settlePublication(pub_root, 1, null, source, null);
+        try site.namespace.commit("test.e17-drop-base");
+    }
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_root));
+    try std.testing.expectEqual(@as(u64, 0), (try owner.pairState(pair)).overflow);
+    try owner.persistPendingDrop(pub_work, drop1);
+    {
+        try store.begin();
+        defer store.rollback();
+        try owner.settlePublication(
+            pub_work,
+            2,
+            .{ .pair = pair, .attempt = null },
+            source,
+            null,
+        );
+        try site.namespace.commit("test.e17-drop-missing");
+    }
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    const after_pub = try owner.pairState(pair);
+    try std.testing.expectEqual(@as(u64, 1), after_pub.overflow);
+    try expectOverflowMatches(&site, parent, pair, after_pub.ordinal, k1, 77);
+    try settlePendingDropCases(&site, parent, a, pub_work, pair);
+    try expectPendingDropRestore(owner, pub_root, pair, drop1, k1);
+}
+
+fn expectPendingDropRestore(
+    owner: *certification.Owner,
+    pub_root: certification.request_stage.Publisher,
+    pair: certification.Pair,
+    drop1: native.evaluator.Omission,
+    k1: certification.Key,
+) !void {
+    try owner.persistPendingDrop(pub_root, drop1);
+    try owner.syncPendingDrop(pub_root, null, true);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_root));
+    var other_pair = pair;
+    other_pair.compiler[0] ^= 1;
+    const base_res = certification.Owner.restoreOmission(null, null, drop1).?;
+    try std.testing.expectEqual(.unpaired_drop, base_res.reason);
+    try std.testing.expectEqualDeep(drop1.dropped, base_res.dropped);
+    const pair_res = certification.Owner.restoreOmission(
+        null,
+        .{ .pair = other_pair, .reason = .evidence_unavailable },
+        drop1,
+    ).?;
+    try std.testing.expectEqualDeep(other_pair, pair_res.pair);
+    try std.testing.expectEqual(.evidence_unavailable, pair_res.reason);
+    try std.testing.expectEqualDeep(drop1.dropped, pair_res.dropped);
+    const saved_res = certification.Owner.restoreOmission(
+        .{ .pair = other_pair, .reason = .unpaired_drop, .dropped = .{ .key = k1, .bytes = 5 } },
+        null,
+        drop1,
+    ).?;
+    try std.testing.expectEqual(@as(u64, 5), saved_res.dropped.?.bytes);
+}

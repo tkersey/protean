@@ -19876,3 +19876,353 @@ test "native_certification. E9 F6 RequestHolds.comparingRoot covers boot and ret
     try held.namespace.commit("test.e9-f6-bump");
     try std.testing.expect(!store.request_holds.comparingRoot(task));
 }
+
+const E17F01Fence = struct {
+    var owner: ?*certification.Owner = null;
+    var pair: ?certification.Pair = null;
+    var key: ?certification.Key = null;
+    var fired = false;
+
+    fn onKey(observed: certification.Key, event: evaluator.KeyEvent) void {
+        if (fired or event != .hand) return;
+        const wanted = key orelse return;
+        if (!contracts.eql(observed, wanted)) return;
+        const current = owner orelse return;
+        const target = pair orelse return;
+        current.namespace.fences.committed.?.commit(target);
+        fired = true;
+    }
+};
+
+fn e17TamperCandidateSegment(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+) !void {
+    const store = &service.namespace.store;
+    var row = (try service.workspaceWork(a, started.task, started.work)).value;
+    row.guard.?.candidate_segment.?.guest_work += 1;
+    try store.begin();
+    defer store.rollback();
+    try store.putTurnRecord(
+        native.workspace.Work,
+        "workspace_work",
+        started.work,
+        started.task,
+        row,
+    );
+    try service.namespace.commit("test.e17-f01-tamper");
+}
+
+const E17WorkOmitted = struct {
+    rows: usize = 0,
+    bytes: u64 = 0,
+    outcome: ?certification.Outcome = null,
+    key: ?certification.Key = null,
+};
+
+fn e17WorkOverflowRows(
+    store: *Store,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+) !E17WorkOmitted {
+    var found: E17WorkOmitted = .{};
+    const kind = @backingInt(certification.Kind.overflow);
+    for (try store.certifications(a, kind)) |raw| {
+        const row = std.mem.bytesToValue(certification.Overflow, raw);
+        if (!contracts.eql(row.task, task) or row.has_work == 0 or
+            !contracts.eql(row.work, work_id)) continue;
+        found.rows += 1;
+        found.bytes = row.bytes;
+        found.outcome = row.outcome;
+        found.key = row.key;
+    }
+    return found;
+}
+
+fn e17F01FencedAndMiscompiled(miscompiled: bool) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    const suspended = try suspendGuardReference(&service, a, started);
+    const attempt = suspended.guard.?.reference_operation.?.attempt.?;
+    const pair: certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try e17TamperCandidateSegment(&service, a, started);
+    const opens_before = service.scheduling.resident_opens;
+    const prior_pubs = (try owner.pairState(pair)).publications;
+    if (miscompiled) {
+        owner.probe.verdict = mismatched;
+    } else {
+        E17F01Fence.owner = owner;
+        E17F01Fence.pair = pair;
+        E17F01Fence.key = attempt.key;
+        E17F01Fence.fired = false;
+        evaluator.key_observer = E17F01Fence.onKey;
+    }
+    defer {
+        owner.probe.verdict = null;
+        evaluator.key_observer = null;
+        E17F01Fence.owner = null;
+        E17F01Fence.pair = null;
+        E17F01Fence.key = null;
+    }
+    const after = try pumpGuarded(&service, a, started, "e17-f01-ref", 1048576);
+    if (!miscompiled) try std.testing.expect(E17F01Fence.fired);
+    if (miscompiled) try std.testing.expect(try owner.fenced(pair));
+    try std.testing.expect(service.scheduling.resident_opens > opens_before);
+    try std.testing.expectEqual(prior_pubs, (try owner.pairState(pair)).publications);
+    try std.testing.expectEqual(.diverged, after.guard.?.disposition);
+}
+
+fn e17F01RefusableCut() !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    _ = try suspendGuardReference(&service, a, started);
+    try e17TamperCandidateSegment(&service, a, started);
+    evaluator.outcomes = .{ .kind = .undecodable, .times = 1 };
+    defer evaluator.outcomes = .{};
+    const after = try pumpGuarded(&service, a, started, "e17-f01-refuse", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.outcomes.fired);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try std.testing.expectEqual(.incomplete, after.guard.?.disposition);
+    try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+}
+
+fn e17F01DivergeDropAcrossUnguard() !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    const suspended = try suspendGuardReference(&service, a, started);
+    const armed_key = suspended.guard.?.reference_operation.?.attempt.?.key;
+    try e17TamperCandidateSegment(&service, a, started);
+    evaluator.kosmos_refusals = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const diverged = try pumpGuarded(&service, a, started, "e17-f01-drop", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    evaluator.kosmos_refusals = .{};
+    try std.testing.expectEqual(.diverged, diverged.guard.?.disposition);
+    const publisher = certification.request_stage.Publisher.of(
+        .{ .task = started.task, .work = started.work },
+        .work,
+    );
+    const saved = ((try owner.pendingDrop(publisher)) orelse
+        return error.MissingPendingDrop).dropped orelse return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, saved.key);
+    try std.testing.expect(saved.bytes > 0);
+    const pre = try e17WorkOverflowRows(&namespace.store, a, started.task, started.work);
+    try std.testing.expectEqual(@as(usize, 0), pre.rows);
+    _ = try service.workspaceGuard(a, "e17-f01-unguard", started.task, .{ .unguard = .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, started.work),
+            .execution_revision = diverged.execution_revision,
+            .control_revision = diverged.control_revision,
+        },
+        .guard_revision = diverged.guard.?.revision,
+    } });
+    try std.testing.expect(try owner.pendingDrop(publisher) != null);
+    const unguarded = (try service.workspaceWork(a, started.task, started.work)).value;
+    _ = try service.workspaceControl(
+        a,
+        "e17-f01-advance",
+        started.task,
+        started.work,
+        unguarded.execution_revision,
+        unguarded.control_revision,
+        .advance,
+    );
+    for (0..32) |_| {
+        const cur = (try service.workspaceWork(a, started.task, started.work)).value;
+        if (cur.execution_revision > suspended.execution_revision) break;
+        _ = try service.pump(a);
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(null, try owner.pendingDrop(publisher));
+    const post = try e17WorkOverflowRows(&namespace.store, a, started.task, started.work);
+    try std.testing.expectEqual(@as(usize, 1), post.rows);
+    try std.testing.expectEqual(.publication, post.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, post.key.?);
+    try std.testing.expectEqual(saved.bytes, post.bytes);
+    try workspace_support.expectKeyLinearity(&service, a);
+}
+
+test "native_certification. E17 F01 guard divergence gates fenced and miscompiled references" {
+    try e17F01FencedAndMiscompiled(false);
+    try e17F01FencedAndMiscompiled(true);
+    try e17F01RefusableCut();
+    try e17F01DivergeDropAcrossUnguard();
+}
+
+const E17F18Defer = struct {
+    var fired = false;
+
+    fn deferOnce(
+        owner: *certification.Owner,
+        _: certification.Subject,
+        _: certification.Certified,
+    ) anyerror!void {
+        owner.probe.comparing = null;
+        fired = true;
+        return error.Busy;
+    }
+};
+
+fn e17HoldDeferredCancel(service: *OwnerService, a: std.mem.Allocator) !native.workspace.Work {
+    const owner = service.certifier.?;
+    const task = (try service.submit(a, "e17-f18-parent", .{ 25, 5 })).receipt.task;
+    var builder = horos.source.Builder.init(a);
+    defer builder.deinit();
+    const module = try workspace_sources.requestingDisposal(&builder);
+    const encoded = try native.source_records.encode(a, module);
+    const built = try service.workspaceCommand(a, "e17-f18-build", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
+        } },
+    });
+    const program = try workspace_support.nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(a, "e17-f18-start", task, program, &.{}, .{});
+    const id = started.receipt.workspace.?;
+    const work = (try service.workspaceWork(a, task, id)).value;
+    owner.hold = true;
+    E17F18Defer.fired = false;
+    owner.probe.comparing = E17F18Defer.deferOnce;
+    defer owner.probe.comparing = null;
+    _ = try service.workspaceControl(
+        a,
+        "e17-f18-cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "cancel" } },
+    );
+    try std.testing.expect(E17F18Defer.fired);
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null and !held.cancellation_applied);
+    try std.testing.expectEqual(null, held.outer_operation);
+    return held;
+}
+
+fn e17F18TriggerRefusedCut(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    held: native.workspace.Work,
+    rows: []const []const u8,
+) !native.workspace.Work {
+    const kind = @backingInt(certification.Kind.request_stage);
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .site = .capsule, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const reply = try service.workspaceCommand(a, "e17-f18-cut", held.task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspace_support.workspaceRef(a, .work, held.id),
+                .execution_revision = held.execution_revision,
+                .control_revision = held.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    evaluator.kosmos_refusals = .{};
+    const refused = (try service.workspaceWork(a, held.task, held.id)).value;
+    try std.testing.expectEqual(.certification_deferred, refused.blocker.?);
+    try std.testing.expect(!refused.cut.?.cancel);
+    try std.testing.expectEqualDeep(rows, try service.namespace.store.certifications(a, kind));
+    return refused;
+}
+
+fn e17F18RefusedRequestCutKeepsStage(use_advance: bool) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const held = try e17HoldDeferredCancel(&service, a);
+    const stage = certification.request_stage;
+    const subject: certification.Subject = .{ .task = held.task, .work = held.id };
+    var prior = (try stage.load(a, &namespace.store, subject)).?;
+    defer prior.deinit();
+    const key_k = prior.value.key.?;
+    const kind = @backingInt(certification.Kind.request_stage);
+    const rows = try namespace.store.certifications(a, kind);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    const refused = try e17F18TriggerRefusedCut(&service, a, held, rows);
+    try waitForWork(&service, refused);
+    hold_comparisons = 0;
+    observeComparison(service.certifier.?);
+    service.certifier.?.probe.verdict = trackComparison;
+    defer service.certifier.?.probe.verdict = null;
+    if (use_advance) {
+        _ = try service.workspaceControl(
+            a,
+            "e17-f18-adv",
+            held.task,
+            held.id,
+            refused.execution_revision,
+            refused.control_revision,
+            .advance,
+        );
+    } else {
+        for (0..32) |_| {
+            _ = try service.pump(a);
+            const cur = (try service.workspaceWork(a, held.task, held.id)).value;
+            if (cur.execution_revision > held.execution_revision) break;
+        } else return error.UnfinishedWork;
+    }
+    const completed = (try service.workspaceWork(a, held.task, held.id)).value;
+    try std.testing.expectEqual(held.execution_revision + 1, completed.execution_revision);
+    try std.testing.expectEqual(held.control_revision, completed.control_revision);
+    try std.testing.expect(completed.cancellation_applied);
+    try std.testing.expectEqual(.requested, completed.outcome_kind);
+    try std.testing.expectEqual(@as(u64, 1), hold_comparisons);
+    try std.testing.expectEqualDeep(key_k, compared_key.?);
+    try std.testing.expectEqual(@as(usize, 0), (try namespace.store.certifications(a, kind)).len);
+    try service.validateWorkspace(a, held.task);
+}
+
+test "native_certification. E17 F18 refused request_cut keeps deferred stage on retry" {
+    try e17F18RefusedRequestCutKeepsStage(false);
+    try e17F18RefusedRequestCutKeepsStage(true);
+}

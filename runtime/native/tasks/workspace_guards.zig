@@ -6,6 +6,8 @@ const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
 const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
+const certification = @import("../certification.zig");
+const cuts = @import("certified_publication.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
@@ -66,6 +68,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const Realization = @import("workspace_realization.zig").Operations(Types, Self);
+        fn applyGuardCommand(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: *workspace.Work,
+            command: @FieldType(workspace.GuardRequest, "command"),
+        ) !?evaluator.Omission {
+            switch (command) {
+                .guard => |selection| {
+                    if (work.cancellation != null) return error.InvalidState;
+                    if (work.guard != null) return error.GuardAlreadyActive;
+                    if (selection.realization_revision != work.realization_revision)
+                        return error.StaleRevision;
+                    work.guard = try workspaceGuardBinding(self, a, work.*, selection.candidate);
+                    return null;
+                },
+                .unguard => |selection| {
+                    const guard = work.guard orelse return error.GuardUnavailable;
+                    if (selection.guard_revision != guard.revision) return error.StaleRevision;
+                    const drop = if (guard.reference_operation) |pending|
+                        pending.droppedOmission()
+                    else
+                        null;
+                    work.floor =
+                        try Refusals.floorOf(self, a, work.floor, guard.reference_operation);
+                    work.guard = null;
+                    return drop;
+                },
+            }
+        }
         pub fn workspaceGuard(
             self: *Self,
             a: std.mem.Allocator,
@@ -73,11 +104,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             command: @FieldType(workspace.GuardRequest, "command"),
         ) !Admission {
-            const request =
-                try operation(workspace.GuardRequest, a, .{
-                    .task = task_id,
-                    .command = command,
-                });
+            const request = try operation(workspace.GuardRequest, a, .{
+                .task = task_id,
+                .command = command,
+            });
             if (try replay(self, a, operation_id, request)) |prior| return prior;
             var parent = try self.task(a, task_id);
             defer parent.deinit();
@@ -90,32 +120,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer work.deinit();
             if (command == .guard and (work.value.terminal() or work.value.outer_operation != null))
                 return error.GuestCutUnavailable;
-            switch (command) {
-                .guard => |selection| {
-                    if (work.value.cancellation != null) return error.InvalidState;
-                    if (work.value.guard != null) return error.GuardAlreadyActive;
-                    if (selection.realization_revision != work.value.realization_revision)
-                        return error.StaleRevision;
-                    work.value.guard =
-                        try workspaceGuardBinding(self, a, work.value, selection.candidate);
-                },
-                .unguard => |selection| {
-                    const guard = work.value.guard orelse return error.GuardUnavailable;
-                    if (selection.guard_revision != guard.revision) return error.StaleRevision;
-                    work.value.floor = try Refusals.floorOf(
-                        self,
-                        a,
-                        work.value.floor,
-                        guard.reference_operation,
-                    );
-                    work.value.guard = null;
-                },
-            }
+            const unguard_drop = try applyGuardCommand(self, a, &work.value, command);
             work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
             work.value.event_watermark = try std.math.add(u64, parent.value.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
             const id = work.value.id;
+            if (unguard_drop) |report| if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = task_id, .work = id },
+                    .work,
+                );
+                try owner.stagePendingDrop(publisher, report);
+            };
             try writeWorkspaceWork(self, &work.value, .replace);
             const publication: workspace.PublicationCommand = switch (command) {
                 .guard => |selection| .{ .guard = selection },
@@ -773,11 +790,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .observation = try store(self).putObject(segment.observation),
                 .guest_work = segment.guest_work,
             };
+            var clear_drop = retained.clear_drop;
             if (retained.reference) |image| {
                 _ = try store(self).putObject(image.code);
                 const capsule = try store(self).putObject(image.capsule);
                 work.floor = null;
                 const attempt = image.attempt();
+                if (attempt != null) clear_drop = true;
                 const dependencies = try capsuleDependencies(a, image.capsule);
                 errdefer a.free(dependencies);
                 guard.reference_operation = .{
@@ -791,6 +810,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 };
                 try Refusals.progressTurn(self, a, .{ .work = &work }, image.capsule);
             }
+            if (clear_drop) if (self.certifier) |owner| try owner.clearPendingDrop(
+                certification.request_stage.Publisher.of(
+                    .{ .task = work.task, .work = work.id },
+                    .work,
+                ),
+            );
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,
             );
@@ -824,7 +849,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var latest = parent;
             const driver = try workspaceResident(self, a, &latest, provisional);
             errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
-            if (issued.dropped) |saved| if (!driver.advancing()) try driver.carryDropped(saved);
             const started = std.Io.Clock.awake.now(self.io);
             const refuse = Execution.refuseWork;
             if (guard.reference_operation == null or !driver.advancing())
@@ -881,36 +905,87 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = initial;
             const guard = &work.guard.?;
             const started = std.Io.Clock.awake.now(self.io);
+            const refuse = Execution.refuseWork;
             const observed = switch (try driver.runtimeObservation(a)) {
                 .ok => |value| value,
-                .refused => |why| return Execution.refuseWork(
-                    self,
-                    a,
-                    initial,
-                    why,
-                    control,
-                    operation_value,
-                ),
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
             };
             defer a.free(observed.observation);
-            const segment = guard.candidate_segment.?;
             var publication = switch (try driver.publish(a, .none, 0)) {
                 .published => |value| value,
-                .refused => |why| return Execution.refuseWork(
-                    self,
-                    a,
-                    initial,
-                    why,
-                    control,
-                    operation_value,
-                ),
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
             };
             publication.guest_work = observed.guest_work;
             defer a.free(publication.outcome);
             const preparation_elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= preparation_elapsed;
-            if (!segmentAgrees(segment, publication.checkpoint, observed))
-                return divergeGuard(self, a, parent, work, encoded, operation_value);
+            return evaluateGuardCut(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                driver,
+                publication,
+                observed,
+                elapsed +| preparation_elapsed,
+                operation_value,
+            );
+        }
+        fn evaluateGuardCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            driver: *evaluator.Driver,
+            publication: evaluator.Driver.Publication,
+            observed: kosmos.RuntimeObservation,
+            elapsed: u64,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const segment = work.guard.?.candidate_segment.?;
+            const agreed = segmentAgrees(segment, publication.checkpoint, observed);
+            const reason = cuts.cancellationAfter(work, control);
+            var decided = try cuts.decide(Types, self, a, publication, reason, driver.sliced());
+            defer decided.deinit();
+            const requested = if (decided.outcome) |h| h.value == .requested else false;
+            if (publication.certified) |held| if (self.certifier) |owner| {
+                if (try owner.fenced(held.pair) and !(agreed and !requested))
+                    return Execution.restartWorkspaceFinish(
+                        self,
+                        a,
+                        parent,
+                        work,
+                        control,
+                        operation_value.operation_id,
+                        operation_value.request,
+                        operation_value.command,
+                        held,
+                    );
+            };
+            if (decided.cause != null) {
+                var refused = cuts.refusal(&decided, publication, .absent).?;
+                if (refused.settles()) refused.settlement = driver.rejected(publication.certified);
+                return Execution.refuseWork(self, a, initial, refused, control, operation_value);
+            }
+            if (!agreed) return resolveGuardDisagreement(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                driver,
+                publication.certified,
+                elapsed,
+                operation_value,
+            );
             const fallback = Refusals.guardPublication(self);
             errdefer fallback.failed();
             return workspaceFinish(
@@ -921,9 +996,246 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 work,
                 control,
                 publication,
-                elapsed +| preparation_elapsed,
+                elapsed,
                 operation_value,
             );
+        }
+        fn resolveGuardDisagreement(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            driver: *evaluator.Driver,
+            certified: ?evaluator.Certified,
+            elapsed: u64,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const op = operation_value;
+            const held = certified orelse
+                return divergeGuard(self, a, parent, work, encoded, op, false);
+            const owner = self.certifier orelse
+                return divergeGuard(self, a, parent, work, encoded, op, false);
+            if (held.evidence()) |attempt| {
+                const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+                const checked = try owner.checkGuardDivergence(
+                    subject,
+                    attempt,
+                    try driver.source(),
+                );
+                return switch (checked) {
+                    .agreement => divergeGuard(self, a, parent, work, encoded, op, true),
+                    .mismatch => Execution.restartWorkspaceFinish(
+                        self,
+                        a,
+                        parent,
+                        work,
+                        control,
+                        op.operation_id,
+                        op.request,
+                        op.command,
+                        held,
+                    ),
+                    .deferred, .incomplete => |tag| Execution.holdWorkspace(
+                        self,
+                        a,
+                        parent,
+                        work,
+                        control,
+                        if (tag == .deferred)
+                            .certification_deferred
+                        else
+                            .certification_incomplete,
+                        op.operation_id,
+                        op.request,
+                        op.command,
+                    ),
+                };
+            }
+            return verifyGuardAgainstBase(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                elapsed,
+                held.droppedOmission(),
+                operation_value,
+            );
+        }
+        fn openGuardBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+        ) !*evaluator.Driver {
+            var artifact = try self.workspaceProgram(a, work.task, work.program);
+            defer artifact.deinit();
+            const image =
+                try store(self).objectContent(a, artifact.value.description.image, null);
+            defer a.free(image.bytes);
+            const checkpoint = try store(self).object(a, work.checkpoint, null);
+            defer a.free(checkpoint);
+            var selected: ?task_types.SelectedRuntime = if (work.runtime) |ref|
+                try Programs.workspaceRuntime(self, a, work.task, ref.digest, work.program)
+            else
+                null;
+            defer if (selected) |*item| item.deinit();
+            if (selected) |item| if (!contracts.eql(
+                work.runtime.?,
+                try workspace.runtimeSelection(a, item.record.value),
+            )) return error.InvalidRuntime;
+            const host = self.recordingHost();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
+            const runtime = if (selected) |item| item.admitted else packaged;
+            return evaluator.Driver.openFloored(
+                self.allocator,
+                host.package(),
+                image,
+                .{ .state = checkpoint },
+                runtime,
+                .reference,
+                work.floor orelse 0,
+            );
+        }
+        fn verifyGuardAgainstBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            elapsed: u64,
+            dropped: ?evaluator.Omission,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            if (dropped) |report| if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = work.task, .work = work.id },
+                    .work,
+                );
+                try owner.persistPendingDrop(publisher, report);
+            };
+            try Lifecycle.endActive(self, .discard);
+            const base_driver = try openGuardBase(self, a, work);
+            Lifecycle.install(self, .{
+                .task = work.task,
+                .subject = .{ .work = work.id },
+                .execution_revision = work.execution_revision,
+                .realization_revision = work.realization_revision,
+                .driver = .{ .work = base_driver },
+            });
+            errdefer if (self.residents.active) |active| {
+                if (active.driver == .work and active.driver.work == base_driver)
+                    Lifecycle.endActive(self, .discard) catch self.namespace.fence();
+            };
+            return driveGuardBase(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                base_driver,
+                elapsed,
+                operation_value,
+            );
+        }
+        fn driveGuardBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            base_driver: *evaluator.Driver,
+            elapsed: u64,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const refuse = Execution.refuseWork;
+            switch (try base_driver.beginAdvance(control, work.guard.?.guest_quantum)) {
+                .ok => {},
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            }
+            const progress = switch (try base_driver.pump(std.math.maxInt(u64))) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            if (progress != .cut) return error.InvalidRuntimeProgress;
+            const observed = switch (try base_driver.runtimeObservation(a)) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            defer a.free(observed.observation);
+            var base_pub = switch (try base_driver.publish(a, .none, 0)) {
+                .published => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            base_pub.guest_work = observed.guest_work;
+            defer a.free(base_pub.outcome);
+            return finishGuardBase(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                base_driver,
+                base_pub,
+                observed,
+                elapsed,
+                operation_value,
+            );
+        }
+        fn finishGuardBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            base_driver: *evaluator.Driver,
+            base_pub: evaluator.Driver.Publication,
+            observed: kosmos.RuntimeObservation,
+            elapsed: u64,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const reason = cuts.cancellationAfter(work, control);
+            var decided = try cuts.decide(Types, self, a, base_pub, reason, base_driver.sliced());
+            defer decided.deinit();
+            if (decided.cause != null) {
+                const refused = cuts.refusal(&decided, base_pub, .absent).?;
+                return Execution.refuseWork(self, a, initial, refused, control, operation_value);
+            }
+            if (!segmentAgrees(work.guard.?.candidate_segment.?, base_pub.checkpoint, observed))
+                return divergeGuard(self, a, parent, work, encoded, operation_value, false);
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            const stepped = try workspaceFinish(
+                Publish,
+                self,
+                a,
+                parent,
+                work,
+                control,
+                base_pub,
+                elapsed,
+                operation_value,
+            );
+            if (self.residents.active) |active| {
+                if (active.driver == .work and active.driver.work == base_driver)
+                    try Lifecycle.endActive(self, .retire);
+            }
+            return stepped;
         }
         fn divergeGuard(
             self: *Self,
@@ -932,6 +1244,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: workspace.Work,
             encoded: []const u8,
             operation_value: GuardOperation,
+            clear_drop: bool,
         ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
@@ -946,7 +1259,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 latest,
                 work,
                 encoded,
-                .{},
+                .{ .clear_drop = clear_drop },
                 operation_value,
             );
         }

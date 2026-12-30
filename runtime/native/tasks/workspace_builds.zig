@@ -186,7 +186,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !?Step {
             var refusal: RefusalScope = .{};
             const ready = refusal.run(workspaceWaitReady, .{
-                self, a, initial, selection,
+                self, a, initial, selection, pending.residual != null,
             }) catch |err|
                 return try rejectWorkspace(
                     self,
@@ -280,6 +280,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     initial,
                     command.command,
                     command,
+                    pending.residual != null,
                 }) catch |err| return rejectWorkspace(
                     self,
                     a,
@@ -500,7 +501,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const basis_bytes = if (frozen) |basis|
                 try contracts.encodeOwned(workspace.ReadObservation, a, basis)
             else
-                try workspaceReadBasis(self, a, parent, inspect, null);
+                try workspaceReadBasis(self, a, parent, inspect, null, false);
             defer a.free(basis_bytes);
             var basis = try contracts.decodeOwned(workspace.ReadObservation, a, basis_bytes);
             defer basis.deinit();

@@ -95,6 +95,7 @@ pub const root_outward = [_]Outward{
     .{ .name = "progressPair", .payload = ?launch.Certification.Pair, .pending = true },
     .{ .name = "failed", .payload = anyerror },
     .{ .name = "carryDropped", .payload = void },
+    .{ .name = "droppedOmission", .payload = ?Omission, .pending = true },
     .{ .name = "custodyKey", .payload = ?AttemptKey, .pending = true },
     .{ .name = "slotKey", .payload = ?AttemptKey, .pending = true },
     .{ .name = "source", .payload = Source },

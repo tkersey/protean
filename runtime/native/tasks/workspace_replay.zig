@@ -932,6 +932,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             command: wc.Command,
             authority: ?workspace.Authorized,
+            residual: bool,
         ) ![]u8 {
             var arena = std.heap.ArenaAllocator.init(allocator);
             defer arena.deinit();
@@ -977,23 +978,45 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .program => |p| try programReadBasis(self, a, parent, p, &basis, &refs, &one),
                 .placement => return error.InvalidState,
             }
-            if (command == .work or refs.len != 0) {
-                const observations = try a.alloc(?workspace.WorkObservation, refs.len);
-                for (refs, observations) |ref, *out| out.* =
-                    freezeWorkspaceWork(self, a, parent.id, ref, retained) catch |err| blk: {
-                        if (!collect or err != error.ArtifactUnavailable) return err;
-                        break :blk null;
-                    };
-                basis = if (command == .work and command.work == .wait) .{ .wait = .{
-                    .works = .{ .items = observations },
-                    .interrupted = parent.messages.items.len != 0 or parent.cancellation != null,
-                    .event_watermark = parent.event_high,
-                } } else .{ .works = .{
-                    .works = .{ .items = observations },
-                    .event_watermark = parent.event_high,
-                } };
-            }
+            if (command == .work or refs.len != 0)
+                basis = try worksReadBasis(
+                    self,
+                    a,
+                    parent,
+                    command,
+                    refs,
+                    retained,
+                    collect,
+                    residual,
+                );
             return contracts.encodeOwned(workspace.ReadObservation, allocator, basis);
+        }
+        fn worksReadBasis(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            command: wc.Command,
+            refs: []const wc.Ref,
+            retained: bool,
+            collect: bool,
+            residual: bool,
+        ) !workspace.ReadObservation {
+            const observations = try a.alloc(?workspace.WorkObservation, refs.len);
+            for (refs, observations) |ref, *out| out.* =
+                freezeWorkspaceWork(self, a, parent.id, ref, retained) catch |err| blk: {
+                    if (!collect or err != error.ArtifactUnavailable) return err;
+                    break :blk null;
+                };
+            if (command == .work and command.work == .wait) return .{ .wait = .{
+                .works = .{ .items = observations },
+                .interrupted = !residual and
+                    (parent.messages.items.len != 0 or parent.cancellation != null),
+                .event_watermark = parent.event_high,
+            } };
+            return .{ .works = .{
+                .works = .{ .items = observations },
+                .event_watermark = parent.event_high,
+            } };
         }
         fn contextReadBasis(
             self: *Self,
@@ -1152,6 +1175,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller_read: ?state.ControllerReadCut,
             checked: *Snapshots.SnapshotValidation,
         ) !void {
+            return validateWorkspaceReadFor(
+                self,
+                a,
+                parent,
+                command,
+                basis,
+                records,
+                controller_read,
+                checked,
+                false,
+            );
+        }
+        fn validateWorkspaceReadFor(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            command: wc.Command,
+            basis: workspace.ReadObservation,
+            records: []const state.ArchiveRecord,
+            controller_read: ?state.ControllerReadCut,
+            checked: *Snapshots.SnapshotValidation,
+            residual: bool,
+        ) !void {
             if (!workspaceIsRead(command)) return error.InvalidArchive;
             try validateControllerReadCut(basis, controller_read);
             if (command == .work and command.work == .inspect and
@@ -1205,6 +1251,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     checked,
                     refs,
                     optional,
+                    residual,
                 ),
             }
         }
@@ -1326,6 +1373,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checked: *Snapshots.SnapshotValidation,
             refs: []const wc.Ref,
             optional: bool,
+            residual: bool,
         ) !void {
             const observed =
                 if (basis == .works) basis.works.works.items else basis.wait.works.items;
@@ -1336,13 +1384,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (optional) try workspaceScopeAt(self, a, parent.id, watermark) else &.{};
             if (observed.len != refs.len) return error.InvalidArchive;
             if (basis == .wait) {
+                const expected_interrupted = if (residual)
+                    false
+                else
+                    try workspaceInterruptedAt(self, a, parent.id, basis.wait.event_watermark);
                 if (basis.wait.event_watermark > parent.event_high or
-                    basis.wait.interrupted != try workspaceInterruptedAt(
-                        self,
-                        a,
-                        parent.id,
-                        basis.wait.event_watermark,
-                    )) return error.InvalidArchive;
+                    basis.wait.interrupted != expected_interrupted) return error.InvalidArchive;
             }
             for (observed, refs) |item, ref| {
                 const id = try wp.identity(ref, .work);
@@ -1585,7 +1632,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
             const controller_read =
                 try workspaceReplyReadCut(self, a, parent, pending, basis.watermark());
-            try validateWorkspaceReadIn(
+            try validateWorkspaceReadFor(
                 self,
                 a,
                 parent,
@@ -1594,6 +1641,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 records,
                 controller_read,
                 checked,
+                pending.residual != null,
             );
             return try workspaceCommandFromIn(
                 self,

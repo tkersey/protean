@@ -440,6 +440,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else
                     null,
             };
+            if (retained.attempt() != null) if (self.certifier) |owner|
+                try owner.clearPendingDrop(.{ .task = active.task });
             try putRootOperation(self, a, .{
                 .id = rootIdentity(active.task),
                 .task = active.task,

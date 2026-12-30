@@ -22,7 +22,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const store = Lifecycle.store;
         const validateControllerReadCut = Replay.validateControllerReadCut;
         const validateResidualObservation = Residuals.validateResidualObservation;
-        const workspaceInterruptedAt = Access.workspaceInterruptedAt;
         const Grant = @import("cleanup_grant.zig").Operations(Types, Self);
         const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
@@ -93,7 +92,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var waiting =
                 try record(self, workspace.Wait, a, "workspace_wait", id, parent.id);
             defer waiting.deinit();
-            if (try workspaceInterruptedAt(self, a, parent.id, watermark)) return true;
             for (waiting.value.selection.works.items) |ref| {
                 const work = try wp.identity(ref, .work);
                 const seq = try workspacePublicationAt(self, a, parent.id, work, watermark);

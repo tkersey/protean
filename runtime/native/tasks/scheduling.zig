@@ -487,7 +487,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (residual.schedule != .parked or residual.blocker != .waiting_workspace or
                 !residual.cancellation_applied) return false;
             const current = residual.current_occurrence orelse return false;
-            return Waits.workspaceWaitReadyAt(self, a, parent, current, .all);
+            return Waits.workspaceWaitReadyAt(self, a, parent, current);
         }
         fn rootIdleForResidualWait(
             self: *Self,
@@ -560,7 +560,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try readyWaitingResidual(self, a, parent, residual))
                 {
                     if (try wakeWaitingResidual(self, a, parent)) return true;
-                } else if (parent.cancellation != null and
+                } else if (residual.blocker != .waiting_workspace and
+                    parent.cancellation != null and
                     try residualCancellationPending(self, a, parent, residual))
                 {
                     const operation_id = try std.fmt.allocPrint(a, "residual-cancel-{s}-{d}", .{

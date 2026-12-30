@@ -587,6 +587,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .policy,
                 .request_stage,
                 .request_outer,
+                .pending_drop,
                 .ledger,
                 .adaptive_selection,
                 .adaptive_arrival,

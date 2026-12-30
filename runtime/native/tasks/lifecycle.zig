@@ -532,6 +532,82 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 active.execution_revision == value.execution_revision and
                 active.realization_revision == value.realization_revision;
         }
+        fn restoreRootCapsule(
+            self: *Self,
+            a: std.mem.Allocator,
+            value: state.Task,
+            pending: state.RootOperation,
+            operation_value: state.OuterOperation,
+            root_control: []const u8,
+        ) !*evaluator.Root {
+            const cut_ready = try validateRootOperation(self, a, value, pending);
+            const bytes = try store(self).object(a, operation_value.capsule, null);
+            defer a.free(bytes);
+            var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
+            defer control.deinit();
+            const Owner = struct {
+                task: state.Task,
+                reference: state.Reference,
+                fn claim(
+                    context: *anyopaque,
+                    ref: kosmos.Capsule.Reference,
+                    record_value: kosmos.Capsule.Record,
+                    _: kosmos.Capsule.Reference,
+                ) kosmos.Capsule.ClaimError!void {
+                    const owner: *@This() = @ptrCast(@alignCast(context));
+                    if (!std.meta.eql(
+                        ref.digest,
+                        owner.reference.digest,
+                    ) or ref.bytes != owner.reference.bytes or
+                        !std.meta.eql(
+                            record_value.provenance,
+                            rootProvenance(owner.task),
+                        )) return error.UnauthorizedCapsule;
+                }
+            };
+            var owner: Owner = .{ .task = value, .reference = operation_value.capsule };
+            const ref = try rootImage(self, a, value);
+            const runtime = try controllerRuntime(self, a, value.id, ref, value.controller_runtime);
+            defer @import("types.zig").releaseRuntime(self.recordingHost(), runtime);
+            const image = try store(self).objectContent(a, ref, null);
+            defer a.free(image.bytes);
+            const attempt = try openAttempt(self, a, operation_value.attempt);
+            defer if (attempt) |held| a.free(held.record);
+            const pending_drop = if (attempt == null)
+                if (self.certifier) |cert| try cert.pendingDrop(.{ .task = value.id }) else null
+            else
+                null;
+            const omission = if (attempt != null)
+                null
+            else
+                certification.Owner.restoreOmission(
+                    operation_value.droppedOmission(),
+                    operation_value.resumeOmission(),
+                    pending_drop,
+                );
+            const revision = try std.math.add(u64, value.execution_revision, 1);
+            return self.roots.restore(
+                self.allocator,
+                value.id,
+                image,
+                runtime,
+                bytes,
+                .{ .context = &owner, .claim = Owner.claim },
+                .{
+                    .control = control.value,
+                    .origin = operation_value.origin,
+                    .origin_checkpoint = .{
+                        .digest = value.checkpoint.digest,
+                        .bytes = value.checkpoint.bytes,
+                    },
+                    .quantum = operation_value.guest_quantum,
+                    .cut_ready = cut_ready,
+                    .omission = omission,
+                    .attempt = attempt,
+                },
+                self.execution(.{ .task = value.id }, revision),
+            );
+        }
         fn openRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !*evaluator.Root {
             std.debug.assert(self.residents.active == null);
             var pending = try rootOperation(self, a, value);
@@ -542,64 +618,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             else
                 null;
             errdefer if (root_control) |bytes| self.allocator.free(bytes);
-            const root = if (operation) |operation_value| restored: {
-                const cut_ready = try validateRootOperation(self, a, value, pending.?.value);
-                const bytes = try store(self).object(a, operation_value.capsule, null);
-                defer a.free(bytes);
-                var control = try contracts.decodeOwned(data.invocation.Control, a, root_control.?);
-                defer control.deinit();
-                const Owner = struct {
-                    task: state.Task,
-                    reference: state.Reference,
-                    fn claim(
-                        context: *anyopaque,
-                        ref: kosmos.Capsule.Reference,
-                        record_value: kosmos.Capsule.Record,
-                        _: kosmos.Capsule.Reference,
-                    ) kosmos.Capsule.ClaimError!void {
-                        const owner: *@This() = @ptrCast(@alignCast(context));
-                        if (!std.meta.eql(
-                            ref.digest,
-                            owner.reference.digest,
-                        ) or ref.bytes != owner.reference.bytes or
-                            !std.meta.eql(
-                                record_value.provenance,
-                                rootProvenance(owner.task),
-                            )) return error.UnauthorizedCapsule;
-                    }
-                };
-                var owner: Owner = .{ .task = value, .reference = operation_value.capsule };
-                const ref = try rootImage(self, a, value);
-                const runtime =
-                    try controllerRuntime(self, a, value.id, ref, value.controller_runtime);
-                defer @import("types.zig").releaseRuntime(self.recordingHost(), runtime);
-                const image = try store(self).objectContent(a, ref, null);
-                defer a.free(image.bytes);
-                const attempt = try openAttempt(self, a, operation_value.attempt);
-                defer if (attempt) |held| a.free(held.record);
-                const revision = try std.math.add(u64, value.execution_revision, 1);
-                break :restored try self.roots.restore(
-                    self.allocator,
-                    value.id,
-                    image,
-                    runtime,
-                    bytes,
-                    .{ .context = &owner, .claim = Owner.claim },
-                    .{
-                        .control = control.value,
-                        .origin = operation_value.origin,
-                        .origin_checkpoint = .{
-                            .digest = value.checkpoint.digest,
-                            .bytes = value.checkpoint.bytes,
-                        },
-                        .quantum = operation_value.guest_quantum,
-                        .cut_ready = cut_ready,
-                        .omission = operation_value.resumeOmission(),
-                        .attempt = attempt,
-                    },
-                    self.execution(.{ .task = value.id }, revision),
-                );
-            } else restored: {
+            const root = if (operation) |operation_value|
+                try restoreRootCapsule(
+                    self,
+                    a,
+                    value,
+                    pending.?.value,
+                    operation_value,
+                    root_control.?,
+                )
+            else restored: {
                 const checkpoint = try store(self).object(a, value.checkpoint, null);
                 defer a.free(checkpoint);
                 const floor = if (pending) |saved| saved.value.floor orelse 0 else 0;
@@ -615,6 +643,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (operation) |operation_value| {
                 self.residents.active.?.root_quantum = operation_value.guest_quantum;
                 self.residents.active.?.outer_operation = operation_value.capsule;
+            } else if (self.certifier) |owner| {
+                if (try owner.pendingDrop(.{ .task = value.id })) |drop| {
+                    errdefer endActive(self, .discard) catch self.namespace.fence();
+                    try root.carryDropped(drop);
+                }
             }
             return root;
         }
@@ -670,24 +703,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try root.begin(.{ .control = control, .quantum = quantum });
             return root;
         }
-        pub fn restartLiveDrop(
-            self: *Self,
-            a: std.mem.Allocator,
-            value: state.Task,
-            control: data.invocation.Control,
-            quantum: u64,
-            floor: u64,
-            report: evaluator.Omission,
-        ) !*evaluator.Root {
-            std.debug.assert(self.residents.active == null);
-            const root_control =
-                try contracts.encodeOwned(data.invocation.Control, self.allocator, control);
-            errdefer self.allocator.free(root_control);
-            const root = try startRestartedRoot(self, a, value, control, quantum, floor, report);
-            self.residents.active.?.root_control = root_control;
-            self.residents.active.?.root_quantum = quantum;
-            return root;
-        }
         pub fn restartRetained(
             self: *Self,
             a: std.mem.Allocator,
@@ -705,7 +720,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var control = try contracts.decodeOwned(data.invocation.Control, a, root_control);
             defer control.deinit();
             const persisted = operation.droppedOmission();
-            const dropped = live_dropped orelse persisted;
+            const stored = if (live_dropped == null and persisted == null)
+                if (self.certifier) |owner| try owner.pendingDrop(.{ .task = value.id }) else null
+            else
+                null;
+            const dropped = live_dropped orelse persisted orelse stored;
             const keep_control = row.cut != null and
                 try Refusals.cancellationTakesOver(self, a, value, control.value, operation);
             if (dropped == null and !keep_control) {

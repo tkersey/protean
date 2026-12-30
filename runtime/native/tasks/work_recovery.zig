@@ -522,9 +522,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller: bool,
             child: *workspace.Work,
         ) !bool {
-            const readiness = try Refusals.cancelReadiness(self, a, parent, child);
-            if (readiness == .blocked) return false;
-            if (readiness == .delayed and !self.shutdown_cancel_requested) return false;
             const intent = if (child.cancellation != null) try cancellationIntent(
                 self,
                 a,
@@ -533,8 +530,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             ) else .pending;
             if (intent == .stopped) return false;
             if (intent == .pending and (!controller or parent.cancellation == null)) return false;
+            const readiness =
+                try Refusals.cancelReadinessFor(self, a, parent, child, intent != .retry);
+            if (readiness == .blocked) return false;
             if (readiness == .delayed) {
-                self.scheduling.shutdown_rescan = true;
+                if (self.shutdown_cancel_requested) self.scheduling.shutdown_rescan = true;
                 return false;
             }
             if (intent == .retry) {

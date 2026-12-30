@@ -65,6 +65,7 @@ pub const Kind = enum(u8) {
     exposure_window = 25,
     adaptive_arrival = 27,
     request_outer = 28,
+    pending_drop = 29,
 };
 
 pub const ExportState = extern struct {
@@ -1192,6 +1193,57 @@ pub const Overflow = extern struct {
     }
 };
 
+const PendingDrop = extern struct {
+    key: Id,
+    pair: Code,
+    bytes: u64,
+    reason: u64,
+
+    fn encode(omitted: evaluator.Omission) ?PendingDrop {
+        const dropped = omitted.dropped orelse return null;
+        return .{
+            .key = dropped.key,
+            .pair = .of(omitted.pair),
+            .bytes = dropped.bytes,
+            .reason = @backingInt(omitted.reason),
+        };
+    }
+
+    fn decodeOmission(raw: []const u8) !evaluator.Omission {
+        const row = try decode(PendingDrop, raw);
+        const reason = std.enums.fromInt(evaluator.MissingCapture, row.reason) orelse
+            return error.CorruptState;
+        return .{
+            .pair = row.pair.toPair(),
+            .reason = reason,
+            .dropped = .{ .key = row.key, .bytes = row.bytes },
+        };
+    }
+};
+
+const PublisherAddress = struct {
+    bytes: [49]u8,
+    len: usize,
+
+    fn of(publisher: request_stage.Publisher) PublisherAddress {
+        const subject = publisher.subject();
+        const work = subject.work orelse @as(state.Digest, @splat(0));
+        const tag: u8 = switch (publisher.roleOf()) {
+            .work => 1,
+            .boot => 2,
+            .residual => 3,
+        };
+        return .{
+            .bytes = subject.task ++ work ++ [1]u8{tag},
+            .len = if (subject.work == null) 16 else 49,
+        };
+    }
+
+    fn slice(self: *const PublisherAddress) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
 const Pending = struct {
     owner: *Owner,
     subject: Subject,
@@ -1654,6 +1706,123 @@ pub const Owner = struct {
         try self.settleTurn(publisher, revision, settlement, image, .release);
     }
 
+    pub fn stagePendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+    ) !void {
+        const row = PendingDrop.encode(omitted) orelse return;
+        const addr = PublisherAddress.of(publisher);
+        try self.put(.pending_drop, addr.slice(), row);
+    }
+
+    pub fn persistPendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+    ) !void {
+        if (omitted.dropped == null) return;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.stagePendingDrop(publisher, omitted);
+        try self.namespace.commit("certification.pending-drop");
+    }
+
+    pub fn pendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+    ) !?evaluator.Omission {
+        const addr = PublisherAddress.of(publisher);
+        const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse
+            return null;
+        defer self.allocator.free(raw);
+        return try PendingDrop.decodeOmission(raw);
+    }
+
+    pub fn clearPendingDrop(self: *Owner, publisher: request_stage.Publisher) !void {
+        const addr = PublisherAddress.of(publisher);
+        try self.namespace.store.deleteCertification(
+            @backingInt(Kind.pending_drop),
+            addr.slice(),
+        );
+    }
+
+    pub fn persistClearPendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+    ) !void {
+        if (try self.pendingDrop(publisher) == null) return;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.clearPendingDrop(publisher);
+        try self.namespace.commit("certification.pending-drop-clear");
+    }
+
+    pub fn syncPendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        live_dropped: ?evaluator.Omission,
+        recaptured: bool,
+    ) !void {
+        if (live_dropped) |dropped| return self.persistPendingDrop(publisher, dropped);
+        if (recaptured) return self.persistClearPendingDrop(publisher);
+    }
+
+    pub fn restoreOmission(
+        saved_drop: ?evaluator.Omission,
+        resume_omission: ?evaluator.Omission,
+        pending_drop: ?evaluator.Omission,
+    ) ?evaluator.Omission {
+        if (saved_drop) |dropped| return dropped;
+        if (pending_drop) |saved| {
+            if (resume_omission) |base| {
+                var merged = base;
+                merged.dropped = saved.dropped;
+                return merged;
+            }
+            var drop = saved;
+            drop.reason = .unpaired_drop;
+            return drop;
+        }
+        return resume_omission;
+    }
+
+    pub const GuardDivergenceCheck = enum { agreement, mismatch, deferred, incomplete };
+
+    pub fn checkGuardDivergence(
+        self: *Owner,
+        subject: Subject,
+        attempt: evaluator.Attempt,
+        source: evaluator.Source,
+    ) !GuardDivergenceCheck {
+        const replayed = self.foreground(
+            attempt.pair.artifact,
+            source,
+            attempt.record,
+        ) catch |err| return if (deferrable(err)) .deferred else err;
+        const compared = switch (replayed) {
+            .replayed => |result| result,
+            .unreplayable => return .incomplete,
+            .deferred => return .deferred,
+        };
+        const verdict = compared.verdict orelse return .incomplete;
+        if (!matchesAttempt(verdict, attempt.key, attempt.pair)) return .incomplete;
+        return switch (ruling(verdict)) {
+            .agreement => .agreement,
+            .mismatch => mismatch: {
+                try self.reject(attempt.key, attempt.pair, verdict);
+                break :mismatch .mismatch;
+            },
+            .unpaired => unpaired: {
+                try self.persistUnpaired(subject, attempt.key, attempt.pair, verdict);
+                break :unpaired .incomplete;
+            },
+            .incomplete => .incomplete,
+        };
+    }
+
     pub fn settleTurn(
         self: *Owner,
         publisher: request_stage.Publisher,
@@ -1673,8 +1842,17 @@ pub const Owner = struct {
             } },
             .captured => |attempt| .{ .capture = Capture.of(attempt) },
         };
-        try self.record(publisher, revision, pair, .unobserved, arrival, image, .refusal, null);
-        if (arrival.key()) |key|
+        const settled = try self.record(
+            publisher,
+            revision,
+            pair,
+            .unobserved,
+            arrival,
+            image,
+            .refusal,
+            null,
+        );
+        if (settled) |key|
             try request_stage.settleKey(&self.namespace.store, publisher, key, local);
     }
 
@@ -2007,7 +2185,9 @@ pub const Owner = struct {
     }
 
     fn decide(self: *Owner, subject: Subject, key: Key) !void {
-        if (self.namespace.custody.contains(key)) return;
+        if (self.namespace.custody.get(key)) |resident| {
+            if (try self.custodyLive(subject, resident, key)) return;
+        }
         const chosen = (try self.selection(subject.task)) orelse return;
         if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, key)) return;
         if (try self.parked(subject, chosen.key)) return;
@@ -2402,13 +2582,69 @@ pub const Owner = struct {
         _ = self.namespace.custody.remove(key);
     }
 
+    fn custodyLive(
+        self: *Owner,
+        subject: Subject,
+        role: request_stage.Role,
+        key: Id,
+    ) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        if (subject.work == null) {
+            const id = state.controllerExecutionIdentity(subject.task);
+            var found = try parkRecord(
+                state.RootOperation,
+                "root_operation",
+                store,
+                a,
+                id,
+                subject.task,
+            ) orelse return true;
+            defer found.deinit();
+            return !operationNamesKey(found.value.pending, key);
+        }
+        const item = subject.work.?;
+        switch (role) {
+            .work => {
+                const Work = @import("workspace_state.zig").Work;
+                var held = try parkRecord(
+                    Work,
+                    "workspace_work",
+                    store,
+                    a,
+                    item,
+                    subject.task,
+                ) orelse return true;
+                defer held.deinit();
+                if (!try self.workLive(subject.task, held.value)) return false;
+                const guard = held.value.guard;
+                return !operationNamesKey(held.value.outer_operation, key) and
+                    !(guard != null and operationNamesKey(guard.?.reference_operation, key));
+            },
+            .residual => {
+                var held = try parkRecord(
+                    state.ControllerResidual,
+                    "controller_residual",
+                    store,
+                    a,
+                    item,
+                    subject.task,
+                ) orelse return true;
+                defer held.deinit();
+                return !operationNamesKey(held.value.outer_operation, key);
+            },
+            .boot => return true,
+        }
+    }
+
     fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
-        if (self.namespace.custody.contains(chosen.key)) return true;
         const subject: Subject = .{
             .task = task,
             .work = if (chosen.has_work != 0) chosen.work else null,
         };
-        return self.parked(subject, chosen.key);
+        if (try self.parked(subject, chosen.key)) return true;
+        const role = self.namespace.custody.get(chosen.key) orelse return false;
+        return self.custodyLive(subject, role, chosen.key);
     }
 
     fn parked(self: *Owner, subject: Subject, key: Id) !bool {
@@ -2628,7 +2864,9 @@ pub const Owner = struct {
         const item = subject.work orelse return;
         const chosen = try self.selection(subject.task) orelse return;
         if (!chosen.forSubject(subject)) return;
-        if (self.namespace.custody.contains(chosen.key)) return;
+        if (self.namespace.custody.get(chosen.key)) |resident| {
+            if (try self.custodyLive(subject, resident, chosen.key)) return;
+        }
         if (try self.controllerSelection(subject, chosen.key, null)) return;
         if (try self.siblingCarriedArrival(subject, chosen.key, .work)) return;
         const publisher = request_stage.Publisher.of(subject, .work);
@@ -2718,7 +2956,34 @@ pub const Owner = struct {
         }
         const choice = try self.selection(value.task) orelse return error.CorruptState;
         if (!contracts.eql(choice.key, value.outstanding)) return error.CorruptState;
-        return if (try self.live(value.task, choice)) .busy else .replace;
+        const held_live = try self.live(value.task, choice) or
+            try self.carriedRemoteWorkSelection(value.task, choice);
+        return if (held_live) .busy else .replace;
+    }
+
+    fn carriedRemoteWorkSelection(
+        self: *Owner,
+        task: state.TaskId,
+        chosen: Selection,
+    ) !bool {
+        if (chosen.has_work == 0 or !try self.carriedArrivalMatch(task, chosen.key))
+            return false;
+        const store = &self.namespace.store;
+        const journal = @import("placement_journal.zig");
+        var custody = try journal.custody(store, self.allocator, .{
+            .task = task,
+            .work = chosen.work,
+        }) orelse return false;
+        defer custody.deinit();
+        const remote = custody.value.phase == .away or
+            !contracts.eql(custody.value.owner.namespace, self.namespace.identity);
+        if (!remote) return false;
+        const subject: Subject = .{ .task = task, .work = chosen.work };
+        if (try self.childKeyBacked(subject, chosen.key)) return false;
+        var root = store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return self.carriedWorkRole(root.value, subject, chosen.key);
     }
 
     fn surrenderJob(self: *Owner, exchange: Exchange) !void {
@@ -3001,7 +3266,8 @@ pub const Owner = struct {
             const role = publisher.roleOf();
             if (try self.controllerSelection(subject, chosen.key, role)) return null;
             if (self.namespace.custody.get(chosen.key)) |resident| {
-                if (resident != role) return null;
+                if (resident != role and try self.custodyLive(subject, resident, chosen.key))
+                    return null;
             }
             if (role != .work and try self.workSelection(subject, chosen.key)) return null;
             if (try self.siblingCarriedArrival(subject, chosen.key, role)) return null;
@@ -3122,12 +3388,22 @@ pub const Owner = struct {
     }
 
     fn keepUnpaired(self: *Owner, held: Held, verdict: Verdict) !void {
+        try self.persistUnpaired(held.subject, held.key, held.pair, verdict);
+    }
+
+    fn persistUnpaired(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        pair: Pair,
+        verdict: Verdict,
+    ) !void {
         if (!self.quiescent()) return error.InvalidState;
         const store = &self.namespace.store;
         try store.begin();
         defer store.rollback();
         try self.namespace.refusals.flush(self.namespace);
-        try self.unpair(held.subject, held.key, held.pair, verdict);
+        try self.unpair(subject, key, pair, verdict);
         try self.namespace.commit("certification.unpaired");
     }
 
@@ -3597,13 +3873,14 @@ pub const Owner = struct {
         try self.namespace.refusals.flush(self.namespace);
         const certified = used orelse {
             _ = try self.takeSelection(publisher, null, .publication, .surrender);
+            try self.clearPendingDrop(publisher);
             var counters = try self.report();
             counters.base_publications +|= 1;
             return self.put(.report, Report.id, counters);
         };
         if (certified.evidence() != null and !try self.register(certified.pair.artifact, source))
             try self.bindOrigin(certified.pair.artifact, source);
-        try self.record(
+        _ = try self.record(
             publisher,
             revision,
             certified.pair,
@@ -3616,6 +3893,20 @@ pub const Owner = struct {
             .publication,
             held,
         );
+    }
+
+    fn resolveArrival(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        arrival: Arrival,
+    ) !Arrival {
+        var resolved = arrival;
+        if (resolved == .missing and resolved.missing.dropped == null) {
+            if (try self.pendingDrop(publisher)) |saved|
+                resolved.missing.dropped = saved.dropped;
+        }
+        try self.clearPendingDrop(publisher);
+        return resolved;
     }
 
     fn persistObservation(self: *Owner, task: state.TaskId, pair: Pair) !void {
@@ -3638,7 +3929,8 @@ pub const Owner = struct {
         image: state.Digest,
         outcome: Outcome,
         held: ?Held,
-    ) !void {
+    ) !?Key {
+        const resolved = try self.resolveArrival(publisher, arrival);
         const subject = publisher.subject();
         try self.persistObservation(subject.task, pair);
         var value = try self.pairState(pair);
@@ -3647,7 +3939,7 @@ pub const Owner = struct {
             .publication => value.needsPublication(),
             .refusal => value.probationary(),
         };
-        const capture = if (arrival == .capture) arrival.capture else null;
+        const capture = if (resolved == .capture) resolved.capture else null;
         if (capture) |attempt| try self.markSettled(attempt.key);
         const adaptive_capture = if (capture) |attempt|
             !probationary and held == null and attempt.record == .retained
@@ -3655,7 +3947,7 @@ pub const Owner = struct {
             false;
         const selected = try self.takeSelection(
             publisher,
-            arrival.key(),
+            resolved.key(),
             if (outcome == .publication) .publication else .attempt,
             if (adaptive_capture) .queue else .surrender,
         );
@@ -3679,15 +3971,16 @@ pub const Owner = struct {
                 probationary,
                 if (adaptive_capture) selected else null,
             );
-        } else if (probationary or arrival.missing.dropped != null) {
+        } else if (probationary or resolved.missing.dropped != null) {
             const obligation: Obligation = if (probationary) .probation else .adaptive;
-            try self.omitMissing(&value, subject, revision, outcome, obligation, arrival.missing);
+            try self.omitMissing(&value, subject, revision, outcome, obligation, resolved.missing);
         } else value.unchecked += 1;
         try self.put(.pair, std.mem.asBytes(&value.pair), value);
         if (outcome == .publication) {
             const key: ?Id = if (queued) capture.?.key else null;
             try self.expose(subject, revision, pair, held != null, key);
         }
+        return resolved.key();
     }
 
     fn markSettled(self: *Owner, key: Key) !void {

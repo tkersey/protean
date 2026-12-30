@@ -947,6 +947,65 @@ test "projection receipts preserve client selection alongside a prior guest sele
     try validateArchive(&f);
 }
 
+fn ownerValueOperation(f: *Fixture, value: wc.Ref) ![]const u8 {
+    var operations = try f.namespace.store.database.prepare(
+        "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.receipt WHERE p.task=?",
+        &.{.{ .blob = &f.task }},
+    );
+    defer operations.deinit();
+    const wanted = try recovery.refId(value);
+    while (try operations.step() == .row) {
+        const receipt = try contracts.decodeOwned(
+            native.testing.state.Receipt,
+            f.permanent,
+            try operations.bytes(0),
+        );
+        if (receipt.value.workspace_kind != .value) continue;
+        if (contracts.eql(receipt.value.workspace.?, wanted))
+            return receipt.value.client_operation_id.bytes;
+    }
+    return error.OwnerValueReceiptMissing;
+}
+
+fn expectSelectError(f: *Fixture, id: []const u8, result: wc.Ref, expected: []const u8) !void {
+    const reply = try select(f, id, result);
+    try rejected(reply);
+    const parsed = try native.json.parse(f.permanent, reply.observation_json.bytes, .{});
+    const failure = parsed.value.object.get("error").?.string;
+    try std.testing.expectEqualStrings(expected, failure);
+}
+
+test "projection receipts preserve client conflict and ignore foreign owner conflict" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const program = try build(&f, .projected);
+    const evidence = try delegationEvidence(&f);
+    const owner_id = try ownerValueOperation(&f, evidence);
+    try std.testing.expectEqual(null, try f.service.operationLookup(f.permanent, owner_id));
+    const consumer = try f.consumer();
+    const run = try project(&f, program, consumer);
+    try assertPrepared(&f, run.result);
+    const view = try support.workspaceRef(f.permanent, .view, f.prepared.selected_view.?.digest);
+    const id = try selectionOperation(&f, view);
+    const ordinary = try f.service.workspaceCommand(f.permanent, id, f.task, .{
+        .context = .{ .select = .{ .values = .{ .items = &.{} } } },
+    });
+    try std.testing.expectEqual(.observed, ordinary.disposition);
+    try expectSelectError(&f, id, run.result, "OperationConflict");
+    var saved = (try f.service.operationLookup(f.permanent, id)) orelse
+        return error.MissingClientSelection;
+    defer saved.deinit();
+    try std.testing.expect(contracts.eql(
+        saved.value.workspace.?,
+        try recovery.refId(ordinary.selected_view.?),
+    ));
+    try std.testing.expect(!contracts.eql(saved.value.workspace.?, try recovery.refId(view)));
+    try expectSelectError(&f, owner_id, run.result, "InvalidConsumer");
+    try f.service.completeWork(f.permanent, f.pending, .not_sent);
+    try validateArchive(&f);
+}
+
 const Pending = struct { expected: wc.Expected, port: wc.Ref, generation: u64 };
 
 fn pendingQuestion(f: *Fixture) !Pending {

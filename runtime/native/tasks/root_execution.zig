@@ -187,14 +187,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var gated = try gateRoot(self, a, initial, root, publication, &decided, control);
             defer gated.deinit();
             defer store(self).rollback();
-            const dropped = if (publication.certified) |held| held.droppedOmission() else null;
+            const cert = publication.certified;
             const cut = switch (gated) {
                 .release => |released| released,
-                .restart => return restartRoot(self, a, initial, root, control, ending, dropped),
-                .retry => {
-                    try releaseRoot(self, a, root, ending);
-                    return Scheduling.retryComparison(self, .{ .task = initial.id });
-                },
+                .restart => return restartRoot(self, a, initial, root, ending, cert),
+                .retry => return retryRoot(self, a, initial.id, root, ending, cert),
                 .hold => |b| return rejectRoot(self, a, initial, root, control, ending, denial(b)),
                 .refused => |cut_refused| {
                     var refused = cut_refused;
@@ -532,35 +529,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             std.debug.assert(self.residents.active.?.root_control == null);
             try release(self, a, ending);
         }
+        fn syncRootDrop(
+            self: *Self,
+            task_id: state.TaskId,
+            certified: ?evaluator.Certified,
+        ) !void {
+            const owner = self.certifier orelse return;
+            const dropped = if (certified) |held| held.droppedOmission() else null;
+            const recaptured = if (certified) |held| held.evidence() != null else false;
+            try owner.syncPendingDrop(.{ .task = task_id }, dropped, recaptured);
+        }
+        fn retryRoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            root: *evaluator.Root,
+            ending: task_types.Release,
+            certified: ?evaluator.Certified,
+        ) !Step {
+            try syncRootDrop(self, task_id, certified);
+            try releaseRoot(self, a, root, ending);
+            return Scheduling.retryComparison(self, .{ .task = task_id });
+        }
         fn restartRoot(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
             root: *evaluator.Root,
-            control: data.invocation.Control,
             ending: task_types.Release,
-            live_dropped: ?evaluator.Omission,
+            certified: ?evaluator.Certified,
         ) !Step {
-            const quantum = self.residents.active.?.root_quantum;
+            try syncRootDrop(self, initial.id, certified);
             try releaseRoot(self, a, root, ending);
             var saved = try Controller.rootOperation(self, a, initial);
             defer if (saved) |*held| held.deinit();
+            const live_dropped = if (certified) |held| held.droppedOmission() else null;
             if (saved) |held| if (held.value.pending != null) {
                 _ = try Lifecycle.restartRetained(self, a, initial, held.value, live_dropped);
-                return .progressed;
             };
-            if (live_dropped) |report| {
-                const floor = if (saved) |held| held.value.floor orelse 0 else 0;
-                _ = try Lifecycle.restartLiveDrop(
-                    self,
-                    a,
-                    initial,
-                    control,
-                    quantum,
-                    floor,
-                    report,
-                );
-            }
             return .progressed;
         }
         fn rejectRoot(
@@ -600,6 +606,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try Refusals.cancellationTakesOver(self, a, value, control, kept.?.pending);
             try store(self).begin();
             defer store(self).rollback();
+            if (self.certifier) |owner| try owner.clearPendingDrop(.{ .task = initial.id });
             const detail = try std.fmt.allocPrint(a, "{{\"reason\":\"{s}\"}}", .{reason});
             defer a.free(detail);
             try event(self, &value, .blocked, detail);
@@ -609,7 +616,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 previous = value.revision;
                 value.revision = try std.math.add(u64, previous, 1);
                 try turn_verdict.abandon(&value, turn, operation.floor);
-                try Refusals.cancelRoot(self, a, &value, &operation);
+                try Refusals.cancelRoot(self, a, &value, &operation, true);
             } else try putRootOperation(self, a, operation);
             try persist(self, a, value, previous, "task.blocked", .preserve);
             runnableRemove(self, value.id);

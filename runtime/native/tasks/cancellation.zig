@@ -84,6 +84,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try task(self, a, task_id);
             defer decoded.deinit();
             var value = decoded.value;
+            const denied = value.blocker == .denied;
             const needs_cancellation =
                 !value.terminal() or !try associatedWorkDisposed(self, a, task_id);
             const queue_root = self.namespace.services.find(.{ .task = task_id }) == null;
@@ -107,7 +108,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try applyCancellation(&value, reason, needs_cancellation, executable, queue_root);
             try store(self).begin();
             defer store(self).rollback();
-            if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value);
+            if (root) |*held| try Refusals.cancelRoot(self, a, &value, &held.value, denied);
             if (self.certifier) |owner|
                 try @import("request_stage.zig").retireStopped(owner, task_id, .stop);
             try event(self, &value, .cancellation_requested, "{}");

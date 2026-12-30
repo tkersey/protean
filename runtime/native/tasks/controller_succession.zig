@@ -96,6 +96,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 operation_value,
             );
+            if (operation_value.diagnostic != null) if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = value.id, .work = operation_value.id },
+                    .boot,
+                );
+                try owner.clearPendingDrop(publisher);
+            };
             try persist(self, a, value, parent.revision, "controller.preparation", .preserve);
             if (value.controller_succession == null)
                 self.namespace.services.endPreparations(value.id);
@@ -512,6 +519,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(image.bytes);
             return driveControllerBoot(self, a, parent, operation_value, private_ref, input, image);
         }
+        fn retryControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            publisher: certification.request_stage.Publisher,
+            certified: ?evaluator.Certified,
+            retry: bool,
+        ) !Step {
+            if (self.certifier) |owner| {
+                const dropped = if (certified) |held| held.droppedOmission() else null;
+                const recaptured = if (certified) |held| held.evidence() != null else false;
+                try owner.syncPendingDrop(publisher, dropped, recaptured);
+            }
+            try retire(self, a);
+            if (retry) return Scheduling.retryComparison(self, .{ .task = publisher.task });
+            return .progressed;
+        }
         fn commitControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
@@ -521,10 +544,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             publication: evaluator.Driver.Publication,
             source: evaluator.Source,
-            boot: Boot,
-            pending_boot: *?*task_types.PendingBoot,
         ) !Step {
             const id = initial.id;
+            const publisher = certification.request_stage.Publisher.of(
+                .{ .task = parent.id, .work = id },
+                .boot,
+            );
             const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
             const authored = self.residents.active.?.driver.work.sliced();
             var decided = try cuts.decide(Types, self, a, publication, null, authored);
@@ -533,7 +558,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 Types,
                 self,
                 a,
-                .{ .task = parent.id, .child = .{ .role = .boot, .work = id } },
+                publisher,
                 null,
                 publication,
                 false,
@@ -549,15 +574,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer store(self).rollback();
             const released = switch (decision) {
                 .release => |cut| cut,
-                .restart, .retry => {
-                    try retire(self, a);
-                    if (decision == .retry)
-                        return Scheduling.retryComparison(self, .{ .task = parent.id });
-                    if (publication.certified) |certified| if (certified.droppedOmission()) |saved|
-                        try boot.parkDropped(self, a, pending_boot, saved);
-                    return .progressed;
-                },
-                .hold => |blocker| return parkControllerBoot(self, a, parent, blocker),
+                .restart, .retry => return retryControllerBoot(
+                    self,
+                    a,
+                    publisher,
+                    publication.certified,
+                    decision == .retry,
+                ),
+                .hold => |blocker| return parkControllerBoot(self, a, parent, id, blocker),
                 .refused => |*refused| {
                     if (refused.settles())
                         refused.settlement =
@@ -646,6 +670,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
+            id: state.Digest,
             blocker: state.Blocker,
         ) !Step {
             var latest = parent;
@@ -657,6 +682,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try store(self).begin();
             defer store(self).rollback();
             try requireCustody(self, a, value.id, null);
+            if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = value.id, .work = id },
+                    .boot,
+                );
+                try owner.clearPendingDrop(publisher);
+            }
             try persist(self, a, value, latest.revision, "controller.boot-held", .preserve);
             runnableRemove(self, value.id);
             return .waiting;
@@ -741,6 +773,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .execution_revision = 0,
                     .driver = .{ .work = driver },
                 });
+                if (self.certifier) |owner| {
+                    const publisher = certification.request_stage.Publisher.of(
+                        .{ .task = boot.task, .work = boot.operation_id },
+                        .boot,
+                    );
+                    if (try owner.pendingDrop(publisher)) |saved| {
+                        errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
+                        try driver.carryDropped(saved);
+                    }
+                }
                 return driver;
             }
             fn step(
@@ -767,6 +809,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return try driver.publish(a, .none, 0);
                     },
                 }
+                if (driver.droppedOmission()) |saved| if (self.certifier) |owner| {
+                    const publisher = certification.request_stage.Publisher.of(
+                        .{ .task = boot.task, .work = boot.operation_id },
+                        .boot,
+                    );
+                    try owner.persistPendingDrop(publisher, saved);
+                };
                 const queue = self.runnable;
                 const index = queue.find(.{ .task = boot.task }, 0) orelse
                     return error.CorruptState;
@@ -786,41 +835,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 held.* = null;
                 self.residents.active = null;
                 return null;
-            }
-            fn parkDropped(
-                boot: Boot,
-                self: *Self,
-                a: std.mem.Allocator,
-                held: *?*task_types.PendingBoot,
-                saved: evaluator.Omission,
-            ) !void {
-                const queue = self.runnable;
-                const index = queue.find(.{ .task = boot.task }, 0) orelse
-                    return error.CorruptState;
-                if (index >= queue.len) return error.CorruptState;
-                const driver = try boot.open(self, a);
-                Lifecycle.install(self, .{
-                    .task = boot.task,
-                    .subject = .{ .preparation = boot.operation_id },
-                    .execution_revision = 0,
-                    .driver = .{ .work = driver },
-                });
-                errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
-                try driver.carryDropped(saved);
-                if (held.* == null) {
-                    const key = try boot.identity(self.recordingHost());
-                    const pending = try self.allocator.create(task_types.PendingBoot);
-                    pending.* = .{
-                        .allocator = self.allocator,
-                        .reaper = self.roots.reaper(),
-                        .key = key,
-                        .active = self.residents.active.?,
-                    };
-                    held.* = pending;
-                } else held.*.?.active = self.residents.active.?;
-                queue.items(.boot)[index] = held.*;
-                held.* = null;
-                self.residents.active = null;
             }
         };
         fn driveControllerBoot(
@@ -888,8 +902,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 input,
                 publication,
                 source,
-                boot,
-                &held,
             );
         }
         fn validControllerBoot(decided: cuts.Decided, input: []const u8) bool {
