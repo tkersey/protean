@@ -200,7 +200,7 @@ pub const Transport = struct {
             }
         }
     }
-    pub fn wait(self: *Transport, read: bool, milliseconds: c_int) !void {
+    pub fn wait(self: *Transport, read: bool, wake: c_int, milliseconds: c_int) !void {
         if (@import("builtin").os.tag == .macos and self.count == 0) {
             // Darwin does not report a disconnected pipe/socket with events=0.
             // Probe write readiness without waiting, then retain the ordinary
@@ -220,6 +220,7 @@ pub const Transport = struct {
             // Closure is a connection event even without a pending write.
             // Request write readiness only for queued output, avoiding idle spin.
             .{ .fd = 1, .events = if (self.count != 0) c.POLLOUT else 0, .revents = 0 },
+            .{ .fd = wake, .events = c.POLLIN, .revents = 0 },
         };
         const count = c.poll(&fds, fds.len, milliseconds);
         if (count < 0 and std.c.errno(count) != .INTR) return error.IoUnavailable;
@@ -250,11 +251,11 @@ test "idle output waits without spinning and detects closed pipe and socket read
         var transport = try Transport.init(std.testing.allocator, std.testing.io, .{});
         defer transport.deinit();
         const started = transport.now();
-        try transport.wait(false, 40);
+        try transport.wait(false, -1, 40);
         try std.testing.expect(transport.now() - started >= 20);
         try std.testing.expectEqual(0, c.close(fds[0]));
         reader_open = false;
-        try std.testing.expectError(error.OutputClosed, transport.wait(false, 40));
+        try std.testing.expectError(error.OutputClosed, transport.wait(false, -1, 40));
     }
 }
 
