@@ -338,10 +338,14 @@ fn installInteractions(
     comptime entries: anytype,
 ) ![]const interaction_library.Definition {
     const result = try c.builder.allocator().alloc(interaction_library.Definition, entries.len);
-    inline for (entries, 0..) |Entry, index| result[index] = try Entry.declare(c);
-    for (result, 0..) |entry, index| {
+    inline for (entries, 0..) |Entry, index| {
+        const entry = try Entry.declare(c);
         const canonical = try interaction_library.define(c.builder, entry.contract);
         if (!contracts.eql(canonical, entry)) return error.InvalidInteractionDeclaration;
+        // The next declaration may reuse the name storage supplied by this one.
+        result[index] = canonical;
+    }
+    for (result, 0..) |entry, index| {
         for (result[0..index]) |earlier| {
             if (std.mem.eql(u8, earlier.contract.name, entry.contract.name))
                 return error.DuplicateInteractionName;
