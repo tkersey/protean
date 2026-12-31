@@ -20,6 +20,7 @@ runtime/native/archive.zig
 runtime/native/chatgpt_tests.zig
 runtime/native/client.zig
 runtime/native/configuration.zig
+runtime/native/content.zig
 runtime/native/controller_construction.zig
 runtime/native/crypto.zig
 runtime/native/demo.zig
@@ -27,6 +28,7 @@ runtime/native/discovery.zig
 runtime/native/driver.zig
 runtime/native/dynamic_values.zig
 runtime/native/entry.zig
+runtime/native/executor.zig
 runtime/native/guest_segment_proofs.zig
 runtime/native/hash.zig
 runtime/native/hash_abi.zig
@@ -36,6 +38,7 @@ runtime/native/https.zig
 runtime/native/identity.zig
 runtime/native/inbox.zig
 runtime/native/json.zig
+runtime/native/kosmos_refusal.zig
 runtime/native/namespace.zig
 runtime/native/namespace_audit.zig
 runtime/native/occurrence.zig
