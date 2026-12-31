@@ -26,7 +26,7 @@ pub const Transition = union(enum) {
             .capture => "effect.capture",
             .interpretation => "effect.interpret",
         };
-        try namespace.commit(label);
+        try namespace.stage(label);
     }
 };
 
