@@ -3472,6 +3472,51 @@ fn stagedRootKey(a: std.mem.Allocator, ns: *native.Namespace, task: [16]u8) !cer
     return saved.value.key.?;
 }
 
+test "native_certification. an imported root keeps a private request held" {
+    const parent = std.testing.allocator;
+    var fixture: FairFixture = undefined;
+    try fixture.init(parent, &fairDeclarations());
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const archive = try fixture.path("held.par");
+    var task: [16]u8 = undefined;
+    {
+        var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("source"));
+        defer expectCleanup(ns.close());
+        var service = try fixture.open(&ns, true);
+        defer expectCleanup(service.close(a));
+        task = try submit(&service, parent, "export-held-root", @as(u32, 1));
+        service.certifier.?.probe.verdict = incompleteComparison;
+        try blockedTask(&service, parent, task);
+        const raw = (try certification.request_stage.bytes(a, &ns.store, .{ .task = task })).?;
+        try std.testing.expect(raw.len > 0);
+        _ = try service.exportCheckpoint(a, task, archive);
+    }
+    var ns = try native.Namespace.open(parent, std.testing.io, try fixture.path("destination"));
+    defer expectCleanup(ns.close());
+    var service = try fixture.open(&ns, false);
+    defer expectCleanup(service.close(a));
+    _ = try service.importCheckpoint(a, "import-held-root", archive);
+    const subject: certification.Subject = .{ .task = task };
+    const private = certification.request_stage.load(a, &ns.store, subject);
+    try std.testing.expectError(error.PrivateStageUnavailable, private);
+    var initial = try service.task(a, task);
+    defer initial.deinit();
+    try std.testing.expectError(
+        error.CustodyNotLocal,
+        service.resumeTask(a, "resume-imported-root", task, initial.value.revision),
+    );
+    try std.testing.expectEqual(.parked, initial.value.schedule);
+    try std.testing.expectEqual(null, initial.value.current_occurrence);
+    root_compared = null;
+    const owner = service.certifier.?;
+    owner.probe.comparing = inspectSealedRoot;
+    const gate = try owner.gate(subject, null, service.roots.source(), true, null);
+    try std.testing.expect(gate == .incomplete);
+    try std.testing.expectEqual(null, root_compared);
+    try std.testing.expectEqual(@as(u64, 0), (try owner.statistics(a)).holds);
+}
+
 test "native_certification. a root comparison retries after replay allocation failure" {
     const parent = std.testing.allocator;
     var fixture: FairFixture = undefined;
@@ -6127,6 +6172,37 @@ test "native_certification. a driver executes rewritten code only under a certif
     const certified = try drivenPair(&service, &fixture, checkpoint, service.execution(subject, 1));
     try std.testing.expect(certified != null);
     try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, .reference));
+}
+
+test "a fence committed by import, then the fenced pair is armed or reopened" {
+    const parent = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(parent, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, try fixture.path("state"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    const checkpoint = try admittedCheckpoint(&service, frame.allocator());
+    const owner = service.certifier.?;
+    const prepared = service.roots.source().prepared;
+    const pair = (try Certification.planned(service.recordingHost(), prepared)) orelse
+        return error.MissingPair;
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-fence");
+    const prior = try owner.pairState(pair);
+    try std.testing.expectEqual(
+        null,
+        try Certification.planned(service.recordingHost(), prepared),
+    );
+    const execution = service.execution(.{ .task = @splat(11) }, 1);
+    try std.testing.expectEqual(null, try drivenPair(&service, &fixture, checkpoint, execution));
+    const published = try owner.pairState(pair);
+    try std.testing.expectEqual(prior.ordinal, published.ordinal);
+    try std.testing.expectEqual(prior.publications, published.publications);
 }
 
 test "native_certification. a fenced workspace turn restarts on base instead of publishing" {
@@ -12608,6 +12684,31 @@ test "native_certification. a hold replay that fails operationally is issued aga
     try std.testing.expectEqual(.completed, finished.value.outcome_kind);
 }
 
+test "native_certification. a fence import that rolls back leaves the live host unchanged" {
+    const a = std.testing.allocator;
+    var fixture: IdentityFixture = undefined;
+    try fixture.init(a, &.{});
+    defer fixture.deinit();
+    var namespace = try native.Namespace.open(a, std.testing.io, try fixture.path("rolled-fence"));
+    defer expectCleanup(namespace.close());
+    var service = try fixture.open(&namespace, false);
+    defer expectCleanup(service.close(fixture.arena.allocator()));
+    const owner = service.certifier.?;
+    const rolled = peerPair(1);
+    const kept = peerPair(2);
+    try namespace.store.begin();
+    try owner.importFence(rolled, .{ .issuer = 3, .sequence = 4 });
+    namespace.store.rollback();
+    try std.testing.expect(!try Certification.fenced(owner.host, rolled));
+    try std.testing.expect(!try owner.fenced(rolled));
+    try namespace.store.begin();
+    try owner.importFence(kept, .{ .issuer = 3, .sequence = 5 });
+    try namespace.commit("test.kept-fence");
+    try std.testing.expect(try owner.fenced(kept));
+    try std.testing.expect(!try owner.fenced(rolled));
+    try std.testing.expect(!try Certification.fenced(owner.host, rolled));
+}
+
 test "native_certification. an early kill gets an operational retry up to the hard CPU limit" {
     const c = native.testing.native_c;
     var child: Launch = undefined;
@@ -13875,6 +13976,53 @@ test "native_certification. E5 C1 preparing boot stage and marker keep adaptive 
     try owner.pruneSelection(task);
     try std.testing.expectEqual(null, try owner.selection(task));
     try ns.commit("test.e5-c1");
+}
+
+test "native_certification. E5 C4 supersedeWork detaches imported work marker key" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var ns = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    const task = (try service.submit(scratch, "e5-c4-parent", .{ 25, 5 })).receipt.task;
+    const program = try workspaceQuestion(&service, scratch, task, true);
+    const staged = try stageDeferredWork(&service, scratch, task, program);
+    const subject: certification.Subject = .{ .task = task, .work = staged.work };
+    const publisher = certification.request_stage.Publisher.of(subject, .work);
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    const addr = task ++ staged.work ++ [1]u8{1};
+    const stage_k = @backingInt(certification.Kind.request_stage);
+    const arrival_k = @backingInt(certification.Kind.adaptive_arrival);
+    try store.putCertification(stage_k, &addr, std.mem.asBytes(&staged.key));
+    try store.putCertification(arrival_k, &task, std.mem.asBytes(&staged.key));
+    try ns.commit("test.e5-c4-marker");
+    const next = (try service.workspaceWork(scratch, task, staged.work)).value;
+    _ = try service.workspaceControl(
+        scratch,
+        "e5-c4-park",
+        task,
+        staged.work,
+        next.execution_revision,
+        next.control_revision,
+        .park,
+    );
+    try ns.barrier();
+    try std.testing.expectEqual(null, try owner.selection(task));
+    const got = try certification.request_stage.stagedKey(scratch, store, publisher);
+    try std.testing.expectEqual(null, got);
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        certification.request_stage.loadFor(scratch, store, publisher),
+    );
 }
 
 test "native_certification. E5 C5 deferred workspaceStart keeps selection and base count" {
@@ -16023,6 +16171,11 @@ fn seedFixedCopy(
 
 test "native_certification. a copied residual can publish its own keyed revision" {
     try publishAfterCopy(.controller, true);
+}
+
+test "native_certification. a root and disjoint fixed import stay independent" {
+    try publishAfterCopy(.disjoint, false);
+    try publishAfterCopy(.imported, true);
 }
 
 fn saturatedCopy(reverse: bool, fixed: u64, pending: u64) !void {
