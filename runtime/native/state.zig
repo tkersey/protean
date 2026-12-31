@@ -1245,6 +1245,27 @@ pub const ArchiveCertification = struct {
     }
 };
 
+pub const Archive = struct {
+    pub const wire_version: u32 = 11;
+
+    version: u32,
+    classification: enum { private },
+    profile: enum { offline_copy },
+    task: Reference,
+    build: Reference,
+    schemas: contracts.Vector(ArchiveSchema, null),
+    records: contracts.Vector(ArchiveRecord, null),
+    events: contracts.Vector(ArchiveEvent, null),
+    operations: contracts.Vector(ArchiveOperation, null),
+    objects: contracts.Vector(Reference, null),
+    certification: ArchiveCertification,
+
+    pub fn validateFormat(self: *const Archive) error{ NonPortable, InvalidArchive }!void {
+        if (self.version != wire_version) return error.NonPortable;
+        try @import("certification_archive.zig").validate(self.certification);
+    }
+};
+
 test "the reference visitor walks under-aligned slices in declared order" {
     const Held = struct {
         first: Reference,
