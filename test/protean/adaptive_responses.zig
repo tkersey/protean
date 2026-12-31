@@ -2669,6 +2669,72 @@ fn PreservationFixture(comptime P: type) type {
     };
 }
 
+const TransientFailure = struct {
+    backing: std.mem.Allocator,
+    fail_at: ?usize = null,
+    attempts: usize = 0,
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = std.mem.Allocator.noFree,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const index = self.attempts;
+        self.attempts += 1;
+        if (self.fail_at == index) return null;
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+};
+
+test "adaptive interpretation retries transient allocation failures" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var objects: Objects = .{};
+    const F = Fixture(CurrentProfile);
+    var fixture: F.Scaling = .{
+        .a = a,
+        .objects = &objects,
+        .ns = null,
+        .path = "",
+        .directory = std.Io.Dir.cwd(),
+    };
+    try fixture.initialize();
+    var turn: F.ScalingTurn = .{ .state = &fixture, .turn = 0, .ctx = fixture.ctx };
+    try turn.prepareCapture();
+    var count: TransientFailure = .{ .backing = a };
+    var ctx = fixture.ctx;
+    ctx.allocator = count.allocator();
+    const expected = try F.Adapter.interpret(ctx, turn.encoded, turn.prepared, turn.raw);
+    var reply = try contracts.decodeOwned(CurrentProfile.AdaptiveResult, a, expected.reply);
+    defer reply.deinit();
+    try std.testing.expectEqual(.complete, reply.value.replay_status);
+    const call = reply.value.result.output.items.items[1].function_call;
+    try std.testing.expectEqual(1, call.decoded_action.decoded.finish.value);
+    try std.testing.expect(count.attempts > 0);
+    for (0..count.attempts) |index| {
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        var fault: TransientFailure = .{ .backing = scratch.allocator(), .fail_at = index };
+        ctx.allocator = fault.allocator();
+        const observed = F.Adapter.interpret(ctx, turn.encoded, turn.prepared, turn.raw);
+        try std.testing.expect(fault.attempts > index);
+        if (observed) |projection| {
+            try std.testing.expectEqualDeep(expected, projection);
+        } else |err| {
+            if (err != error.OutOfMemory and err != error.WriteFailed) return err;
+            const retry = try F.Adapter.interpret(ctx, turn.encoded, turn.prepared, turn.raw);
+            try std.testing.expectEqualDeep(expected, retry);
+        }
+    }
+}
+
 test "retained captures preserve frozen response limits and failure precedence" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

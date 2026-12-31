@@ -38,7 +38,14 @@ pub fn build(b: *std.Build) void {
     surface_run.has_side_effects = true;
     b.getInstallStep().dependOn(&surface_run.step);
     const choice = b.option(Choice, "choice", "Compilation witness") orelse .omitted;
-    if (choice != .omitted) return checkAssets(b, dependency, choice, surface.root_module);
+    if (choice != .omitted) {
+        const assets = checkAssets(b, dependency, choice, surface.root_module);
+        if (choice == .ordinary) {
+            assets.dependOn(&surface_run.step);
+            b.default_step = assets;
+        }
+        return;
+    }
     const product = protean_build.addNativeSystem(b, dependency, .{
         .name = "protean",
         .entry = b.path("entry.zig"),
@@ -48,7 +55,7 @@ pub fn build(b: *std.Build) void {
         } },
         .environment = dependency.path("examples/adaptive/environment.zig"),
     });
-    installAssets(b, product.assets);
+    _ = installAssets(b, product.assets);
 }
 
 const Choice = enum { omitted, defaults, ordinary, bad_contract, bad_objective };
@@ -58,7 +65,7 @@ fn checkAssets(
     dependency: *std.Build.Dependency,
     choice: Choice,
     observer: *std.Build.Module,
-) void {
+) *std.Build.Step {
     const host = dependency.builder.modules.getPtr("protean_host_authoring").?;
     const original = host.*;
     defer host.* = original;
@@ -80,11 +87,12 @@ fn checkAssets(
             .objective = if (ordinary or choice == .bad_objective) .size else .balanced,
         } },
     });
-    installAssets(b, product.assets);
+    return installAssets(b, product.assets);
 }
 
-fn installAssets(b: *std.Build, assets: protean_build.NativeAssets) void {
+fn installAssets(b: *std.Build, assets: protean_build.NativeAssets) *std.Build.Step {
     const check = b.step("assets", "Install only the emitted assets");
     check.dependOn(&b.addInstallFile(assets.image, "program.bpi3").step);
     check.dependOn(&b.addInstallFile(assets.application, "application.json").step);
+    return check;
 }

@@ -883,7 +883,23 @@ pub fn Adapter(comptime P: type) type {
                 switch (err) {
                     error.Capacity => .normalization_limit,
                     error.MixedRefusal => .mixed_refusal,
-                    else => .unsupported_output_item,
+                    error.UnsupportedResponse,
+                    error.InvalidParams,
+                    error.InvalidValue,
+                    error.InvalidUtf8,
+                    error.InvalidLength,
+                    => .unsupported_output_item,
+                    error.OutOfMemory,
+                    error.Truncated,
+                    error.InvalidFamily,
+                    error.UnsupportedFamily,
+                    error.UnsupportedVersion,
+                    error.InvalidFlags,
+                    error.NonCanonical,
+                    error.InvalidTag,
+                    error.InvalidBuffers,
+                    error.RelationLimit,
+                    => return err,
                 },
                 observed.value,
             );
@@ -916,7 +932,15 @@ pub fn Adapter(comptime P: type) type {
             var pending = Context.pending(
                 ctx.allocator,
                 projected.history,
-            ) catch return unsupported(ctx, .unsupported_output_item, observed);
+            ) catch |err| switch (err) {
+                error.InvalidContext,
+                error.InvalidParams,
+                error.CallPairMismatch,
+                error.MissingCallResult,
+                error.UnsupportedResponse,
+                => return unsupported(ctx, .unsupported_output_item, observed),
+                error.OutOfMemory => return err,
+            };
             pending.deinit();
             var response_id: ?contracts.Utf8 = null;
             if (json.get(body, "id")) |id| {

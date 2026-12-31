@@ -71,43 +71,91 @@ pub fn exceeds(length: usize, maximum: anytype) bool {
 }
 
 pub fn eql(a: anytype, b: @TypeOf(a)) bool {
-    comptime refuseIdentity(@TypeOf(a));
-    return data.record.equal(@TypeOf(a), a, b);
+    return Equality(@TypeOf(a)).compare(a, b);
 }
 
-const identity_steps_max = 1 << 16;
+fn Equality(comptime T: type) type {
+    return struct {
+        const compare = switch (@typeInfo(T)) {
+            inline .@"struct", .@"union" => |info| blk: {
+                @setEvalBranchQuota(fieldQuota(info.field_types.len));
+                for (info.field_types) |Field| _ = Equality(Field).compare;
+                break :blk if (@typeInfo(T) == .@"struct") product else variant;
+            },
+            inline .array, .pointer => |info| blk: {
+                if (@typeInfo(T) == .pointer and info.size != .slice) rejectIdentity();
+                _ = Equality(info.child).compare;
+                break :blk elements;
+            },
+            .optional => |info| blk: {
+                _ = Equality(info.child).compare;
+                break :blk optional;
+            },
+            .error_union => |info| blk: {
+                _ = Equality(info.payload).compare;
+                break :blk result;
+            },
+            .vector => |info| blk: {
+                _ = Equality(info.child).compare;
+                break :blk std.meta.eql;
+            },
+            .@"opaque", .@"fn" => rejectIdentity(),
+            else => scalar,
+        };
 
-fn refuseIdentity(comptime Root: type) void {
-    comptime {
-        @setEvalBranchQuota(1 << 22);
-        var pending: []const type = &.{Root};
-        var seen: []const type = &.{};
-        const finished = for (0..identity_steps_max) |_| {
-            if (pending.len == 0) break true;
-            const T = pending[0];
-            pending = pending[1..];
-            const visited = for (seen) |known| {
-                if (known == T) break true;
-            } else false;
-            if (visited) continue;
-            seen = seen ++ .{T};
-            switch (@typeInfo(T)) {
-                .pointer => |info| if (info.size == .slice) {
-                    pending = pending ++ .{info.child};
-                } else @compileError("contracts.eql cannot compare identity of " ++
-                    @typeName(T) ++ "; compare identity with =="),
-                .@"opaque", .@"fn" => @compileError("contracts.eql cannot compare identity of " ++
-                    @typeName(T) ++ "; compare identity with =="),
-                .array => |info| pending = pending ++ .{info.child},
-                .optional => |info| pending = pending ++ .{info.child},
-                .@"struct" => |info| pending = pending ++ info.field_types,
-                .@"union" => |info| pending = pending ++ info.field_types,
-                else => {},
+        fn rejectIdentity() noreturn {
+            @compileError("contracts.eql cannot compare identity of " ++
+                @typeName(T) ++ "; compare identity with ==");
+        }
+
+        fn fieldQuota(count: usize) u32 {
+            return @intCast(@min(std.math.maxInt(u32), count *| 4 +| 8));
+        }
+
+        fn product(a: T, b: T) bool {
+            const fields = @typeInfo(T).@"struct";
+            @setEvalBranchQuota(comptime fieldQuota(fields.field_types.len));
+            inline for (fields.field_names, fields.field_types) |name, Field| {
+                if (!Equality(Field).compare(@field(a, name), @field(b, name))) return false;
             }
-        } else false;
-        if (!finished) @compileError("contracts.eql type graph of " ++ @typeName(Root) ++
-            " is too large");
-    }
+            return true;
+        }
+
+        fn variant(a: T, b: T) bool {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                inline else => |value, tag| Equality(@TypeOf(value)).compare(
+                    value,
+                    @field(b, @tagName(tag)),
+                ),
+            };
+        }
+
+        fn elements(a: T, b: T) bool {
+            if (a.len != b.len) return false;
+            const Child = std.meta.Elem(T);
+            if (!@inComptime() and @sizeOf(Child) == 0) return true;
+            for (a, b) |left, right| if (!Equality(Child).compare(left, right)) return false;
+            return true;
+        }
+
+        fn optional(a: T, b: T) bool {
+            const left = a orelse return b == null;
+            return Equality(@TypeOf(left)).compare(left, b orelse return false);
+        }
+
+        fn result(a: T, b: T) bool {
+            const left = a catch |err| {
+                _ = b catch |other| return err == other;
+                return false;
+            };
+            return Equality(@TypeOf(left)).compare(left, b catch return false);
+        }
+
+        fn scalar(a: T, b: T) bool {
+            return a == b;
+        }
+    };
 }
 
 pub const Error = wire.Error || std.mem.Allocator.Error || error{InvalidValue};

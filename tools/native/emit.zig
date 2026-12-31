@@ -125,7 +125,12 @@ fn named(comptime E: type, argument: ?[]const u8, default: E) !E {
     return std.meta.stringToEnum(E, text) orelse error.InvalidCompilationOption;
 }
 
-fn emitProgram(comptime definition: type, a: std.mem.Allocator, compilation: Compilation) !Emitted {
+fn emitProgram(
+    comptime definition: type,
+    compiler: std.mem.Allocator,
+    a: std.mem.Allocator,
+    compilation: Compilation,
+) !Emitted {
     if (comptime @hasDecl(definition, "ControllerSystem")) {
         if (!protean.contracts.eql(compilation, Compilation{}))
             return error.UnsupportedCompilationOption;
@@ -174,7 +179,7 @@ fn emitProgram(comptime definition: type, a: std.mem.Allocator, compilation: Com
             .descriptor_base64url = try base64(a, descriptor),
         } };
     }
-    var compiled = try protean.compileObserved(a, definition.System, .{ .horos_options = .{
+    var compiled = try protean.compileObserved(compiler, definition.System, .{ .horos_options = .{
         .contract = compilation.contract,
         .objective = compilation.objective,
     } });
@@ -211,7 +216,7 @@ pub fn write(comptime definition: type, comptime types: type, init: std.process.
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const emitted = try emitProgram(definition, a, compilation);
+    const emitted = try emitProgram(definition, init.gpa, a, compilation);
     const image = emitted.image;
     var compiled = try horos.data.program_image.decode(a, image);
     defer compiled.deinit();

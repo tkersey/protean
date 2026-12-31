@@ -134,11 +134,12 @@ async function verify() {
   const prefixDir = join(scratch, 'installed');
   const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dkosmos-source=${join(inputs, 'kosmos')}`, `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
   run(zig, buildArgs, consumer, {timeout: 480_000});
-  const assets = choice => {
-    const dest = join(scratch, choice);
+  const assets = (choice, step = 'assets') => {
+    const dest = join(scratch, step ? choice : choice + '-default');
     const args = buildArgs.map(arg => arg === prefixDir ? dest : arg);
     const rejected = choice.startsWith('bad_');
-    run(zig, [...args, 'assets', `-Dchoice=${choice}`], consumer,
+    if (step) args.push(step);
+    run(zig, [...args, `-Dchoice=${choice}`], consumer,
       rejected ? {failure: true, diagnostic: 'UnsupportedCompilationOption'} : {});
     return ['program.bpi3', 'application.json'].map(file => {
       const path = join(dest, file);
@@ -148,6 +149,7 @@ async function verify() {
   };
   assert.deepEqual(assets('omitted'), assets('defaults'));
   const [program, application] = assets('ordinary');
+  assert.deepEqual(assets('ordinary', null), [program, application]);
   assert(program.length > 0);
   assert.equal(JSON.parse(application).application_id, 'ordinary');
   assets('bad_contract');
