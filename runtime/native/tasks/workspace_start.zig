@@ -519,7 +519,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             released: cuts.Released,
             blocker: ?state.Blocker,
         ) !void {
-            if (blocker == null) try Execution.workspaceCertify(self, saved.*, released);
+            if (blocker == null) try released.settle(self.certifier, saved);
             try writeWorkspaceWork(self, saved, .create);
             if (state.Blocker.certificationDecided(blocker))
                 try stage.supersedeWork(self.namespace, self.certifier, saved.*);

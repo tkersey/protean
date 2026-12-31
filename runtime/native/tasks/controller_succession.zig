@@ -307,15 +307,70 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             return .progressed;
         }
+        fn automaticConversion(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            check: union(enum) {
+                enqueue: *workspace.Work,
+                service: *const workspace.Work,
+                history: struct { work: *const workspace.Work, at: u64 },
+            },
+        ) !enum { terminal, idle, blocked, retry } {
+            const work: *const workspace.Work = switch (check) {
+                inline .enqueue, .service => |row| row,
+                .history => |past| past.work,
+            };
+            if (work.terminal()) return .terminal;
+            if (work.current_occurrence != null) return .blocked;
+            const blocker = work.blocker orelse return .idle;
+            if (blocker != .certification_deferred) return .blocked;
+            if (work.cancellation != null or work.policy.continuation != .owner_scheduled)
+                return .idle;
+
+            // The preparing owner checked its cut on entry. A queued child can outlive it.
+            const at = switch (check) {
+                .enqueue => parent.event_high,
+                .service => if (try currentConversion(self, a, parent, work.id))
+                    parent.event_high
+                else
+                    return .idle,
+                .history => |past| if (try Access.workspaceStoppedAt(self, a, parent.id, past.at))
+                    return .idle
+                else
+                    past.at,
+            };
+            if (try Recovery.workspaceExplicitlyParkedAt(self, a, work.*, at)) return .idle;
+
+            // A refused client cut can leave the hold intact. Preview the child's next
+            // turn here. At service pumpWorkCut owns reopening and publishes any lift
+            // before progress, so history must use the record at the preceding event.
+            if (work.cut) |cut| switch (check) {
+                .enqueue => |row| {
+                    const scoped = try Refusals.current(self, a, parent, .{ .work = row }, .{});
+                    if (turn_verdict.Verdict.plan(scoped, .reopen) == .blocks) return .blocked;
+                },
+                .service => {},
+                .history => if (turn_verdict.publicationVerdict(cut, .reopen) == .blocks)
+                    return .blocked,
+            };
+            return .retry;
+        }
         pub fn deferredConversion(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             work: workspace.Work,
         ) !bool {
-            if (work.blocker != .certification_deferred or work.current_occurrence != null or
-                work.cancellation != null or work.policy.continuation != .owner_scheduled or
-                work.terminal() or parent.cancellation != null or parent.terminal()) return false;
+            return try automaticConversion(self, a, parent, .{ .service = &work }) == .retry;
+        }
+        fn currentConversion(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work_id: state.Digest,
+        ) !bool {
+            if (parent.cancellation != null or parent.terminal()) return false;
             const id = parent.controller_succession orelse return false;
             var saved = try record(
                 self,
@@ -328,7 +383,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer saved.deinit();
             const operation_value = saved.value;
             if (operation_value.phase != .preparing or
-                !contracts.eql(operation_value.conversion_work, @as(?state.Digest, work.id)))
+                !contracts.eql(operation_value.conversion_work, @as(?state.Digest, work_id)))
                 return false;
             controllerCutCurrent(self, a, parent, operation_value) catch |err| switch (err) {
                 error.OutOfMemory,
@@ -338,7 +393,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 => return err,
                 else => return false,
             };
-            return !try Recovery.workspaceExplicitlyParkedAt(self, a, work, parent.event_high);
+            return true;
         }
         pub fn deferredConversionAt(
             self: *Self,
@@ -347,14 +402,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             watermark: u64,
         ) !bool {
-            if (work.blocker != .certification_deferred or work.current_occurrence != null or
-                work.cancellation != null or work.policy.continuation != .owner_scheduled or
-                work.terminal()) return false;
-            if (try Access.workspaceStoppedAt(self, a, parent.id, watermark)) return false;
-            if (try Recovery.workspaceExplicitlyParkedAt(self, a, work, watermark)) return false;
-            // A change of premises publishes a lift before any automatic progress.
-            if (work.cut) |cut| if (turn_verdict.publicationVerdict(cut, .reopen) == .blocks)
-                return false;
+            if (try automaticConversion(self, a, parent, .{
+                .history = .{ .work = &work, .at = watermark },
+            }) != .retry) return false;
             var saved = try conversionSuccession(self, a, parent.id, work.id) orelse return false;
             defer saved.deinit();
             const operation_value = saved.value;
@@ -433,45 +483,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var conversion =
                 try self.workspaceWork(a, parent.id, operation_value.conversion_work.?);
             defer conversion.deinit();
-            if (!conversion.value.terminal()) {
-                if (conversion.value.blocker == .certification_deferred and
-                    conversion.value.current_occurrence == null)
-                {
-                    if (conversion.value.cancellation != null or
-                        conversion.value.policy.continuation != .owner_scheduled or
-                        try Recovery.workspaceExplicitlyParkedAt(
-                            self,
-                            a,
-                            conversion.value,
-                            parent.event_high,
-                        )) return .idle;
-                    // A refused client cut keeps the certification hold even when
-                    // the child can no longer reopen the turn the owner would queue.
-                    const turn: turn_verdict.Turn = .{ .work = &conversion.value };
-                    if (conversion.value.cut == null or turn_verdict.Verdict.plan(
-                        try Refusals.current(self, a, parent, turn, .{}),
-                        .reopen,
-                    ) != .blocks) {
-                        const subject: workspace.Subject = .{
-                            .task = parent.id,
-                            .work = conversion.value.id,
-                        };
-                        if (self.runnable.find(subject, 0)) |index| {
-                            if (index < self.runnable.len) return .idle;
-                        }
-                        try Scheduling.subjectAdd(self, subject);
-                        return .progressed;
+            switch (try automaticConversion(self, a, parent, .{ .enqueue = &conversion.value })) {
+                .terminal => {},
+                .idle => return .idle,
+                .blocked => return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    .{ .failure = error.ControllerConversionBlocked },
+                ),
+                .retry => {
+                    const subject: workspace.Subject = .{
+                        .task = parent.id,
+                        .work = conversion.value.id,
+                    };
+                    if (self.runnable.find(subject, 0)) |index| {
+                        if (index < self.runnable.len) return .idle;
                     }
-                }
-                if (conversion.value.blocker != null or conversion.value.current_occurrence != null)
-                    return controllerPreparationFailure(
-                        self,
-                        a,
-                        parent,
-                        operation_value,
-                        .{ .failure = error.ControllerConversionBlocked },
-                    );
-                return .idle;
+                    try Scheduling.subjectAdd(self, subject);
+                    return .progressed;
+                },
             }
             if (conversion.value.outcome_kind != .completed)
                 return controllerPreparationFailure(
@@ -613,7 +645,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 initial,
                 private_ref,
                 released,
-                source,
             );
         }
         fn publishControllerBoot(
@@ -623,7 +654,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.ControllerSuccession,
             private_ref: state.Reference,
             released: cuts.Released,
-            source: evaluator.Source,
         ) !Step {
             var operation_value = initial;
             operation_value.converted = private_ref;
@@ -641,13 +671,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 parent.id,
                 operation_value,
             );
-            if (self.certifier) |owner| try owner.settlePublication(
-                .of(.{ .task = parent.id, .work = operation_value.id }, .boot),
-                value.revision,
-                released.publication.certified,
-                source,
-                released.comparison,
-            );
+            try released.settle(self.certifier, &value);
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
             self.namespace.services.endPreparations(value.id);
             try retire(self, a);

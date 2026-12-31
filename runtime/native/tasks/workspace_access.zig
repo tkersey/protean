@@ -415,8 +415,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!has_outer and before.delivery == .not_sent and (before.instrument or
                 before.trial)) after.delivery = .ready;
             const cancel_ready = before.cancellation != null and !before.cancellation_applied and
-                (after.delivery == .ready or after.delivery == .awaiting or
-                    after.delivery == .not_sent or after.delivery == .refused);
+                @import("turn_verdict.zig").deliveryCanCancel(after.delivery);
             const runnable = has_outer or
                 after.delivery == null or
                 after.delivery == .settled_reply or
@@ -426,6 +425,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (policy.continuation == .explicit_only) .parked else if (after.delivery ==
                 .dispatching) .active else if (runnable) .queued else .parked;
             return after;
+        }
+        pub fn delegate(
+            prior: workspace.WorkObservation,
+            policy: workspace.RunPolicy,
+        ) @import("work_continuation.zig").Next {
+            const Next = @import("work_continuation.zig").Next;
+            const control = delegatedControl(
+                .from(prior),
+                prior.work.outer_operation != null,
+                prior.work.guard,
+                policy,
+            );
+            return Next.delegated(prior, control);
         }
     };
 }

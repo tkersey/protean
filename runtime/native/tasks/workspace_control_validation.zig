@@ -13,13 +13,13 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const delegatedControl = Access.delegatedControl;
+        const Continuation = @import("work_continuation.zig");
+        const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const guardProgress = Guards.guardProgress;
         const guardSchedule = Guards.guardSchedule;
         const observationBlockedAt = Observers.observationBlockedAt;
         const publicationSchedule = Access.publicationSchedule;
         const store = Lifecycle.store;
-        const trialControlReady = Execution.trialControlReady;
         const validateGuardProgress = Guards.validateGuardProgress;
         const validateGuardSelection = Guards.validateGuardSelection;
         const validateObserverPreparationProgress = Observers.validateObserverPreparationProgress;
@@ -34,9 +34,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
-        const Succession = @import("controller_succession.zig").Operations(Types, Self);
         const Refusals = turn_verdict.Operations(Types, Self);
-        const Recovery = @import("work_recovery.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Guards = @import("workspace_guards.zig").Operations(Types, Self);
@@ -141,11 +139,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return ctx.sliced_work.?;
                 }
                 fn suspension(ctx: *@This()) !state.Schedule {
-                    if (state.Blocker.certification(ctx.expected.blocker)) return .parked;
-                    if (ctx.expected.cancellation != null or
-                        ctx.expected.policy.continuation == .owner_scheduled) return .queued;
-                    const pumped = if (ctx.command) |issued| issued == .pump else false;
-                    return if (!pumped and try ctx.sliced()) .queued else .parked;
+                    const schedule = Execution.suspendedSchedule;
+                    const whole = schedule(ctx.expected, false, ctx.command);
+                    const in_slices = schedule(ctx.expected, true, ctx.command);
+                    return if (whole != in_slices and try ctx.sliced()) in_slices else whole;
                 }
                 fn begins(ctx: *@This()) !bool {
                     const issued = ctx.command orelse return ctx.sliced();
@@ -183,24 +180,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const before = ctx.prior orelse return;
                     if (ctx.command != null or before.control.schedule != .parked) return;
                     const prior = ctx.initial.?.work;
-                    if (prior.blocker == .certification_deferred and
-                        ctx.event_value.kind == .workspace_progress and
+                    if (ctx.event_value.kind == .workspace_progress and
                         ctx.item.control_revision == before.control_revision and
-                        (if (prior.cancellation != null)
-                            try Recovery.cancellationIntent(
-                                ctx.self,
-                                ctx.a,
-                                prior,
-                                ctx.event_value.seq - 1,
-                            ) == .retry
-                        else
-                            try Succession.deferredConversionAt(
-                                ctx.self,
-                                ctx.a,
-                                ctx.parent,
-                                prior,
-                                ctx.event_value.seq - 1,
-                            )))
+                        try Execution.workspaceScheduled(
+                            ctx.self,
+                            ctx.a,
+                            ctx.parent,
+                            prior,
+                            ctx.event_value.seq - 1,
+                        ))
                     {
                         ctx.retrying_cleanup = true;
                         return;
@@ -308,21 +296,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     const prior = ctx.initial.?;
                     const record = ctx.observed.work.cut orelse return error.InvalidArchive;
-                    var unlifted = ctx.observed.*;
-                    if (try ctx.waitsForPort(before.control)) {
-                        if (unlifted.work.schedule != .parked) return error.InvalidArchive;
-                        unlifted.work.schedule = prior.work.schedule;
-                        if (prior.work.blocker == .observation_blocked) {
-                            if (unlifted.work.blocker != null) return error.InvalidArchive;
-                            unlifted.work.blocker = prior.work.blocker;
-                        }
-                    }
-                    unlifted.work.cut = prior.work.cut;
-                    unlifted.work.event_watermark = prior.work.event_watermark;
-                    if (prior.work.blocker == .publication_refused and
-                        ctx.observed.work.blocker == null)
-                        unlifted.work.blocker = .publication_refused;
-                    if (!contracts.eql(unlifted, prior.*)) return error.InvalidArchive;
+                    var successor = prior.*;
+                    Refusals.applyLifted(.{ .work = &successor.work }, record);
+                    successor.work.event_watermark = ctx.event_value.seq;
+                    var control = workspace.ControlObservation.from(successor);
+                    try Publication.resolveSchedule(ctx.self, &successor.work, &control);
+                    successor.work.schedule = control.schedule;
+                    successor.work.blocker = control.blocker;
+                    if (!contracts.eql(successor, ctx.observed.*)) return error.InvalidArchive;
                     const turn: turn_verdict.Turn = .{ .work = &ctx.observed.work };
                     const prior_cut = prior.work.cut;
                     try Refusals.liftAdmitted(ctx.self, ctx.parent, turn, prior_cut, record);
@@ -410,25 +391,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.control_revision != before.control_revision +| 1 or
                         !ctx.abandonKeeps(before)) return false;
                     var expected = before.control;
-                    if (control.command == .cancel and expected.cancellation != null and
-                        expected.delivery == .not_sent and try ctx.pendingCleanup())
-                    {
-                        var pending = ctx.initial.?.occurrence.?;
-                        pending.state = .ready;
-                        if (!contracts.eql(ctx.observed.occurrence, pending))
-                            return error.InvalidArchive;
-                        expected.delivery = .ready;
-                    }
-                    if (expected.cancellation == null)
-                        expected.cancellation = switch (control.command) {
-                            .cancel => |reason| reason,
-                            .cancel_unknown => |selected| selected.reason,
-                            else => return false,
-                        };
+                    expected.cancellation = expected.cancellation orelse
+                        control.command.cancellationReason() orelse return false;
                     expected.cancellation_applied = false;
-                    expected.blocker = null;
-                    expected.schedule = try ctx.abandonedSchedule(before);
-                    return contracts.eql(expected, ctx.item.control);
+                    return ctx.retiredControl(expected);
                 }
 
                 fn refusalAbandoned(
@@ -463,19 +429,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         const cut = ctx.initial.?.work.cut orelse return false;
                         if (cut.class == null or cut.cancel) return false;
                     }
-                    var expected = before.control;
-                    expected.blocker = null;
-                    expected.schedule = try ctx.abandonedSchedule(before);
-                    return contracts.eql(expected, ctx.item.control);
+                    return ctx.retiredControl(before.control);
                 }
 
-                fn abandonedSchedule(ctx: *@This(), before: state.WorkPublication) !state.Schedule {
-                    if (!before.control.port or before.control.delivery != .ready) return .queued;
+                fn retiredControl(ctx: *@This(), control: workspace.ControlObservation) !bool {
                     const prior = ctx.initial.?;
-                    if (!contracts.eql(prior.work.current_port, ctx.observed.work.current_port) or
-                        !contracts.eql(prior.occurrence, ctx.observed.occurrence))
-                        return error.InvalidArchive;
-                    return if (try ctx.pendingCleanup()) .parked else .queued;
+                    const next = try Continuation.retired(store(ctx.self), prior.*, ctx.command);
+                    var expected = control;
+                    try next.expect(prior, ctx.observed, &expected);
+                    try Publication.resolveSchedule(ctx.self, &ctx.observed.work, &expected);
+                    return contracts.eql(expected, ctx.item.control);
                 }
 
                 fn abandonKeeps(ctx: *@This(), before: state.WorkPublication) bool {
@@ -857,18 +820,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.policy,
                             ctx.expected.blocker,
                         );
-                    } else if (before.outer_operation == null and
-                        try trialControlReady(
-                            ctx.self,
-                            ctx.initial.?.work,
-                            before.control.delivery,
-                        ))
-                    {
-                        if (ctx.item.outer_operation != null or ctx.actual.delivery != .ready)
-                            return error.InvalidArchive;
-                        ctx.expected.delivery = .ready;
-                        ctx.expected.schedule = .queued;
-                        ctx.expected.blocker = null;
+                    } else if (try ctx.trial()) {
+                        return;
                     } else {
                         if (ctx.item.outer_operation == null or
                             ctx.actual.delivery != before.control.delivery)
@@ -1213,19 +1166,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return turn_verdict.Verdict.validate(record, facts, moment) == .blocks;
                 }
 
-                fn waitsForPort(ctx: *@This(), control: workspace.ControlObservation) !bool {
-                    const work = ctx.observed.work;
-                    return control.delivery == .ready and
-                        turn_verdict.mayWaitForPort(work, control.schedule, control.blocker) and
-                        try Cleanup.active(store(ctx.self), work);
-                }
-
                 fn equalObservation(ctx: *@This()) !void {
-                    if (try ctx.waitsForPort(ctx.expected)) {
-                        ctx.expected.schedule = .parked;
-                        if (ctx.expected.blocker == .observation_blocked)
-                            ctx.expected.blocker = null;
-                    }
+                    try Publication.resolveSchedule(ctx.self, &ctx.observed.work, &ctx.expected);
                     if (ctx.prior == null and state.Blocker.certification(ctx.actual.blocker)) {
                         if (ctx.actual.outcome != .progressed or ctx.item.guest_work != 0 or
                             ctx.actual.delivery != null) return error.InvalidArchive;
@@ -1243,6 +1185,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer ctx.a.free(actual_bytes);
                     if (!same(expected_bytes, actual_bytes)) return error.InvalidArchive;
                 }
+                fn retained(ctx: *@This()) !bool {
+                    const next = try Execution.retainedControl(
+                        ctx.self,
+                        ctx.a,
+                        ctx.initial.?.*,
+                        ctx.command.?,
+                        ctx.event_value.seq,
+                    ) orelse return false;
+                    try next.expect(ctx.initial.?, ctx.observed, &ctx.expected);
+                    return true;
+                }
+                fn trial(ctx: *@This()) !bool {
+                    if (!try ctx.retained()) return false;
+                    if (ctx.item.outer_operation != null) return error.InvalidArchive;
+                    return true;
+                }
+
                 fn advanceControl(
                     ctx: *@This(),
                     before: state.WorkPublication,
@@ -1262,19 +1221,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             ctx.expected.policy,
                             ctx.expected.blocker,
                         );
-                    } else if (!advanced and before.outer_operation == null and
-                        try trialControlReady(
-                            ctx.self,
-                            ctx.initial.?.work,
-                            before.control.delivery,
-                        ))
-                    {
-                        if (ctx.item.control_revision -| before.control_revision != 1 or
-                            ctx.item.outer_operation != null or ctx.actual.delivery != .ready)
+                    } else if (!advanced and try ctx.trial()) {
+                        if (ctx.item.control_revision -| before.control_revision != 1)
                             return error.InvalidArchive;
-                        ctx.expected.delivery = .ready;
-                        ctx.expected.schedule = .queued;
-                        ctx.expected.blocker = null;
                     } else if (advanced) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;
@@ -1294,29 +1243,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     advanced: bool,
                     control: @FieldType(workspace.PublicationCommand, "control"),
                 ) !void {
-                    if (control.command == .park or control.command == .delegate) {
-                        if (ctx.guarded_progress or
-                            !contracts.eql(ctx.item.outer_operation, before.outer_operation) or
-                            ctx.observed.work.floor != ctx.initial.?.work.floor)
-                            return error.InvalidArchive;
-                    }
                     switch (control.command) {
-                        .park => {
-                            if (advanced or ctx.actual.delivery != before.control.delivery)
-                                return error.InvalidArchive;
-                            ctx.expected.schedule = .parked;
-                        },
-                        .delegate => |policy| {
-                            if (advanced) return error.InvalidArchive;
-                            const delegated = delegatedControl(
-                                before.control,
-                                before.outer_operation != null,
-                                before.guard,
-                                policy,
-                            );
-                            ctx.expected.policy = delegated.policy;
-                            ctx.expected.delivery = delegated.delivery;
-                            ctx.expected.schedule = delegated.schedule;
+                        .park, .delegate => {
+                            if (advanced or ctx.guarded_progress or
+                                !contracts.eql(ctx.item.outer_operation, before.outer_operation) or
+                                ctx.observed.work.floor != ctx.initial.?.work.floor or
+                                !try ctx.retained()) return error.InvalidArchive;
                         },
                         .cancel_unknown => |selected| try ctx.selectedCancellation(
                             before,
@@ -1338,10 +1270,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             } else if (try observationBlockedAt(before, ctx.prefix)) {
                                 try ctx.deferCancellation(before);
                             } else {
-                                if (try ctx.continueCleanup()) return;
-                                if (ctx.actual.delivery != before.control.delivery)
-                                    return error.InvalidArchive;
-                                ctx.expected.schedule = try ctx.pendingCancelSchedule();
+                                try ctx.pendingCancel();
                             }
                         },
                         .advance => unreachable,
@@ -1357,11 +1286,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.expected.cancellation == null)
                         ctx.expected.cancellation = reason;
                     if (try ctx.pendingCleanup()) {
-                        const prior = ctx.initial.?.occurrence;
-                        if (advanced or ctx.item.outer_operation != null or
-                            !contracts.eql(prior, ctx.observed.occurrence))
+                        if (advanced or ctx.item.outer_operation != null or !try ctx.retained())
                             return error.InvalidArchive;
-                        ctx.expected.schedule = .parked;
                         return;
                     }
                     if (try ctx.held(before)) return;
@@ -1381,61 +1307,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                     if (ctx.observed.work.cut == null and ctx.replacesTurn(before, false))
                         ctx.abandoned_pending = true;
-                    ctx.expected.schedule = .queued;
-                    ctx.expected.blocker = .observation_blocked;
+                    const next = Continuation.Next.observing(ctx.initial.?.work);
+                    try next.expect(ctx.initial.?, ctx.observed, &ctx.expected);
                 }
                 fn pendingCleanup(ctx: *@This()) !bool {
                     const p = ctx.initial.?.occurrence orelse return error.InvalidArchive;
                     return Cleanup.protectedAt(store(ctx.self), ctx.initial.?.work, p);
                 }
-                fn continueCleanup(ctx: *@This()) !bool {
-                    if (ctx.item.outer_operation != null) return false;
-                    const initial = ctx.initial.?;
-                    const prior = initial.occurrence orelse return false;
-                    const next = try Execution.continueCleanup(ctx.self, initial.work, prior) orelse
-                        return false;
-                    var pending = prior;
-                    if (next.rearm) {
-                        pending.state = .ready;
-                        ctx.expected.delivery = .ready;
+                fn pendingCancel(ctx: *@This()) !void {
+                    if (ctx.item.outer_operation != null) {
+                        if (ctx.actual.delivery != ctx.prior.?.control.delivery)
+                            return error.InvalidArchive;
+                        ctx.expected.schedule = .queued;
+                        return;
                     }
-                    if (!contracts.eql(ctx.observed.occurrence, pending))
+                    if (ctx.prior.?.outer_operation != null and
+                        ctx.prior.?.control.delivery == .unknown and ctx.actual.schedule == .queued)
                         return error.InvalidArchive;
-                    ctx.expected.schedule = next.schedule;
-                    if (next.schedule == .queued) ctx.expected.blocker = null;
-                    return true;
-                }
-                fn pendingCancelSchedule(ctx: *@This()) !state.Schedule {
-                    if (ctx.item.outer_operation != null) return .queued;
-                    return switch (ctx.actual.delivery orelse return error.InvalidArchive) {
-                        .dispatching => .active,
-                        .captured => .queued,
-                        .unknown => try ctx.unknownCancelSchedule(),
-                        .refused => if (try ctx.pendingCleanup())
-                            .parked
-                        else
-                            error.InvalidArchive,
-                        else => error.InvalidArchive,
-                    };
-                }
-                fn unknownCancelSchedule(ctx: *@This()) !state.Schedule {
-                    if (ctx.actual.schedule != .queued) return .parked;
-                    const prior = ctx.initial.?;
-                    const pending = prior.occurrence orelse return error.InvalidArchive;
-                    if (prior.work.outer_operation != null or pending.state != .unknown or
-                        !contracts.eql(prior.work.current_occurrence, pending.id) or
-                        !contracts.eql(ctx.observed.work.current_occurrence, pending.id) or
-                        !contracts.eql(prior.occurrence, ctx.observed.occurrence))
-                        return error.InvalidArchive;
-                    if (!try Execution.cancelDelivery(
-                        ctx.self,
-                        ctx.a,
-                        prior.work,
-                        pending,
-                        ctx.event_value.seq,
-                    )) return error.InvalidArchive;
-                    ctx.expected.blocker = null;
-                    return .queued;
+                    if (!try ctx.retained()) return error.InvalidArchive;
                 }
                 fn unsentWait(ctx: *@This(), before: state.WorkPublication) !void {
                     const prior = ctx.initial orelse return error.InvalidArchive;

@@ -16,7 +16,6 @@ const Step = task_types.Step;
 const name = task_types.name;
 const same = task_types.same;
 const root_turns = @import("../root_turns.zig");
-const certification = @import("../certification.zig");
 const cuts = @import("certified_publication.zig");
 const turn_verdict = @import("turn_verdict.zig");
 const denial = @import("request_stage.zig").rootHoldReason;
@@ -213,12 +212,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 control,
                 publication,
                 prepared,
-                .{
-                    .cancellation_applied = cut.decided.cancellation_applied,
-                    .certified = cut.publication.certified,
-                    .source = try root.source(),
-                    .held = cut.comparison,
-                },
+                &cut,
             );
         }
         fn probeRootDrive(self: *Self) !void {
@@ -421,7 +415,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             publication: evaluator.Turned,
             prepared: PreparedRoot(Types),
-            settled: Settled,
+            cut: *const cuts.Released,
         ) !Step {
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
@@ -429,7 +423,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.current_occurrence = null;
             value.schedule = .active;
             value.blocker = null;
-            value.cancellation_applied = settled.cancellation_applied;
+            value.cancellation_applied = cut.decided.cancellation_applied;
             const published = try store(self).advance(
                 Publish,
                 .{ .task = value.id },
@@ -442,7 +436,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             value.outcome = published.outcome;
             try publishExecution(self, initial, &value);
             const terminal = endingOf(prepared) == .close;
-            try settleCertification(self, value, settled);
+            try cut.settle(self.certifier, &value);
             // Terminal state has no remaining guest cleanup. Its checkpoint
             // and outcome are now owned by the transaction, so release the
             // physical evaluator before materializing potentially much larger
@@ -491,26 +485,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .before = .from(initial),
                     .outcome = .{ .committed = .from(value.*) },
                 },
-            );
-        }
-        const Settled = struct {
-            cancellation_applied: bool,
-            certified: ?evaluator.Certified,
-            source: evaluator.Source,
-            held: ?certification.Held,
-        };
-        fn settleCertification(
-            self: *Self,
-            value: state.Task,
-            settled: Settled,
-        ) !void {
-            const owner = self.certifier orelse return;
-            try owner.settle(
-                .{ .task = value.id },
-                value.execution_revision,
-                settled.certified,
-                settled.source,
-                settled.held,
             );
         }
         fn endingOf(outcome: anytype) task_types.Release {

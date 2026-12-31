@@ -218,31 +218,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.work.event_watermark,
                     )) return error.InvalidArchive;
                     const cancellation = ctx.item.control.cancellation;
-                    const cancel_requested = if (ctx.command) |selected|
-                        selected == .control and selected.control.command.isCancellation()
-                    else
-                        false;
-                    if (before.control.delivery == .settled_reply) {
+                    if (before.control.delivery == .settled_reply)
                         try validateHistoricalOccurrence(ctx.self, ctx.a, initial.*);
-                        const acquired = initial.occurrence orelse
-                            return error.InvalidArchive;
-                        const reply = switch (acquired.state) {
-                            .settled_reply => |value| value.reply,
-                            .admitted => |value| if (value ==
-                                .reply) value.reply.reply else return error.InvalidArchive,
-                            else => return error.InvalidArchive,
-                        };
-                        ctx.control = .{
-                            .reply = try store(ctx.self).acquiredObject(ctx.a, reply, null),
-                        };
-                        if (cancellation != null and !before.control.cancellation_applied) {
-                            ctx.quantum = 0;
-                        }
-                    } else if (cancellation != null and
-                        (!before.control.cancellation_applied or cancel_requested or unknown))
-                    {
-                        ctx.control = .{ .cancel = .{ .text = cancellation.?.bytes } };
-                    } else if (before.control.outcome == .yielded) ctx.control = .resume_yield;
+                    ctx.control = try Execution.guestInput(
+                        ctx.self,
+                        ctx.a,
+                        initial.work,
+                        initial.occurrence,
+                        ctx.command,
+                    );
+                    const fixed = @import("../root_turns.zig").cancellingReplyQuantum;
+                    const cancelling =
+                        cancellation != null and !before.control.cancellation_applied;
+                    ctx.quantum = fixed(ctx.control, cancelling) orelse ctx.quantum;
                     if (pending) |operation_value| {
                         ctx.frozen_control = try contracts.decodeOwned(
                             data.invocation.Control,

@@ -20,16 +20,18 @@ pub const Basis = struct {
         work: @import("../workspace_state.zig").Work,
         control: @import("horos_data").invocation.Control,
     ) Basis {
-        const cancelling_reply = control == .reply and work.cancellation != null and
-            !work.cancellation_applied;
-        const quantum = if (work.outer_operation) |pending| pending.guest_quantum else 0;
+        const cancelling = work.cancellation != null and !work.cancellation_applied;
+        const fresh = @import("../root_turns.zig").cancellingReplyQuantum(control, cancelling);
         return .{
             .revision = work.execution_revision,
             .control = evaluator.recordDigest(@import("horos_data").invocation.Control, control),
             .control_revision = work.control_revision,
             .blocker = work.blocker,
             .cancel = control == .cancel or work.cancellation_applied,
-            .cancelling_reply_quantum = if (cancelling_reply) quantum else null,
+            .cancelling_reply_quantum = if (fresh != null and work.outer_operation != null)
+                work.outer_operation.?.guest_quantum
+            else
+                fresh,
         };
     }
 };

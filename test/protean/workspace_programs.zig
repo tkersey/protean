@@ -18154,6 +18154,10 @@ test "WORK-14 fresh cancellation rearms the same unsent cleanup request" {
     try reconstructionContinuity(null, .repeat_unsent);
 }
 
+test "WORK-14 failed renewal leaves the same unsent attempt and every control available" {
+    try reconstructionContinuity(null, .rollback_unsent);
+}
+
 test "WORK-14 advance preserves rearmed natural cleanup with pending cancellation" {
     try reconstructionContinuity(null, .rearmed_exit);
 }
@@ -18367,7 +18371,7 @@ fn observedUnsent(scenario: ReconstructionCase) bool {
 
 fn preservesTrialRequest(scenario: ReconstructionCase) bool {
     return switch (scenario) {
-        .repeat_ready, .repeat_unsent, .rearmed_exit => true,
+        .repeat_ready, .repeat_unsent, .rollback_unsent, .rearmed_exit => true,
         else => observedUnsent(scenario),
     };
 }
@@ -18412,6 +18416,42 @@ fn dispatchTrialCleanup(service: anytype, a: std.mem.Allocator) !native.tasks.Wo
     return error.MissingTrialDispatch;
 }
 
+fn rejectRenewal(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "workspace.publish")) return error.RejectedRenewal;
+}
+
+fn failedRenewals(service: anytype, a: std.mem.Allocator, ready: native.workspace.Work) !void {
+    const task = ready.task;
+    const parent = (try service.task(a, task)).value;
+    const before = (try service.workspaceWork(a, task, ready.id)).value;
+    const pending = try trialOccurrence(service, a, task, before.current_occurrence.?);
+    try std.testing.expect(pending.state == .not_sent);
+    for ([_]native.workspace.Command{
+        .{ .delegate = .{ .continuation = .explicit_only, .stop = .terminal } },
+        .{ .delegate = .{ .continuation = .owner_scheduled, .stop = .terminal } },
+        .advance,
+        .{ .cancel = .{ .bytes = "stop" } },
+    }) |command| {
+        const db = &service.namespace.store;
+        const prior = db.observe_transition;
+        db.observe_transition = rejectRenewal;
+        {
+            defer db.observe_transition = prior;
+            try std.testing.expectError(
+                error.RejectedRenewal,
+                controlWork(service, a, task, ready.id, command, "continue"),
+            );
+        }
+        try std.testing.expect(try service.operationLookup(a, "continue") == null);
+        try std.testing.expectEqualDeep(parent, (try service.task(a, task)).value);
+        const saved = (try service.workspaceWork(a, task, ready.id)).value;
+        try std.testing.expectEqualDeep(before, saved);
+        try std.testing.expectEqualDeep(pending, try trialOccurrence(service, a, task, pending.id));
+        try std.testing.expect(try service.pump(a) == .idle);
+        try service.validateWorkspace(a, task);
+    }
+}
+
 fn preserveTrialCleanup(
     service: anytype,
     a: std.mem.Allocator,
@@ -18450,6 +18490,7 @@ fn preserveTrialCleanup(
         const expected = if (natural or scenario == .unsent_eager) original else held;
         try std.testing.expectEqualDeep(expected, saved);
     }
+    if (scenario == .rollback_unsent) try failedRenewals(service, a, ready);
     try controlWork(service, a, task, id, if (natural) .advance else cancel, "continue");
     const next = (try service.workspaceWork(a, task, id)).value;
     try std.testing.expectEqualDeep(ready.current_occurrence, next.current_occurrence);
@@ -20318,6 +20359,7 @@ pub const ReconstructionCase = enum {
     unknown_unwind,
     repeat_ready,
     repeat_unsent,
+    rollback_unsent,
     unsent_eager,
     unsent_direct,
     unsent_stopped,

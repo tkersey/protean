@@ -160,6 +160,8 @@ fn measured(
 }
 
 pub const Released = struct {
+    publisher: stage.Publisher,
+    source: evaluator.Source,
     recovered: ?contracts.Decoded(stage.Stage) = null,
     outer: ?stage.Outer = null,
     publication: Driver.Publication,
@@ -168,8 +170,31 @@ pub const Released = struct {
     decided: Decided = .{},
     fresh_stage: bool = false,
 
-    fn init(publication: Driver.Publication) Released {
-        return .{ .publication = publication, .live = publication.certified };
+    // Settlement uses the released evidence, which may have been recovered.
+    // Rejection below must still return the driver's own live capture.
+    pub fn settle(self: *const Released, certifier: ?*certification.Owner, row: anytype) !void {
+        const owner = certifier orelse return;
+        const task = @TypeOf(row.*) == state.Task;
+        const boot = self.publisher.roleOf() == .boot;
+        const publisher: stage.Publisher = if (task)
+            if (boot) .of(.{
+                .task = row.id,
+                .work = row.controller_succession orelse return error.CorruptState,
+            }, .boot) else .{ .task = row.id }
+        else
+            .of(.{ .task = row.task, .work = row.id }, switch (@TypeOf(row.*)) {
+                state.ControllerResidual => .residual,
+                @import("../workspace_state.zig").Work => .work,
+                else => @compileError("unknown publication owner"),
+            });
+        if (!contracts.eql(self.publisher, publisher)) return error.CorruptState;
+        try owner.settlePublication(
+            self.publisher,
+            if (task and boot) row.revision else row.execution_revision,
+            self.publication.certified,
+            self.source,
+            self.comparison,
+        );
     }
 
     pub fn reject(self: Released, driver: *Driver, why: Driver.Refused) Driver.Refused {
@@ -300,7 +325,12 @@ pub fn beginCut(
 ) !Decision {
     const store = &service.namespace.store;
     const requested = if (decided.outcome) |held| held.value == .requested else false;
-    var cut = Released.init(publication);
+    var cut: Released = .{
+        .publisher = publisher,
+        .source = source,
+        .publication = publication,
+        .live = publication.certified,
+    };
     defer cut.deinit();
     const prepared = if (decided.cause != null) blk: {
         if (basis) |b| {

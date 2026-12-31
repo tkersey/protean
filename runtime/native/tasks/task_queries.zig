@@ -27,8 +27,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const occurrenceImage = Root.occurrenceImage;
         const record = Records.record;
         const recoveryRecord = Recovery.recoveryRecord;
-        const remoteDisposed = RemoteWork.remoteDisposed;
-        const remoteWorkState = RemoteWork.remoteWorkState;
+        const remoteSettlement = RemoteWork.remoteSettlement;
         const stopLocalWorkspaceObserver = Recovery.stopLocalWorkspaceObserver;
         const store = Lifecycle.store;
         const workspaceIds = Recovery.workspaceIds;
@@ -431,21 +430,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer outcome.deinit();
             return cleanupComplete(outcome.value) and try associatedWorkDisposed(self, a, value.id);
         }
+        const Settlement = enum { quiet, parked, disposed };
+
         pub fn associatedWorkDisposed(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
         ) !bool {
             return try controllerResidualsSettled(self, a, task_id) and
-                try workspaceSettled(self, a, task_id, true, true, false);
+                try workspaceSettled(self, a, task_id, .disposed, true);
         }
         pub fn workspaceSettled(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
-            require_disposal: bool,
+            demand: Settlement,
             include_remote: bool,
-            require_park: bool,
         ) !bool {
             var query = try store(self).database.prepare(
                 "SELECT id FROM records WHERE task=? AND kind='workspace_work' ORDER BY id",
@@ -465,41 +465,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         var frozen =
                             try recoveryRecord(self, workspace.Work, temporary, task_id, id);
                         defer frozen.deinit();
-                        if (require_disposal or require_park or frozen.value.cancellation != null)
+                        if (demand != .quiet or frozen.value.cancellation != null)
                             return false;
                     }
                     if (!include_remote) continue;
-                    var remote = try remoteWorkState(self, temporary, task_id, id);
-                    defer remote.deinit();
-                    if (remote.pending) return false;
-                    if (try retainedWorkspaceDisposed(self, temporary, task_id, id)) continue;
-                    if (require_disposal) {
-                        const observed =
-                            if (remote.latest) |saved|
-                                saved.value.report.?.value.work_state.?
-                            else
-                                return false;
-                        if (!remoteDisposed(observed)) return false;
-                    } else if (require_park) {
-                        const observed =
-                            if (remote.latest) |saved|
-                                saved.value.report.?.value.work_state.?
-                            else
-                                return false;
-                        if (!remoteDisposed(observed) and !observed.parkSettled())
-                            return false;
+                    var result = try remoteSettlement(self, temporary, task_id, id);
+                    defer result.deinit();
+                    switch (result) {
+                        .pending => return false,
+                        .disposed => {},
+                        .parked => if (demand == .disposed) return false,
+                        .unknown, .active => if (demand != .quiet) return false,
                     }
                     continue;
                 }
                 var child = try recoveryRecord(self, workspace.Work, temporary, task_id, id);
                 defer child.deinit();
-                if (!try workspaceWorkSettled(
-                    self,
-                    temporary,
-                    child.value,
-                    require_disposal,
-                    require_park,
-                )) return false;
+                if (!try workspaceWorkSettled(self, temporary, child.value, demand)) return false;
             }
             return true;
         }
@@ -507,10 +489,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             child: workspace.Work,
-            require_disposal: bool,
-            require_park: bool,
+            demand: Settlement,
         ) !bool {
-            if (require_disposal and child.observer != null and !child.observer.?.stopped and
+            if (demand == .disposed and child.observer != null and !child.observer.?.stopped and
                 child.observer.?.successor == null) return false;
             if (child.terminal()) {
                 if (child.current_occurrence != null) return false;
@@ -520,8 +501,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer outcome.deinit();
                 return cleanupComplete(outcome.value);
             }
-            if (require_disposal or child.cancellation != null or (require_park and
-                child.schedule != .parked))
+            if (demand == .disposed or child.cancellation != null or
+                (demand == .parked and child.schedule != .parked))
                 return false;
             if (child.current_occurrence) |current| {
                 var pending = try Records.read(self, a, .occurrence, current, child.task);
@@ -542,7 +523,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var child = try recoveryRecord(self, workspace.Work, a, task_id, work_id);
             defer child.deinit();
             return child.value.terminal() and
-                try workspaceWorkSettled(self, a, child.value, true, false);
+                try workspaceWorkSettled(self, a, child.value, .disposed);
         }
         pub fn shutdownIncomplete(self: *Self, a: std.mem.Allocator) !bool {
             for (self.owned.items) |id| {
@@ -567,14 +548,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 if (controller and !try controllerResidualsSettled(self, a, id))
                     return true;
-                if (!try workspaceSettled(
-                    self,
-                    a,
-                    id,
-                    self.shutdown_cancel_requested or (controller and value.cancellation != null),
-                    controller,
-                    controller and value.terminal(),
-                )) return true;
+                const demand: Settlement = if (self.shutdown_cancel_requested or
+                    (controller and value.cancellation != null))
+                    .disposed
+                else if (controller and value.terminal()) .parked else .quiet;
+                if (!try workspaceSettled(self, a, id, demand, controller)) return true;
             }
             return false;
         }

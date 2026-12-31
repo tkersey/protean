@@ -740,8 +740,7 @@ pub fn abandon(task: *state.Task, turn: Turn, next_floor: ?u64) !void {
             row.execution_revision = try std.math.add(u64, row.execution_revision, 1);
             endOuter(row, next_floor);
             row.guard = null;
-            row.blocker = null;
-            row.schedule = .queued;
+            @import("work_continuation.zig").retire(row);
             clearRuntimeCapsule(row);
         },
     }
@@ -866,7 +865,6 @@ const CutCommand = struct {
     request: state.Digest = @splat(0),
     command: ?workspace.PublicationCommand = null,
     work: ?workspace.Work = null,
-    rearm: ?@import("../occurrence.zig").Binding = null,
     execution: ?certification.request_stage.Basis = null,
     had_refusal: bool = false,
     clear_drop: bool = false,
@@ -1128,7 +1126,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
 
-        fn applyLifted(turn: Turn, lifted: state.CutRecord) void {
+        pub fn applyLifted(turn: Turn, lifted: state.CutRecord) void {
             switch (turn) {
                 inline else => |row| row.cut = lifted,
             }
@@ -1950,11 +1948,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var saved = try self.workspaceWork(a, task.id, id);
                 defer saved.deinit();
                 const work = &saved.value;
+                var issued = command;
+                issued.work = work.*;
                 if (command.work) |initial|
                     try syncWorkRefusal(self, a, work, initial);
                 const turn: Turn = .{ .work = work };
                 const effective = try effectiveCancel(store(self), a, work.*, cancel);
-                return refuse(self, a, task, turn, value, effective, staged, command, revision_now);
+                return refuse(self, a, task, turn, value, effective, staged, issued, revision_now);
             }
             if (subject.residual) |id| {
                 const Residual = state.ControllerResidual;
@@ -2148,7 +2148,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else if (moment == .refusal and !heldTurn(turn))
                     try retryRequest(self, turn, task.id, command);
             }
-            if (command.rearm) |binding| _ = try store(self).change(binding, .rearm);
+            if (v == .abandons and turn == .work)
+                try retireRequest(self, a, turn.work, command);
             try putRow(self, a, task, turn);
             if (v != .abandons and staged.settlement == null) if (staged.live_drop) |dropped| {
                 if (self.certifier) |owner| try owner.stagePendingDropScoped(
@@ -2406,23 +2407,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return .ready;
         }
 
-        fn cleanupRearm(
+        fn retireRequest(
             self: *Self,
             a: std.mem.Allocator,
-            prior: workspace.Work,
-            command: ?workspace.PublicationCommand,
-        ) !?@import("../occurrence.zig").Binding {
-            const issued = command orelse return null;
-            if (issued != .control or issued.control.command != .cancel or
-                prior.cancellation == null) return null;
-            const id = prior.current_occurrence orelse return null;
+            work: *workspace.Work,
+            command: Command,
+        ) !void {
+            const issued = command.command orelse return;
+            if (issued != .control or issued.control.command != .cancel) return;
+            const prior = command.work orelse return error.CorruptState;
+            if (prior.cancellation == null) return;
+            const id = prior.current_occurrence orelse return;
             var pending = try Records.read(self, a, .occurrence, id, prior.task);
             defer pending.deinit();
-            if (pending.value.state != .not_sent) return null;
-            const Execution = @import("workspace_execution.zig").Operations(Types, Self);
-            const next = try Execution.continueCleanup(self, prior, pending.value) orelse
-                return null;
-            return if (next.rearm) pending.value.binding(prior.task) else null;
+            const next = try @import("work_continuation.zig").retired(
+                store(self),
+                .{ .work = prior, .occurrence = pending.value },
+                issued,
+            );
+            try next.install(store(self), work);
         }
 
         pub fn abandonWork(
@@ -2445,7 +2448,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const v: Verdict = .abandons;
             const empty: state.CutRecord = .{ .premises = @splat(0) };
             var cmd = issued;
-            cmd.rearm = try cleanupRearm(self, a, initial, issued.command);
+            cmd.work = initial;
             cmd.had_refusal = initial.cut != null and initial.cut.?.class != null;
             const done = try commit(
                 self,

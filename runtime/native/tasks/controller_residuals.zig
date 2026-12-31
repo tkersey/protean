@@ -1227,13 +1227,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             residual.checkpoint = saved.checkpoint;
             residual.outcome = saved.outcome;
             try storeResidualOutcome(self, a, value, &residual, outcome);
-            if (self.certifier) |owner| try owner.settlePublication(
-                .of(.{ .task = task_id, .work = id }, .residual),
-                residual.execution_revision,
-                publication.certified,
-                try driver.source(),
-                released.comparison,
-            );
+            try released.settle(self.certifier, &residual);
 
             const terminal = residual.outcome_kind == .completed or
                 residual.outcome_kind == .failed or

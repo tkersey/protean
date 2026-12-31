@@ -22,7 +22,11 @@ pub fn request(control: data.invocation.Control, cancelling: bool) Request {
 }
 
 fn guestQuantum(kind: Kind, cancelling: bool) u64 {
-    return if (kind == .reply and cancelling) 0 else guest_quantum;
+    return cancellingReplyQuantum(kind, cancelling) orelse guest_quantum;
+}
+
+pub fn cancellingReplyQuantum(kind: Kind, cancelling: bool) ?u64 {
+    return if (kind == .reply and cancelling) 0 else null;
 }
 
 pub const Input = union(enum) { checkpoint: state.Reference, initial: []const u8 };

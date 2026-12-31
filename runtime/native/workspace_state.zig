@@ -69,9 +69,14 @@ pub const Command = union(enum) {
     },
 
     pub fn isCancellation(self: Command) bool {
+        return self.cancellationReason() != null;
+    }
+
+    pub fn cancellationReason(self: Command) ?state.Reason {
         return switch (self) {
-            .cancel, .cancel_unknown => true,
-            .advance, .park, .delegate => false,
+            .cancel => |reason| reason,
+            .cancel_unknown => |selected| selected.reason,
+            .advance, .park, .delegate => null,
         };
     }
 };

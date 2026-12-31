@@ -56,6 +56,69 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Snapshots = @import("workspace_snapshots.zig").Operations(Types, Self);
         const Start = @import("workspace_start.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
+
+        pub fn commitControl(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            prior: workspace.WorkObservation,
+            issued: Refusals.Command,
+            observer: enum { free, blocked, supersedes },
+        ) !?Admission {
+            const command = issued.command.?;
+            const selected = if (command == .control)
+                command.control.command.cancellationReason()
+            else
+                null;
+            var value = prior.work;
+            const next = if (observer == .free)
+                try Execution.retainedControl(self, a, prior, command, null) orelse return null
+            else blk: {
+                if (command != .control or command.control.command != .cancel)
+                    return error.InvalidState;
+                break :blk @import("work_continuation.zig").Next.observing(value);
+            };
+            if (selected) |reason| {
+                value.floor = try Refusals.floorGuard(self, a, value.floor, value.guard);
+                value.guard = null;
+                value.cancellation = value.cancellation orelse reason;
+                if (observer == .supersedes and value.cut.?.class == null)
+                    @import("turn_verdict.zig").endOuter(&value, value.floor);
+            } else if (command == .pump or command.control.command == .advance)
+                try requireCustody(self, a, parent.id, value.id);
+            value.control_revision = try std.math.add(u64, value.control_revision, 1);
+            value.event_watermark = try std.math.add(u64, parent.event_high, 1);
+            try store(self).begin();
+            defer store(self).rollback();
+            if (selected != null and (prior.work.cancellation == null or observer == .supersedes))
+                try Execution.clearWorkPendingDrop(self, value.task, value.id);
+            try next.install(store(self), &value);
+            try writeWorkspaceWork(self, &value, .replace);
+            const admitted = try workspaceCommit(
+                self,
+                a,
+                parent,
+                issued.operation_id,
+                issued.request,
+                value.id,
+                .work,
+                try Records.snapshotRecord(
+                    self,
+                    workspace.Work,
+                    a,
+                    "workspace_work",
+                    value.id,
+                    value.task,
+                ),
+                command,
+            );
+            if (selected != null) {
+                const subject: workspace.Subject = .{ .task = value.task, .work = value.id };
+                if (self.namespace.services.find(subject)) |active| active.cancel_requested = true;
+            }
+            return admitted;
+        }
         pub fn workspaceCommit(
             self: *Self,
             a: std.mem.Allocator,
@@ -211,26 +274,37 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
             );
         }
-        fn parkCleanupPort(self: *Self, work: *workspace.Work) !void {
+        pub fn resolveSchedule(
+            self: *Self,
+            work: *const workspace.Work,
+            proposed: anytype,
+        ) !void {
             const verdict = @import("turn_verdict.zig");
-            if (!verdict.mayWaitForPort(work.*, work.schedule, work.blocker)) return;
-            const id = work.current_occurrence orelse return error.CorruptState;
-            var pending = try Records.read(self, self.allocator, .occurrence, id, work.task);
-            defer pending.deinit();
-            if (pending.value.state != .ready) return;
-            const next = try Execution.continueCleanup(self, work.*, pending.value) orelse return;
-            work.schedule = next.schedule;
-            if (work.blocker == .observation_blocked) work.blocker = null;
+            if (!verdict.mayWaitForPort(work.*, proposed.schedule, proposed.blocker)) return;
+            if (@TypeOf(proposed.*) == workspace.Work) {
+                const id = work.current_occurrence orelse return error.CorruptState;
+                var pending = try Records.read(self, self.allocator, .occurrence, id, work.task);
+                defer pending.deinit();
+                if (pending.value.state != .ready or
+                    !try storage.Cleanup.protectedAt(store(self), work.*, pending.value)) return;
+            } else {
+                if (proposed.delivery != .ready or !try storage.Cleanup.active(store(self), work.*))
+                    return;
+            }
+            proposed.schedule = .parked;
+            if (proposed.blocker == .observation_blocked) proposed.blocker = null;
         }
 
         pub fn writeWorkspaceWork(
             self: *Self,
             work: *workspace.Work,
-            mode: enum { create, replace, retained, hold, refusal },
+            mode: enum { create, replace, retained, guard, hold, refusal },
         ) !void {
-            try parkCleanupPort(self, work);
-            try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
-            work.outer_cursor = try workspaceOuterCursor(work.*);
+            try resolveSchedule(self, work, work);
+            if (mode != .guard) {
+                try Lifecycle.dropTurn(self, .{ .task = work.task, .work = work.id });
+                work.outer_cursor = try workspaceOuterCursor(work.*);
+            }
             switch (mode) {
                 .create => try store(self).createRecord(
                     workspace.Work,
@@ -240,12 +314,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     work.*,
                 ),
                 .replace => try putWorkspaceWork(self, work.*, .ordinary),
-                .retained => try putWorkspaceWork(self, work.*, .retained),
+                .retained, .guard => try putWorkspaceWork(self, work.*, .retained),
                 .hold => try putWorkspaceWork(self, work.*, .hold),
                 .refusal => try putWorkspaceWork(self, work.*, .refusal),
             }
         }
-        pub fn putWorkspaceWork(
+        fn putWorkspaceWork(
             self: *Self,
             work: workspace.Work,
             mode: enum { ordinary, retained, hold, refusal },
@@ -282,6 +356,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const subject: certification.Subject = .{ .task = work.task, .work = work.id };
             try owner.retireDisplaced(subject, &before, &after);
         }
+        pub fn observe(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+        ) !workspace.WorkObservation {
+            var observed: workspace.WorkObservation = .{ .work = work, .occurrence = null };
+            if (work.current_occurrence) |id| {
+                var pending = try Records.read(self, a, .occurrence, id, work.task);
+                defer pending.deinit();
+                observed.occurrence = pending.value;
+            }
+            return observed;
+        }
         pub fn publishObservation(
             self: *Self,
             a: std.mem.Allocator,
@@ -289,12 +376,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             work: workspace.Work,
             publication: *state.WorkPublication,
         ) !state.Reference {
-            var observed: workspace.WorkObservation = .{ .work = work, .occurrence = null };
-            if (work.current_occurrence) |id| {
-                var pending = try Records.read(self, a, .occurrence, id, task_id);
-                defer pending.deinit();
-                observed.occurrence = pending.value;
-            }
+            if (!contracts.eql(task_id, work.task)) return error.InvalidState;
+            const observed = try observe(self, a, work);
             const snapshot = try contracts.encodeOwned(workspace.WorkObservation, a, observed);
             defer a.free(snapshot);
             const frozen = try store(self).putObject(snapshot);
@@ -387,7 +470,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try hasFrozenCustody(self, a, parent.id, null))
                 parent.terminal() and try self.taskCleanupComplete(a, parent)
             else
-                try workspaceSettled(self, a, parent.id, true, false, false);
+                try workspaceSettled(self, a, parent.id, .disposed, false);
             try persistScheduled(
                 self,
                 a,

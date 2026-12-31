@@ -424,8 +424,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     self,
                     owner_allocator,
                     observed_work.value,
-                    false,
-                    true,
+                    .parked,
                 ),
                 .observed_attempt = try placementObservedAttempt(
                     self,

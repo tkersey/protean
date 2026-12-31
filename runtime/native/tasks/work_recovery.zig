@@ -416,6 +416,61 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
+        const Instruction = enum {
+            unchanged,
+            step,
+            park,
+            explicit,
+            owner,
+            cancel,
+
+            fn parks(self: Instruction, cancelling: bool) ?bool {
+                return switch (self) {
+                    .unchanged => null,
+                    .step => if (cancelling) null else false,
+                    .park => true,
+                    .explicit => cancelling,
+                    .owner, .cancel => false,
+                };
+            }
+        };
+
+        const ChildEvent = struct { command: ?state.Reference, decided: bool };
+
+        pub fn childEvent(event_value: *const state.Event, id: state.Digest) ?ChildEvent {
+            for (event_value.workspace_publications.items) |item| {
+                if (contracts.eql(item.work, id)) return .{
+                    .command = event_value.workspace_command,
+                    .decided = state.Blocker.certificationDecided(item.control.blocker),
+                };
+            }
+            return null;
+        }
+
+        pub fn childInstruction(
+            self: *Self,
+            a: std.mem.Allocator,
+            entry: ChildEvent,
+        ) !Instruction {
+            const ref = entry.command orelse return .unchanged;
+            const bytes = try store(self).object(a, ref, null);
+            defer a.free(bytes);
+            var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
+            defer command.deinit();
+            return switch (command.value) {
+                .pump => .step,
+                .control => |control| switch (control.command) {
+                    .advance => .step,
+                    .park => .park,
+                    .delegate => |policy| if (policy.continuation == .explicit_only)
+                        .explicit
+                    else
+                        .owner,
+                    .cancel, .cancel_unknown => .cancel,
+                },
+                else => .unchanged,
+            };
+        }
         pub fn workspaceExplicitlyParked(
             self: *Self,
             a: std.mem.Allocator,
@@ -445,25 +500,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 var event_value = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer event_value.deinit();
-                const publication = for (event_value.value.workspace_publications.items) |item| {
-                    if (contracts.eql(item.work, child.id)) break item;
-                } else continue;
-                if (child.cancellation != null and
-                    state.Blocker.certificationDecided(publication.control.blocker))
-                    return true;
-                const ref = event_value.value.workspace_command orelse continue;
-                const bytes = try store(self).object(a, ref, null);
-                defer a.free(bytes);
-                var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
-                defer command.deinit();
-                if (command.value == .pump and child.cancellation == null) return false;
-                if (command.value != .control) continue;
-                const issued = command.value.control.command;
-                if (issued == .advance and child.cancellation == null) return false;
-                if (issued == .park) return true;
-                if (issued == .delegate) return child.cancellation != null and
-                    issued.delegate.continuation == .explicit_only;
-                if (issued.isCancellation()) return false;
+                const entry = childEvent(&event_value.value, child.id) orelse continue;
+                if (child.cancellation != null and entry.decided) return true;
+                const issued = try childInstruction(self, a, entry);
+                if (issued.parks(child.cancellation != null)) |parked| return parked;
             }
             return false;
         }
@@ -613,39 +653,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
             );
             defer query.deinit();
-            var acknowledged = false;
             var deferred = child.blocker == .certification_deferred;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested)
-                    return if (acknowledged) .retry else .pending;
-                if (acknowledged) continue;
-                const publication = for (saved.value.workspace_publications.items) |item| {
-                    if (contracts.eql(item.work, child.id)) break item;
-                } else continue;
-                if (state.Blocker.certificationDecided(publication.control.blocker))
-                    deferred = false;
-                const ref = saved.value.workspace_command orelse continue;
-                const bytes = try store(self).object(a, ref, null);
-                defer a.free(bytes);
-                var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
-                defer command.deinit();
-                if (command.value != .control) continue;
-                const issued = command.value.control.command;
-                if (issued == .park or
-                    (issued == .delegate and issued.delegate.continuation == .explicit_only))
-                    return .stopped;
-                if (issued == .delegate) {
-                    if (!deferred) return .stopped;
-                    acknowledged = true;
-                    continue;
-                }
-                if (!issued.isCancellation()) continue;
-                if (!deferred) return .stopped;
-                acknowledged = true;
+                if (saved.value.kind == .cancellation_requested) return .pending;
+                const entry = childEvent(&saved.value, child.id) orelse continue;
+                if (entry.decided) deferred = false;
+                const issued = try childInstruction(self, a, entry);
+                const parked = issued.parks(true) orelse continue;
+                return if (parked or !deferred) .stopped else .retry;
             }
-            return if (acknowledged) .retry else .stopped;
+            return .stopped;
         }
         pub fn recover(self: *Self, a: std.mem.Allocator, selected: ?state.TaskId) !void {
             const ids = try store(self).taskIds(a, true);

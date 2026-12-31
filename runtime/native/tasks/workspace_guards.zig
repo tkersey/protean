@@ -831,7 +831,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,
             );
-            try Publication.putWorkspaceWork(self, work, .retained);
+            try writeWorkspaceWork(self, &work, .guard);
             return workspaceCommit(
                 self,
                 a,
