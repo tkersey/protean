@@ -33,18 +33,13 @@ pub fn putCustody(store: *storage.Store, a: std.mem.Allocator, value: p.Custody)
     try retainCustodyDecision(store, a, value);
     if (value.phase == .frozen) {
         const intent = value.intent orelse return error.InvalidTransfer;
-        if (try decision(store, a, intent.transfer)) |record| {
-            var decided = record;
-            defer decided.deinit();
-            return error.OperationConflict;
-        }
-        try requireCompatibleIntent(store, a, intent);
+        try requireAvailable(store, a, intent.transfer, intent);
     }
     // Snapshot retirement is part of the same native custody transition.
     if (value.phase != .frozen) {
         if (try store.recordBytes(a, "placement_snapshot", value.id, value.task)) |bytes| {
             defer a.free(bytes);
-            var snapshot = try contracts.decodeOwned(p.Snapshot, a, bytes);
+            var snapshot = try p.decodeSnapshot(a, bytes);
             defer snapshot.deinit();
             if (snapshot.value.frozen != null) {
                 snapshot.value.frozen = null;
@@ -58,14 +53,7 @@ pub fn putCustody(store: *storage.Store, a: std.mem.Allocator, value: p.Custody)
             }
         }
     }
-    if (value.decision) |signed| if (signed.value.verdict == .accepted) {
-        const offer = value.offer orelse return error.InvalidTransfer;
-        const succession: p.Succession = .{
-            .id = signed.value.transfer,
-            .task = value.task,
-            .offer = offer,
-            .decision = signed,
-        };
+    if (try value.succession()) |succession| {
         if (try store.recordBytes(
             a,
             "placement_succession",
@@ -83,7 +71,7 @@ pub fn putCustody(store: *storage.Store, a: std.mem.Allocator, value: p.Custody)
             succession.task,
             succession,
         );
-    };
+    }
     if (prior != null) {
         try store.putRecord(p.Custody, "placement_custody", value.id, value.task, value);
     } else try store.createRecord(p.Custody, "placement_custody", value.id, value.task, value);
@@ -96,7 +84,26 @@ fn retainCustodyDecision(store: *storage.Store, a: std.mem.Allocator, value: p.C
     try retainDecision(store, a, offer.value, signed);
 }
 
-fn requireCompatibleIntent(store: *storage.Store, a: std.mem.Allocator, intent: p.Intent) !void {
+pub fn requireAvailable(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    transfer: p.Digest,
+    intent: ?p.Intent,
+) !void {
+    if (try decision(store, a, transfer)) |record| {
+        var decided = record;
+        defer decided.deinit();
+        return error.OperationConflict;
+    }
+    try requireCompatibleIntent(store, a, transfer, intent);
+}
+
+fn requireCompatibleIntent(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    transfer: p.Digest,
+    intent: ?p.Intent,
+) !void {
     var rows = try store.database.prepare(
         "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body WHERE r.kind=" ++
             "'placement_custody'",
@@ -108,12 +115,28 @@ fn requireCompatibleIntent(store: *storage.Store, a: std.mem.Allocator, intent: 
         defer other.deinit();
         if (other.value.phase != .frozen) continue;
         const retained = other.value.intent orelse return error.InvalidTransfer;
-        if (std.meta.eql(retained.transfer, intent.transfer) and
-            !std.meta.eql(retained, intent))
-        {
-            return error.OperationConflict;
-        }
+        if (!contracts.eql(retained.transfer, transfer)) continue;
+        const expected = intent orelse return error.OperationConflict;
+        if (!contracts.eql(retained, expected)) return error.OperationConflict;
     }
+}
+
+pub fn pendingMove(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    transfer: p.Digest,
+) !?contracts.Decoded(p.Move) {
+    var row = try store.database.prepare(
+        "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
+            "WHERE r.kind='placement_move' AND r.id=?",
+        &.{.{ .blob = &transfer }},
+    );
+    defer row.deinit();
+    if (try row.step() == .done) return null;
+    var saved = try contracts.decodeOwned(p.Move, a, try row.bytes(0));
+    if (!saved.value.cancelled and saved.value.decision == null) return saved;
+    saved.deinit();
+    return null;
 }
 
 pub fn controllerLineage(
@@ -169,9 +192,13 @@ pub fn control(
     defer a.free(bytes);
     var result = try contracts.decodeOwned(p.ControlRecord, a, bytes);
     errdefer result.deinit();
-    if (!std.meta.eql(result.value.id, id) or !std.meta.eql(result.value.task, task) or
-        !std.meta.eql(p.controlId(result.value.control.value), id)) return error.CorruptState;
+    try checkControl(&result.value, task, id);
     return result;
+}
+
+fn checkControl(row: *const p.ControlRecord, task: state.TaskId, id: p.Digest) !void {
+    if (!contracts.eql(row.id, id) or !contracts.eql(row.task, task) or
+        !contracts.eql(p.controlId(row.control.value), id)) return error.CorruptState;
 }
 
 pub fn nextExecutor(
@@ -301,16 +328,119 @@ fn retainDecision(
 ) !void {
     if (!store.transaction or store.projecting or store.fenced) return error.InvalidState;
     try p.matchDecision(a, offer, signed);
-    try requireCompatibleIntent(store, a, offer.intent);
+    try requireCompatibleIntent(store, a, offer.intent.transfer, offer.intent);
     if (try decision(store, a, signed.value.transfer)) |saved| {
         var prior = saved;
         defer prior.deinit();
         if (!std.meta.eql(prior.value, signed)) return error.OperationConflict;
         return;
     }
+    if (try pendingMove(store, a, offer.intent.transfer)) |move| {
+        var pending = move;
+        defer pending.deinit();
+        if (!pending.value.matchesOrigin(offer.intent)) return error.OperationConflict;
+    }
     const bytes = try contracts.encodeOwned(p.Signed(p.Decision), a, signed);
     defer a.free(bytes);
     try store.database.run("INSERT INTO placement_decisions VALUES(?,?)", &.{ .{
         .blob = &signed.value.transfer,
     }, .{ .blob = bytes } });
+}
+
+pub const RemoteWorkState = struct {
+    latest: ?contracts.Decoded(p.ControlRecord) = null,
+    pending: bool = false,
+    retry_pending: ?state.Digest = null,
+    pub fn deinit(self: *@This()) void {
+        if (self.latest) |*saved| saved.deinit();
+    }
+};
+
+pub fn remoteWorkState(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    task_id: state.TaskId,
+    work_id: state.Digest,
+) !RemoteWorkState {
+    var result: RemoteWorkState = .{};
+    errdefer result.deinit();
+    var executor =
+        try custody(store, a, .{
+            .task = task_id,
+            .work = work_id,
+        }) orelse return result;
+    defer executor.deinit();
+    if (executor.value.phase != .away) return result;
+    var controller_custody = try custody(
+        store,
+        a,
+        .{ .task = task_id },
+    ) orelse return result;
+    defer controller_custody.deinit();
+    var query = try store.database.prepare(
+        "SELECT id FROM records WHERE task=? AND kind='placement_control' ORDER BY id",
+        &.{.{ .blob = &task_id }},
+    );
+    defer query.deinit();
+    while (try query.step() == .row) {
+        const bytes = try query.bytes(0);
+        if (bytes.len != 32) return error.CorruptState;
+        try observeRemoteControl(
+            store,
+            a,
+            task_id,
+            work_id,
+            bytes[0..32].*,
+            executor.value,
+            controller_custody.value,
+            &result,
+        );
+    }
+    return result;
+}
+
+fn observeRemoteControl(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    task_id: state.TaskId,
+    work_id: state.Digest,
+    id: state.Digest,
+    executor: p.Custody,
+    controller_custody: p.Custody,
+    result: *RemoteWorkState,
+) !void {
+    var saved = try control(store, a, task_id, id) orelse return error.CorruptState;
+    errdefer saved.deinit();
+    const command = saved.value.control.value;
+    if (!contracts.eql(command.subject.task, task_id) or
+        !contracts.eql(command.subject.work, work_id) or !contracts.eql(
+        command.controller,
+        controller_custody.owner,
+    ) or command.controller_epoch != controller_custody.epoch) {
+        saved.deinit();
+        return;
+    }
+    if (saved.value.report) |report| {
+        if (!contracts.eql(report.value.executor, executor.owner) or
+            report.value.custody_epoch != executor.epoch)
+        {
+            saved.deinit();
+            return;
+        }
+        if (report.value.work_state) |observed| {
+            try p.matchReport(a, command, saved.value.route.items, report);
+            if (result.latest == null or
+                observed.observed_at >=
+                    result.latest.?.value.report.?.value.work_state.?.observed_at)
+            {
+                if (result.latest) |*old| old.deinit();
+                result.latest = saved;
+                return;
+            }
+        }
+    } else {
+        result.pending = true;
+        if (saved.value.last_error == null) result.retry_pending = saved.value.id;
+    }
+    saved.deinit();
 }

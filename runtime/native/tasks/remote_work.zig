@@ -6,8 +6,24 @@ const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
 const RemoteWorkState = task_types.RemoteWorkState;
+const ControlRecord = @import("../placement.zig").ControlRecord;
 const Work = task_types.Work;
 const operation = task_types.operation;
+
+const Settlement = union(enum) {
+    pending: ?state.Digest,
+    unknown,
+    disposed,
+    parked: contracts.Decoded(ControlRecord),
+    active: contracts.Decoded(ControlRecord),
+
+    pub fn deinit(self: *Settlement) void {
+        switch (self.*) {
+            .parked, .active => |*saved| saved.deinit(),
+            .pending, .disposed, .unknown => {},
+        }
+    }
+};
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -54,92 +70,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             work_id: state.Digest,
         ) !RemoteWorkState {
-            var result: RemoteWorkState = .{};
-            errdefer result.deinit();
-            var custody =
-                try @import("../placement_journal.zig").custody(store(self), a, .{
-                    .task = task_id,
-                    .work = work_id,
-                }) orelse return result;
-            defer custody.deinit();
-            if (custody.value.phase != .away) return result;
-            var controller_custody = try @import("../placement_journal.zig").custody(
-                store(self),
-                a,
-                .{ .task = task_id },
-            ) orelse return result;
-            defer controller_custody.deinit();
-            var query = try store(self).database.prepare(
-                "SELECT id FROM records WHERE task=? AND kind='placement_control' ORDER BY id",
-                &.{.{ .blob = &task_id }},
-            );
-            defer query.deinit();
-            while (try query.step() == .row) {
-                const bytes = try query.bytes(0);
-                if (bytes.len != 32) return error.CorruptState;
-                try observeRemoteControl(
-                    self,
-                    a,
-                    task_id,
-                    work_id,
-                    bytes[0..32].*,
-                    custody.value,
-                    controller_custody.value,
-                    &result,
-                );
-            }
-            return result;
+            const journal = @import("../placement_journal.zig");
+            return journal.remoteWorkState(store(self), a, task_id, work_id);
         }
-        fn observeRemoteControl(
+        pub fn remoteSettlement(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
             work_id: state.Digest,
-            id: state.Digest,
-            custody: @import("../placement.zig").Custody,
-            controller_custody: @import("../placement.zig").Custody,
-            result: *RemoteWorkState,
-        ) !void {
-            const p = @import("../placement.zig");
-            var saved =
-                try record(self, p.ControlRecord, a, "placement_control", id, task_id);
-            errdefer saved.deinit();
-            const control = saved.value.control.value;
-            if (!std.meta.eql(control.subject.work, work_id) or !std.meta.eql(
-                control.controller,
-                controller_custody.owner,
-            ) or control.controller_epoch != controller_custody.epoch) {
-                saved.deinit();
-                return;
-            }
-            if (saved.value.report) |report| {
-                if (!std.meta.eql(report.value.executor, custody.owner) or
-                    report.value.custody_epoch != custody.epoch)
-                {
-                    saved.deinit();
-                    return;
-                }
-                if (report.value.work_state) |observed| {
-                    try p.matchReport(a, control, saved.value.route.items, report);
-                    if (!std.meta.eql(report.value.control, try p.digest(p.Control, a, control)) or
-                        report.value.custody_epoch != custody.epoch)
-                    {
-                        return error.InvalidRemoteCommand;
-                    }
-                    if (result.latest == null or
-                        observed.observed_at >=
-                            result.latest.?.value.report.?.value.work_state.?.observed_at)
-                    {
-                        if (result.latest) |*old| old.deinit();
-                        result.latest = saved;
-                        return;
-                    }
-                }
-            } else {
-                result.pending = true;
-                if (saved.value.last_error == null) result.retry_pending = saved.value.id;
-            }
-            saved.deinit();
+        ) !Settlement {
+            var remote = try remoteWorkState(self, a, task_id, work_id);
+            defer remote.deinit();
+            if (remote.pending) return .{ .pending = remote.retry_pending };
+            if (try retainedWorkspaceDisposed(self, a, task_id, work_id)) return .disposed;
+            const saved = remote.latest orelse return .unknown;
+            const current = saved.value.report.?.value.work_state.?;
+            if (remoteDisposed(current)) return .disposed;
+            remote.latest = null;
+            if (current.parkSettled()) return .{ .parked = saved };
+            return .{ .active = saved };
         }
         pub fn settleRemoteWork(
             self: *Self,
@@ -150,27 +99,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancellation_revision: ?u64 =
                 if (parent.cancellation !=
                 null) try parentCancellationRevision(self, a, parent.id) else null;
-            var observed = try remoteWorkState(self, a, parent.id, work_id);
-            defer observed.deinit();
-            if (observed.pending) {
-                if (observed.retry_pending) |id| {
+            var settlement = try remoteSettlement(self, a, parent.id, work_id);
+            defer settlement.deinit();
+            if (settlement == .pending) {
+                if (settlement.pending) |id| {
                     try self.placement_pending.ensureUnusedCapacity(self.allocator, 1);
-                    placementQueue(self, parent.id, id, .control);
+                    placementQueue(self, .{
+                        .subject = .{ .task = parent.id, .work = work_id },
+                        .id = id,
+                        .kind = .control,
+                    });
                 }
                 return false;
             }
-            if (try retainedWorkspaceDisposed(self, a, parent.id, work_id)) return false;
+            if (settlement == .disposed) return false;
             const reference = try wp.reference(a, .work, work_id);
-            var command: wc.Work = .{ .inspect = .{ .work = reference } };
             var predecessor: state.Digest = @splat(0);
-            command = try remoteSettlementCommand(
+            const command = try remoteSettlementCommand(
                 self,
                 a,
                 parent,
-                work_id,
                 reference,
                 cancellation_revision,
-                observed,
+                &settlement,
                 &predecessor,
             ) orelse return false;
             return publishRemoteSettlement(
@@ -187,60 +138,62 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
-            work_id: state.Digest,
-            reference: anytype,
+            reference: wc.Ref,
             cancellation_revision: ?u64,
-            observed: RemoteWorkState,
+            settlement: *const Settlement,
             predecessor: *state.Digest,
         ) !?wc.Work {
             const p = @import("../placement.zig");
-            var command: wc.Work = .{ .inspect = .{ .work = reference } };
-            if (observed.latest) |saved| {
-                const report = saved.value.report.?;
-                const current = report.value.work_state.?;
-                if (remoteDisposed(current)) return null;
-                predecessor.* = try p.digest(p.Report, a, report.value);
-                const expected: wc.Expected = .{
-                    .work = reference,
-                    .execution_revision = current.execution_revision,
-                    .control_revision = current.control_revision,
+            const saved = switch (settlement.*) {
+                .pending, .disposed => return null,
+                .unknown => return .{ .inspect = .{ .work = reference } },
+                .parked, .active => |*item| &item.value,
+            };
+            const control = saved.control.value;
+            const report = saved.report.?;
+            const current = report.value.work_state.?;
+            predecessor.* = try p.digest(p.Report, a, report.value);
+            const expected: wc.Expected = .{
+                .work = reference,
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            };
+            // A signed rejection at unchanged revisions needs operator
+            // reconciliation; do not generate an unbounded retry stream.
+            if (report.value.reply.disposition == .rejected and
+                control.cleanup_request == cancellation_revision)
+            {
+                const prior = switch (control.command) {
+                    .cancel => |v| v.expected,
+                    .pump => |v| v.expected,
+                    .park, .stop_observing => |v| v,
+                    else => null,
                 };
-                // A signed rejection at unchanged revisions needs operator
-                // reconciliation; do not generate an unbounded retry stream.
-                if (report.value.reply.disposition == .rejected and
-                    saved.value.control.value.cleanup_request == cancellation_revision)
-                {
-                    const prior = switch (saved.value.control.value.command) {
-                        .cancel => |v| v.expected,
-                        .pump => |v| v.expected,
-                        .park, .stop_observing => |v| v,
-                        else => null,
-                    };
-                    if (prior == null) return null;
-                    if (prior) |revision|
-                        if (revision.execution_revision == expected.execution_revision and
-                            revision.control_revision == expected.control_revision)
-                            return null;
-                }
-                if (current.observer_active) {
-                    command = .{ .stop_observing = expected };
-                } else if (cancellation_revision) |revision| {
-                    const acknowledged =
-                        try remoteCancellationAcknowledged(self, a, parent.id, work_id, revision);
-                    if (acknowledged and current.explicitly_parked) return null;
-                    command = if (current.cancellation == null or !acknowledged) .{ .cancel = .{
-                        .expected = expected,
-                        .reason = parent.cancellation.?,
-                    } } else .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
-                } else {
-                    if (current.explicitly_parked) {
-                        if (current.parkSettled()) return null;
-                    } else command = if (current.cancellation == null) .{
-                        .park = expected,
-                    } else .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
-                }
+                if (prior == null) return null;
+                if (prior) |revision|
+                    if (revision.execution_revision == expected.execution_revision and
+                        revision.control_revision == expected.control_revision)
+                        return null;
             }
-            return command;
+            if (current.observer_active) return .{ .stop_observing = expected };
+            if (cancellation_revision) |revision| {
+                const acknowledged = try remoteCancellationAcknowledged(
+                    self,
+                    a,
+                    parent.id,
+                    control.subject.work.?,
+                    revision,
+                );
+                if (acknowledged and current.explicitly_parked) return null;
+                if (current.cancellation == null or !acknowledged) return .{ .cancel = .{
+                    .expected = expected,
+                    .reason = parent.cancellation.?,
+                } };
+            } else if (current.explicitly_parked) {
+                if (current.cancellation != null or settlement.* == .parked) return null;
+                return .{ .inspect = .{ .work = reference } };
+            } else if (current.cancellation == null) return .{ .park = expected };
+            return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
         }
         fn publishRemoteSettlement(
             self: *Self,
@@ -301,7 +254,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, p.ControlRecord, a, "placement_control", id, parent.id);
             defer saved.deinit();
             if (saved.value.report != null) return false;
-            placementQueue(self, parent.id, id, .control);
+            placementQueue(self, .{
+                .subject = saved.value.control.value.subject,
+                .id = id,
+                .kind = .control,
+            });
             return true;
         }
         fn parentCancellationRevision(
@@ -340,17 +297,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try events.step() == .row) {
                 var event_value = try contracts.decodeOwned(state.Event, a, try events.bytes(0));
                 defer event_value.deinit();
-                const concerns_child = for (event_value.value.workspace_publications.items) |item| {
-                    if (std.meta.eql(item.work, work_id)) break true;
-                } else false;
-                if (!concerns_child) continue;
-                const reference = event_value.value.workspace_command orelse continue;
-                const bytes = try store(self).object(a, reference, null);
-                defer a.free(bytes);
-                var command = try contracts.decodeOwned(workspace.PublicationCommand, a, bytes);
-                defer command.deinit();
-                if (command.value == .control and command.value.control.command == .cancel)
-                    return true;
+                const entry = Recovery.childEvent(&event_value.value, work_id) orelse continue;
+                if (try Recovery.childInstruction(self, a, entry) == .cancel) return true;
             }
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body W" ++
