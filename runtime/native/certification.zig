@@ -2444,9 +2444,720 @@ pub const Owner = struct {
         return .{ .selected = try self.lease() };
     }
 
+    fn newClock(self: *Owner) ![16]u8 {
+        var clock: [16]u8 = undefined;
+        try self.io.randomSecure(&clock);
+        clock[0] |= 1;
+        return clock;
+    }
+
+    fn account(self: *Owner, stored: Ledger) !*Account {
+        const task = stored.task;
+        if (self.namespace.accounts.tasks.getPtr(task)) |held| return held;
+        const clock = try self.newClock();
+        const entry = try self.namespace.accounts.tasks.getOrPut(self.namespace.allocator, task);
+        std.debug.assert(!entry.found_existing);
+        entry.value_ptr.* = .{ .ledger = stored, .clock = clock };
+        return entry.value_ptr;
+    }
+
+    pub fn budgetAuthority(self: *Owner, task: state.TaskId) !Authority {
+        const row = try self.body(.adaptive_authority, &task, self.allocator) orelse
+            return self.initialBudgetAuthority(task);
+        defer self.allocator.free(row);
+        const known = try decode(Authority, row);
+        if (known.explicit != 1 or known.admitted > 1) return error.CorruptState;
+        return known;
+    }
+
+    fn initialBudgetAuthority(self: *Owner, task: state.TaskId) !Authority {
+        const store = &self.namespace.store;
+        var source = try store.database.prepare(
+            "SELECT 1 FROM tasks WHERE id=? EXCEPT SELECT 1 FROM local_admissions WHERE task=?",
+            &.{ .{ .blob = &task }, .{ .blob = &task } },
+        );
+        defer source.deinit();
+        if (try source.step() == .row) return .{ .admitted = 0 };
+        const journal = @import("placement_journal.zig");
+        var custody = try journal.custody(store, self.allocator, .{ .task = task }) orelse
+            return .{};
+        defer custody.deinit();
+        return .{ .admitted = @intFromBool(custody.value.phase == .local and
+            contracts.eql(custody.value.owner.namespace, self.namespace.identity)) };
+    }
+
+    pub fn setBudgetAuthority(
+        self: *Owner,
+        task: state.TaskId,
+        epoch: state.Digest,
+        local: bool,
+    ) !void {
+        try self.stageBudgetAuthority(task, epoch, local);
+        try self.namespace.stageAccountEvict(task);
+    }
+
+    pub fn stageBudgetAuthority(
+        self: *Owner,
+        task: state.TaskId,
+        epoch: state.Digest,
+        local: bool,
+    ) !void {
+        try self.put(.adaptive_authority, &task, Authority{
+            .epoch = epoch,
+            .admitted = @intFromBool(local),
+            .explicit = 1,
+        });
+    }
+
+    pub fn freezeBalance(self: *Owner, task: state.TaskId) !Ledger {
+        const stored = try self.loadLedger(task);
+        if (stored.closed != 0) return stored;
+        return (try self.refreshOpenAccount(stored, self.now())).ledger;
+    }
+
+    fn refreshAccount(self: *Owner, task: state.TaskId, instant: u64) !?*Account {
+        const stored = try self.loadLedger(task);
+        if (stored.closed != 0) return null;
+        return try self.refreshOpenAccount(stored, instant);
+    }
+
+    fn refreshOpenAccount(self: *Owner, stored: Ledger, instant: u64) !*Account {
+        std.debug.assert(stored.closed == 0);
+        const account_value = try self.account(stored);
+        const authority = try self.budgetAuthority(stored.task);
+        if (!authority.local() or !contracts.eql(authority.epoch, account_value.epoch)) {
+            const clock = try self.newClock();
+            account_value.streams.deinit(self.namespace.allocator);
+            account_value.* = .{ .ledger = stored, .epoch = authority.epoch, .clock = clock };
+        }
+        if (account_value.reload_service) |code| {
+            if (account_value.streams.getPtr(code)) |window| {
+                const pair = code.toPair();
+                const id = Stream.id(stored.task, pair);
+                const row = try self.storedStream(id, stored.task, pair);
+                window.row.setServed(row.totalServed());
+            }
+            if (self.quiescent()) account_value.reload_service = null;
+        }
+        if (authority.local()) accrue(account_value, instant);
+        account_value.ledger = observedLedger(account_value.ledger, stored);
+        return account_value;
+    }
+
+    fn observedLedger(local: Ledger, stored: Ledger) Ledger {
+        if (stored.closed != 0) return stored;
+        var value = local;
+        value.spent = stored.spent;
+        value.lost = stored.lost;
+        value.reserved = stored.reserved;
+        value.overrun = stored.overrun;
+        value.outstanding = stored.outstanding;
+        value.earned = @max(value.earned, stored.earned);
+        value.selections = stored.selections;
+        return value;
+    }
+
+    fn loadLedger(self: *Owner, task: state.TaskId) !Ledger {
+        const bytes = try self.namespace.store.certification(
+            self.allocator,
+            @backingInt(Kind.ledger),
+            &task,
+        ) orelse return .{ .task = task };
+        defer self.allocator.free(bytes);
+        return decode(Ledger, bytes);
+    }
+
+    pub fn ledger(self: *Owner, task: state.TaskId) !Ledger {
+        const stored = try self.loadLedger(task);
+        if (self.namespace.accounts.tasks.get(task)) |held| {
+            const authority = try self.budgetAuthority(task);
+            if (authority.local() and contracts.eql(authority.epoch, held.epoch))
+                return observedLedger(held.ledger, stored);
+        }
+        return stored;
+    }
+
+    fn putLedger(self: *Owner, value: Ledger) !void {
+        try self.put(.ledger, &value.task, value);
+    }
+
+    fn count(self: *Owner, kind: Kind) !u64 {
+        var query = try self.namespace.store.database.prepare(
+            "SELECT count(*) FROM certification WHERE kind=?",
+            &.{.{ .integer = @backingInt(kind) }},
+        );
+        defer query.deinit();
+        if (try query.step() != .row) return error.CorruptState;
+        return @intCast(try query.integer(0));
+    }
+
+    fn share(elapsed: u64, permille: u64) u64 {
+        return elapsed / 1000 * permille + elapsed % 1000 * permille / 1000;
+    }
+
+    pub const Due = enum { none, boundary, starved };
+
+    pub fn runnableJobs(self: *Owner) !u64 {
+        return (try JobTotals.current(&self.namespace.store)).runnable;
+    }
+
+    pub fn due(self: *Owner) Due {
+        const instant = self.now();
+        const last = self.floor.at;
+        self.floor.at = instant;
+        const totals = self.namespace.store.job_totals;
+        if (totals != null and totals.?.runnable == 0) {
+            self.floor = .{ .at = instant };
+            return .none;
+        }
+        if (last == 0 or instant <= last) return .none;
+        const credit = share(instant - last, floor_permille);
+        const repaid = @min(credit, self.floor.overrun);
+        self.floor.overrun -= repaid;
+        self.floor.owed = @min(floor_burst, self.floor.owed +| (credit - repaid));
+        if (self.floor.overrun != 0 or self.floor.owed == 0) return .none;
+        return if (self.floor.owed == floor_burst) .starved else .boundary;
+    }
+
+    fn serve(self: *Owner, cost: u64) void {
+        const paid = @min(cost, self.floor.owed);
+        self.floor.owed -= paid;
+        self.floor.overrun +|= cost - paid;
+    }
+
+    fn accrue(held: *Account, instant: u64) void {
+        if (instant <= held.accrued_at) return;
+        defer held.accrued_at = instant;
+        const value = &held.ledger;
+        if (value.closed != 0 or value.eligible == 0 or held.accrued_at == 0) return;
+        value.earned +|= share(instant - held.accrued_at, sampling_permille);
+    }
+
+    fn stream(self: *Owner, held: *Account, pair: Pair) !*LiveStream {
+        const code = Code.of(pair);
+        if (held.streams.getPtr(code)) |known| return known;
+        const task = held.ledger.task;
+        const row = try self.storedStream(Stream.id(task, pair), task, pair);
+        const entry = try held.streams.getOrPut(self.namespace.allocator, code);
+        entry.value_ptr.* = .{ .row = row };
+        return entry.value_ptr;
+    }
+
+    fn pruneStreams(self: *Owner, held: *Account, current: Code, instant: u64) !?*Account {
+        if (instant <= held.next_expiry or !self.quiescent()) return held;
+        const store = &self.namespace.store;
+        const task = held.ledger.task;
+        var writing = false;
+        defer if (writing) store.rollback();
+        for (held.streams.values()) |*window| {
+            if (contracts.eql(window.row.pair, current)) continue;
+            if (instant <= window.row.observed_at +| window.horizon()) continue;
+            if (store.acceptsValidation(window.persisted)) continue;
+            if (!writing) {
+                try store.begin();
+                writing = true;
+            }
+            try self.putStream(window.row);
+        }
+        var active = held;
+        if (writing) {
+            try self.namespace.commit("certification.expired-streams");
+            active = self.namespace.accounts.tasks.getPtr(task) orelse return null;
+            active.ledger = observedLedger(active.ledger, try self.loadLedger(task));
+        }
+        active.next_expiry = std.math.maxInt(u64);
+        var index = active.streams.count();
+        while (index > 0) {
+            index -= 1;
+            const window = &active.streams.values()[index];
+            if (contracts.eql(window.row.pair, current)) continue;
+            const expiry = window.row.observed_at +| window.horizon();
+            if (instant > expiry) active.streams.swapRemoveAt(index) else {
+                active.next_expiry = @min(active.next_expiry, expiry);
+            }
+        }
+        return active;
+    }
+
+    fn storedStream(self: *Owner, id: Stream.Address, task: state.TaskId, pair: Pair) !Stream {
+        const bytes = try self.body(.adaptive_stream, &id, self.allocator) orelse
+            return .{ .task = task, .pair = .of(pair) };
+        defer self.allocator.free(bytes);
+        const value = try Stream.fromRow(bytes);
+        if (!contracts.eql(Stream.id(value.task, value.pair.toPair()), id))
+            return error.CorruptState;
+        return value;
+    }
+
+    fn putStream(self: *Owner, value: Stream) !void {
+        try self.put(.adaptive_stream, &Stream.id(value.task, value.pair.toPair()), value);
+    }
+
+    pub fn adaptive(
+        self: *Owner,
+        subject: Subject,
+        pair: Pair,
+        prediction: u64,
+        instant: u64,
+    ) !?Key {
+        return self.adaptiveFor(.of(subject, .work), pair, prediction, instant);
+    }
+
+    fn adaptiveFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        pair: Pair,
+        prediction: u64,
+        instant: u64,
+    ) !?Key {
+        const estimate = @max(1, prediction);
+        if (!(try self.budgetAuthority(publisher.task)).local()) return null;
+        const held = try self.refreshAccount(publisher.task, instant) orelse return null;
+        const value = &held.ledger;
+        if (value.eligible == 0) {
+            var seed: [8]u8 = undefined;
+            try self.io.randomSecure(&seed);
+            value.eligible = 1;
+            value.seed = std.mem.readInt(u64, &seed, .little);
+        }
+        value.opportunities +|= 1;
+        const active = try self.pruneStreams(held, .of(pair), instant) orelse return null;
+        const window = try self.stream(active, pair);
+        window.first_grant = firstGrant(estimate);
+        window.observe(instant, active.clock);
+        active.next_expiry = @min(active.next_expiry, window.row.observed_at +| window.horizon());
+        if (window.row.target == 0)
+            window.row.target = window.row.opportunities +|
+                offset(active.ledger, window.*, estimate);
+        if (window.row.opportunities < window.row.target) return null;
+        if (active.ledger.unspent() < firstGrant(estimate)) return null;
+        if (self.namespace.store.fenced) return error.StorageUnavailable;
+        if (!self.quiescent()) return null;
+        if (!active.prefers(window, instant)) return null;
+        if ((try self.accessRight(active, window.row, estimate)) == .busy) return null;
+        return self.acquire(publisher, pair, try self.lease(), estimate, instant);
+    }
+
+    fn acquire(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        pair: Pair,
+        key: Key,
+        estimate: u64,
+        instant: u64,
+    ) !?Key {
+        const subject = publisher.subject();
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.namespace.refusals.flush(self.namespace);
+        if (!(try self.budgetAuthority(subject.task)).local()) return null;
+        const account_value = try self.refreshAccount(subject.task, instant) orelse return null;
+        const value = account_value.ledger;
+        if (value.unspent() < firstGrant(estimate)) return null;
+        var next = value;
+        next.outstanding = key;
+        next.selections +|= 1;
+        next.reserved = estimate;
+        const window = try self.stream(account_value, pair);
+        if (!account_value.prefers(window, instant)) return null;
+        const access = try self.accessRight(account_value, window.row, estimate);
+        switch (access) {
+            .busy => return null,
+            .exchange => |exchange| try self.surrenderJob(exchange),
+            .replace => try self.dropSelection(subject.task),
+            .free => {},
+        }
+        var chosen = window.row;
+        chosen.creditServed(estimate);
+        chosen.target = 0;
+        chosen.selections +|= 1;
+        try self.putStream(chosen);
+        try self.put(.adaptive_selection, &subject.task, Selection{
+            .key = next.outstanding,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+        });
+        try self.putLedger(next);
+        const custody = &self.namespace.custody;
+        try custody.ensureUnusedCapacity(self.namespace.allocator, 1);
+        try self.namespace.commit("certification.selection");
+        custody.putAssumeCapacity(key, publisher.roleOf());
+        const refreshed = self.namespace.accounts.tasks.getPtr(subject.task) orelse return key;
+        if (access == .exchange) {
+            const surrendered = access.exchange.stream;
+            if (refreshed.streams.getPtr(surrendered.pair)) |former| {
+                former.row = surrendered;
+                former.persisted = store.validationStamp();
+            }
+        }
+        if (refreshed.streams.getPtr(.of(pair))) |selected| {
+            selected.row = chosen;
+            selected.persisted = store.validationStamp();
+        }
+        return key;
+    }
+
     fn releaseCustody(context: *anyopaque, key: Key) void {
         const self: *Owner = @ptrCast(@alignCast(context));
         _ = self.namespace.custody.remove(key);
+    }
+
+    fn custodyLive(
+        self: *Owner,
+        subject: Subject,
+        role: request_stage.Role,
+        key: Id,
+    ) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        if (subject.work == null) {
+            if (store.decodedTask(a, subject.task)) |found_root| {
+                var root = found_root;
+                defer root.deinit();
+                if (root.value.terminal()) return false;
+            } else |err| if (err != error.UnknownTask) return err;
+            const id = state.controllerExecutionIdentity(subject.task);
+            var found = try parkRecord(
+                state.RootOperation,
+                "root_operation",
+                store,
+                a,
+                id,
+                subject.task,
+            ) orelse return true;
+            defer found.deinit();
+            return !operationNamesKey(found.value.pending, key);
+        }
+        const item = subject.work.?;
+        switch (role) {
+            .work => {
+                const Work = @import("workspace_state.zig").Work;
+                var held = try parkRecord(
+                    Work,
+                    "workspace_work",
+                    store,
+                    a,
+                    item,
+                    subject.task,
+                ) orelse return true;
+                defer held.deinit();
+                if (!try self.workTaskLive(subject.task, held.value)) return false;
+                const guard = held.value.guard;
+                return !operationNamesKey(held.value.outer_operation, key) and
+                    !(guard != null and operationNamesKey(guard.?.reference_operation, key));
+            },
+            .residual => {
+                var held = try parkRecord(
+                    state.ControllerResidual,
+                    "controller_residual",
+                    store,
+                    a,
+                    item,
+                    subject.task,
+                ) orelse return true;
+                defer held.deinit();
+                if (residualTerminal(held.value)) return false;
+                return !operationNamesKey(held.value.outer_operation, key);
+            },
+            .boot => return self.bootCustodyLive(subject.task, item),
+        }
+    }
+
+    fn bootCustodyLive(self: *Owner, task: state.TaskId, item: state.Digest) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        var root = store.decodedTask(a, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        if (root.value.terminal() or root.value.cancellation != null or
+            state.Blocker.certificationDecided(root.value.blocker)) return false;
+        var held = try parkRecord(
+            state.ControllerSuccession,
+            "controller_succession",
+            store,
+            a,
+            item,
+            task,
+        ) orelse return root.value.controller_succession == null or
+            contracts.eql(root.value.controller_succession, @as(?state.Digest, item));
+        defer held.deinit();
+        return request_stage.bootMatches(root.value, held.value);
+    }
+
+    fn live(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        const subject: Subject = .{
+            .task = task,
+            .work = if (chosen.has_work != 0) chosen.work else null,
+        };
+        if (try self.parked(subject, chosen.key)) return true;
+        const role = self.namespace.custody.get(chosen.key) orelse return false;
+        return self.custodyLive(subject, role, chosen.key);
+    }
+
+    fn parked(self: *Owner, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const task = subject.task;
+        if (subject.work == null) {
+            const id = state.controllerExecutionIdentity(task);
+            const Root = state.RootOperation;
+            if (try parkRecord(Root, "root_operation", store, a, id, task)) |found| {
+                var root = found;
+                defer root.deinit();
+                if (try self.opens(root.value.pending, key)) return true;
+            }
+            return self.stagedSelection(.{ .task = task }, key);
+        }
+        if (try self.controllerSelection(subject, key, null)) return true;
+        return self.workSelection(subject, key);
+    }
+
+    fn workTaskLive(
+        self: *Owner,
+        task: state.TaskId,
+        item: @import("workspace_state.zig").Work,
+    ) !bool {
+        if (item.terminal()) return false;
+        var root = self.namespace.store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return !root.value.terminal() or item.cancellation != null;
+    }
+
+    fn workLive(
+        self: *Owner,
+        task: state.TaskId,
+        item: @import("workspace_state.zig").Work,
+    ) !bool {
+        if (state.Blocker.certificationDecided(item.blocker)) return false;
+        return self.workTaskLive(task, item);
+    }
+
+    fn workSelection(self: *Owner, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const task = subject.task;
+        const item = subject.work.?;
+        const publisher = request_stage.Publisher.of(subject, .work);
+        const Work = @import("workspace_state.zig").Work;
+        var held = try parkRecord(Work, "workspace_work", store, a, item, task) orelse
+            return self.stagedSelection(publisher, key);
+        defer held.deinit();
+        if (!try self.workTaskLive(task, held.value)) return false;
+        const guard = held.value.guard;
+        const open_attempt = try self.opens(held.value.outer_operation, key) or
+            (guard != null and try self.opens(guard.?.reference_operation, key));
+        if (!open_attempt and (state.Blocker.certificationDecided(held.value.blocker) or
+            !try self.stagedSelection(publisher, key))) return false;
+        var remote = try @import("placement_journal.zig").remoteWorkState(store, a, task, item);
+        defer remote.deinit();
+        const latest = remote.latest orelse return true;
+        const observed = latest.value.report.?.value.work_state.?;
+        return remoteHoldsSelection(observed, held.value.execution_revision, key);
+    }
+
+    fn remoteHoldsSelection(
+        observed: @import("placement.zig").WorkState,
+        held_revision: u64,
+        key: Id,
+    ) bool {
+        if (observed.execution_revision > held_revision) return false;
+        return switch (observed.observed_attempt) {
+            .none => false,
+            .open => |open| contracts.eql(open, key),
+        };
+    }
+
+    fn controllerSelection(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        retiring: ?request_stage.Role,
+    ) !bool {
+        if (retiring != .boot and try self.stagedSelection(.of(subject, .boot), key))
+            return true;
+        if (retiring == .residual) return false;
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const task = subject.task;
+        const item = subject.work.?;
+        const Residual = state.ControllerResidual;
+        if (try parkRecord(Residual, "controller_residual", store, a, item, task)) |found| {
+            var residual = found;
+            defer residual.deinit();
+            if (try self.opens(residual.value.outer_operation, key)) return true;
+            if (try self.stagedSelection(.of(subject, .residual), key)) return true;
+        }
+        return false;
+    }
+
+    fn residualTerminal(value: state.ControllerResidual) bool {
+        return value.outcome_kind == .completed or value.outcome_kind == .failed or
+            value.outcome_kind == .cancelled;
+    }
+
+    fn stagedSelection(self: *Owner, publisher: request_stage.Publisher, key: Id) !bool {
+        const store = &self.namespace.store;
+        const stage = request_stage.loadFor(self.allocator, store, publisher) catch |err| {
+            if (err != error.PrivateStageUnavailable) return err;
+            const saved = try request_stage.stagedKey(self.allocator, store, publisher);
+            if (!contracts.eql(saved, @as(?Id, key))) return false;
+            const raw = try self.body(.adaptive_arrival, &publisher.task, self.allocator) orelse
+                return false;
+            defer self.allocator.free(raw);
+            if (!contracts.eql(try decode(Id, raw), key)) return false;
+            return self.markerLive(publisher);
+        };
+        var held = stage orelse return false;
+        defer held.deinit();
+        if (!contracts.eql(held.value.key, @as(?Id, key))) return false;
+        if (try self.fenced(held.value.pair.toPair())) return false;
+        return self.stageLive(publisher, &held.value);
+    }
+
+    fn stageLive(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        stage: *const request_stage.Stage,
+    ) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        var root = store.decodedTask(a, publisher.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        const task = root.value;
+        const child = publisher.child orelse return !task.terminal() and
+            !state.Blocker.certificationDecided(task.blocker) and task.blocker != .denied and
+            !stage.stale(task.revision) and stage.revision == task.execution_revision;
+        switch (child.role) {
+            .boot => {
+                if (state.Blocker.certificationDecided(task.blocker) or
+                    stage.stale(task.revision) or stage.revision != task.execution_revision)
+                    return false;
+                return request_stage.bootCurrent(a, store, task, child.work);
+            },
+            .residual => {
+                const T = state.ControllerResidual;
+                const id = child.work;
+                var row = try parkRecord(T, "controller_residual", store, a, id, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return !residualTerminal(row.value) and
+                    !state.Blocker.certificationDecided(row.value.blocker) and
+                    !stage.stale(row.value.control_revision) and
+                    stage.revision == row.value.execution_revision;
+            },
+            .work => {
+                const T = @import("workspace_state.zig").Work;
+                var row = try parkRecord(T, "workspace_work", store, a, child.work, task.id) orelse
+                    return stage.initial() and !task.terminal() and task.cancellation == null;
+                defer row.deinit();
+                return !row.value.terminal() and
+                    !state.Blocker.certificationDecided(row.value.blocker) and
+                    !stage.stale(row.value.control_revision) and
+                    stage.revision == row.value.execution_revision and
+                    (!task.terminal() or row.value.cancellation != null);
+            },
+        }
+    }
+
+    fn markerLive(self: *Owner, publisher: request_stage.Publisher) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        var root = store.decodedTask(a, publisher.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        const task = root.value;
+        const child = publisher.child orelse return !task.terminal() and
+            !state.Blocker.certificationDecided(task.blocker) and task.blocker != .denied;
+        switch (child.role) {
+            .boot => {
+                if (state.Blocker.certificationDecided(task.blocker)) return false;
+                return request_stage.bootCurrent(a, store, task, child.work);
+            },
+            .residual => {
+                const T = state.ControllerResidual;
+                const id = child.work;
+                var row = try parkRecord(T, "controller_residual", store, a, id, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return !residualTerminal(row.value) and
+                    !state.Blocker.certificationDecided(row.value.blocker);
+            },
+            .work => {
+                const T = @import("workspace_state.zig").Work;
+                var row = try parkRecord(T, "workspace_work", store, a, child.work, task.id) orelse
+                    return false;
+                defer row.deinit();
+                return !row.value.terminal() and
+                    !state.Blocker.certificationDecided(row.value.blocker) and
+                    (!task.terminal() or row.value.cancellation != null);
+            },
+        }
+    }
+
+    fn carriedRemoteWork(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        item: @import("workspace_state.zig").Work,
+    ) !bool {
+        if (item.terminal() or state.Blocker.certificationDecided(item.blocker)) return false;
+        if (!try self.carriedArrivalMatch(subject.task, key)) return false;
+        if (try self.childKeyBacked(subject, key)) return false;
+        const store = &self.namespace.store;
+        if (try request_stage.present(store, .of(subject, .work))) return false;
+        var root = store.decodedTask(self.allocator, subject.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return !root.value.terminal() or item.cancellation != null;
+    }
+
+    pub fn reconcileRemoteWork(
+        self: *Owner,
+        subject: Subject,
+        observed: @import("placement.zig").WorkState,
+    ) !void {
+        const item = subject.work orelse return;
+        const chosen = try self.selection(subject.task) orelse return;
+        if (!chosen.forSubject(subject)) return;
+        if (self.namespace.custody.get(chosen.key)) |resident| {
+            if (try self.custodyLive(subject, resident, chosen.key)) return;
+        }
+        if (try self.controllerSelection(subject, chosen.key, null)) return;
+        if (try self.siblingCarriedArrival(subject, chosen.key, .work)) return;
+        const publisher = request_stage.Publisher.of(subject, .work);
+        const store = &self.namespace.store;
+        const Work = @import("workspace_state.zig").Work;
+        var held = try parkRecord(
+            Work,
+            "workspace_work",
+            store,
+            self.allocator,
+            item,
+            subject.task,
+        ) orelse {
+            if (!try self.stagedSelection(publisher, chosen.key))
+                try self.forfeit(subject.task, chosen.key);
+            return;
+        };
+        defer held.deinit();
+        if (!try self.workTaskLive(subject.task, held.value)) {
+            try self.forfeit(subject.task, chosen.key);
+            return;
+        }
+        const guard = held.value.guard;
+        const open_attempt = try self.opens(held.value.outer_operation, chosen.key) or
+            (guard != null and try self.opens(guard.?.reference_operation, chosen.key));
+        const decided = state.Blocker.certificationDecided(held.value.blocker);
+        const staged_or_carried = !decided and
+            (try self.stagedSelection(publisher, chosen.key) or
+                try self.carriedRemoteWork(subject, chosen.key, held.value));
+        const held_here = open_attempt or staged_or_carried;
+        const remote_ok = remoteHoldsSelection(observed, held.value.execution_revision, chosen.key);
+        if (!held_here or !remote_ok)
+            try self.forfeit(subject.task, chosen.key);
     }
 
     fn parkRecord(
@@ -2462,6 +3173,381 @@ pub const Owner = struct {
         return try contracts.decodeOwned(T, a, bytes);
     }
 
+    fn opens(self: *Owner, operation: ?state.OuterOperation, key: Id) !bool {
+        const attempt = (operation orelse return false).attempt orelse return false;
+        if (!contracts.eql(attempt.key, key)) return false;
+        const pair: Pair = .{
+            .artifact = attempt.artifact,
+            .compiler = attempt.compiler,
+            .code = attempt.code,
+        };
+        return !try self.fenced(pair);
+    }
+
+    const Exchange = struct { job: Job, stream: Stream };
+    const Access = union(enum) { free, busy, replace, exchange: Exchange };
+
+    fn accessRight(
+        self: *Owner,
+        account_value: *const Account,
+        candidate: Stream,
+        estimate: u64,
+    ) !Access {
+        const value = account_value.ledger;
+        if (value.outstanding.empty()) return .free;
+        const id = std.mem.asBytes(&value.outstanding);
+        if (try self.body(.job, id, self.allocator)) |raw| {
+            defer self.allocator.free(raw);
+            const job = try decode(Job, raw);
+            if (!contracts.eql(job.key, value.outstanding) or
+                !contracts.eql(job.task, value.task) or
+                job.obligation != .adaptive) return error.CorruptState;
+            if (!job.unstarted() or self.namespace.replay_active.holds(job.key) or
+                contracts.eql(candidate.pair, job.pair) or candidate.eligible == 0) return .busy;
+            const pair = job.pair.toPair();
+            var previous = if (account_value.streams.getPtr(job.pair)) |active|
+                active.row
+            else
+                try self.storedStream(Stream.id(value.task, pair), value.task, pair);
+            if (value.reserved != job.estimate or !previous.debitServed(job.estimate)) return .busy;
+            var bid = candidate;
+            if (bid.totalServed() != 0) bid.creditServed(estimate);
+            if (bid.serviceOrder(&previous) != .lt) return .busy;
+            return .{ .exchange = .{ .job = job, .stream = previous } };
+        }
+        const choice = try self.selection(value.task) orelse return error.CorruptState;
+        if (!contracts.eql(choice.key, value.outstanding)) return error.CorruptState;
+        const held_live = try self.live(value.task, choice) or
+            try self.carriedRemoteWorkSelection(value.task, choice);
+        return if (held_live) .busy else .replace;
+    }
+
+    fn carriedRemoteWorkSelection(
+        self: *Owner,
+        task: state.TaskId,
+        chosen: Selection,
+    ) !bool {
+        if (chosen.has_work == 0 or !try self.carriedArrivalMatch(task, chosen.key))
+            return false;
+        const store = &self.namespace.store;
+        const journal = @import("placement_journal.zig");
+        var custody = try journal.custody(store, self.allocator, .{
+            .task = task,
+            .work = chosen.work,
+        }) orelse return false;
+        defer custody.deinit();
+        const remote = custody.value.phase == .away or
+            !contracts.eql(custody.value.owner.namespace, self.namespace.identity);
+        if (!remote) return false;
+        const subject: Subject = .{ .task = task, .work = chosen.work };
+        if (try self.childKeyBacked(subject, chosen.key)) return false;
+        var root = store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return self.carriedWorkRole(root.value, subject, chosen.key);
+    }
+
+    fn surrenderJob(self: *Owner, exchange: Exchange) !void {
+        const job = exchange.job;
+        try self.put(.adaptive_surrender, std.mem.asBytes(&job.key), job);
+        try self.relinquish(job, .surrendered);
+        try self.putStream(exchange.stream);
+    }
+
+    fn enqueue(self: *Owner, value: *PairState, job: Job) !void {
+        const totals = try self.namespace.store.insertJob(job);
+        value.admit(job);
+        var counters = try self.report();
+        if (totals.retained <= counters.evidence_high_water) return;
+        counters.evidence_high_water = std.math.lossyCast(u64, totals.retained);
+        try self.put(.report, Report.id, counters);
+    }
+
+    fn transferService(self: *Owner, job: Job, direction: enum { arrive, leave }) !void {
+        if (!job.unstarted()) return;
+        const pair = job.pair.toPair();
+        var row = try self.storedStream(Stream.id(job.task, pair), job.task, pair);
+        switch (direction) {
+            .arrive => row.creditServed(job.estimate),
+            .leave => row.saturatingDebitServed(job.estimate),
+        }
+        try self.putStream(row);
+    }
+
+    pub fn adopt(self: *Owner, job: Job) !void {
+        try self.transferService(job, .arrive);
+        var value = try self.pairState(job.pair.toPair());
+        try self.enqueue(&value, job);
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+    }
+
+    pub fn relinquish(self: *Owner, job: Job, disposition: enum { moved, surrendered }) !void {
+        std.debug.assert(job.obligation == .adaptive);
+        if (disposition == .moved) try self.transferService(job, .leave);
+        var value = try self.pairState(job.pair.toPair());
+        std.debug.assert(value.selected > 0);
+        value.selected -= 1;
+        if (disposition == .surrendered) {
+            value.unchecked += 1;
+            try self.releaseExposure(job, false);
+        }
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+        const id = std.mem.asBytes(&job.key);
+        for ([_]Kind{ .job, .evidence, .adaptive_slice, .adaptive_cursor }) |kind|
+            try self.namespace.store.deleteCertification(@backingInt(kind), id);
+    }
+
+    fn reclaimClosed(self: *Owner) !void {
+        var rows = try self.namespace.store.database.prepare(
+            "SELECT id FROM certification WHERE kind=?",
+            &.{.{ .integer = @backingInt(Kind.adaptive_selection) }},
+        );
+        defer rows.deinit();
+        var tasks: std.ArrayList(state.TaskId) = .empty;
+        defer tasks.deinit(self.allocator);
+        while (try rows.step() == .row) {
+            const id = try rows.bytes(0);
+            if (id.len != 16) return error.CorruptState;
+            try tasks.append(self.allocator, id[0..16].*);
+        }
+        for (tasks.items) |task| {
+            if ((try self.loadLedger(task)).closed != 0) _ = try self.reclaimClosedTask(task);
+        }
+    }
+
+    fn reclaimClosedTask(self: *Owner, task: state.TaskId) !bool {
+        const chosen = (try self.selection(task)) orelse return true;
+        if (try self.selectionLive(task, chosen)) return false;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const current = (try self.selection(task)) orelse return true;
+        if (!contracts.eql(current, chosen)) return false;
+        if ((try self.loadLedger(task)).closed == 0) return true;
+        try self.forfeit(task, chosen.key);
+        try self.namespace.commit("certification.reclaim");
+        return true;
+    }
+
+    fn dropSelection(self: *Owner, task: state.TaskId) !void {
+        const store = &self.namespace.store;
+        try store.deleteCertification(@backingInt(Kind.adaptive_selection), &task);
+        try store.deleteCertification(@backingInt(Kind.adaptive_arrival), &task);
+    }
+
+    fn forfeit(self: *Owner, task: state.TaskId, key: Key) !void {
+        var value = try self.loadLedger(task);
+        if (!contracts.eql(value.outstanding, key)) return error.CorruptState;
+        try self.dropSelection(task);
+        value.outstanding = .{};
+        value.reserved = 0;
+        try self.putLedger(value);
+    }
+
+    fn operationNamesKey(operation: ?state.OuterOperation, key: Id) bool {
+        const attempt = (operation orelse return false).attempt orelse return false;
+        return contracts.eql(attempt.key, key);
+    }
+
+    fn carriedArrivalMatch(self: *Owner, task: state.TaskId, key: Id) !bool {
+        const raw = try self.body(.adaptive_arrival, &task, self.allocator) orelse return false;
+        defer self.allocator.free(raw);
+        return contracts.eql(try decode(Id, raw), key);
+    }
+
+    fn carriedRootArrival(self: *Owner, root: state.Task, key: Id) !bool {
+        if (root.terminal() or state.Blocker.certificationDecided(root.blocker) or
+            root.blocker == .denied) return false;
+        const store = &self.namespace.store;
+        if (try store.root_stages.contains(store, root.id)) return false;
+        const id = state.controllerExecutionIdentity(root.id);
+        const Root = state.RootOperation;
+        if (try parkRecord(Root, "root_operation", store, self.allocator, id, root.id)) |found| {
+            var op = found;
+            defer op.deinit();
+            if (operationNamesKey(op.value.pending, key)) return false;
+        }
+        return true;
+    }
+
+    fn carriedWorkRole(self: *Owner, root: state.Task, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const item = subject.work.?;
+        const Work = @import("workspace_state.zig").Work;
+        var held = try parkRecord(Work, "workspace_work", store, a, item, root.id) orelse
+            return false;
+        defer held.deinit();
+        if (held.value.terminal() or state.Blocker.certificationDecided(held.value.blocker) or
+            (root.terminal() and held.value.cancellation == null)) return false;
+        if (try request_stage.present(store, .of(subject, .work))) return false;
+        var remote = try @import("placement_journal.zig").remoteWorkState(store, a, root.id, item);
+        defer remote.deinit();
+        const latest = remote.latest orelse return true;
+        const observed = latest.value.report.?.value.work_state.?;
+        return remoteHoldsSelection(observed, held.value.execution_revision, key);
+    }
+
+    fn carriedResidualRole(self: *Owner, root: state.Task, subject: Subject) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        const Res = state.ControllerResidual;
+        var held = try parkRecord(
+            Res,
+            "controller_residual",
+            store,
+            a,
+            subject.work.?,
+            root.id,
+        ) orelse return false;
+        defer held.deinit();
+        if (residualTerminal(held.value) or state.Blocker.certificationDecided(held.value.blocker))
+            return false;
+        return !try request_stage.present(store, .of(subject, .residual));
+    }
+
+    fn carriedBootRole(self: *Owner, root: state.Task, subject: Subject) !bool {
+        if (state.Blocker.certificationDecided(root.blocker)) return false;
+        const store = &self.namespace.store;
+        if (!try request_stage.bootCurrent(self.allocator, store, root, subject.work.?))
+            return false;
+        return !try request_stage.present(store, .of(subject, .boot));
+    }
+
+    fn childKeyBacked(self: *Owner, subject: Subject, key: Id) !bool {
+        const store = &self.namespace.store;
+        const a = self.allocator;
+        for ([_]request_stage.Role{ .work, .boot, .residual }) |role| {
+            const staged = try request_stage.stagedKey(a, store, .of(subject, role));
+            if (contracts.eql(staged, @as(?Id, key))) return true;
+        }
+        const item = subject.work.?;
+        const Work = @import("workspace_state.zig").Work;
+        if (try parkRecord(Work, "workspace_work", store, a, item, subject.task)) |w| {
+            var held = w;
+            defer held.deinit();
+            const guard = held.value.guard;
+            if (operationNamesKey(held.value.outer_operation, key) or
+                (guard != null and operationNamesKey(guard.?.reference_operation, key)))
+                return true;
+        }
+        const Res = state.ControllerResidual;
+        if (try parkRecord(Res, "controller_residual", store, a, item, subject.task)) |r| {
+            var held = r;
+            defer held.deinit();
+            if (operationNamesKey(held.value.outer_operation, key)) return true;
+        }
+        return false;
+    }
+
+    fn carriedChildArrival(
+        self: *Owner,
+        root: state.Task,
+        subject: Subject,
+        key: Id,
+        retiring: ?request_stage.Role,
+    ) !bool {
+        if (try self.childKeyBacked(subject, key)) return false;
+        if (retiring != .work and try self.carriedWorkRole(root, subject, key)) return true;
+        if (retiring != .residual and try self.carriedResidualRole(root, subject)) return true;
+        if (retiring != .boot and try self.carriedBootRole(root, subject)) return true;
+        return false;
+    }
+
+    fn siblingCarriedArrival(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        retiring: request_stage.Role,
+    ) !bool {
+        if (!try self.carriedArrivalMatch(subject.task, key)) return false;
+        const store = &self.namespace.store;
+        var root = store.decodedTask(self.allocator, subject.task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        return self.carriedChildArrival(root.value, subject, key, retiring);
+    }
+
+    fn carriedArrival(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        if (!try self.carriedArrivalMatch(task, chosen.key)) return false;
+        const store = &self.namespace.store;
+        var root = store.decodedTask(self.allocator, task) catch |err|
+            return if (err == error.UnknownTask) false else err;
+        defer root.deinit();
+        const subject: Subject = .{
+            .task = task,
+            .work = if (chosen.has_work != 0) chosen.work else null,
+        };
+        if (subject.work == null) return self.carriedRootArrival(root.value, chosen.key);
+        return self.carriedChildArrival(root.value, subject, chosen.key, null);
+    }
+
+    fn selectionLive(self: *Owner, task: state.TaskId, chosen: Selection) !bool {
+        return try self.live(task, chosen) or try self.carriedArrival(task, chosen);
+    }
+
+    pub fn pruneSelection(self: *Owner, task: state.TaskId) !void {
+        const choice = try self.selection(task) orelse return;
+        if (try self.selectionLive(task, choice)) return;
+        try self.forfeit(task, choice.key);
+    }
+
+    fn offset(value: Ledger, window: LiveStream, estimate: u64) u64 {
+        const available = value.unspent();
+        const rate = share(window.row.gap, sampling_permille);
+        if (rate == 0) return @intFromBool(available < firstGrant(estimate));
+        const threshold = firstGrant(estimate);
+        const delay = @min(window_max, divCeil(threshold -| available, rate));
+        const surplus = available -| threshold;
+        const span = std.math.clamp(divCeil(estimate, rate +| surplus), 1, window_max);
+        const stream_seed = std.hash.Wyhash.hash(value.seed, std.mem.asBytes(&window.row.pair));
+        var random = std.Random.SplitMix64.init(stream_seed +% window.row.selections);
+        return delay + random.next() % span;
+    }
+
+    pub fn selection(self: *Owner, task: state.TaskId) !?Selection {
+        const bytes = try self.body(.adaptive_selection, &task, self.allocator) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decode(Selection, bytes);
+    }
+
+    fn takeSelection(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        key: ?Key,
+        boundary: enum { attempt, publication },
+        disposition: enum { queue, surrender },
+    ) !?u64 {
+        const subject = publisher.subject();
+        const chosen = (try self.selection(subject.task)) orelse return null;
+        if (!chosen.forSubject(subject)) return null;
+        const matches = if (key) |k| contracts.eql(chosen.key, k) else false;
+        if (!matches and boundary == .attempt) return null;
+        if (!matches and publisher.child != null) {
+            const role = publisher.roleOf();
+            if (try self.controllerSelection(subject, chosen.key, role)) return null;
+            if (self.namespace.custody.get(chosen.key)) |resident| {
+                if (resident != role and try self.custodyLive(subject, resident, chosen.key))
+                    return null;
+            }
+            if (role != .work and try self.workSelection(subject, chosen.key)) return null;
+            if (try self.siblingCarriedArrival(subject, chosen.key, role)) return null;
+        }
+        var value = try self.loadLedger(subject.task);
+        if (!contracts.eql(value.outstanding, chosen.key)) return error.CorruptState;
+        const estimate = value.reserved;
+        if (matches and disposition == .queue) {
+            const store = &self.namespace.store;
+            try store.deleteCertification(@backingInt(Kind.adaptive_selection), &subject.task);
+        } else {
+            try self.dropSelection(subject.task);
+            value.reserved = 0;
+            value.outstanding = .{};
+            try self.putLedger(value);
+        }
+        return if (matches) estimate else null;
+    }
+
     fn surrender(context: *anyopaque, subject: Subject, key: Key) !void {
         const self: *Owner = @ptrCast(@alignCast(context));
         const custody = &self.namespace.custody;
@@ -2471,6 +3557,50 @@ pub const Owner = struct {
         _ = custody.remove(key);
         arrivals.append(.{ .owner = self, .subject = subject, .key = key });
         evaluator.observeKey(key, .surrender);
+    }
+
+    pub fn close(self: *Owner, task: state.TaskId) !void {
+        try self.namespace.store.writing();
+        if (!(try self.budgetAuthority(task)).local()) return;
+        var value = try self.freezeBalance(task);
+        value.closed = 1;
+        try self.closeResidual(&value);
+        try self.putLedger(value);
+        try self.namespace.stageAccountEvict(task);
+    }
+
+    fn closeResidual(self: *Owner, value: *Ledger) !void {
+        if (value.outstanding.empty()) return;
+        if (self.namespace.replay_active.holds(value.outstanding)) return;
+        const id = std.mem.asBytes(&value.outstanding);
+        if (try self.selection(value.task)) |chosen| {
+            if (!contracts.eql(chosen.key, value.outstanding)) return error.CorruptState;
+            if (try self.selectionLive(value.task, chosen)) return;
+            try self.dropSelection(value.task);
+            value.outstanding = .{};
+            value.reserved = 0;
+            return;
+        }
+        const bytes = try self.body(.job, id, self.allocator) orelse return error.CorruptState;
+        defer self.allocator.free(bytes);
+        var job = try decode(Job, bytes);
+        const right = try self.slice(job);
+        if (right.nanoseconds <= value.unspent()) return;
+        interruptCharge(&job, value);
+        job.phase = .residual;
+        try self.put(.job, id, job);
+        try self.put(.adaptive_slice, id, right);
+        value.outstanding = .{};
+        value.reserved = 0;
+    }
+
+    pub fn interruptCharge(job: *Job, value: *Ledger) void {
+        if (job.phase != .running) return;
+        value.lost +|= job.charged;
+        job.spent +|= job.charged;
+        job.lost +|= job.charged;
+        job.phase = .pending;
+        job.charged = 0;
     }
 
     pub fn gate(
@@ -3748,6 +4878,716 @@ pub const Owner = struct {
     }
 
     pub const Turn = enum { idle, due };
+
+    pub fn work(self: *Owner, turn: Turn) !bool {
+        var verification_turn: VerificationTurn = .{};
+        return try self.schedule(turn, &verification_turn) or verification_turn.yield_adaptive;
+    }
+
+    pub fn schedule(self: *Owner, turn: Turn, completed: *VerificationTurn) !bool {
+        if (!self.quiescent()) return false;
+        try self.reclaimClosed();
+        if (self.verifier.asynchronous() and !self.backgroundVacant()) return false;
+        if (try self.runnableJobs() == 0) return false;
+        const pending = try self.jobs(self.allocator);
+        defer self.allocator.free(pending);
+        std.mem.sort(Job, pending, {}, earlier);
+        for (pending) |job| {
+            if (job.phase == .residual) continue;
+            if (job.obligation == .adaptive) {
+                if (completed.yield_adaptive) continue;
+                const progress = try self.advanceAdaptive(job) orelse continue;
+                if (progress != .yielded) return true;
+                if (self.verifier.asynchronous() and job.unstarted()) completed.progressed = true;
+                completed.yield_adaptive = true;
+                return false;
+            }
+            const replays = &self.namespace.replays;
+            if (replays.live(job.key) or (turn == .idle and replays.paced(job.key))) continue;
+            if (self.verifier.asynchronous()) {
+                if (try self.issueProbation(job)) return true;
+                continue;
+            }
+            if (try self.probate(job)) return true;
+        }
+        return false;
+    }
+
+    fn probate(self: *Owner, job: Job) !bool {
+        const resolved = try self.resolve(job);
+        if (resolved == .unavailable) return false;
+        const started = self.now();
+        var selected = job;
+        try self.start(&selected);
+        try self.verifyReserved(selected, resolved, started);
+        return true;
+    }
+
+    fn verifyReserved(self: *Owner, selected: Job, resolved: Resolved, started: u64) !void {
+        const compared = switch (resolved) {
+            .prepared => |prepared| try self.replayJob(prepared, selected),
+            .lost => Compared{ .verdict = .{ .incomplete = .{
+                .key = selected.key.raw(),
+                .reason = .origin,
+            } }, .cost = 0 },
+            .unavailable => unreachable,
+        };
+        try self.finish(selected, compared);
+        self.serve(@max(self.now() -| started, compared.cost));
+    }
+
+    fn issueProbation(self: *Owner, job: Job) !bool {
+        if (!self.backgroundVacant()) return false;
+        const started = self.cpu();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        const key = job.key;
+        const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse
+            return self.closeUnreplayable(job, .{ .verdict = .{ .incomplete = .{
+                .key = key.raw(),
+                .reason = .origin,
+            } }, .cost = 0 });
+        const captured = try self.body(.evidence, std.mem.asBytes(&job.key), a) orelse
+            return self.closeUnreplayable(job, .{ .verdict = null, .cost = 0 });
+        const replays = &self.namespace.replays;
+        const grant = try replays.reserve(self.namespace.allocator, job.key);
+        errdefer replays.release(job.key);
+        const input = self.wholeInput(key, job.pair.artifact, stored, captured, grant);
+        var prepared = try self.verifier.prepare(input);
+        defer prepared.deinit();
+        var selected = job;
+        try self.start(&selected);
+        const launched = prepared.launch(.{
+            .setup = 0,
+            .run = .{ .probation = selected },
+        }) orelse {
+            replays.release(job.key);
+            try self.restoreProbation(selected, 0);
+            return false;
+        };
+        launched.ticket.setup = self.cpu() -| started;
+        return true;
+    }
+
+    fn closeUnreplayable(self: *Owner, job: Job, compared: Compared) !bool {
+        var selected = job;
+        try self.start(&selected);
+        try self.finish(selected, compared);
+        return true;
+    }
+
+    fn settleProbation(self: *Owner, job: Job, cost: u64, finished: runner.Finished) !void {
+        const replays = &self.namespace.replays;
+        const a = self.namespace.allocator;
+        var run = replays.grant(job.key);
+        const next = run.decide(job.key, job.pair.toPair(), finished.output);
+        switch (next) {
+            .retry => {
+                try replays.runs.ensureUnusedCapacity(a, 1);
+                try self.restoreProbation(job, cost);
+                replays.runs.putAssumeCapacity(job.key, run);
+            },
+            .decided => |verdict| {
+                try self.finish(job, .{ .verdict = verdict, .cost = cost });
+                self.serve(cost);
+                try self.forwardSlice(finished.measured);
+            },
+        }
+    }
+
+    fn restoreProbation(self: *Owner, job: Job, cost: u64) !void {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        var value = try self.pairState(job.pair.toPair());
+        value.replay_nanoseconds +|= cost;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+        if (try self.reserved(job)) {
+            var restored = job;
+            restored.phase = .pending;
+            restored.spent +|= cost;
+            restored.charged = 0;
+            try self.put(.job, std.mem.asBytes(&job.key), restored);
+        }
+        try self.namespace.commit("certification.retry");
+        self.serve(cost);
+    }
+
+    fn reserved(self: *Owner, job: Job) !bool {
+        if (job.phase != .running or !contracts.eql(job.epoch, self.epoch)) return false;
+        const id = std.mem.asBytes(&job.key);
+        const bytes = try self.body(.job, id, self.allocator) orelse return false;
+        defer self.allocator.free(bytes);
+        return std.mem.eql(u8, bytes, std.mem.asBytes(&job));
+    }
+
+    fn unreserved(self: *Owner, value: *PairState, compared: Compared) !void {
+        if (compared.verdict) |known| if (ruling(known) == .mismatch)
+            return self.suspect(value, known);
+        try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+    }
+
+    fn earlier(_: void, job: Job, other: Job) bool {
+        if (job.obligation != other.obligation) return job.obligation == .probation;
+        if (job.key.issuer != other.key.issuer) return job.key.issuer < other.key.issuer;
+        if (job.key.sequence != other.key.sequence) return job.key.sequence < other.key.sequence;
+        return std.mem.order(u8, &job.key.origin, &other.key.origin) == .lt;
+    }
+
+    fn body(self: *Owner, kind: Kind, id: []const u8, a: std.mem.Allocator) !?[]u8 {
+        return self.namespace.store.certification(a, @backingInt(kind), id);
+    }
+
+    pub fn slice(self: *Owner, job: Job) !Slice {
+        const bytes = try self.body(.adaptive_slice, std.mem.asBytes(&job.key), self.allocator);
+        const saved = bytes orelse return .{ .task = job.task, .key = job.key, .number = job.runs };
+        defer self.allocator.free(saved);
+        const value = try decode(Slice, saved);
+        if (!contracts.eql(value.key, job.key) or !contracts.eql(value.task, job.task) or
+            value.number != job.runs or value.fuel != 1 or !runner.validCharge(value.nanoseconds))
+            return error.CorruptState;
+        if (job.phase == .running and job.charged != value.nanoseconds) return error.CorruptState;
+        return value;
+    }
+
+    const Reservation = union(enum) {
+        waiting,
+        recorded,
+        issued: struct { closed: u64, started: u64, launch: Launch },
+    };
+
+    const Launch = union(enum) {
+        local,
+        finished: runner.Finished,
+        ready: Verifier.Prepared,
+
+        fn deinit(self: *Launch) void {
+            if (self.* == .ready) self.ready.deinit();
+        }
+    };
+
+    fn reserve(self: *Owner, job: *Job, right: *Slice) !Reservation {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        if (!(try self.budgetAuthority(job.task)).local()) return .waiting;
+        const id = std.mem.asBytes(&job.key);
+        const current = try self.body(.job, id, self.allocator) orelse return .waiting;
+        defer self.allocator.free(current);
+        if (!std.mem.eql(u8, current, std.mem.asBytes(job))) return .waiting;
+        var balance = try self.freezeBalance(job.task);
+        const value = &balance;
+        if (!contracts.eql(value.outstanding, job.key)) return error.CorruptState;
+        const interrupted = job.phase == .running;
+        interruptCharge(job, value);
+        if (right.nanoseconds > value.unspent()) {
+            if (value.closed != 0) {
+                job.phase = .residual;
+                value.outstanding = .{};
+                value.reserved = 0;
+            } else if (!interrupted) return .waiting;
+            try self.put(.job, id, job.*);
+            try self.put(.adaptive_slice, id, right.*);
+            try self.putLedger(value.*);
+            try self.namespace.commit("certification.suspension");
+            return .recorded;
+        }
+        right.number = try std.math.add(u64, right.number, 1);
+        try self.io.randomSecure(&right.worker_epoch);
+        value.reserved -|= right.nanoseconds;
+        value.spent += right.nanoseconds;
+        job.charged = right.nanoseconds;
+        job.runs = right.number;
+        job.phase = .running;
+        try self.put(.job, id, job.*);
+        try self.put(.adaptive_slice, id, right.*);
+        try self.putLedger(value.*);
+        const started = self.cpu();
+        var launch = try self.prepareSlice(job.*, right.*, started);
+        errdefer launch.deinit();
+        if (builtin.is_test and self.probe.crash == .start) return error.Crash;
+        try self.namespace.commit("certification.slice");
+        return .{ .issued = .{ .closed = value.closed, .started = started, .launch = launch } };
+    }
+
+    fn advanceAdaptive(self: *Owner, selected: Job) !?SliceProgress {
+        const asynchronous = self.verifier.asynchronous();
+        if (asynchronous and !self.backgroundVacant()) return null;
+        if (self.namespace.services.waitingToFreeze(selected.task)) return null;
+        const active = &self.namespace.replay_active;
+        if (!active.claim(&selected)) return null;
+        var issued = false;
+        defer if (!issued) active.vacate();
+        var job = selected;
+        var right = try self.slice(job);
+        var grant = switch (try self.reserve(&job, &right)) {
+            .waiting => return null,
+            .recorded => return .settled,
+            .issued => |grant| grant,
+        };
+        defer grant.launch.deinit();
+        if (builtin.is_test and self.probe.crash == .replay) return error.Crash;
+        const run: Adaptive = .{ .job = job, .right = right, .closed = grant.closed };
+        const progress = try self.issueSlice(run, grant.started, &grant.launch);
+        issued = progress == .launched;
+        return progress;
+    }
+
+    fn sliceOnOwner(self: *Owner, run: Adaptive, started: u64) !SliceProgress {
+        var job = run.job;
+        var right = run.right;
+        const receiver = if (builtin.is_test)
+            self.probe.response_allocator orelse self.allocator
+        else
+            self.allocator;
+        var result = self.runSlice(receiver, job, right, started) catch |err| switch (err) {
+            error.OutOfMemory, error.WorkerUnavailable => operational,
+            else => return err,
+        };
+        defer if (result.output == .cursor) receiver.free(result.output.cursor.bytes);
+        defer if (result.measured) |bytes| receiver.free(bytes);
+        if (builtin.is_test) {
+            if (self.probe.slice_verdict) |change| if (result.output == .verdict) {
+                result.output.verdict = change(result.output.verdict);
+            };
+            self.probe.completed_cursor = result.output == .cursor;
+            self.probe.child_cpu = result.child_cpu;
+            self.probe.slice_cost = (result.child_cpu orelse 0) +| (self.cpu() -| started);
+            if (self.probe.crash == .verdict and result.output != .retry) return error.Crash;
+        }
+        self.serve(try self.reconcile(&job, &right, result, self.cpu() -| started, run.closed));
+        return .of(result.output);
+    }
+
+    fn runSlice(
+        self: *Owner,
+        receiver: std.mem.Allocator,
+        job: Job,
+        right: Slice,
+        started: u64,
+    ) !runner.Finished {
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        return switch (try self.sliceInput(scratch.allocator(), job, right, started)) {
+            .finished => |done| done,
+            .ready => |ready| runner.runUntil(
+                receiver,
+                ready.replay,
+                ready.cpu_us,
+                ready.stalls,
+                &self.verifier.stopping,
+            ),
+        };
+    }
+
+    fn prepareSlice(self: *Owner, job: Job, right: Slice, started: u64) !Launch {
+        if (!self.verifier.asynchronous()) return .local;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        return switch (try self.sliceInput(scratch.allocator(), job, right, started)) {
+            .finished => |done| .{ .finished = done },
+            .ready => |input| .{ .ready = try self.verifier.prepare(input) },
+        };
+    }
+
+    fn issueSlice(self: *Owner, run: Adaptive, started: u64, launch: *Launch) !SliceProgress {
+        const done = switch (launch.*) {
+            .local => return self.sliceOnOwner(run, self.cpu()),
+            .finished => |finished| finished,
+            .ready => |*prepared| issue: {
+                prepared.input.cpu_us = self.sliceAllowance(run.right.nanoseconds, started);
+                if (prepared.input.cpu_us == 0) break :issue exhausted;
+                const launched = prepared.launch(.{
+                    .setup = 0,
+                    .run = .{ .adaptive = run },
+                }) orelse break :issue operational;
+                launched.ticket.setup = self.cpu() -| started;
+                return .launched;
+            },
+        };
+        var job = run.job;
+        var right = run.right;
+        const parent = self.cpu() -| started;
+        self.serve(try self.reconcile(&job, &right, done, parent, run.closed));
+        return .of(done.output);
+    }
+
+    const operational: runner.Finished = .{ .output = .{ .retry = .operational }, .child_cpu = 0 };
+    const exhausted: runner.Finished = .{ .output = .{ .retry = .exhausted }, .child_cpu = 0 };
+
+    fn sliceAllowance(self: *Owner, grant_ns: u64, started: u64) u64 {
+        const setup_ns = self.cpu() -| started;
+        return (grant_ns -| runner.accounting_margin -| setup_ns) / std.time.ns_per_us;
+    }
+
+    fn settleSlice(self: *Owner, run: Adaptive, parent: u64, finished: runner.Finished) !void {
+        var job = run.job;
+        var right = run.right;
+        var done = finished;
+        if (builtin.is_test) {
+            if (self.probe.slice_verdict) |change| if (done.output == .verdict) {
+                done.output.verdict = change(done.output.verdict);
+            };
+            self.probe.completed_cursor = done.output == .cursor;
+            self.probe.child_cpu = done.child_cpu;
+            self.probe.slice_cost = (done.child_cpu orelse 0) +| parent;
+        }
+        const cost = self.reconcile(&job, &right, done, parent, run.closed) catch |err| {
+            if (err != error.StaleSlice) return err;
+            try self.staleSlice(job, done);
+            self.namespace.replay_active.vacate();
+            return;
+        };
+        self.namespace.replay_active.vacate();
+        self.serve(cost);
+    }
+
+    fn staleSlice(self: *Owner, job: Job, finished: runner.Finished) !void {
+        try self.rejectMismatch(job.key, job.pair.toPair(), finished.output);
+    }
+
+    fn rejectMismatch(self: *Owner, key: Key, pair: Pair, output: runner.Output) !void {
+        if (output != .verdict) return;
+        const verdict = output.verdict;
+        if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, key, pair)) return;
+        try self.reject(key, pair, verdict);
+    }
+
+    const SliceInput = union(enum) { finished: runner.Finished, ready: verification.Input };
+
+    fn sliceInput(
+        self: *Owner,
+        a: std.mem.Allocator,
+        job: Job,
+        right: Slice,
+        started: u64,
+    ) !SliceInput {
+        const id = std.mem.asBytes(&job.key);
+        const key = job.key;
+        const stored = try self.storedOrigin(a, job.pair.artifact, job.image) orelse
+            return .{ .finished = incomplete(key, .origin) };
+        const captured = try self.body(.evidence, id, a) orelse
+            return .{ .finished = incomplete(key, .capture) };
+        const cursor = try self.body(.adaptive_cursor, id, a) orelse "";
+        if (cursor.len != right.cursor_bytes) return .{ .finished = incomplete(key, .restore) };
+        if (builtin.is_test) self.burnCpu(started, self.probe.setup);
+        const cpu_us = self.sliceAllowance(right.nanoseconds, started);
+        if (cpu_us == 0) return .{ .finished = exhausted };
+        return .{ .ready = .{ .replay = .{
+            .key = job.key,
+            .artifact = job.pair.artifact,
+            .runtime = stored.runtime,
+            .image = stored.image,
+            .record = captured,
+            .authorized = right.authorized_cursor,
+            .cursor = cursor,
+            .fuel = right.fuel,
+            .burn = if (builtin.is_test and cursor.len == 0) self.probe.burn else 0,
+            .spin = if (builtin.is_test) self.probe.spin else 0,
+            .kill = builtin.is_test and self.probe.kill,
+            .cpu_limit = if (builtin.is_test) self.probe.cpu_limit else null,
+            .measure = replay_seam.measuring(self.observer),
+        }, .cpu_us = cpu_us, .stalls = right.stalls } };
+    }
+
+    fn incomplete(key: Key, reason: anytype) runner.Finished {
+        return .{
+            .output = .{ .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = reason } } },
+            .child_cpu = 0,
+        };
+    }
+
+    fn burnCpu(self: *Owner, started: u64, duration: u64) void {
+        if (duration == 0) return;
+        var spin: u64 = 0;
+        while (self.cpu() -| started < duration) spin +%= 1;
+        std.mem.doNotOptimizeAway(spin);
+    }
+
+    fn reconcile(
+        self: *Owner,
+        job: *Job,
+        right: *Slice,
+        result: runner.Finished,
+        parent: u64,
+        closed: u64,
+    ) !u64 {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        if (!(try self.budgetAuthority(job.task)).local()) return error.StaleSlice;
+        const id = std.mem.asBytes(&job.key);
+        const saved = try self.body(.adaptive_slice, id, self.allocator) orelse
+            return error.StaleSlice;
+        defer self.allocator.free(saved);
+        if (!std.mem.eql(u8, saved, std.mem.asBytes(right))) return error.StaleSlice;
+        const bytes = try self.body(.job, id, self.allocator) orelse return error.StaleSlice;
+        defer self.allocator.free(bytes);
+        if (!std.mem.eql(u8, bytes, std.mem.asBytes(job))) return error.StaleSlice;
+        var balance = try self.freezeBalance(job.task);
+        const value = &balance;
+        if (!contracts.eql(value.outstanding, job.key) or job.phase != .running or
+            value.spent < job.charged) return error.CorruptState;
+        const key = job.key;
+        const settled = restrictedIncomplete(result.output, key);
+        var output: runner.Output = switch (settled) {
+            .verdict => |verdict| if (matchesAttempt(verdict, key, job.pair.toPair()))
+                settled
+            else
+                .{ .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = .origin } } },
+            .retry, .cursor => settled,
+        };
+        const storage = try self.storeOutput(id, key, right, &output);
+        const cost = sliceCost(job.charged, result, parent +| storage);
+        const overrun = cost -| job.charged;
+        value.spent -= job.charged - (cost - overrun);
+        const from_reserved = @min(overrun, value.reserved);
+        value.reserved -= from_reserved;
+        value.spent += from_reserved;
+        const remaining = overrun - from_reserved;
+        const covered = @min(remaining, value.available());
+        value.spent += covered;
+        value.overrun +|= remaining - covered;
+        job.spent +|= cost;
+        job.charged = 0;
+        job.phase = .pending;
+        var pair = try self.pairState(job.pair.toPair());
+        pair.replay_nanoseconds +|= cost;
+        switch (output) {
+            .verdict => |verdict| {
+                if (ruling(verdict) == .mismatch)
+                    try validateMismatch(key, job.pair.toPair(), verdict);
+                const credit = value.closed == closed;
+                const compared: Compared = .{ .verdict = verdict, .cost = job.spent };
+                try self.dispose(&pair, job.*, compared, credit);
+                try store.deleteCertification(@backingInt(Kind.job), id);
+                value.outstanding = .{};
+                value.reserved = 0;
+            },
+            .retry, .cursor => {
+                try self.put(.pair, std.mem.asBytes(&pair.pair), pair);
+                try self.put(.job, id, job.*);
+            },
+        }
+        try self.putLedger(value.*);
+        try self.namespace.commit("certification.reconcile");
+        try self.forwardSlice(result.measured);
+        return cost;
+    }
+
+    fn forwardSlice(self: *Owner, answer: ?[]const u8) !void {
+        if (comptime !replay_seam.enabled) return;
+        const bytes = answer orelse return;
+        var parsed = try std.json.parseFromSlice(runner.Measured, self.allocator, bytes, .{});
+        defer parsed.deinit();
+        replay_seam.observe(self.observer, .{
+            .binding = parsed.value.binding,
+            .from = parsed.value.from,
+            .next = parsed.value.next,
+            .end = parsed.value.end,
+            .records = parsed.value.records,
+        });
+    }
+
+    fn sliceCost(charged: u64, result: runner.Finished, parent: u64) u64 {
+        const observed = if (result.child_cpu) |child| child +| parent else charged +| parent;
+        const hung = result.output == .retry and result.output.retry == .hung;
+        return if (hung) @max(charged, observed) else observed;
+    }
+
+    fn deleteAdaptive(self: *Owner, id: []const u8) !void {
+        const store = &self.namespace.store;
+        for ([_]Kind{ .evidence, .adaptive_cursor, .adaptive_slice }) |kind|
+            try store.deleteCertification(@backingInt(kind), id);
+    }
+
+    fn closeAdaptiveIncomplete(
+        self: *Owner,
+        id: []const u8,
+        key: Key,
+        output: *runner.Output,
+    ) !void {
+        output.* = .{ .verdict = .{ .incomplete = .{
+            .key = key.raw(),
+            .reason = .capture,
+        } } };
+        try self.deleteAdaptive(id);
+    }
+
+    fn storeOutput(
+        self: *Owner,
+        id: []const u8,
+        key: Key,
+        right: *Slice,
+        output: *runner.Output,
+    ) !u64 {
+        const started = self.cpu();
+        const store = &self.namespace.store;
+        switch (output.*) {
+            .cursor => |cursor| {
+                store.putSizedCertification(
+                    @backingInt(Kind.adaptive_cursor),
+                    id,
+                    cursor.bytes,
+                ) catch |err| switch (err) {
+                    error.RowTooLarge => {
+                        try self.closeAdaptiveIncomplete(id, key, output);
+                        return self.cpu() -| started;
+                    },
+                    else => return err,
+                };
+                right.authorized_cursor = cursor.digest;
+                right.cursor_bytes = cursor.bytes.len;
+                if (builtin.is_test) self.burnCpu(started, self.probe.cursor_cpu);
+                right.nanoseconds = runner.minimum_charge;
+                right.stalls = 0;
+            },
+            .retry => |reason| switch (reason) {
+                .operational, .restricted => {},
+                .hung => right.stalls +|= 1,
+                .exhausted => if (right.nanoseconds >= runner.maximum_charge) {
+                    try self.closeAdaptiveIncomplete(id, key, output);
+                } else {
+                    right.nanoseconds = @min(runner.maximum_charge, right.nanoseconds *| 2);
+                },
+            },
+            .verdict => try self.deleteAdaptive(id),
+        }
+        if (output.* != .verdict) try self.put(.adaptive_slice, id, right.*);
+        return self.cpu() -| started;
+    }
+
+    fn start(self: *Owner, job: *Job) !void {
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const interrupted = if (job.phase == .running) job.charged else 0;
+        job.lost +|= interrupted;
+        job.spent +|= interrupted;
+        std.debug.assert(job.obligation == .probation);
+        job.charged = job.estimate;
+        job.phase = .running;
+        job.runs += 1;
+        job.epoch = self.epoch;
+        try self.put(.job, std.mem.asBytes(&job.key), job.*);
+        if (builtin.is_test) if (self.probe.crash == .start) return error.Crash;
+        try self.namespace.commit("certification.start");
+    }
+
+    fn replayJob(self: *Owner, prepared: kosmos.Prepared, job: Job) !Compared {
+        if (builtin.is_test) if (self.probe.crash == .replay) return error.Crash;
+        const bytes = try self.namespace.store.certification(
+            self.allocator,
+            @backingInt(Kind.evidence),
+            std.mem.asBytes(&job.key),
+        ) orelse return .{ .verdict = null, .cost = 0 };
+        defer self.allocator.free(bytes);
+        const key = job.key;
+        return switch (try self.compare(prepared, bytes)) {
+            .deferred => |failure| return failure.err,
+            .replayed => |result| .{
+                .verdict = if (result.verdict) |verdict|
+                    if (matchesAttempt(verdict, key, job.pair.toPair()))
+                        verdict
+                    else
+                        .{ .incomplete = .{ .key = key.raw(), .reason = .origin } }
+                else
+                    null,
+                .cost = result.cost,
+            },
+            .unreplayable => |cost| .{
+                .verdict = .{ .incomplete = .{ .key = key.raw(), .reason = .capture } },
+                .cost = cost,
+            },
+        };
+    }
+
+    fn finish(self: *Owner, job: Job, compared: Compared) !void {
+        try self.commitProbation(job, compared);
+        self.namespace.replays.forget(job.key);
+    }
+
+    fn commitProbation(self: *Owner, job: Job, compared: Compared) !void {
+        if (compared.verdict) |known| if (ruling(known) == .mismatch)
+            try validateMismatch(job.key, job.pair.toPair(), known);
+        if (builtin.is_test) if (self.probe.crash == .verdict) return error.Crash;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        var value = try self.pairState(job.pair.toPair());
+        value.replay_nanoseconds +|= compared.cost;
+        if (!try self.reserved(job)) {
+            try self.unreserved(&value, compared);
+            return self.namespace.commit("certification.unreserved");
+        }
+        try self.dispose(&value, job, compared, true);
+        std.debug.assert(job.obligation == .probation);
+        if (job.lost != 0) {
+            var counters = try self.report();
+            counters.probation_lost +|= job.lost;
+            try self.put(.report, Report.id, counters);
+        }
+        const id = std.mem.asBytes(&job.key);
+        try store.deleteCertification(@backingInt(Kind.job), id);
+        try store.deleteCertification(@backingInt(Kind.evidence), id);
+        try self.namespace.commit("certification.verdict");
+    }
+
+    fn dispose(
+        self: *Owner,
+        value: *PairState,
+        job: Job,
+        compared: Compared,
+        credit: bool,
+    ) !void {
+        const verdict = compared.verdict orelse Verdict{ .incomplete = .{
+            .key = job.key.raw(),
+            .reason = .capture,
+        } };
+        const ruled = ruling(verdict);
+        try self.releaseExposure(job, credit and ruled == .agreement);
+        if (job.obligation == .probation) {
+            switch (job.outcome) {
+                .publication => {
+                    std.debug.assert(value.pending_publications > 0);
+                    value.pending_publications -= 1;
+                },
+                .refusal => {
+                    std.debug.assert(value.pending_refusals > 0);
+                    value.pending_refusals -= 1;
+                },
+            }
+            if (ruled == .incomplete or ruled == .unpaired) switch (job.outcome) {
+                .publication => value.omitted_publications += 1,
+                .refusal => value.omitted_refusals += 1,
+            } else {
+                const end = value.first32_end_ordinal;
+                value.compared(job.outcome, @intFromBool(end == 0 or job.ordinal <= end));
+            }
+        }
+        switch (ruled) {
+            .agreement => {
+                if (!credit) return self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+                value.agreements += 1;
+                value.estimate = (value.estimate +| compared.cost) / 2;
+                try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+            },
+            .incomplete => {
+                value.incomplete += 1;
+                try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+            },
+            .unpaired => {
+                value.incomplete += 1;
+                try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+                try self.unpair(job.subject(), job.key, job.pair.toPair(), verdict);
+            },
+            .mismatch => {
+                value.estimate = (value.estimate +| compared.cost) / 2;
+                try self.suspect(value, verdict);
+            },
+        }
+    }
 
     pub fn jobs(self: *Owner, a: std.mem.Allocator) ![]Job {
         const rows = try self.namespace.store.certifications(a, @backingInt(Kind.job));
