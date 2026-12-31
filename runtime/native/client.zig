@@ -685,16 +685,18 @@ pub fn Client(comptime Types: type) type {
                         "high_water_seq",
                         try counter(a, task.value.event_high),
                     );
+                    const notice = try protocol.notification(a, "subscription.closed", params);
                     slot.* = null;
-                    return try protocol.notification(a, "subscription.closed", params);
+                    return notice;
                 };
                 const events_value = page.object.get("events").?.array.items;
                 if (events_value.len == 0) continue;
                 var params = json.object();
                 try json.put(a, &params, "subscription_id", try hexadecimal(a, subscription.id));
                 try json.put(a, &params, "event", events_value[0]);
+                const notice = try protocol.notification(a, "task.event", params);
                 slot.*.?.after = try json.decimal(u64, page.object.get("next_after_seq").?);
-                return try protocol.notification(a, "task.event", params);
+                return notice;
             };
             return null;
         }
