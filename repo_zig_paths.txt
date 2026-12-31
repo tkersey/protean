@@ -17,6 +17,7 @@ runtime/native/adaptive_context.zig
 runtime/native/adaptive_history.zig
 runtime/native/adaptive_responses.zig
 runtime/native/archive.zig
+runtime/native/certification.zig
 runtime/native/certification_runner.zig
 runtime/native/chatgpt_tests.zig
 runtime/native/client.zig
@@ -63,6 +64,7 @@ runtime/native/responses_contract.zig
 runtime/native/responses_sse.zig
 runtime/native/retention.zig
 runtime/native/root.zig
+runtime/native/root_turns.zig
 runtime/native/schemas.zig
 runtime/native/session.zig
 runtime/native/siwc.zig
@@ -81,6 +83,7 @@ runtime/native/tasks/attempt_views.zig
 runtime/native/tasks/cancellation.zig
 runtime/native/tasks/checkpoint.zig
 runtime/native/tasks/compiler_preparation.zig
+runtime/native/tasks/consumer_cut.zig
 runtime/native/tasks/controller_activation.zig
 runtime/native/tasks/controller_context.zig
 runtime/native/tasks/controller_protocol.zig
@@ -95,11 +98,14 @@ runtime/native/tasks/placement_transport.zig
 runtime/native/tasks/reconciliation.zig
 runtime/native/tasks/records.zig
 runtime/native/tasks/remote_work.zig
+runtime/native/tasks/request_stage.zig
 runtime/native/tasks/root_execution.zig
 runtime/native/tasks/scheduling.zig
 runtime/native/tasks/succession_validation.zig
 runtime/native/tasks/task_queries.zig
+runtime/native/tasks/turn_verdict.zig
 runtime/native/tasks/types.zig
+runtime/native/tasks/work_continuation.zig
 runtime/native/tasks/work_recovery.zig
 runtime/native/tasks/worker_execution.zig
 runtime/native/tasks/workspace_access.zig
@@ -131,6 +137,7 @@ runtime/native/tasks/workspace_waits.zig
 runtime/native/tool_construction.zig
 runtime/native/transport.zig
 runtime/native/values.zig
+runtime/native/verification.zig
 runtime/native/worker.zig
 runtime/native/workspace_build.zig
 runtime/native/workspace_driver.zig
@@ -202,6 +209,7 @@ test/protean/model_unknown_parameter.zig
 test/protean/model_unsupported_codec.zig
 test/protean/native_adaptive_tests.zig
 test/protean/native_attempt_views.zig
+test/protean/native_certification.zig
 test/protean/native_notification.zig
 test/protean/native_owner_tests.zig
 test/protean/native_recovery_crash.zig
