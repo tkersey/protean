@@ -5743,6 +5743,89 @@ test "public session owns worker lifetime after failed launch and publication" {
     }
 }
 
+fn fairCaptures(fixture: *FairSchedulingFixture, id: [16]u8) !u64 {
+    var query = try fixture.namespace.store.database.prepare(
+        "SELECT count(*) FROM records WHERE kind='capture' AND task=?",
+        &.{.{ .blob = &id }},
+    );
+    defer query.deinit();
+    if (try query.step() != .row) return error.CorruptState;
+    return @intCast(try query.integer(0));
+}
+
+fn sessionUntilHeld(
+    fixture: *FairSchedulingFixture,
+    session: *native.Session(FairTypes),
+    count: u32,
+) !void {
+    const deadline = std.Io.Clock.awake.now(fixture.io).toMilliseconds() + 5000;
+    while (std.Io.Clock.awake.now(fixture.io).toMilliseconds() < deadline) {
+        _ = try session.tick(fixture.frame);
+        if (FairCapture.gate.entered.load(.acquire) >= count) return;
+        try session.idleWait(.fromMilliseconds(1));
+    }
+    return error.HeldAcquisitionNotReached;
+}
+
+fn sessionDrain(fixture: *FairSchedulingFixture, session: *native.Session(FairTypes)) void {
+    FairCapture.gate.open.store(true, .release);
+    for (0..20_000) |_| {
+        if (!session.busy()) return;
+        _ = session.tick(fixture.frame) catch return;
+        session.idleWait(.fromMilliseconds(1)) catch return;
+    }
+}
+
+fn submitHeld(fixture: *FairSchedulingFixture, slot: usize) ![16]u8 {
+    const name = try std.fmt.allocPrint(fixture.frame, "held-agent-{d}", .{slot});
+    const id = (try fixture.service.submit(fixture.frame, name, 1)).receipt.task;
+    FairCapture.gate.hold(slot, id);
+    return id;
+}
+
+test "public session wakes only its moved owner after a held acquisition" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const Session = native.Session(FairTypes);
+    var spare = try @FieldType(Session, "mailbox").init();
+    defer spare.deinit();
+    var storage = try Session.init(&fixture.service);
+    var moved: Session = undefined;
+    var owner = &storage;
+    defer expectCleanup(owner.deinit());
+    var release: std.Io.Event = .unset;
+    FairCapture.gate = .{ .release_event = &release };
+    defer FairCapture.gate.release_event = null;
+    defer sessionDrain(&fixture, owner);
+    defer release.set(fixture.io);
+    const task = try submitHeld(&fixture, 0);
+    try sessionUntilHeld(&fixture, owner, 1);
+    try std.testing.expectEqual(.none, try owner.collect(fixture.frame, false));
+    const handle = owner.wakeHandle();
+    moved = storage;
+    owner = &moved;
+    storage = undefined;
+    storage.mailbox = spare;
+    try std.testing.expectEqual(handle, owner.wakeHandle());
+    var descriptors = [_]std.posix.pollfd{
+        .{ .fd = owner.wakeHandle(), .events = std.posix.POLL.IN, .revents = 0 },
+        .{ .fd = storage.mailbox.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+    try std.testing.expectEqual(0, try std.posix.poll(&descriptors, 0));
+    release.set(fixture.io);
+    try std.testing.expectEqual(1, try std.posix.poll(&descriptors, 5000));
+    try std.testing.expectEqual(std.posix.POLL.IN, descriptors[0].revents);
+    try std.testing.expectEqual(0, descriptors[1].revents);
+    try std.testing.expectEqual(.completed, try owner.collect(fixture.frame, false));
+    try std.testing.expectEqual(0, try std.posix.poll(&descriptors, 0));
+    try std.testing.expect(!owner.busy());
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+    try std.testing.expectEqual(1, try fairCaptures(&fixture, task));
+}
+
 const SendHandoff = struct {
     const Session = native.Session(FairTypes);
     const Worker = native.testing.Worker;
@@ -5826,6 +5909,49 @@ const SendHandoff = struct {
         expectCleanup(session.deinit());
     }
 };
+
+fn allowDisclosure(
+    _: *anyopaque,
+    _: native.placement.Subject,
+    _: []const native.testing.state.Reference,
+) !void {}
+
+test "public session placement freezes only settled occurrences so its import recovers none" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const p = native.placement;
+    const task = (try fixture.service.submit(a, "unsettled", 1)).receipt.task;
+    try std.testing.expect(try fixture.service.pump(a) == .progressed);
+    const work = (try fixture.service.pump(a)).work;
+    const subject: p.Subject = .{ .task = task };
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(61));
+    var context: u8 = 0;
+    const peers = [_]p.Peer{.{
+        .name = "away",
+        .site = .{ .key = key.public_key.toBytes(), .namespace = @splat(62) },
+        .native_build = fixture.service.profile.runtime_identity,
+        .compatibility = try fixture.service.placementCompatibility(a, subject),
+        .resource_binding = try fixture.service.resourceIdentity(a),
+        .disclosure_policy = @splat(63),
+        .context = &context,
+        .disclose = allowDisclosure,
+    }};
+    const config: p.Configuration = .{ .signing_key = key, .peers = &peers };
+    fixture.service.profile.placement = &config;
+    defer fixture.service.profile.placement = null;
+    const cut = try fixture.service.placementCut(a, subject);
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        fixture.service.placementFreeze(a, subject, "away", cut, @splat(64)),
+    );
+    try fixture.service.notSent(a, work);
+    const settled = try fairOccurrenceRecord(&fixture, task, work.occurrence);
+    try std.testing.expectEqual(.not_sent, std.meta.activeTag(settled.state));
+}
 
 fn peerDispatch(open_late: bool, cancel: bool) !void {
     var fixture: FairSchedulingFixture = .{};
@@ -18208,6 +18334,15 @@ test "root cut refusal: L3 an unpaired publication has no dropped pair ordinal" 
     try fixture.service.validateWorkspace(fixture.frame, saved.id);
 }
 
+test "root cut refusal: L3 a dropped report survives fenced recovery away from the core" {
+    for ([_]evaluator.Realization{ .direct, .lockstep }) |home| {
+        try s6cDropCase(.fenced_paired_publish, home);
+        try s6cDropCase(.fenced_paired_refusal, home);
+        try s6cDropCase(.fenced_paired_transient, home);
+        try s6cDropCase(.slot_report, home);
+    }
+}
+
 fn s6cRefusalSettlement(
     saved: SavedDrop,
     planned: bool,
@@ -18801,6 +18936,10 @@ fn expectControllerArchive(fixture: *ControllerMicroprogressFixture, position: u
     const pending = saved.value.pending orelse return error.MissingArchivedCapsule;
     const capsule = try kosmos.Capsule.read(frame, try reader.object(frame, pending.capsule, null));
     if (capsule.record.outer_revision != position) return error.StaleControllerArchive;
+}
+
+test "controller microprogress exports a peer's latest capsule without a placement cut" {
+    try controllerBoundary(.checkpoint, true, 1, 1);
 }
 
 test "controller microprogress freezes the latest peer capsule through close" {
@@ -20561,6 +20700,102 @@ fn retryDroppedRoot(input: u32, failures: u8) !void {
     try std.testing.expectEqualDeep(saved, carried);
     try workspace_test_support.expectKeyLinearity(service, fixture.frame);
     try service.validateWorkspace(fixture.frame, task);
+}
+
+fn reopenRootDestination(fixture: *ControllerMicroprogressFixture) !void {
+    try fixture.closeDestination();
+    try fixture.destination_launch.select(
+        fixture.a,
+        fixture.application.image,
+        &fixture.destination_profile,
+        .core,
+    );
+    try fixture.openDestination(fixture.copy_path, fixture.destination_profile);
+}
+
+const RootTransfer = enum { publication, refusal, base, checkpoint };
+
+fn transferDroppedRoot(mode: RootTransfer, seed: u64) !void {
+    var tape = ScheduleHistory.Tape.init(seed);
+    errdefer tape.report();
+    const input: u32 = @intCast(try tape.choose(255));
+    var fixture: ControllerMicroprogressFixture = .{ .moving = mode != .checkpoint };
+    defer fixture.deinit();
+    defer clearInjections();
+    const saved = try submitDroppedRoot(&fixture, input);
+    const task = fixture.submitted.receipt.task;
+    const frame = fixture.frame;
+    if (try tape.choose(2) == 1) try fixture.service.park(frame);
+    if (fixture.moving) {
+        try fixture.configurePlacement();
+        try moveOwner(&fixture, .core, false);
+    } else {
+        try fixture.exportOwner();
+        try fixture.importOwner();
+        _ = try fixture.imported.importCheckpoint(frame, "root-drop-copy", fixture.bundle);
+    }
+    try reopenRootDestination(&fixture);
+    const service = &fixture.imported;
+    const reopened = try service.certifier.?.pendingDrop(.{ .task = task });
+    if (mode == .checkpoint) {
+        try std.testing.expectError(
+            error.CustodyNotLocal,
+            service.requestCancel(frame, "offline-cancel", task, "interrupted"),
+        );
+    } else {
+        if (mode == .base)
+            try workspace_test_support.requireUnpairedReference(
+                service,
+                service.roots.source().prepared,
+            );
+        try resumeParked(service, frame, task);
+        if (mode == .refusal)
+            evaluator.kosmos_refusals = .{
+                .err = error.InvalidInput,
+                .times = 1,
+                .site = .publish,
+            };
+        _ = try service.pump(frame);
+        const settled = (try service.task(frame, task)).value;
+        if (mode == .refusal) {
+            try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+            try std.testing.expectEqual(.publication_refused, settled.blocker.?);
+        } else try std.testing.expectEqual(1, settled.execution_revision);
+        try reopenRootDestination(&fixture);
+        try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = task }));
+    }
+    const reported = try rootOmissions(&fixture.destination, frame, task);
+    if (mode == .refusal or mode == .publication) {
+        try std.testing.expectEqual(1, reported.rows);
+        try std.testing.expectEqualDeep(saved.dropped.?.key, reported.key.?);
+        try std.testing.expectEqual(saved.dropped.?.bytes, reported.bytes);
+        try std.testing.expectEqualDeep(saved.pair, reported.pair.?);
+        const expected: native.certification.Outcome = if (mode == .refusal)
+            .refusal
+        else
+            .publication;
+        try std.testing.expectEqual(expected, reported.outcome.?);
+    } else try std.testing.expectEqual(0, reported.rows);
+    try std.testing.expectEqualDeep(saved, reopened orelse return error.DropLostOnTransfer);
+    try workspace_test_support.expectKeyLinearity(service, frame);
+    try service.validateWorkspace(frame, task);
+}
+
+test "root cut refusal: E20 transferred drop settles on paired publication" {
+    try transferDroppedRoot(.publication, 10);
+    try transferDroppedRoot(.publication, std.testing.random_seed);
+}
+
+test "root cut refusal: E20 transferred drop settles on paired refusal" {
+    try transferDroppedRoot(.refusal, 12);
+}
+
+test "root cut refusal: E20 transferred drop settles silently on base" {
+    try transferDroppedRoot(.base, 13);
+}
+
+test "root cut refusal: E20 transferred drop survives offline checkpoint without custody" {
+    try transferDroppedRoot(.checkpoint, 14);
 }
 
 test "root cut refusal: E20 mismatch of archived publisher or drop scope rolls back admission" {

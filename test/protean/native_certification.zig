@@ -13404,6 +13404,45 @@ test "native_certification. L12 a refusal under a guard reference key is recorde
     try service.validateWorkspace(a, started.task);
 }
 
+test "native_certification. a restored adaptive refusal transfers its reservation to one job" {
+    const a = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(a);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parked = blk: {
+        var ns = try native.Namespace.open(a, std.testing.io, owned.path);
+        defer expectCleanup(ns.close());
+        var service = try owned.service(&ns);
+        defer expectCleanup(service.close(a));
+        break :blk try parkAdaptiveTurn(&service, &owned, scratch);
+    };
+    var ns = try native.Namespace.open(a, std.testing.io, owned.path);
+    defer expectCleanup(ns.close());
+    var service = try owned.service(&ns);
+    defer expectCleanup(service.close(a));
+    const owner = service.certifier.?;
+    const key = parked.attempt.key;
+    const before = try owner.ledger(parked.task);
+    try std.testing.expectEqual(key, before.outstanding);
+    try std.testing.expect(!ns.custody.contains(key));
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    try pumpWork(&service, scratch, try parkedWork(&service, scratch, parked));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try ns.barrier();
+    try std.testing.expectEqual(null, try owner.selection(parked.task));
+    const job = try keyedJob(owner, scratch, key) orelse return error.SettlementLost;
+    try std.testing.expectEqual(.adaptive, job.obligation);
+    try std.testing.expectEqual(.refusal, job.outcome);
+    const after = try owner.ledger(parked.task);
+    try std.testing.expectEqual(key, after.outstanding);
+    try std.testing.expectEqual(before.reserved, after.reserved);
+    try service.validateWorkspace(scratch, parked.task);
+}
+
 test "native_certification. T-B7 an adaptive key's transient work refusal retries from its park" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
@@ -19533,6 +19572,53 @@ test "native_jobs. E7 F15 HostLoop.shutdown queues server.closed before waiting 
     try std.testing.expectEqual(null, try loop.shutdown(frame.allocator(), start, .park));
     try std.testing.expect(!session.verifying());
     try std.testing.expect(loop.progressed);
+}
+
+test "native_jobs. E8 F2 HostLoop.shutdown exits cleanly at deadline after flushed closed notice" {
+    var held: VerifierFixture = undefined;
+    try held.init("e8-f2-deadline");
+    defer held.deinit();
+    const service = &held.service;
+    _ = try complete(service, std.testing.allocator, "e8-f2", text("e8-f2"));
+    var session = try native.Session(Types).init(service);
+    defer expectCleanup(session.deinit());
+    VerifyHold.arm();
+    defer VerifyHold.disarm();
+    try std.testing.expect(try service.certify());
+    try VerifyHold.reached();
+    var client: native.client.Client(Types) = .{ .service = service };
+    var connection: native.testing.Connection(Types) = .{
+        .application = &held.fixture.application,
+        .instance = "e8-f2",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .initialized = true,
+        .shutdown = .park,
+    };
+    const parent = std.testing.allocator;
+    var transport = try native.testing.Transport.init(parent, std.testing.io, connection.limits);
+    defer transport.deinit();
+    const start = transport.now();
+    var loop: native.testing.HostLoop(Types) = .{
+        .connection = &connection,
+        .transport = &transport,
+        .worker = &session,
+        .shutdown_at = start,
+        .writable = true,
+    };
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    try loop.progress(frame.allocator(), start, .park);
+    try std.testing.expectEqual(null, try loop.shutdown(frame.allocator(), start, .park));
+    try std.testing.expect(loop.closed_notice);
+    transport.count = 0;
+    VerifyHold.release();
+    const code = try loop.shutdown(
+        frame.allocator(),
+        start + connection.limits.output_stall_ms,
+        .park,
+    );
+    try std.testing.expectEqual(@as(?u8, 0), code);
 }
 
 test "native_certification. E8 F1 retireStopped ignores 49-byte decided work markers" {
