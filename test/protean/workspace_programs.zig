@@ -5,6 +5,7 @@ const std = @import("std");
 const horos = @import("horos");
 const data = @import("horos_data");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const native = @import("protean_native");
 const contracts = @import("protean_contracts");
 const source = horos.source;
@@ -4559,6 +4560,122 @@ test "CTX-01 snapshot materialization retains omitted source for a broader evide
     });
 }
 
+const Validated = struct { task: [16]u8, program: [32]u8, runtime: contracts.workspace.Ref };
+const SwitchCommand = @FieldType(contracts.workspace.Work, "realize");
+
+fn gcdWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: anytype,
+    name: []const u8,
+) !native.workspace.Work {
+    const input = try contracts.encodeOwned(
+        struct { u64, u64 },
+        a,
+        .{ 7540113804746346429, 4660046610375530309 },
+    );
+    const started =
+        try service.workspaceStart(a, name, subject.task, subject.program, input, .{});
+    const work = try service.workspaceWork(a, subject.task, started.receipt.workspace.?);
+    try std.testing.expect(!work.value.terminal());
+    return work.value;
+}
+
+fn switchCommand(
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    runtime: contracts.workspace.Ref,
+) !SwitchCommand {
+    return .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, work.id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .realization_revision = work.realization_revision,
+        .runtime = .{ .selected = runtime },
+    };
+}
+
+fn validatedPolicy(service: anytype, authored: ?[32]u8) !void {
+    const root = try support.packagedRoot(service.roots);
+    const roots = try service.allocator.alloc([32]u8, if (authored == null) 1 else 2);
+    roots[0] = root;
+    if (authored) |identity| roots[1] = identity;
+    service.profile.semantic_construction = .{
+        .roots = roots,
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+}
+
+test "workspace commands keep digests, refusals, captures and store bytes without sharing" {
+    var runs: [2]SharingRun = undefined;
+    for (&runs, [_]bool{ true, false }) |*run, shared| {
+        SharingLaw.shared = shared;
+        SharingLaw.run = .{};
+        try withContextOwnerIo(sharingLawRun, FixedIo.open());
+        run.* = SharingLaw.run;
+    }
+    try std.testing.expectEqualDeep(runs[0], runs[1]);
+}
+
+fn withContextOwnerIo(comptime exercise: anytype, io: std.Io) !void {
+    const a = std.testing.allocator;
+    const protean = @import("protean");
+    var compiled = try protean.compile(
+        a,
+        protean.system(.{
+            .InitialArgs = ContextTypes.Input,
+            .Result = ContextTypes.Output,
+            .Failure = void,
+            .application = ContextApplication,
+        }),
+    );
+    defer compiled.deinit();
+    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
+    defer a.free(image);
+    _ = try data.program_image.encode(a, compiled.image(), image);
+    const admitted = try data.program_image.Admitted.decode(a, image);
+    defer admitted.deinit();
+    var application: native.discovery.Application = .{
+        .arena = .init(a),
+        .metadata = .null,
+        .manifest = .null,
+        .manifest_id = "context-unit",
+        .image = .of(image),
+        .image_identity = admitted.identity(),
+    };
+    defer application.deinit();
+    const manifest = try support.fixtureManifest(a, image, admitted.identity(), "context-unit");
+    defer a.free(manifest);
+    application.manifest = (try native.json.parse(
+        application.arena.allocator(),
+        manifest,
+        .{},
+    )).value;
+    const assets: native.discovery.Assets = .{
+        .image = image,
+        .application = "context-unit",
+        .manifest = manifest,
+    };
+    var handlers = try native.Registry.init(a, &.{.{
+        .identity = "workspace-context",
+        .resource_role = "workspace",
+        .kind = .workspace,
+        .workspace = ContextApplication.authorize,
+        .payload_schema = ContextApplication.payloadSchema,
+        .resume_schema = ContextApplication.resultSchema,
+    }});
+    defer handlers.deinit();
+    try snapshotContextEvidence(exercise, .{
+        .a = a,
+        .io = io,
+        .application = &application,
+        .assets = assets,
+        .handlers = &handlers,
+    });
+}
+
 fn snapshotContextEvidence(fixture: anytype) !void {
     const text = "ordinary rows agree\nrare exception: missing invoice\n";
     var file_digest: [32]u8 = undefined;
@@ -4689,6 +4806,242 @@ fn snapshotContextOwner(fixture: anytype) !void {
         .service_open = &service_open,
         .scratch = scratch,
     });
+}
+
+const ValidationCandidate = struct { candidate: contracts.workspace.Ref, program: [32]u8 };
+
+const WorkerValidation = struct {
+    task: [16]u8,
+    derived: ValidationCandidate,
+    document: []const u8,
+    proposal: []const u8,
+};
+
+fn validationProposal(service: anytype, a: std.mem.Allocator) ![]const u8 {
+    const code = try support.packagedRuntime(service.roots, a);
+    const exported = try kosmos.Compiler.exportSource(a, code, native.testing.digest(code), .{});
+    return native.source_records.encodeRecord(
+        native.program_construction.CandidateDocument,
+        a,
+        .{ .version = 1, .proposal = .{
+            .selected = exported.source.lowering.selected.module,
+            .steps = &.{},
+        } },
+    );
+}
+
+fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const proposal = try validationProposal(service, a);
+    const document = try native.source_records.encode(a, fixture.gcd_module);
+    const seed = try service.submit(a, "seed", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const seeded = try deriveValidationCandidate(service, a, seed.receipt.task, document, proposal);
+    const parent = try service.submit(a, "validate", .{
+        .program = .{ .validate = .{ .candidate = seeded.candidate } },
+    });
+    const task = parent.receipt.task;
+    const derived = try deriveValidationCandidate(service, a, task, document, proposal);
+    try std.testing.expectEqualDeep(seeded.candidate, derived.candidate);
+    return .{ .task = task, .derived = derived, .document = document, .proposal = proposal };
+}
+
+const FixedIo = struct {
+    var draws: std.atomic.Value(u64) = .init(0);
+    var table: std.Io.VTable = undefined;
+
+    fn open() std.Io {
+        draws.store(0, .monotonic);
+        table = std.testing.io.vtable.*;
+        table.now = now;
+        table.random = random;
+        table.randomSecure = randomSecure;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &table };
+    }
+
+    fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        return .{ .nanoseconds = 1 << 40 };
+    }
+
+    fn random(_: ?*anyopaque, buffer: []u8) void {
+        var filled: usize = 0;
+        for (0..buffer.len / 32 + 1) |_| {
+            if (filled == buffer.len) return;
+            const draw = draws.fetchAdd(1, .monotonic);
+            var block: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&draw), &block, .{});
+            const count = @min(block.len, buffer.len - filled);
+            @memcpy(buffer[filled..][0..count], block[0..count]);
+            filled += count;
+        }
+    }
+
+    fn randomSecure(userdata: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+        random(userdata, buffer);
+    }
+};
+
+const SharingRun = struct {
+    candidate: [32]u8 = @splat(0),
+    runtime: [32]u8 = @splat(0),
+    capture: [32]u8 = @splat(0),
+    refusal: [32]u8 = @splat(0),
+    reopened: [32]u8 = @splat(0),
+    heads: [3][32]u8 = @splat(@splat(0)),
+    generations: [3]u64 = @splat(0),
+};
+
+const SharingLaw = struct {
+    var shared: bool = true;
+    var run: SharingRun = .{};
+
+    fn mark(fixture: anytype, index: usize) void {
+        run.heads[index] = fixture.namespace.store.head.digest;
+        run.generations[index] = fixture.namespace.store.head.generation;
+    }
+};
+
+fn sharingLawRun(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const separate = try kosmos.Checks.create(
+        native.evaluator.check_capacities,
+    );
+    defer separate.release();
+    if (!SharingLaw.shared) native.tasks.isolated_checks = separate;
+    defer native.tasks.isolated_checks = null;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile.*;
+    const construction: @TypeOf(profile.semantic_construction) = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    service.profile.semantic_construction = construction;
+    defer if (fixture.service_open.*) {
+        service.profile.* = profile;
+    };
+    const run = &SharingLaw.run;
+    const prepared = try prepareWorkerValidation(fixture);
+    const captured = try captureSemanticSuccess(service, fixture.a, prepared.task, true);
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    run.candidate = native.testing.digest(prepared.derived.candidate.id.bytes);
+    run.runtime = native.testing.digest(runtime.id.bytes);
+    const capture = try contracts.encodeOwned(native.testing.state.Capture, a, captured);
+    run.capture = native.testing.digest(capture);
+    SharingLaw.mark(fixture, 0);
+    run.refusal = try refusedDerive(service, a, prepared.task, prepared.derived.program);
+    SharingLaw.mark(fixture, 1);
+    try reopenSharing(fixture);
+    service.profile.semantic_construction = construction;
+    const seed = try service.submit(a, "reopened", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const again = try deriveValidationCandidate(
+        service,
+        a,
+        seed.receipt.task,
+        prepared.document,
+        prepared.proposal,
+    );
+    run.reopened = native.testing.digest(again.candidate.id.bytes);
+    SharingLaw.mark(fixture, 2);
+    const separated = kosmos.Diagnostics.checkStatistics(separate).lineages.?.records;
+    try std.testing.expectEqual(!SharingLaw.shared, separated != 0);
+}
+
+fn refusedDerive(service: anytype, a: std.mem.Allocator, task: [16]u8, program: [32]u8) ![32]u8 {
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    const reply = service.workspaceCommand(a, "refused-derive", task, .{ .program = .{ .derive = .{
+        .ancestor = .{ .controller = .{ .cut = .{
+            .epoch = parent.value.controller_epoch,
+            .execution_revision = parent.value.execution_revision,
+        } } },
+        .program = try workspaceRef(a, .program, program),
+        .proposal = .{ .json_text = .{ .bytes = "{}" } },
+    } } }) catch |err| return native.testing.digest(@errorName(err));
+    try std.testing.expect(reply.disposition != .admitted);
+    return native.testing.digest(try reply.encodeOwned(a));
+}
+
+fn reopenSharing(fixture: anytype) !void {
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    fixture.service_open.* = true;
+}
+
+pub fn deriveValidationCandidate(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    document: []const u8,
+    proposal: []const u8,
+) !ValidationCandidate {
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const build = try service.workspaceBuild(
+        a,
+        try std.fmt.allocPrint(a, "program-{x}", .{&task}),
+        task,
+        document,
+        &diagnostic,
+    );
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    const program = build.receipt.workspace.?;
+    const reply = try service.workspaceCommand(a, try std.fmt.allocPrint(a, "derive-{x}", .{
+        &task,
+    }), task, .{ .program = .{ .derive = .{
+        .ancestor = .{ .controller = .{ .cut = .{
+            .epoch = parent.value.controller_epoch,
+            .execution_revision = parent.value.execution_revision,
+        } } },
+        .program = try workspaceRef(a, .program, program),
+        .proposal = .{ .json_text = .{ .bytes = proposal } },
+    } } });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    return .{ .candidate = reply.evidence.?, .program = program };
+}
+
+fn acquireValidatedRuntime(
+    service: anytype,
+    a: std.mem.Allocator,
+    captured: native.testing.state.Capture,
+) !contracts.workspace.Ref {
+    const db = &service.namespace.store;
+    for (0..64) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        const bytes = (try db.recordBytes(a, "capture", captured.attempt, captured.task)).?;
+        var current = try contracts.decodeOwned(native.testing.state.Capture, a, bytes);
+        defer current.deinit();
+        const acquired = current.value.projection orelse continue;
+        const bound = try db.object(a, acquired.reply, null);
+        var result = try data.invocation.decode(data.invocation.Result, a, bound);
+        defer result.deinit();
+        var reply = try contracts.decodeOwned(contracts.workspace.Reply, a, result.value.value);
+        defer reply.deinit();
+        try std.testing.expectEqual(.admitted, reply.value.disposition);
+        const ref = reply.value.evidence.?;
+        try std.testing.expectEqual(.runtime, ref.kind);
+        return .{ .kind = ref.kind, .id = .{ .bytes = try a.dupe(u8, ref.id.bytes) } };
+    }
+    return error.MissingValidatedRuntime;
 }
 
 fn snapshotContextRun(fixture: anytype) !void {
@@ -7477,23 +7830,20 @@ fn forgeAlternativeInstrumentCheckpoint(
         try store.object(a, try store.objectReference(child.program, null), null),
     );
     defer program.deinit();
-    var prepared = try kosmos.Prepared.init(
-        a,
-        try store.object(a, program.value.image, null),
-    );
-    defer prepared.deinit();
-    var resident = try kosmos.Resident.start(
-        a,
-        &prepared,
-        try store.object(a, child.input, null),
-    );
-    defer support.expectCleanup(resident.close());
-    var requested = try resident.publish(
+    const host = try kosmos.Host.create(a, .{ .prepared = 1, .resident = 1, .runtime = 0 });
+    defer support.expectCleanup(host.destroy());
+    const prepared =
+        try host.prepare(a, try store.object(a, program.value.image, null), .core);
+    const input = try store.object(a, child.input, null);
+    const resident = try host.start(prepared, a, input);
+    defer support.expectCleanup(host.close(resident));
+    const requested = try host.publish(
+        resident,
         .{ .encoded = a },
         .none,
         .{ .quantum = 256, .checkpoint = .receipt },
     );
-    defer requested.takeCheckpoint().?.deinit();
+    defer a.free(requested.checkpoint.?.state);
     var initial = try data.invocation.decode(
         data.invocation.Outcome,
         a,
@@ -7509,7 +7859,8 @@ fn forgeAlternativeInstrumentCheckpoint(
     try publishAlternativeInstrumentCheckpoint(
         store,
         a,
-        &resident,
+        host,
+        resident,
         request.value.request_identity,
         forged,
     );
@@ -7678,7 +8029,7 @@ fn expectInstrumentAnswerVariant(
         try forgeAlternativeInstrumentCheckpoint(store, a, child, &forged);
     }
     try forgeInstrumentResult(store, a, child, original_result, old_result_id, &records, &forged);
-    try store.putRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
     try forgeInstrumentPublication(store, a, child, forged);
     try std.testing.expectError(
         error.InvalidArchive,
@@ -7766,6 +8117,19 @@ const DelegateApplication = struct {
     fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
         var command = try contracts.decodeOwned(contracts.workspace.Command, ctx.allocator, bytes);
         defer command.deinit();
+        const root = ctx.root_workspace_request orelse return error.Unauthorized;
+        const invoked = try ctx.object(root.request, std.math.maxInt(usize));
+        defer ctx.allocator.free(invoked);
+        var request = try data.invocation.decode(data.invocation.Request, ctx.allocator, invoked);
+        defer request.deinit();
+        try std.testing.expectEqualSlices(u8, bytes, request.value.binding.payload);
+        if (command.value == .context and command.value.context == .expand) {
+            const ref = command.value.context.expand.reference;
+            var view = try ctx.objects.workspaceView(ctx.allocator, ref) orelse
+                return error.Unauthorized;
+            defer view.deinit();
+            try std.testing.expectEqualDeep(ctx.task, view.value.task);
+        }
         var model: ?native.workspace.ModelBinding = null;
         if (command.value == .work and command.value.work == .delegate and
             command.value.work.delegate.interpretation == .model)
@@ -7850,6 +8214,257 @@ fn expectDelegationMoveAvailable(
     try std.testing.expectEqualDeep(cut, try service.placementCut(a, subject));
 }
 test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message independence" {
+    return delegatedAnswerFixture(struct {});
+}
+
+fn ViewReplay(comptime selection: enum { before, after }) type {
+    return struct {
+        pub fn run(fixture: anytype) !void {
+            const a = fixture.scratch;
+            const service = fixture.service;
+            const parent = try service.submit(a, "parent", {});
+            const task = parent.receipt.task;
+            const owner = if (selection == .before)
+                task
+            else
+                (try service.submit(a, "other", {})).receipt.task;
+            const select: contracts.workspace.Command = .{
+                .context = .{ .select = .{ .values = .{ .items = &.{} } } },
+            };
+            const selected = try service.workspaceCommand(a, "select", owner, select);
+            try std.testing.expectEqual(.observed, selected.disposition);
+            _ = try service.message(a, "expand", task, .{ .context = .{ .expand = .{
+                .reference = selected.selected_view.?,
+                .page = .{ .maximum = 17 },
+            } } });
+            for (0..64) |_| {
+                _ = try service.pump(a);
+                var query = try fixture.namespace.store.database.prepare(
+                    "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
+                        "WHERE r.kind='workspace_reply' AND r.task=?",
+                    &.{.{ .blob = &task }},
+                );
+                defer query.deinit();
+                if (try query.step() != .row) continue;
+                var saved = try contracts.decodeOwned(
+                    native.workspace.ReplyObservation,
+                    fixture.a,
+                    try query.bytes(0),
+                );
+                defer saved.deinit();
+                if (selection == .before) {
+                    try std.testing.expect(saved.value.evidence == .read);
+                } else {
+                    try std.testing.expect(saved.value.evidence == .rejected);
+                    const rejected = saved.value.evidence.rejected;
+                    try std.testing.expectEqual(.authorization, rejected.stage);
+                    try std.testing.expectEqualStrings(
+                        "ProjectionUnavailable",
+                        rejected.code.bytes,
+                    );
+                }
+                break;
+            } else return error.MissingWorkspaceReply;
+            if (selection == .after) {
+                const acquired = try service.workspaceCommand(a, "acquire", task, select);
+                try std.testing.expectEqualDeep(selected.selected_view.?, acquired.selected_view.?);
+            }
+            try restore(fixture, task, selected.selected_view.?);
+        }
+
+        fn restore(fixture: anytype, task: [16]u8, view: contracts.workspace.Ref) !void {
+            const a = fixture.scratch;
+            const service = fixture.service;
+            const dir = fixture.path_buffer[0..fixture.length];
+            const archive = try std.fmt.allocPrint(a, "{s}/owner.par", .{dir});
+            _ = try service.exportCheckpoint(a, task, archive);
+            try service.close(fixture.a);
+            fixture.service_open.* = false;
+            try fixture.namespace.close();
+            fixture.namespace_open.* = false;
+            const path = try std.fmt.allocPrint(a, "{s}/copy", .{dir});
+            var ns = try native.Namespace.open(fixture.a, fixture.io, path);
+            defer support.expectCleanup(ns.close());
+            var copy = try native.tasks.Service(DelegateTypes).init(
+                fixture.a,
+                fixture.io,
+                &ns,
+                fixture.assets,
+                fixture.application,
+                fixture.handlers.*,
+                fixture.profile.*,
+            );
+            defer support.expectCleanup(copy.close(fixture.a));
+            const imported = try copy.importCheckpoint(a, "import", archive);
+            try std.testing.expectEqualDeep(task, imported.receipt.task);
+            try copy.validateWorkspace(a, task);
+            _ = try copy.pump(a);
+            const expanded = try copy.workspaceCommand(a, "now", task, .{
+                .context = .{ .expand = .{ .reference = view, .page = .{ .maximum = 17 } } },
+            });
+            try std.testing.expectEqual(.observed, expanded.disposition);
+        }
+    };
+}
+
+fn PeerDelivery(comptime check: enum { repeat, validate, denied }) type {
+    return struct {
+        pub fn run(f: anytype) !void {
+            const a = f.scratch;
+            const service = f.service;
+            const profile = service.profile.*;
+            if (check == .denied) try validatedPolicy(service, null);
+            defer if (check == .denied) {
+                service.allocator.free(service.profile.semantic_construction.?.roots);
+                service.profile.* = profile;
+            };
+            const task = (try service.submit(a, "guest-owner", {})).receipt.task;
+            var algorithm = source.Builder.init(f.a);
+            defer algorithm.deinit();
+            const module = try gcd(&algorithm);
+            const selected: ?Validated = if (check == .denied)
+                try guestRuntime(f, task, module)
+            else
+                null;
+            const program = if (selected) |selection|
+                selection.program
+            else
+                try support.buildSourceModule(service, a, task, "guest-build", module);
+            const input = .{ .task = task, .program = program };
+            const work = try gcdWork(service, a, input, "guest-start");
+            var peer = try native.tasks.Service(DelegateTypes).init(
+                f.a,
+                f.io,
+                f.namespace,
+                f.assets,
+                f.application,
+                f.handlers.*,
+                profile,
+            );
+            defer support.expectCleanup(peer.close(f.a));
+            var session = try native.Session(DelegateTypes).init(service);
+            defer support.expectCleanup(session.deinit());
+            if (selected) |selection| {
+                return verifyDenial(f, &peer, &session, work, selection);
+            }
+            const count = if (check == .repeat) service.realizations.jobs.len + 1 else 1;
+            for (0..count) |i| {
+                const row = (try service.workspaceWork(a, task, work.id)).value;
+                const op = try std.fmt.allocPrint(a, "switch-{d}", .{i});
+                _ = try service.message(a, op, task, .{ .work = .{ .realize = .{
+                    .expected = .{
+                        .work = try workspaceRef(a, .work, row.id),
+                        .execution_revision = row.execution_revision,
+                        .control_revision = row.control_revision,
+                    },
+                    .realization_revision = row.realization_revision,
+                    .runtime = .{ .packaged = .{} },
+                } } });
+                try start(f, task, &session);
+                try finish(f);
+                const next = (try service.workspaceWork(a, task, work.id)).value;
+                const expected = row.realization_revision + 1;
+                try std.testing.expectEqual(expected, next.realization_revision);
+                try std.testing.expectEqual(row.control_revision + 1, next.control_revision);
+                const before = (try peer.task(a, task)).value;
+                const label = try std.fmt.allocPrint(a, "peer-resume-{d}", .{i});
+                _ = try peer.resumeTask(a, label, task, before.revision);
+                try deliver(f, &peer, task, before.current_occurrence.?);
+            }
+            if (check == .validate) try service.validateWorkspace(a, task);
+        }
+
+        fn verifyDenial(
+            f: anytype,
+            peer: anytype,
+            session: anytype,
+            work: anytype,
+            selection: Validated,
+        ) !void {
+            const a = f.scratch;
+            const service = f.service;
+            const task = selection.task;
+            const command = try switchCommand(a, work, selection.runtime);
+            _ = try service.message(a, "switch", task, .{ .work = .{ .realize = command } });
+            try start(f, task, session);
+            const before = (try peer.task(a, task)).value;
+            _ = try peer.resumeTask(a, "peer", task, before.revision);
+            try deliver(f, peer, task, before.current_occurrence.?);
+            try finish(f);
+            const after = (try service.workspaceWork(a, task, work.id)).value;
+            try std.testing.expectEqual(work.realization_revision, after.realization_revision);
+            try std.testing.expectEqual(work.control_revision, after.control_revision);
+            return service.validateWorkspace(a, task);
+        }
+
+        fn guestRuntime(f: anytype, task: [16]u8, module: source.Module) !Validated {
+            const a = f.scratch;
+            const service = f.service;
+            const derived = try deriveValidationCandidate(
+                service,
+                a,
+                task,
+                try native.source_records.encode(a, module),
+                try validationProposal(service, a),
+            );
+            _ = try service.message(a, "check", task, .{ .program = .{
+                .validate = .{ .candidate = derived.candidate },
+            } });
+            const capture = try captureSemanticSuccess(service, f.a, task, true);
+            return .{
+                .task = task,
+                .program = derived.program,
+                .runtime = try acquireValidatedRuntime(service, a, capture),
+            };
+        }
+
+        fn start(f: anytype, task: [16]u8, session: anytype) !void {
+            const service = f.service;
+            for (0..256) |_| {
+                _ = try session.advance(f.scratch);
+                if (service.realizations.blocks(.{ .task = task })) break;
+                try f.io.sleep(.fromMilliseconds(1), .awake);
+            } else return error.RealizationDidNotStart;
+        }
+
+        fn finish(f: anytype) !void {
+            const service = f.service;
+            for (0..300_000) |_| {
+                _ = service.serveRealizations(f.scratch);
+                if (!service.realizations.running()) return;
+                try f.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.RealizationDidNotFinish;
+        }
+
+        fn deliver(f: anytype, peer: anytype, task: [16]u8, id: [32]u8) !void {
+            const store = &f.namespace.store;
+            for (0..64) |_| {
+                _ = try peer.pump(f.scratch);
+                const bytes = try store.recordBytes(f.scratch, "workspace_reply", id, task) orelse
+                    continue;
+                const reply = try contracts.decodeOwned(
+                    native.workspace.ReplyObservation,
+                    f.scratch,
+                    bytes,
+                );
+                if (check == .denied) {
+                    try std.testing.expect(reply.value.evidence == .rejected);
+                    return std.testing.expectEqualStrings(
+                        "SemanticPolicyDenied",
+                        reply.value.evidence.rejected.code.bytes,
+                    );
+                }
+                try std.testing.expect(reply.value.evidence == .admitted);
+                try std.testing.expect(reply.value.evidence.admitted.replayed);
+                return;
+            }
+            return error.NoReply;
+        }
+    };
+}
+
+pub fn delegatedAnswerFixture(comptime Harness: type) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var compiled = try @import("protean").compile(
@@ -7862,8 +8477,9 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
         }),
     );
     defer compiled.deinit();
-    const image = try compiled.encode(a);
+    const image = try a.alloc(u8, try data.program_image.encodedLength(compiled.image()));
     defer a.free(image);
+    _ = try data.program_image.encode(a, compiled.image(), image);
     const admitted = try data.program_image.Admitted.decode(a, image);
     defer admitted.deinit();
     var application: native.discovery.Application = .{
@@ -7898,11 +8514,15 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
             .resume_schema = WaitApplication.result,
         },
         native.workspace_instrument.declaration(.model),
-        native.workspace_instrument.declaration(.snapshot),
+        if (@hasDecl(Harness, "snapshotDeclaration"))
+            Harness.snapshotDeclaration()
+        else
+            native.workspace_instrument.declaration(.snapshot),
     };
     var handlers = try native.Registry.init(a, &declarations);
     defer handlers.deinit();
     try delegatedAnswerResources(.{
+        .Harness = Harness,
         .a = a,
         .io = io,
         .application = &application,
@@ -7943,6 +8563,7 @@ fn delegatedAnswerResources(fixture: anytype) !void {
         ),
     };
     try delegatedAnswerOwner(.{
+        .Harness = fixture.Harness,
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -7960,8 +8581,9 @@ fn delegatedAnswerOwner(fixture: anytype) !void {
     defer temp.cleanup();
     var path_buffer: [4096]u8 = undefined;
     const length = try temp.dir.realPath(fixture.io, &path_buffer);
-    const path = try std.fmt.allocPrint(fixture.a, "{s}/state", .{path_buffer[0..length]});
-    defer fixture.a.free(path);
+    const default_path = try std.fmt.allocPrint(fixture.a, "{s}/state", .{path_buffer[0..length]});
+    defer fixture.a.free(default_path);
+    const path = if (@hasDecl(fixture.Harness, "path")) fixture.Harness.path() else default_path;
     var namespace = try native.Namespace.open(fixture.a, fixture.io, path);
     var namespace_open = true;
     defer if (namespace_open) support.expectCleanup(namespace.close());
@@ -7980,6 +8602,7 @@ fn delegatedAnswerOwner(fixture: anytype) !void {
     defer arena.deinit();
     const scratch = arena.allocator();
     try delegatedAnswerPlacement(.{
+        .Harness = fixture.Harness,
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -8000,25 +8623,28 @@ fn delegatedAnswerOwner(fixture: anytype) !void {
     });
 }
 
+const DelegatedAnswerScenario = enum {
+    model,
+    snapshot,
+    snapshot_empty,
+    model_unavailable,
+    revoked,
+    unknown,
+    unknown_wait,
+    not_sent_wait,
+    cancel_capture,
+    cancel_not_sent,
+    cancel_park_not_sent,
+    park_cancel_not_sent,
+    invalid_capture,
+    cancel_invalid_capture,
+    cancel_malformed_json,
+    response_failed,
+    response_incomplete,
+    response_error,
+};
+
 fn delegatedAnswerPlacement(fixture: anytype) !void {
-    const Scenario = enum {
-        model,
-        snapshot,
-        snapshot_empty,
-        model_unavailable,
-        revoked,
-        unknown,
-        unknown_wait,
-        not_sent_wait,
-        cancel_capture,
-        cancel_not_sent,
-        cancel_park_not_sent,
-        park_cancel_not_sent,
-        invalid_capture,
-        response_failed,
-        response_incomplete,
-        response_error,
-    };
     const source_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(73));
     const destination_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(74));
     const Disclosure = struct {
@@ -8055,6 +8681,7 @@ fn delegatedAnswerPlacement(fixture: anytype) !void {
     fixture.profile.*.placement = &placement;
     fixture.service.*.profile.placement = &placement;
     try delegatedAnswerCases(.{
+        .Harness = fixture.Harness,
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -8071,12 +8698,13 @@ fn delegatedAnswerPlacement(fixture: anytype) !void {
         .service = fixture.service,
         .service_open = fixture.service_open,
         .scratch = fixture.scratch,
-        .Scenario = Scenario,
+        .Scenario = DelegatedAnswerScenario,
         .peers = &peers,
     });
 }
 
 fn delegatedAnswerCases(fixture: anytype) !void {
+    if (@hasDecl(fixture.Harness, "run")) return fixture.Harness.run(fixture);
     for (std.enums.values(fixture.Scenario)) |scenario| {
         try delegatedAnswerCase(fixture, scenario);
     }
@@ -8097,7 +8725,7 @@ fn delegatedAnswerCases(fixture: anytype) !void {
         .scratch = fixture.scratch,
     });
 }
-fn delegatedAnswerCase(fixture: anytype, scenario: anytype) !void {
+pub fn delegatedAnswerCase(fixture: anytype, scenario: anytype) !void {
     const snapshot_mode = scenario == .snapshot or scenario == .snapshot_empty;
     const successful = scenario == .model or snapshot_mode;
     const cancel_not_sent = switch (scenario) {
@@ -8146,6 +8774,8 @@ fn delegatedAnswerCase(fixture: anytype, scenario: anytype) !void {
         fixture.scratch,
         .{ .task = parent.receipt.task, .work = target_id },
     );
+    if (@hasDecl(fixture.Harness, "beforeInterpretation"))
+        try fixture.Harness.beforeInterpretation(fixture, parent, built_reply, target_id);
     try delegatedAnswerInterpretation(
         fixture,
         scenario,
@@ -8255,6 +8885,8 @@ fn delegatedAnswerDrive(
         );
         const step = try fixture.service.*.pump(fixture.scratch);
         if (step == .work) {
+            if (@hasDecl(fixture.Harness, "afterDispatch"))
+                return fixture.Harness.afterDispatch(fixture, parent, target_id, step);
             try delegatedAnswerDispatch(
                 fixture,
                 scenario,
@@ -8504,7 +9136,7 @@ fn delegatedAnswerRejectMissingTarget(
         if (changed) break;
     }
     try std.testing.expect(changed);
-    try fixture.namespace.*.store.putRecord(
+    try fixture.namespace.*.store.putTurnRecord(
         native.workspace.Work,
         "workspace_work",
         target_id,
@@ -8586,6 +9218,7 @@ fn delegatedAnswerDispatch(
     );
     const wait_for_failure = switch (scenario) {
         .unknown_wait, .not_sent_wait, .cancel_capture => true,
+        .cancel_invalid_capture, .cancel_malformed_json => true,
         else => false,
     };
     var waiting_revision: u64 = 0;
@@ -8684,7 +9317,9 @@ fn delegatedAnswerCancellation(
             .park,
         );
     }
-    if (scenario == .unknown or scenario == .cancel_capture or cancel_not_sent) {
+    if (scenario == .unknown or scenario == .cancel_capture or
+        cancelsInvalidCapture(scenario) or cancel_not_sent)
+    {
         try delegatedAnswerCancelPending(fixture, scenario, suffix, parent, instrument_id, step);
     }
     if (scenario == .cancel_park_not_sent) {
@@ -8749,13 +9384,7 @@ fn delegatedAnswerSettlement(
         defer awakened.deinit();
         try std.testing.expect(awakened.value.execution_revision > waiting_revision.*);
     } else if (snapshot_mode) {
-        const worker = try native.testing.Worker.init(fixture.a, fixture.io);
-        defer support.expectCleanup(worker.deinit(fixture.a));
-        try worker.start(step.work, fixture.profile.*.authority, null);
-        while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
-        try worker.join();
-        try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
-        try worker.release();
+        try delegatedAnswerWorker(fixture, step);
         if (scenario == .snapshot_empty) {
             var parked = try fixture.service.*.workspaceWork(
                 fixture.scratch,
@@ -8777,7 +9406,49 @@ fn delegatedAnswerSettlement(
         }
     } else {
         try delegatedAnswerModelCapture(fixture, scenario, step);
+        if (cancelsInvalidCapture(scenario)) try delegatedAnswerDisposed(fixture, parent, step);
     }
+}
+fn delegatedAnswerWorker(fixture: anytype, step: anytype) !void {
+    const worker = try native.testing.Worker.init(fixture.a, fixture.io);
+    defer support.expectCleanup(worker.deinit(fixture.a));
+    try worker.start(step.work, fixture.service, null);
+    while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
+    try worker.release();
+}
+fn cancelsInvalidCapture(scenario: DelegatedAnswerScenario) bool {
+    return scenario == .cancel_invalid_capture or scenario == .cancel_malformed_json;
+}
+
+fn delegatedAnswerDisposed(fixture: anytype, parent: anytype, step: anytype) !void {
+    const occurrence = native.testing.occurrence;
+    var observed: occurrence.State = .ready;
+    var refusal: ?occurrence.Attempt = null;
+    for (0..32) |_| {
+        const root_step = try fixture.service.*.pump(fixture.scratch);
+        try std.testing.expect(root_step != .work);
+        var pending = try contracts.decodeOwned(
+            occurrence.Occurrence,
+            fixture.scratch,
+            (try fixture.namespace.*.store.recordBytes(
+                fixture.scratch,
+                "occurrence",
+                step.work.occurrence,
+                parent.receipt.task,
+            )).?,
+        );
+        defer pending.deinit();
+        observed = pending.value.state;
+        if (observed == .refused) refusal = observed.refused;
+        if (root_step == .idle) break;
+    }
+    try std.testing.expectEqual(.admitted, std.meta.activeTag(observed));
+    const attempt: occurrence.Attempt = .{ .id = step.work.attempt };
+    try std.testing.expectEqual(@as(?occurrence.Attempt, attempt), refusal);
+    try std.testing.expectEqualDeep(occurrence.Admitted{ .disposed = attempt }, observed.admitted);
+    try fixture.service.*.validateWorkspace(fixture.scratch, parent.receipt.task);
 }
 fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytype) !void {
     const raw = try contracts.encodeOwned(
@@ -8805,7 +9476,7 @@ fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytyp
             response.value.body.bytes[1..],
         },
     );
-    response.value.body.bytes = envelope;
+    response.value.body.bytes = if (scenario == .cancel_malformed_json) "{" else envelope;
     if (scenario == .model_unavailable) {
         response.value.body.bytes = "{\"status\":\"completed\",\"error\":null," ++
             "\"output\":[],\"usage\":" ++
@@ -8819,7 +9490,10 @@ fn delegatedAnswerModelCapture(fixture: anytype, scenario: anytype, step: anytyp
     try fixture.service.*.acquire(
         fixture.scratch,
         step.work,
-        if (scenario == .invalid_capture) "malformed controlled capture" else captured,
+        if (scenario == .invalid_capture or scenario == .cancel_invalid_capture)
+            "malformed controlled capture"
+        else
+            captured,
     );
 }
 
@@ -9154,7 +9828,7 @@ fn delegatedAnswerFailedResult(
         !try fixture.service.*.associatedWorkDisposed(fixture.scratch, parent.receipt.task),
     );
     if (scenario == .cancel_capture or scenario == .cancel_not_sent or
-        scenario == .park_cancel_not_sent)
+        scenario == .park_cancel_not_sent or cancelsInvalidCapture(scenario))
     {
         try std.testing.expectEqual(.cancelled, child.value.outcome_kind);
         try std.testing.expect(child.value.cancellation_applied);
@@ -9203,8 +9877,9 @@ fn delegatedAnswerPendingFailure(
                 child.value.cancellation != null and !child.value.cancellation_applied,
             );
         },
-        .invalid_capture, .response_failed, .response_incomplete, .response_error => {
-            try std.testing.expect(pending.value.state == .captured);
+        .invalid_capture => try std.testing.expect(pending.value.state == .refused),
+        .response_failed, .response_incomplete, .response_error => {
+            try std.testing.expect(pending.value.state == .refused);
         },
         else => unreachable,
     }
@@ -14957,7 +15632,7 @@ fn expectControllerInvocation(
         error.ControllerTrialRequired,
         service.workspaceStart(scratch, "not-a-trial", task, program_id, input, .{}),
     );
-    var boot = try kosmos.invocation.invoke(a, .{ .image = built.image, .instance = .{
+    var boot = try kosmos_invocation.invoke(a, .{ .image = built.image, .instance = .{
         .initial_args = input,
     } });
     defer boot.deinit();
@@ -15067,7 +15742,7 @@ fn expectControllerOffer(
     handlers: native.Registry,
     unit_bytes: []const u8,
 ) !void {
-    var offered = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var offered = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = state,
     }, .control = .{ .reply = ready } });
     defer offered.deinit();
@@ -15107,7 +15782,7 @@ fn expectControllerInteraction(
 ) !void {
     const construction = native.program_construction;
     const controller = construction.controller;
-    var interaction = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var interaction = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = state,
     }, .control = .{ .reply = offer_reply } });
     defer interaction.deinit();
@@ -15190,7 +15865,7 @@ fn expectControllerHandoff(
     payload: []const u8,
     response: []const u8,
 ) !void {
-    var handoff = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var handoff = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = state,
     }, .control = .{ .reply = reply } });
     defer handoff.deinit();
@@ -15217,7 +15892,7 @@ fn expectControllerHandoff(
         .value = response_with_control,
     });
     defer a.free(handoff_reply);
-    var completed = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var completed = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = handoff.record.requested.state.?,
     }, .control = .{ .reply = handoff_reply } });
     defer completed.deinit();
@@ -15275,7 +15950,7 @@ fn expectModelAllocationCase(
     );
     var counted: OneShotAllocator = .{ .backing = a };
     context.allocator = counted.allocator();
-    const baseline = try adapter.interpret(context, "", prepared, raw);
+    const baseline = (try adapter.interpret(context, "", prepared, raw)).accepted;
     var decoded = try contracts.decodeOwned(
         native.workspace_instrument.Output,
         a,
@@ -15296,7 +15971,7 @@ fn expectModelAllocationCase(
             try std.testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        try std.testing.expectEqualStrings(baseline.reply, actual.reply);
+        try std.testing.expectEqualStrings(baseline.reply, actual.accepted.reply);
     }
 }
 
@@ -15535,7 +16210,7 @@ fn sparsifyAlternativeRegions(builder: *source.Builder) !void {
 fn runAlternativeImage(a: std.mem.Allocator, image: []const u8) !void {
     const input = try contracts.encodeOwned(u64, a, 100);
     defer a.free(input);
-    var outcome = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var outcome = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .initial_args = input,
     } });
     defer outcome.deinit();
@@ -15576,7 +16251,7 @@ fn continueAlternative(
         .value = value,
     });
     defer a.free(reply);
-    const next = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    const next = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = outcome.record.requested.state.?,
     }, .control = .{ .reply = reply } });
     outcome.deinit();
@@ -20201,4 +20876,7 @@ fn reconstructionOuterResidual(fixture: anytype, frame: std.mem.Allocator) !void
             }
         };
     };
+}
+test "OWN-02 sibling control reaches the peer while a model call holds its move and task archive" {
+    try delegatedAnswerFixture(@import("workspace_placement_attempts.zig"));
 }

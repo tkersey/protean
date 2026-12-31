@@ -753,7 +753,7 @@ pub const Inspection = struct {
 pub const ModelBinding = struct {
     profile_id: contracts.Text(64),
     profile_digest: state.Digest,
-    settings: Settings,
+    settings: @import("responses.zig").Settings,
     reasoning_mode: contracts.Text(32),
     reasoning_context: contracts.Text(32),
 };
@@ -829,16 +829,4 @@ pub const View = struct {
     task: state.TaskId,
     artifact: state.Reference,
     description: ViewArtifact,
-};
-
-pub const Settings = struct {
-    endpoint: contracts.Text(2048),
-    audience: contracts.Text(128),
-    model: contracts.Text(128),
-    effort: contracts.Text(16),
-    max_output_tokens: ?u32,
-    request_bytes: ?u32,
-    response_bytes: ?u32,
-    timeout_ms: ?u32,
-    contract: contracts.ResponsesContract = .{},
 };

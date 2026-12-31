@@ -1,9 +1,9 @@
-//! Budget order and bounded history are ordinary authored policy, not host state.
+//! The guest owns budget order and history even when every reply starts a fresh host.
 const horos_authoring = @import("horos").authoring;
 const std = @import("std");
 const protean = @import("protean");
 const horos = @import("horos");
-const kosmos = @import("kosmos");
+const invocation = @import("invocation.zig");
 const Id = horos.source.Id;
 const History = protean.contracts.Vector(u64, 2);
 const Input = struct { turns: u8, effects: u8, drop_oldest: bool };
@@ -155,7 +155,7 @@ fn fail(c: protean.Context, value: Failure) !Id {
 
 const Driver = struct {
     image: []u8,
-    outcome: kosmos.invocation.Outcome,
+    outcome: invocation.Outcome,
     fn init(input: Input) !Driver {
         const a = std.testing.allocator;
         var compiled = try protean.compile(a, System);
@@ -166,7 +166,7 @@ const Driver = struct {
         defer a.free(args);
         return .{
             .image = image,
-            .outcome = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+            .outcome = try invocation.invoke(a, .{ .image = image, .instance = .{
                 .initial_args = args,
             } }),
         };
@@ -202,7 +202,7 @@ const Driver = struct {
             .{ .request_identity = r.value.request_identity, .value = bytes },
         );
         defer a.free(reply_bytes);
-        const next = try kosmos.invocation.invoke(a, .{ .image = d.image, .instance = .{
+        const next = try invocation.invoke(a, .{ .image = d.image, .instance = .{
             .state = d.outcome.record.requested.state.?,
         }, .control = .{ .reply = reply_bytes } });
         d.outcome.deinit();
@@ -219,8 +219,8 @@ const Driver = struct {
         try std.testing.expectEqual(expected, value.value);
     }
     fn observe(d: *Driver, value: u64) !void {
-        var request_ = try d.request(History, "history.decide");
-        defer request_.deinit();
+        var decision = try d.request(History, "history.decide");
+        defer decision.deinit();
         try d.reply(Choice, .{ .observe = value });
         var operation = try d.request(u64, "history.observe");
         defer operation.deinit();
@@ -229,31 +229,41 @@ const Driver = struct {
     }
 };
 
-test "authored turn and effect budgets fail before excess requests" {
+test "native_owner_tests. authored turn and effect budgets fail before excess requests" {
     var none = try Driver.init(.{ .turns = 0, .effects = 0, .drop_oldest = false });
     defer none.deinit();
     try none.failure(.turn_budget);
+    var no_effects = try Driver.init(.{ .turns = 1, .effects = 0, .drop_oldest = false });
+    defer no_effects.deinit();
+    var decision = try no_effects.request(History, "history.decide");
+    defer decision.deinit();
+    try std.testing.expectEqual(0, decision.value.items.len);
+    try no_effects.reply(Choice, .{ .observe = 7 });
+    try no_effects.failure(.effect_budget);
     var d = try Driver.init(.{ .turns = 1, .effects = 1, .drop_oldest = false });
     defer d.deinit();
     try d.observe(7);
     try d.failure(.turn_budget);
 }
 
-test "effect budget precedes history overflow and neither emits an excess operation" {
+test "native_owner_tests. effect budget precedes overflow without an excess operation" {
     for ([_]u8{ 2, 3 }) |effects| {
         var d = try Driver.init(.{ .turns = 4, .effects = effects, .drop_oldest = false });
         defer d.deinit();
         try d.observe(1);
         try d.observe(2);
+        var decision = try d.request(History, "history.decide");
+        defer decision.deinit();
+        try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, decision.value.items);
         try d.reply(Choice, .{ .observe = 3 });
         try d.failure(if (effects == 2) .effect_budget else .history_overflow);
     }
 }
 
-test "drop-oldest retains exactly the newest two observations across 32 fresh restores" {
+test "native_owner_tests. drop-oldest bounds state and keeps the newest two across 32 restores" {
     var d = try Driver.init(.{ .turns = 33, .effects = 32, .drop_oldest = true });
     defer d.deinit();
-    var saturated_size: usize = 0;
+    var state_bytes_max: usize = 0;
     for (0..32) |i| {
         try d.observe(i);
         var history = try d.request(History, "history.decide");
@@ -265,8 +275,8 @@ test "drop-oldest retains exactly the newest two observations across 32 fresh re
             history.value.items,
         );
         const size = d.outcome.record.requested.state.?.len;
-        if (i == 1) saturated_size = size;
-        if (i >= 1) try std.testing.expect(size <= saturated_size + 32);
+        if (i == 1) state_bytes_max = try std.math.add(usize, size, 32);
+        if (i >= 1) try std.testing.expect(size <= state_bytes_max);
     }
     try d.reply(Choice, .{ .finish = {} });
     try std.testing.expect(d.outcome.record == .completed);

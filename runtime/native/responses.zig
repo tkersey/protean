@@ -40,6 +40,47 @@ pub const DecodedResponse = struct {
     unsupported: ?enum { status, output } = null,
 };
 
+pub fn Content(comptime T: type) type {
+    return union(enum) {
+        valid: T,
+        invalid: @import("protean").model_invocation.UnsupportedResponse,
+    };
+}
+
+pub fn decodeCapture(
+    a: std.mem.Allocator,
+    contract: contracts.ResponsesContract,
+    raw: Raw,
+) error{ OutOfMemory, WriteFailed, IncompatibleResponsesContract }!Content(DecodedResponse) {
+    const decoded = decode(a, contract, raw) catch |err| return .{ .invalid = switch (err) {
+        error.Capacity => .normalization_limit,
+        error.UnsupportedResponseEncoding,
+        error.InvalidResponseFormat,
+        error.InvalidResponseMediaType,
+        error.UnsupportedResponse,
+        => .unsupported_output_item,
+        error.InvalidJson,
+        error.DuplicateKey,
+        error.InvalidParams,
+        error.InvalidResponse,
+        error.ResponseIdentityMismatch,
+        error.InvalidEventOrder,
+        error.DuplicateOutputIndex,
+        error.InvalidTerminalStatus,
+        error.OutputMismatch,
+        error.UnfinalizedOutput,
+        error.DuplicateOutputIdentity,
+        error.ConflictingEventType,
+        error.TrailingStreamBytes,
+        error.MissingTerminalResponse,
+        => .malformed_json,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.WriteFailed => return error.WriteFailed,
+        error.IncompatibleResponsesContract => return error.IncompatibleResponsesContract,
+    } };
+    return .{ .valid = decoded };
+}
+
 pub fn decode(
     a: std.mem.Allocator,
     contract: contracts.ResponsesContract,
@@ -472,6 +513,37 @@ pub fn OutputNormalizer(comptime P: type) type {
             return .{ .reasoning = .{ .summary = .{
                 .bytes = joined.items,
             } } };
+        }
+
+        pub fn normalizeCapture(
+            a: std.mem.Allocator,
+            invocation: P.Request,
+            output: json.Value,
+        ) !Content(P.Result) {
+            const result = normalize(a, invocation, output) catch |err| return .{
+                .invalid = switch (err) {
+                    error.Capacity => .normalization_limit,
+                    error.MixedRefusal => .mixed_refusal,
+                    error.UnsupportedResponse,
+                    error.InvalidParams,
+                    error.InvalidValue,
+                    error.InvalidUtf8,
+                    error.InvalidLength,
+                    => .unsupported_output_item,
+                    error.OutOfMemory,
+                    error.Truncated,
+                    error.InvalidFamily,
+                    error.UnsupportedFamily,
+                    error.UnsupportedVersion,
+                    error.InvalidFlags,
+                    error.NonCanonical,
+                    error.InvalidTag,
+                    error.InvalidBuffers,
+                    error.RelationLimit,
+                    => return err,
+                },
+            };
+            return .{ .valid = result };
         }
 
         /// Output grammar and exact argument codec. Policy and context admission
