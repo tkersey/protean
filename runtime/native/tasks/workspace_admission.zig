@@ -29,7 +29,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceContentCustody = Programs.workspaceContentCustody;
         const workspaceOwnedDescriptor = Sources.workspaceOwnedDescriptor;
         const workspaceProgram = Programs.workspaceProgram;
-        const workspaceRuntime = Programs.workspaceRuntime;
+        const workspaceRuntime = Programs.workspaceRuntimeMetadata;
         const workspaceSnapshotAccess = Inspection.workspaceSnapshotAccess;
         const workspaceSnapshotRange = Inspection.workspaceSnapshotRange;
         const workspaceValueReference = Contexts.workspaceValueReference;
@@ -62,14 +62,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(port.value.task, task_id) or
                 !std.meta.eql(port.value.work, try wp.identity(interaction.expected.work, .work)) or
                 port.value.generation != interaction.generation) return error.InvalidArchive;
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                port.value.occurrence,
-                task_id,
-            );
+            var pending = try Records.read(self, a, .occurrence, port.value.occurrence, task_id);
             defer pending.deinit();
             const acquired = switch (pending.value.state) {
                 .settled_reply => |reply| reply,
@@ -528,6 +521,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     });
                     try ctx.publicationShape();
                     const request = switch (ctx.command) {
+                        .lift => return error.InvalidArchive,
                         .realize_controller => |selection| try ctx.requestRealizeController(
                             selection,
                         ),
@@ -638,13 +632,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: @This(),
                     selection: @FieldType(workspace.PublicationCommand, "residual"),
                 ) !state.Digest {
-                    return try operation(workspace.ResidualControlRequest, ctx.a, .{
+                    const request = try operation(workspace.ResidualControlRequest, ctx.a, .{
                         .task = ctx.parent.id,
                         .residual = ctx.admission.work,
                         .execution = selection.execution,
                         .control = selection.control,
                         .command = selection.command,
                     });
+                    if (selection.command == .infer_once) {
+                        const Grant = @import("cleanup_grant.zig").Operations(Types, Self);
+                        const ref = try Grant.observation(
+                            ctx.self,
+                            ctx.a,
+                            ctx.event_value,
+                            ctx.admission.work,
+                            selection.command.infer_once.operation,
+                            request,
+                        ) orelse return error.InvalidArchive;
+                        if (!contracts.eql(ctx.admission.observation, ref))
+                            return error.InvalidArchive;
+                    }
+                    return request;
                 }
 
                 fn requestSpecialize(
@@ -659,7 +667,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         selection.program,
                     );
                     defer selected.deinit();
-                    const hooks = selected.admitted.content.value.hooks;
+                    const hooks = selected.hooks;
                     if (hooks.control != selection.hooks.control or
                         hooks.storage != selection.hooks.storage)
                         return error.InvalidArchive;

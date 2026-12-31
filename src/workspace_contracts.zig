@@ -1,7 +1,9 @@
 //! Model actions select ordinary Horos programs and native workspace operations.
 //! Text fields carry canonical runtime-schema JSON; they are never native code.
+const std = @import("std");
 const c = @import("contracts.zig");
 pub const identity = "protean-workspace/6";
+pub const EvidenceKind = enum { value, runtime, candidate };
 pub const Ref = struct {
     kind: enum {
         program,
@@ -19,6 +21,23 @@ pub const Ref = struct {
         observation,
     },
     id: c.Text(64),
+
+    pub fn evidenceKind(ref: Ref) error{InvalidResultReference}!EvidenceKind {
+        return switch (ref.kind) {
+            .program,
+            .work,
+            .port,
+            .schema,
+            .source,
+            .provenance,
+            .view,
+            .residual,
+            .controller,
+            .observation,
+            => error.InvalidResultReference,
+            inline else => |kind| @field(EvidenceKind, @tagName(kind)),
+        };
+    }
 };
 pub const Page = struct { offset: u64 = 0, maximum: u32 = 16384 };
 pub const ValueInput = union(enum) {
@@ -281,4 +300,13 @@ pub const Reply = struct {
     selected_view: ?Ref = null,
     program: ?Ref = null,
     evidence: ?Ref = null,
+
+    pub fn checked(reply: Reply) error{InvalidResultReference}!Reply {
+        if (reply.evidence) |ref| _ = try ref.evidenceKind();
+        return reply;
+    }
+
+    pub fn encodeOwned(reply: Reply, a: std.mem.Allocator) ![]u8 {
+        return c.encodeOwned(Reply, a, try reply.checked());
+    }
 };
