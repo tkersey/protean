@@ -133,7 +133,7 @@ pub const Fixture = struct {
 
     pub fn deinit(self: *Fixture) void {
         if (self.live) {
-            if (self.service.work) |work| cleanup(
+            if (self.service.attempts.first()) |work| cleanup(
                 "projection pending work",
                 self.service.completeWork(self.permanent, work, .not_sent),
             );
@@ -179,7 +179,7 @@ pub const Fixture = struct {
         if (work.operation == .workspace_build) {
             const worker = try native.testing.Worker.init(self.a, self.io);
             defer cleanup("projection worker.deinit", worker.deinit(self.a));
-            try worker.start(work, self.profile.authority, null);
+            try worker.start(work, &self.service, null);
             while (!worker.finished()) try self.io.sleep(.fromMilliseconds(1), .awake);
             try worker.join();
             defer cleanup("projection worker.release", worker.release());
@@ -197,6 +197,7 @@ pub const Fixture = struct {
             .task_id = &std.fmt.bytesToHex(self.task, .lower),
             .profile = self.profile.bytes,
             .environment = self.profile.environment,
+            .checks = self.service.workChecks(),
         };
         const reply = if (work.entry.declaration.capture) |adapter| blk: {
             const acquired = try adapter.acquire(ctx, work.prepared.?);

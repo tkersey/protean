@@ -543,7 +543,10 @@ fn runProjectedLookup(f: *Fixture, lookup: *ProjectedLookup) !void {
     try std.testing.expectEqualSlices(u8, lookup.prepared, work.prepared.?);
     const worker = try native.testing.Worker.init(f.a, f.io);
     defer cleanup("projected lookup worker.deinit", worker.deinit(f.a));
-    try worker.start(work, f.profile.authority, lookup);
+    const previous = f.service.profile.environment;
+    f.service.profile.environment = lookup;
+    defer f.service.profile.environment = previous;
+    try worker.start(work, &f.service, null);
     while (!worker.finished()) try f.io.sleep(.fromMilliseconds(1), .awake);
     try worker.join();
     defer cleanup("projected lookup worker.release", worker.release());
@@ -581,6 +584,31 @@ fn retryProjectedNotSent(f: *Fixture, before: ns.Task) !void {
         return;
     }
     return error.ProjectedRetryDidNotReject;
+}
+
+test "a local rejection preserves a prior attempt that was never sent" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const selected = try proposal(&f);
+    _ = try f.perform(.{ .context = .{ .command = .{ .select = .{ .projected = selected } } } });
+    const work = f.pending;
+    try f.service.completeWork(f.permanent, work, .not_sent);
+    const store = &f.namespace.store;
+    try std.testing.expect((try store.recordBytes(
+        f.permanent,
+        "capture",
+        work.attempt,
+        f.task,
+    )) != null);
+    _ = try f.service.message(f.permanent, "edit", f.task, .{
+        .message = .{ .bytes = amendment },
+    });
+    try retryProjectedNotSent(&f, (try f.service.task(f.permanent, f.task)).value);
+    try f.service.completeWork(f.permanent, f.pending, .not_sent);
+    try validateArchive(&f);
+    try importRejected(&f, null);
+    try validateArchive(&f);
 }
 
 test "late projected preparation rejection survives archive and recovers without dispatch charge" {
