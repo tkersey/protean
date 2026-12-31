@@ -313,9 +313,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !void {
             var changed = try selectResident(self, a, subject);
             if (self.residents.active) |active| {
-                const reopen = switch (active.driver) {
-                    inline else => |driver| driver.needsReopen(),
-                };
+                const reopen = active.driver == .work and active.driver.work.needsReopen();
                 if (reopen or try progressFenced(self, active)) {
                     if (reopen or active.subject == .root) {
                         changed = try displace(self, a, .retire) or changed;
@@ -535,8 +533,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn selectedRoot(self: *Self, a: std.mem.Allocator, value: state.Task) !RootAcquisition {
             if (self.residents.active) |active| {
-                if (reusableRoot(active, value) and !active.driver.root.needsReopen() and
-                    !try progressFenced(self, active)) return .{ .ready = active.driver.root };
+                if (reusableRoot(active, value) and !try progressFenced(self, active))
+                    return .{ .ready = active.driver.root };
                 if (try retainStep(self, a)) |step| return .{ .refused = step };
                 try endActive(self, .retire);
             }

@@ -14584,6 +14584,22 @@ fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
     return id;
 }
 
+test "legacy outer operations finish without a prior pair and return home inside the executor" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const service = &fixture.service;
+    const support = @import("workspace_test_support.zig");
+    try support.requireUnpairedReference(service, service.roots.source().prepared);
+    const task = try legacyPark(&fixture);
+    const pending = (try rootRow(&fixture.namespace, fixture.frame, task)).pending.?;
+    try std.testing.expect(pending.attempt == null and pending.omission == null);
+    try reopenOnHome(&fixture, .direct);
+    const witness = fixture.launch.witness();
+    try finishLegacy(service, witness, fixture.frame, task, .direct);
+    try std.testing.expectEqual(1, service.scheduling.resident_opens);
+}
+
 test "read-only namespace distinguishes a null pair from a missing field" {
     var fixture: ControllerMicroprogressFixture = .{ .moving = false };
     defer fixture.deinit();

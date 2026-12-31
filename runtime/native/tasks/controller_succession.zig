@@ -196,23 +196,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try controllerPermission(self, a, parent)) return error.Unauthorized;
             try requireCustody(self, a, parent.id, null);
             if (self.profile.placement != null) {
-                const p = @import("../placement.zig");
-                const journal = @import("../placement_journal.zig");
+                const custody = @import("placement_custody.zig").Operations(Types, Self);
                 const site = try placementSite(self);
-                try journal.requireSettled(store(self), a, .{ .task = parent.id }, site);
-                var moves = try store(self).database.prepare(
-                    "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body W" ++
-                        "HERE r.kind='placement_move' AND r.task=?",
-                    &.{.{ .blob = &parent.id }},
-                );
-                defer moves.deinit();
-                while (try moves.step() == .row) {
-                    var moving = try contracts.decodeOwned(p.Move, a, try moves.bytes(0));
-                    defer moving.deinit();
-                    if (std.meta.eql(moving.value.owner, site) and moving.value.decision == null and
-                        !moving.value.cancelled)
-                        return error.UnsettledRemoteControl;
-                }
+                try custody.requireSettledPlacement(self, a, .{ .task = parent.id }, site, null);
             }
         }
         pub fn pumpControllerSuccession(

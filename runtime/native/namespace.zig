@@ -218,7 +218,6 @@ fn walkDirectory(
     if (dir < 0) return error.StorageUnavailable;
     errdefer _ = c.close(dir);
     try trustedAncestry(dir);
-    var flushed_device: ?u64 = null;
     var component = components.next();
     while (component) |part| {
         const parent = try trustedParent(dir);
@@ -245,8 +244,10 @@ fn walkDirectory(
             }
             errdefer _ = c.close(child);
             if (create_final and next == null) {
-                try opening.stabilize(dir, dir, .opening);
-                flushed_device = parent.st_dev;
+                // Retry an interrupted mkdir's barrier. A mounted volume cannot
+                // have been created by mkdir here or be flushed through this parent.
+                if (parent.st_dev == (try durability.identify(child)).device)
+                    try opening.stabilize(dir, dir, .opening);
             }
             _ = c.close(dir);
             dir = child;
@@ -255,7 +256,6 @@ fn walkDirectory(
     }
     var stat: c.struct_protean_native_stat = undefined;
     if (c.protean_native_fstat(dir, &stat) != 0) return error.StorageUnavailable;
-    if (flushed_device != stat.st_dev) opening.witnessed = false;
     if (private_final) {
         if (stat.st_mode & 0o077 != 0 or stat.st_uid != c.geteuid()) return error.UnsafeStatePath;
     } else _ = try trustedParent(dir);
@@ -1783,6 +1783,24 @@ test "close seals pending transitions and a failed commit cannot publish them" {
     const actual = try owner.store.object(a, kept, null);
     defer a.free(actual);
     try std.testing.expectEqualStrings("close barrier", actual);
+}
+
+test "retrying state creation still stabilizes an existing directory entry" {
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const a = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(std.testing.io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/state", .{buffer[0..length]});
+    defer a.free(path);
+    try std.testing.expectEqual(0, c.mkdirat(temporary.dir.handle, "state", 0o700));
+    var trace: durability.Testing = .{};
+    durability.Testing.active = &trace;
+    defer durability.Testing.active = null;
+    const fd = try openDirectory(a, path, true, true);
+    defer _ = c.close(fd);
+    try std.testing.expect(trace.count > 0);
+    try std.testing.expectEqual(.opening, trace.events[0].point);
 }
 
 test "directory refusal drains on the same device through the namespace lock" {

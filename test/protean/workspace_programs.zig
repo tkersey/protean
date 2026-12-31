@@ -20323,6 +20323,8 @@ pub const ReconstructionCase = enum {
     conversion_failure,
     conversion_schema,
     conversion_interrupt,
+    pending_move,
+    refused_move,
     instructions,
     cancellation,
     held_cleanup,
@@ -32977,6 +32979,67 @@ fn reconstructionProgramsOwner(task_owner: anytype) !void {
     });
 }
 
+test "WORK-C07 controller succession follows custody across a queued move and restart" {
+    try reconstructionContinuity(null, .pending_move);
+    try reconstructionContinuity(null, .refused_move);
+}
+
+fn adoptionAfterMove(f: anytype) !void {
+    const p = native.placement;
+    const service = f.service;
+    const a = f.scratch;
+    const subject: p.Subject = .{ .task = f.task };
+    const peer = f.placement_peer.name;
+    const work = try adoptionHandoff(service, a, f.task, false);
+    try service.notSent(a, work);
+    const reply = try service.workspaceCommand(a, "queue-move", f.task, .{ .placement = .{
+        .move = .{
+            .operation = .{ .bytes = "transfer" },
+            .site = .{ .bytes = peer },
+            .subject = .{ .controller = .{} },
+            .custody_epoch = 0,
+        },
+    } });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const id = service.placement_pending.items[0].id;
+    const refusal = if (f.scenario == .refused_move) decided: {
+        const cut = try service.placementCut(a, subject);
+        _ = try service.placementFreeze(a, subject, peer, cut, id);
+        const path = try std.fmt.allocPrint(a, "{s}/move.par", .{f.path_buffer.*[0..f.length]});
+        const offer = try service.placementOffer(a, subject, peer, path);
+        const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(72));
+        break :decided try p.sign(p.Decision, a, key, .{
+            .transfer = id,
+            .offer_digest = try p.digest(p.Offer, a, offer.value),
+            .source = offer.value.intent.source,
+            .destination = offer.value.intent.destination,
+            .epoch = 1,
+            .verdict = .{ .refused = .withdrawn },
+        });
+    } else null;
+    try reopenReconstruction(f, service.profile.*);
+    if (refusal) |signed| try service.placementApplyDecision(a, subject, signed);
+    const move = try reconstructionRecord(p.Move, f, a, "placement_move", id);
+    try std.testing.expect(move.decision == null and !move.cancelled);
+    const before = (try service.task(a, f.task)).value;
+    const command = try replacementCommand(a, f.programs.*, before);
+    _ = try service.adoptController(a, "adopt", f.task, before.revision, command);
+    const op = try finishControllerPreparation(f, a);
+    if (refusal) |signed| {
+        try std.testing.expectEqual(.activated, op.phase);
+        try std.testing.expectEqual(1, (try service.task(a, f.task)).value.controller_epoch);
+        const next = try service.placementCut(a, subject);
+        _ = try service.placementFreeze(a, subject, peer, next, @splat(69));
+        try service.placementAbortUnsent(a, subject, @splat(69));
+        const saved = try reconstructionRecord(p.Move, f, a, "placement_move", id);
+        try std.testing.expectEqualDeep(signed, saved.decision.?);
+    } else {
+        try std.testing.expectEqual(.failed, op.phase);
+        try std.testing.expectEqualStrings("UnsettledRemoteControl", op.diagnostic.?.code.bytes);
+        try std.testing.expectEqual(0, (try service.task(a, f.task)).value.controller_epoch);
+    }
+}
+
 fn reconstructionPlacementOwner(programs_owner: anytype) !void {
     const task_owner = programs_owner.task_owner.*;
     const service_owner = task_owner.service_owner.*;
@@ -32986,6 +33049,8 @@ fn reconstructionPlacementOwner(programs_owner: anytype) !void {
     const scratch = service_owner.scratch.*;
 
     const placement_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(71));
+    const queued = scenario == .pending_move or scenario == .refused_move;
+    const transport = queued or scenario == .late_placement or scenario == .conversion_interrupt;
     var disclosure: u8 = 0;
     const placement_peer: native.placement.Peer = .{
         .name = "unused-destination",
@@ -33013,13 +33078,12 @@ fn reconstructionPlacementOwner(programs_owner: anytype) !void {
                 _: []const native.testing.state.Reference,
             ) !void {}
         }.check,
-        .channel = if (scenario == .late_placement or scenario == .conversion_interrupt) .{
+        .channel = if (transport) .{
             .argv = &.{"/usr/bin/false"},
             .remote_name = "source",
         } else null,
     };
-    const transport_directory = if (scenario == .late_placement or
-        scenario == .conversion_interrupt)
+    const transport_directory = if (transport)
         try std.fmt.allocPrint(
             scratch,
             "{s}/transport",
@@ -33040,7 +33104,7 @@ fn reconstructionPlacementOwner(programs_owner: anytype) !void {
     if (service_owner.process.* == null and
         (scenario == .round_trip or
             scenario == .residual_custody or
-            scenario == .conversion_interrupt or
+            scenario == .conversion_interrupt or queued or
             service_owner.operator.*))
         service_owner.service.*.profile.placement = &placement;
     try reconstructionExecutionOwner(.{
@@ -33104,6 +33168,8 @@ fn reconstructionExecutionOwner(placement_owner: anytype) !void {
         .process = service_owner.process.*,
         .scenario = service_owner.scenario.*,
     };
+    if (fixture.scenario == .pending_move or fixture.scenario == .refused_move)
+        return adoptionAfterMove(fixture);
     if (try reconstructionExecution(fixture)) return;
     try reconstructionFinished(fixture);
 }
@@ -39639,6 +39705,37 @@ fn checkNonTerminalParentCancelRetriesPausedWork(fixture: anytype) !void {
 
 test "WORK-C07 E9 F11 fresh task.cancel unblocks 3rd cancel pause on non-terminal parent" {
     try withContextOwner(checkNonTerminalParentCancelRetriesPausedWork);
+}
+
+test "WORK-C07 stopping a paused observer preserves the parent cancellation retry" {
+    try withContextOwner(retryStoppedObserver);
+}
+
+fn retryStoppedObserver(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "parent", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const work = try startPendingPort(fixture, task, true);
+    const live = try observeCleanup(service, a, work, false);
+    const paused = try e17F10PauseWorkOnCancel(service, a, task, live.id);
+    try std.testing.expect(paused.cut.?.cancel and paused.cut.?.refusals == 3);
+    try awaitWorkRetry(service, paused);
+    for (0..64) |_| {
+        if ((try service.task(a, task)).value.terminal()) break;
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.ParentDidNotFinish;
+    try std.testing.expect(!paused.observer.?.stopped);
+    try std.testing.expectEqualDeep(paused, (try service.workspaceWork(a, task, live.id)).value);
+    _ = try service.requestCancel(a, "retry-paused", task, "retry");
+    try pumpIdle(service, a);
+    const after = (try service.workspaceWork(a, task, live.id)).value;
+    try std.testing.expect(after.observer.?.stopped);
+    try std.testing.expect(after.execution_revision > paused.execution_revision);
+    try std.testing.expect(after.cut == null and after.blocker == null);
+    try service.validateWorkspace(a, task);
 }
 
 fn checkRetainedReplyNotResetByRequestCut(fixture: anytype) !void {

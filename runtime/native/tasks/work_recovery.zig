@@ -17,6 +17,8 @@ const same = task_types.same;
 const cleanupComplete = task_types.cleanupComplete;
 const operation = task_types.operation;
 
+pub const CancellationIntent = enum { pending, renewed, retry, stopped };
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const activeObserver = Observers.activeObserver;
@@ -435,13 +437,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         };
 
-        const ChildEvent = struct { command: ?state.Reference, decided: bool };
+        const ChildEvent = struct {
+            command: ?state.Reference,
+            decided: bool,
+            refusal: ?u64,
+        };
 
         pub fn childEvent(event_value: *const state.Event, id: state.Digest) ?ChildEvent {
             for (event_value.workspace_publications.items) |item| {
                 if (contracts.eql(item.work, id)) return .{
                     .command = event_value.workspace_command,
                     .decided = state.Blocker.certificationDecided(item.control.blocker),
+                    .refusal = if (item.control.blocker == .publication_refused)
+                        event_value.childBlockRevision()
+                    else
+                        null,
                 };
             }
             return null;
@@ -564,16 +574,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             controller: bool,
             child: *workspace.Work,
         ) !bool {
-            const intent = if (child.cancellation != null) try cancellationIntent(
-                self,
-                a,
-                child.*,
-                parent.event_high,
-            ) else .pending;
-            if (intent == .stopped) return false;
-            if (intent == .pending and (!controller or parent.cancellation == null)) return false;
-            const readiness =
-                try Refusals.cancelReadinessFor(self, a, parent, child, intent != .retry);
+            const intent = try cancellationIntent(self, a, parent, child.*, null);
+            if (intent != .retry and (!controller or parent.cancellation == null)) return false;
+            const readiness = try Refusals.cancelReadinessFor(self, a, parent, child, intent);
             if (readiness == .blocked) return false;
             if (readiness == .delayed) {
                 if (self.shutdown_cancel_requested) self.scheduling.shutdown_rescan = true;
@@ -640,9 +643,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn cancellationIntent(
             self: *Self,
             a: std.mem.Allocator,
+            parent: state.Task,
             child: workspace.Work,
-            watermark: u64,
-        ) !enum { pending, retry, stopped } {
+            historical: ?u64,
+        ) !CancellationIntent {
+            if (child.cancellation == null and child.blocker != .publication_refused)
+                return .pending;
+            const watermark = historical orelse parent.event_high;
             // Only a newer parent cancellation overrides an explicit child park.
             // Capture and execution publications do not acknowledge that intent.
             var query = try store(self).database.prepare(
@@ -654,17 +661,35 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             defer query.deinit();
             var deferred = child.blocker == .certification_deferred;
+            var terminal = parent.terminal();
+            var requested = false;
+            var refusal: ?u64 = null;
+            var paused = false;
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested) return .pending;
-                const entry = childEvent(&saved.value, child.id) orelse continue;
+                const e = &saved.value;
+                if (e.kind == .cancellation_requested) {
+                    if (paused or child.blocker != .publication_refused) return .pending;
+                    if (requested or terminal) return .renewed;
+                    requested = true;
+                    continue;
+                }
+                if (requested) continue;
+                if (e.root_publication != null) terminal = false;
+                // A stop-observing publication carries the old blocker. Only the
+                // paired blocked event consumes permission to retry this pause.
+                if (e.kind == .blocked and refusal == e.revision) paused = true;
+                refusal = null;
+                const entry = childEvent(e, child.id) orelse continue;
+                refusal = entry.refusal;
+                if (child.cancellation == null) continue;
                 if (entry.decided) deferred = false;
                 const issued = try childInstruction(self, a, entry);
                 const parked = issued.parks(true) orelse continue;
                 return if (parked or !deferred) .stopped else .retry;
             }
-            return .stopped;
+            return if (requested or child.cancellation == null) .pending else .stopped;
         }
         pub fn recover(self: *Self, a: std.mem.Allocator, selected: ?state.TaskId) !void {
             const ids = try store(self).taskIds(a, true);

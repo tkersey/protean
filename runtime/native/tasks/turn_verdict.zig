@@ -2341,48 +2341,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return null;
         }
 
-        fn parentCancelRetry(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-            work_id: state.Digest,
-        ) !bool {
-            if (parent.cancellation == null) return false;
-            const high = std.math.cast(i64, parent.event_high) orelse return error.InvalidArchive;
-            var query = try store(self).database.prepare(
-                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
-                &.{ .{ .blob = &parent.id }, .{ .integer = high } },
-            );
-            defer query.deinit();
-            var cancel_after_block = false;
-            var saw_root_pub = false;
-            while (try query.step() == .row) {
-                var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
-                defer saved.deinit();
-                if (saved.value.kind == .cancellation_requested) {
-                    if (cancel_after_block) return true;
-                    if (parent.terminal() and !saw_root_pub) return true;
-                    cancel_after_block = true;
-                    continue;
-                }
-                if (cancel_after_block) continue;
-                if (saved.value.root_publication != null) saw_root_pub = true;
-                for (saved.value.workspace_publications.items) |item| {
-                    if (contracts.eql(item.work, work_id) and
-                        item.control.blocker == .publication_refused) return false;
-                }
-            }
-            return false;
-        }
-
         pub fn cancelReadiness(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             value: *workspace.Work,
         ) !CancelReadiness {
-            return cancelReadinessFor(self, a, parent, value, true);
+            const Recovery = @import("work_recovery.zig").Operations(Types, Self);
+            const intent = try Recovery.cancellationIntent(self, a, parent, value.*, null);
+            return cancelReadinessFor(self, a, parent, value, intent);
         }
 
         pub fn cancelReadinessFor(
@@ -2390,16 +2357,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             value: *workspace.Work,
-            cancel_command: bool,
+            intent: @import("work_recovery.zig").CancellationIntent,
         ) !CancelReadiness {
+            if (intent == .stopped) return .blocked;
             if (value.cut == null) return .ready;
-            const input: Input = .{ .cancel_command = cancel_command };
+            const input: Input = .{ .cancel_command = intent != .retry };
             const scoped = try current(self, a, parent, .{ .work = value }, input);
             const verdict = Verdict.plan(scoped, .reopen);
             if (verdict == .blocks) return .blocked;
             if (value.blocker == .publication_refused and
                 Verdict.plan(scoped, .refusal) == .blocks and
-                !try parentCancelRetry(self, a, parent, value.id)) return .blocked;
+                intent != .renewed) return .blocked;
             if (scoped.record.class != null and verdict != .abandons and Scheduling.waiting(
                 self,
                 .{ .task = value.task, .work = value.id },

@@ -1105,7 +1105,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.blocker != .certification_deferred) return false;
             const at = historical orelse parent.event_high;
             if (work.cancellation != null)
-                return try Recovery.cancellationIntent(self, a, work, at) == .retry;
+                return try Recovery.cancellationIntent(self, a, parent, work, historical) == .retry;
             if (historical != null)
                 return Succession.deferredConversionAt(self, a, parent, work, at);
             if (!try hasLocalCustody(self, a, parent.id, null)) return false;

@@ -220,8 +220,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return intent;
             }
             try current.requireLocal(site);
-            try journal.requireSettled(store(self), a, subject, site);
-            try requireSettledPlacementMoves(self, a, subject, site, transfer);
+            try requireSettledPlacement(self, a, subject, site, transfer);
             try compatible(self, parent.value);
             if (!contracts.eql(expected, try currentCut(self, a, &parent, subject.work)))
                 return error.StaleRevision;
@@ -291,15 +290,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ((active.subject != .work and subject.work == null) or (active.subject == .work and
                     contracts.eql(@as(?state.Digest, active.subject.work), subject.work)));
         }
-        fn requireSettledPlacementMoves(
+        pub fn requireSettledPlacement(
             self: *Self,
             a: std.mem.Allocator,
             subject: @import("../placement.zig").Subject,
             site: @import("../placement.zig").Site,
-            transfer: state.Digest,
+            transfer: ?state.Digest,
         ) !void {
             const p = @import("../placement.zig");
             const journal = @import("../placement_journal.zig");
+            try journal.requireSettled(store(self), a, subject, site);
             if (subject.work != null) return;
             var moves = try store(self).database.prepare(
                 "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
@@ -312,7 +312,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer moving.deinit();
                 const move = moving.value;
                 if (!contracts.eql(move.owner, site) or move.decision != null or
-                    move.cancelled or contracts.eql(move.id, transfer)) continue;
+                    move.cancelled) continue;
+                if (transfer) |id| if (contracts.eql(move.id, id)) continue;
                 var prior = try journal.custody(store(self), a, move.subject) orelse
                     return error.UnsettledRemoteControl;
                 defer prior.deinit();
