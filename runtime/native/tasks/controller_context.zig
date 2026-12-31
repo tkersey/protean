@@ -344,6 +344,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (work.guard) |guard| {
                 if (guard.reference_operation) |pending| a.free(pending.dependencies.items);
                 if (guard.failure) |failure| a.free(failure.bytes);
+                if (guard.reason) |text| a.free(text.bytes);
             }
             if (work.cancellation) |reason| a.free(reason.bytes);
             if (work.observer) |observer|
@@ -567,23 +568,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             event_cut: u64,
         ) !u64 {
-            if (event_cut == 0 or event_cut > parent.event_high) return error.InvalidArchive;
-            var next_message: u64 = 1;
-            var events = try store(self).database.prepare(
-                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? AND e.seq<=?",
-                &.{ .{ .blob = &parent.id }, .{
-                    .integer = std.math.cast(i64, event_cut) orelse return error.InvalidArchive,
-                } },
-            );
-            defer events.deinit();
-            while (try events.step() == .row) {
-                var saved = try contracts.decodeOwned(state.Event, a, try events.bytes(0));
-                defer saved.deinit();
-                if (saved.value.kind == .message_queued) next_message =
-                    try std.math.add(u64, next_message, 1);
-            }
-            return next_message;
+            const history = @import("consumer_cut.zig");
+            return history.controllerNextMessageAt(store(self), a, parent, event_cut);
         }
     };
 }
