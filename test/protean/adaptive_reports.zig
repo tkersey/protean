@@ -51,6 +51,29 @@ test "authored report validation preserves multi-citation support and exact reje
     }
 }
 
+test "response parsing keeps resource failure distinct from invalid provider content" {
+    const responses = @import("protean_native").responses;
+    const a = std.testing.allocator;
+    var raw: responses.Raw = .{
+        .status = 200,
+        .identity_encoding = true,
+        .request_id = null,
+        .body = .{ .bytes = "{\"status\":" },
+    };
+    try std.testing.expectError(error.InvalidJson, responses.decode(a, .{}, raw));
+    raw.body.bytes = "{\"status\":1,\"status\":2}";
+    try std.testing.expectError(error.DuplicateKey, responses.decode(a, .{}, raw));
+
+    raw.status = 429;
+    const failed = try responses.decode(a, .{}, raw);
+    try std.testing.expectEqual(.http_status, failed.failure.?.kind);
+    try std.testing.expect(failed.body == .null);
+    try std.testing.expectError(
+        error.OutOfMemory,
+        responses.decode(std.testing.failing_allocator, .{}, raw),
+    );
+}
+
 test "report model arguments decode nested records and exact numeric citations strictly" {
     const native = @import("protean_native");
     const model = protean.model_invocation;
@@ -157,6 +180,7 @@ const Case = struct {
     failure: ?@FieldType(t.P.DecodedAnswer, "invalid"),
 };
 const cases = [_]Case{
+    .{ .arguments = "{", .failure = .malformed },
     .{
         .arguments =
         \\{"summary":"Report","claims":[{"kind":"inference","statement":"Claim","reasoning":"Reason","evidence_indices":[0,18446744073709551615]}],"limitations":["Unchecked paths"]}
