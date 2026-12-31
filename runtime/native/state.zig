@@ -1213,6 +1213,38 @@ pub const ArchiveSchema = struct { name: Name, definition: Reference };
 pub const ArchivePair = struct { artifact: Digest, compiler: Digest, code: Digest };
 pub const ArchiveWitness = struct { issuer: u64, sequence: u64, step: u64, field: u64 };
 pub const ArchiveFence = struct { pair: ArchivePair, witness: ArchiveWitness };
+pub const ArchiveExposure = struct {
+    work: ?Digest,
+    pair: ArchivePair,
+    uses: u64,
+    fixed: @import("certification.zig").Unchecked,
+    shared: u64 = 0,
+    replay: ?@import("certification.zig").ExposureWindow.Entry = null,
+    suspect: bool,
+    witness: ArchiveWitness,
+};
+pub const ArchiveStage = struct {
+    child: ?ArchivePublisher,
+    key: ?@import("certification.zig").Id = null,
+};
+pub const ArchivePublisher = struct { work: Digest, role: enum { work, boot, residual } };
+pub const ArchiveDrop = struct {
+    child: ?ArchivePublisher,
+    scope: @import("certification.zig").DropScope,
+    report: @import("protean_evaluator").Omission,
+};
+pub const ArchiveCertification = struct {
+    hold: bool,
+    stages: contracts.Vector(ArchiveStage, null),
+    fences: contracts.Vector(ArchiveFence, null),
+    exposures: contracts.Vector(ArchiveExposure, null),
+    drops: contracts.Vector(ArchiveDrop, null) = .{ .items = &.{} },
+
+    pub fn stagesHeld(self: ArchiveCertification) bool {
+        return self.hold or self.stages.items.len == 0;
+    }
+};
+
 test "the reference visitor walks under-aligned slices in declared order" {
     const Held = struct {
         first: Reference,

@@ -419,7 +419,7 @@ fn spinCpu(milliseconds: u64) void {
 }
 
 fn settle(a: std.mem.Allocator, key: C.Key, err: anyerror, reason: Reason) !void {
-    if (@import("protean_evaluator").Failure.of(err).deferrable()) return err;
+    if (@import("certification.zig").deferrable(err)) return err;
     return sendVerdict(a, .{ .incomplete = .{ .key = key, .reason = reason } }, null);
 }
 

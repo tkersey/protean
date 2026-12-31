@@ -1,9 +1,12 @@
 const horos_authoring = @import("horos").authoring;
 const std = @import("std");
+const contracts = @import("protean").contracts;
+const law_image_length: usize = if (@import("builtin").zig_backend == .stage2_llvm) 4096 else 1024;
 const protean = @import("protean");
 const horos = @import("horos");
 const native = @import("protean_native");
 const kosmos = @import("kosmos");
+const AllocationBudget = @import("allocation_budget.zig").Budget;
 const expectCleanup = @import("workspace_test_support.zig").expectCleanup;
 
 test "recursive participant native execution restores repeated typed demand" {
@@ -11,6 +14,50 @@ test "recursive participant native execution restores repeated typed demand" {
 }
 
 const protocol = horos.data.invocation;
+const evaluator = @import("protean_launch");
+
+const Launch = struct {
+    selection: ?evaluator.Realization = null,
+    launched: ?evaluator.Launched = null,
+    pace: ?u64 = null,
+
+    fn roots(
+        self: *Launch,
+        a: std.mem.Allocator,
+        image: @FieldType(native.discovery.Application, "image"),
+        profile: *native.tasks.Profile,
+    ) !void {
+        if (self.launched == null) {
+            self.launched = try evaluator.launch(a, image, self.selection);
+            if (self.pace) |base_quantum| self.launched.?.roots.pace(base_quantum);
+        }
+        profile.roots = self.launched.?.roots;
+    }
+
+    fn select(
+        self: *Launch,
+        a: std.mem.Allocator,
+        image: @FieldType(native.discovery.Application, "image"),
+        profile: *native.tasks.Profile,
+        selection: ?evaluator.Realization,
+    ) !void {
+        self.close();
+        self.selection = selection;
+        try self.roots(a, image, profile);
+    }
+
+    fn witness(self: *Launch) *evaluator.Witness {
+        return self.launched.?.witness;
+    }
+
+    fn close(self: *Launch) void {
+        const owned = self.launched orelse return;
+        self.launched = null;
+        owned.close() catch |err| {
+            std.debug.panic("launched roots close failed: {s}", .{@errorName(err)});
+        };
+    }
+};
 const Inbox = protean.inbox.Profile(u32);
 const T = struct {
     pub const application_id = "task-owner-test";
@@ -137,6 +184,70 @@ fn present(ctx: native.Context, input: u32) !native.json.Value {
 }
 const CapturingIncrement = struct {
     var interpretations: usize = 0;
+    var fault: ?HostFault = null;
+    var storage_probe: ?*StorageProbe = null;
+    const StorageProbe = struct {
+        owner: *native.Namespace,
+        ref: native.testing.state.Reference,
+        secondary: bool,
+        observed: bool = false,
+
+        fn run(self: *StorageProbe, ctx: native.registry.ProjectionContext) !void {
+            const store = &self.owner.store;
+            const limit = try store.database.blobLimit();
+            if (!self.secondary) try store.database.exec(
+                \\CREATE TEMP VIEW dependencies AS SELECT zeroblob(2048) AS parent_bytes,
+                \\2048 AS child_bytes, zeroblob(32) AS parent, zeroblob(32) AS child
+            );
+            try store.database.limitLength(1024);
+            const result = self.read(ctx);
+            try store.database.limitLength(@intCast(limit));
+            if (!self.secondary) try store.database.exec("DROP VIEW temp.dependencies");
+            return result;
+        }
+
+        fn read(self: *StorageProbe, ctx: native.registry.ProjectionContext) !void {
+            const store = &self.owner.store;
+            if (self.secondary) {
+                const bytes = ctx.object(self.ref, self.ref.bytes) catch |err| {
+                    if (err != error.Capacity) return err;
+                    const missing = ctx.objects.workspaceView(ctx.allocator, .{
+                        .kind = .view,
+                        .id = .{ .bytes = "" },
+                    }) catch |other| {
+                        if (other != error.InvalidReference) return other;
+                        self.observed = true;
+                        return err;
+                    };
+                    _ = missing;
+                    return error.ExpectedMissingView;
+                };
+                ctx.allocator.free(bytes);
+            } else {
+                const RefType = @TypeOf(self.ref);
+                const parent: RefType = .{ .digest = @splat(0), .bytes = 2048 };
+                store.checkDependencies(RefType, RefType, parent, parent) catch |err| {
+                    if (err != error.Capacity) return err;
+                    self.observed = true;
+                    return err;
+                };
+            }
+            return error.ExpectedStorageFailure;
+        }
+    };
+    var dependency_pending = false;
+    var dependency_error: ?anyerror = null;
+    var exhausted = false;
+    const HostFault = enum {
+        allocation,
+        read,
+        independent,
+        schema,
+        dependencies,
+        json_limit,
+        read_limit,
+        adapter_busy,
+    };
     fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
         defer value.deinit();
@@ -151,22 +262,66 @@ const CapturingIncrement = struct {
         payload: []const u8,
         rendered: []const u8,
         raw: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         interpretations += 1;
         const expected_request = std.mem.eql(u8, rendered, "increment:20");
         const expected_response = std.mem.eql(u8, raw, "raw-response:21");
-        if (!expected_request or !expected_response) return error.InvalidCapture;
+        if (!expected_request or !expected_response) return .refused;
         var value = try protean.contracts.decodeOwned(u32, ctx.allocator, payload);
         defer value.deinit();
-        if (value.value != 20) return error.InvalidCapture;
+        if (value.value != 20) return .refused;
+        if (exhausted) return error.OutOfMemory;
+        if (storage_probe) |probe| try probe.run(ctx);
+        if (fault) |kind| try hostFault(ctx, kind);
         const replay = try ctx.allocator.alloc(u8, 2 * 1024 * 1024);
         @memset(replay, 'R');
         const objects = try ctx.allocator.alloc([]const u8, 1);
         objects[0] = replay;
-        return .{
-            .reply = try protean.contracts.encodeOwned(u32, ctx.allocator, 21),
+        const reply = try protean.contracts.encodeOwned(u32, ctx.allocator, 21);
+        dependency_pending = fault == .dependencies;
+        return .{ .accepted = .{
+            .reply = if (fault == .schema) reply[0..0] else reply,
             .objects = objects,
-        };
+        } };
+    }
+    fn hostFault(
+        ctx: native.registry.ProjectionContext,
+        kind: HostFault,
+    ) !void {
+        switch (kind) {
+            .schema, .dependencies => return,
+            .json_limit => {
+                var parsed = try native.json.parse(ctx.allocator, "[0]", .{ .bytes = 2 });
+                parsed.deinit();
+            },
+            .read_limit => {
+                _ = try ctx.object(.{ .digest = @splat(0), .bytes = 2 }, 1);
+            },
+            .adapter_busy => return error.Busy,
+            .independent => {
+                var failing = std.heap.FixedBufferAllocator.init(&.{});
+                _ = failing.allocator().alloc(u8, 2 * 1024 * 1024) catch
+                    return error.InvalidCapture;
+            },
+            .allocation => {
+                _ = ctx.allocator.alloc(u8, 1 << 52) catch return error.InvalidCapture;
+            },
+            .read => {
+                _ = ctx.object(.{ .digest = @splat(0), .bytes = 2 }, 1) catch
+                    return error.InvalidCapture;
+            },
+        }
+        return error.InvalidCapture;
+    }
+    fn dependencies(
+        a: std.mem.Allocator,
+        objects: []const []const u8,
+    ) ![]native.registry.Dependency {
+        if (dependency_pending) {
+            dependency_pending = false;
+            return dependency_error orelse error.InvalidCapture;
+        }
+        return native.registry.opaqueProjection(a, objects);
     }
 };
 
@@ -211,7 +366,6 @@ const ArchiveFactChange = enum {
 fn omitArchiveFact(
     a: std.mem.Allocator,
     io: std.Io,
-    shape: anytype,
     task: anytype,
     source: []const u8,
     destination: []const u8,
@@ -222,10 +376,11 @@ fn omitArchiveFact(
     const manifest_length = std.mem.readInt(u32, bytes[12..16], .little);
     const start = 32 + schema_length;
     const decoded = try protean.contracts.decodeOwned(
-        @TypeOf(shape),
+        native.testing.state.Archive,
         a,
         bytes[start..][0..manifest_length],
     );
+    try std.testing.expectEqual(native.testing.state.Archive.wire_version, decoded.value.version);
     var archive = decoded.value;
     const Reference = @TypeOf(archive.task);
     const Blob = struct { reference: Reference, bytes: []const u8 };
@@ -339,19 +494,17 @@ fn ArchiveFactEvent(comptime Reference: type) type {
             execution,
             preparation,
             preparation_rejected,
+            cut,
         },
         data: protean.contracts.Bytes(48 * 1024),
         workspace_publications: protean.contracts.Vector(ArchiveWorkspacePublication, null),
         workspace_command: ?Reference,
-        residual_publications: protean.contracts.Vector(
-            native.testing.state.ResidualPublication,
+        subject_publications: protean.contracts.Vector(
+            native.testing.state.SubjectPublication,
             null,
         ),
         controller_read: ?struct { event_watermark: u64, execution_revision: u64 },
-        root_publication: ?struct {
-            before: struct { controller: ?[32]u8, checkpoint: [32]u8 },
-            after: struct { controller: ?[32]u8, checkpoint: [32]u8 },
-        },
+        root_publication: ?native.testing.state.RootPublication,
         preparation_attempt: ?Reference,
         preparation_rejection: ?native.testing.state.PreparationRejection,
     };
@@ -436,7 +589,7 @@ fn archiveEventFact(
             if (!std.mem.eql(u8, &blob.reference.digest, &row.body.digest)) continue;
             var event = (try protean.contracts.decodeOwned(Event, a, blob.bytes)).value;
             try std.testing.expectEqual(@as(usize, 0), event.workspace_publications.items.len);
-            try std.testing.expectEqual(@as(usize, 0), event.residual_publications.items.len);
+            try std.testing.expectEqual(@as(usize, 0), event.subject_publications.items.len);
             if (change == .message_not_consumed) {
                 if (event.kind != .message_not_consumed) break;
             } else {
@@ -511,7 +664,6 @@ fn writeArchive(
 fn omitIncrementEvidence(
     a: std.mem.Allocator,
     io: std.Io,
-    shape: anytype,
     source: []const u8,
     destination: []const u8,
 ) !void {
@@ -520,11 +672,12 @@ fn omitIncrementEvidence(
     const manifest_length = std.mem.readInt(u32, bytes[12..16], .little);
     const start = 32 + schema_length;
     var decoded = try protean.contracts.decodeOwned(
-        @TypeOf(shape),
+        native.testing.state.Archive,
         a,
         bytes[start..][0..manifest_length],
     );
     defer decoded.deinit();
+    try std.testing.expectEqual(native.testing.state.Archive.wire_version, decoded.value.version);
     var archive = decoded.value;
     var removed: std.ArrayList([32]u8) = .empty;
     for ([_][]const u8{ "increment:20", "raw-response:21" }) |raw| {
@@ -584,16 +737,12 @@ fn checkCaptureImport(
     const assets = service.assets;
     const application = service.application;
     const handlers = service.handlers;
-    const profile = service.profile;
+    const profile = service.profile.*;
     const valid = try std.fmt.allocPrint(frame, "{s}/{s}.bundle", .{ directory, label });
     const invalid = try std.fmt.allocPrint(frame, "{s}/{s}-omitted.bundle", .{ directory, label });
     const target = try std.fmt.allocPrint(frame, "{s}/{s}-import", .{ directory, label });
     _ = try service.exportCheckpoint(frame, task_id, valid);
-    const shape = try namespace.store.archiveIndex(frame, task_id, .{
-        .digest = @splat(0),
-        .bytes = 0,
-    });
-    try omitIncrementEvidence(frame, io, shape, valid, invalid);
+    try omitIncrementEvidence(frame, io, valid, invalid);
     try service.close(frame);
     service_live.* = false;
     try namespace.close();
@@ -888,7 +1037,7 @@ const OwnerRecoveryFixture = struct {
                 .prepare = CapturingIncrement.prepare,
                 .acquire = CapturingIncrement.invoke,
                 .interpret = CapturingIncrement.interpret,
-                .dependencies = native.registry.opaqueProjection,
+                .dependencies = CapturingIncrement.dependencies,
             };
             increment_declaration.invoke = null;
         }
@@ -1016,6 +1165,7 @@ const OwnerRecoveryFixture = struct {
             .task_id = "test",
             .profile = self.profile.bytes,
             .environment = self.profile.environment,
+            .checks = self.service.workChecks(),
         };
         if (self.captured and !self.retried) {
             try self.service.notSent(self.frame, work);
@@ -1635,15 +1785,9 @@ const OwnerRecoveryFixture = struct {
             "{s}/not-consumed-omitted.bundle",
             .{self.path_buffer[0..self.length]},
         );
-        const cancelled_shape = try self.namespace.store.archiveIndex(
-            self.frame,
-            self.no_send.receipt.task,
-            .{ .digest = @splat(0), .bytes = 0 },
-        );
         try omitArchiveFact(
             self.frame,
             self.io,
-            cancelled_shape,
             self.cancelled.value,
             self.cancelled_archive,
             self.omitted_message,
@@ -1686,16 +1830,31 @@ const OwnerRecoveryFixture = struct {
 
     fn captureFailures(self: *OwnerRecoveryFixture) !void {
         if (!self.captured) return;
-        try self.uninterpretableCapture();
+        try self.disposeRefusedCapture(try self.uninterpretableCapture());
+        try self.interpretBeforeCancellation();
+        for (std.enums.values(CapturingIncrement.HostFault)) |kind| {
+            try self.transientInterpretation(kind);
+        }
+        for ([_]anyerror{
+            error.Busy,
+            error.Capacity,
+            error.Closed,
+            error.Constraint,
+            error.AlreadyOpen,
+            error.RecoveryRequired,
+        }) |err| {
+            CapturingIncrement.dependency_error = err;
+            defer CapturingIncrement.dependency_error = null;
+            try self.transientInterpretation(.dependencies);
+        }
+        try self.ownerFailuresPropagate();
         try self.failedCapturePublication();
     }
 
-    fn uninterpretableCapture(self: *OwnerRecoveryFixture) !void {
-        const uninterpretable = try self.service.submit(
-            self.frame,
-            "uninterpretable-capture",
-            20,
-        );
+    const RefusedCapture = struct { task: [16]u8, occurrence: [32]u8, attempt: [32]u8 };
+
+    fn uninterpretableCapture(self: *OwnerRecoveryFixture) !RefusedCapture {
+        const uninterpretable = try self.service.submit(self.frame, "uninterpretable-capture", 20);
         var captured_work: ?native.tasks.Work = null;
         for (0..32) |_| {
             const step = try self.service.pump(self.frame);
@@ -1758,6 +1917,373 @@ const OwnerRecoveryFixture = struct {
             self.application.image_identity,
         );
         try std.testing.expect(!self.namespace.store.fenced);
+        return .{
+            .task = uninterpretable.receipt.task,
+            .occurrence = pending_capture.value.current_occurrence.?,
+            .attempt = capture_id,
+        };
+    }
+
+    fn occurrenceRecord(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        id: [32]u8,
+    ) !native.testing.occurrence.Occurrence {
+        const bytes = (try self.namespace.store.recordBytes(
+            self.frame,
+            "occurrence",
+            id,
+            task,
+        )) orelse return error.MissingOccurrence;
+        return (try protean.contracts.decodeOwned(
+            native.testing.occurrence.Occurrence,
+            self.frame,
+            bytes,
+        )).value;
+    }
+
+    fn disposeRefusedCapture(self: *OwnerRecoveryFixture, refused: RefusedCapture) !void {
+        try std.testing.expect(
+            (try self.occurrenceRecord(refused.task, refused.occurrence)).state == .refused,
+        );
+        const interpretations = CapturingIncrement.interpretations;
+        _ = try self.service.requestCancel(
+            self.frame,
+            "dispose-refused-capture",
+            refused.task,
+            "dispose the refused capture",
+        );
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        }
+        try std.testing.expectEqual(interpretations, CapturingIncrement.interpretations);
+        var disposed = try self.service.task(self.frame, refused.task);
+        defer disposed.deinit();
+        try std.testing.expectEqual(.cancelled, disposed.value.outcome_kind);
+        try std.testing.expectEqualDeep(
+            native.testing.occurrence.Admitted{ .disposed = .{ .id = refused.attempt } },
+            (try self.occurrenceRecord(refused.task, refused.occurrence)).state.admitted,
+        );
+        _ = try self.namespace.store.auditRetention(
+            self.handlers,
+            self.application.image_identity,
+        );
+        try std.testing.expect(!self.namespace.store.fenced);
+        try self.importDisposedCapture(refused.task);
+    }
+
+    fn importDisposedCapture(self: *OwnerRecoveryFixture, task: [16]u8) !void {
+        const root = self.path_buffer[0..self.length];
+        const bundle = try std.fmt.allocPrint(self.frame, "{s}/disposed.bundle", .{root});
+        _ = try self.service.exportCheckpoint(self.frame, task, bundle);
+        try self.closeOwner();
+        {
+            const target = try std.fmt.allocPrint(self.frame, "{s}/disposed-import", .{root});
+            var destination = try native.Namespace.open(self.a, self.io, target);
+            defer expectCleanup(destination.close());
+            var imported = try native.tasks.Service(T).init(
+                self.a,
+                self.io,
+                &destination,
+                self.assets,
+                &self.application,
+                self.handlers,
+                self.profile,
+            );
+            defer expectCleanup(imported.close(self.frame));
+            const admitted =
+                try imported.importCheckpoint(self.frame, "import-disposed", bundle);
+            try std.testing.expectEqualSlices(u8, &task, &admitted.receipt.task);
+        }
+        try self.openOwner();
+    }
+
+    fn interpretBeforeCancellation(self: *OwnerRecoveryFixture) !void {
+        const launched = try evaluator.launch(self.a, self.application.image, null);
+        defer expectCleanup(launched.close());
+        var profile = self.profile;
+        profile.roots = launched.roots;
+        var service = try native.tasks.Service(T).init(
+            self.a,
+            self.io,
+            &self.namespace,
+            self.assets,
+            &self.application,
+            self.handlers,
+            profile,
+        );
+        defer expectCleanup(service.close(self.frame));
+        const interpretable = try service.submit(self.frame, "cancelled-capture", 20);
+        var captured_work: ?native.tasks.Work = null;
+        for (0..32) |_| {
+            const step = try service.pump(self.frame);
+            if (step == .work) {
+                captured_work = step.work;
+                break;
+            }
+        }
+        try std.testing.expect(captured_work != null);
+        try service.acquire(self.frame, captured_work.?, "raw-response:21");
+        var pending = try service.task(self.frame, interpretable.receipt.task);
+        defer pending.deinit();
+        const occurrence_id = pending.value.current_occurrence.?;
+        _ = try service.requestCancel(
+            self.frame,
+            "cancel-interpretable-capture",
+            interpretable.receipt.task,
+            "interpretation precedes cancellation",
+        );
+        try self.expectSkippedInterpretationRejected(interpretable.receipt.task);
+        var recorder: native.testing.root_turns.Recorder = .{
+            .allocator = self.a,
+            .store = &self.namespace.store,
+        };
+        defer recorder.deinit();
+        launched.witness.observe(recorder.observer());
+        defer launched.witness.observe(null);
+        for (0..32) |_| {
+            try self.namespace.barrier();
+            const step = try service.pump(self.frame);
+            if (recorder.failure) |err| return err;
+            for (recorder.underived.items) |turn|
+                if (turn.omission == .no_turn_due) return error.CancellationWithoutRefusal;
+            try std.testing.expect(step != .work);
+            if (step == .idle) break;
+        } else return error.PumpDidNotSettle;
+        const settled = try self.occurrenceRecord(interpretable.receipt.task, occurrence_id);
+        try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        try std.testing.expectEqualSlices(
+            u8,
+            &captured_work.?.attempt,
+            &settled.state.admitted.reply.attempt,
+        );
+    }
+
+    fn expectSkippedInterpretationRejected(self: *OwnerRecoveryFixture, task: [16]u8) !void {
+        try self.namespace.barrier();
+        var recorder: native.testing.root_turns.Recorder = .{
+            .allocator = self.a,
+            .store = &self.namespace.store,
+        };
+        defer recorder.deinit();
+        const observer = recorder.observer();
+        observer.handoff(observer.context, task, .{ .advance = .{
+            .control = .{ .cancel = .{ .text = "interpretation precedes cancellation" } },
+            .quantum = 0,
+        } });
+        if (recorder.failure) |err| return err;
+        try std.testing.expectEqual(1, recorder.underived.items.len);
+        try std.testing.expectEqual(.no_turn_due, recorder.underived.items[0].omission);
+    }
+
+    fn pumpUntilIdle(self: *OwnerRecoveryFixture) !void {
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            try std.testing.expect(step != .work);
+            if (step == .idle) return;
+        }
+        return error.PumpDidNotSettle;
+    }
+
+    fn transientInterpretation(
+        self: *OwnerRecoveryFixture,
+        kind: CapturingIncrement.HostFault,
+    ) !void {
+        const label = if (CapturingIncrement.dependency_error) |err|
+            @errorName(err)
+        else
+            @tagName(kind);
+        const submitted = try self.service.submit(
+            self.frame,
+            try std.fmt.allocPrint(self.frame, "transient-{s}-capture", .{label}),
+            20,
+        );
+        const task = submitted.receipt.task;
+        var captured_work: ?native.tasks.Work = null;
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            if (step == .work) {
+                captured_work = step.work;
+                break;
+            }
+        }
+        try std.testing.expect(captured_work != null);
+        try self.service.acquire(self.frame, captured_work.?, "raw-response:21");
+        const occurrence_id = captured_work.?.occurrence;
+        CapturingIncrement.fault = kind;
+        defer CapturingIncrement.fault = null;
+        _ = try self.service.requestCancel(
+            self.frame,
+            try std.fmt.allocPrint(self.frame, "cancel-transient-{s}", .{label}),
+            task,
+            "a host fault is not a refusal",
+        );
+        const interpretations = CapturingIncrement.interpretations;
+        try self.pumpUntilIdle();
+        try std.testing.expectEqual(interpretations + 1, CapturingIncrement.interpretations);
+        const pending = try self.occurrenceRecord(task, occurrence_id);
+        try std.testing.expect(pending.state == .captured);
+        try std.testing.expectEqual(captured_work.?.attempt, pending.state.captured.id);
+        var parked = try self.service.task(self.frame, task);
+        defer parked.deinit();
+        try std.testing.expect(!parked.value.terminal());
+        try std.testing.expectEqual(.parked, parked.value.schedule);
+        try std.testing.expect(parked.value.blocker == .unavailable_environment);
+        CapturingIncrement.fault = null;
+        _ = try self.service.resumeTask(
+            self.frame,
+            try std.fmt.allocPrint(self.frame, "resume-transient-{s}", .{label}),
+            task,
+            parked.value.revision,
+        );
+        try self.pumpUntilIdle();
+        const settled = try self.occurrenceRecord(task, occurrence_id);
+        try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        try std.testing.expectEqual(captured_work.?.attempt, settled.state.admitted.reply.attempt);
+        var result = try horos.data.invocation.decode(
+            horos.data.invocation.Result,
+            self.frame,
+            try self.namespace.store.acquiredObject(
+                self.frame,
+                settled.state.admitted.reply.reply,
+                null,
+            ),
+        );
+        defer result.deinit();
+        var reply = try protean.contracts.decodeOwned(u32, self.frame, result.value.value);
+        defer reply.deinit();
+        try std.testing.expectEqual(21, reply.value);
+        try std.testing.expect(!self.namespace.store.fenced);
+    }
+
+    fn storageFailure(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        occurrence_id: [32]u8,
+        secondary: bool,
+    ) !void {
+        const store = &self.namespace.store;
+        const ref = blk: {
+            try store.begin();
+            errdefer store.rollback();
+            const blob: [2048]u8 = @splat('x');
+            const object = try store.putObject(&blob);
+            try self.namespace.commit("test.storage-probe");
+            break :blk object;
+        };
+        var probe = CapturingIncrement.StorageProbe{
+            .owner = &self.namespace,
+            .ref = ref,
+            .secondary = secondary,
+        };
+        CapturingIncrement.storage_probe = &probe;
+        defer CapturingIncrement.storage_probe = null;
+        self.expectInterpretationError(task, occurrence_id, error.Capacity) catch |err| {
+            try std.testing.expect(probe.observed);
+            if (err == error.TestExpectedError) return error.StorageFaultParked;
+            return err;
+        };
+        try std.testing.expect(probe.observed);
+    }
+
+    fn ownerFailuresPropagate(self: *OwnerRecoveryFixture) !void {
+        const submitted = try self.service.submit(self.frame, "owner-failure-capture", 20);
+        const task = submitted.receipt.task;
+        var captured_work: ?native.tasks.Work = null;
+        for (0..32) |_| {
+            const step = try self.service.pump(self.frame);
+            if (step == .work) {
+                captured_work = step.work;
+                break;
+            }
+        }
+        try std.testing.expect(captured_work != null);
+        try self.service.acquire(self.frame, captured_work.?, "raw-response:21");
+        const work = captured_work.?;
+        CapturingIncrement.exhausted = true;
+        defer CapturingIncrement.exhausted = false;
+        try self.expectInterpretationError(task, work.occurrence, error.OutOfMemory);
+        CapturingIncrement.exhausted = false;
+        for ([_]anyerror{
+            error.OutOfMemory,
+            error.StorageUnavailable,
+            error.CorruptState,
+            error.MissingArtifact,
+            error.IncompatibleProfile,
+            error.InvalidState,
+        }) |err| {
+            CapturingIncrement.fault = .dependencies;
+            defer CapturingIncrement.fault = null;
+            CapturingIncrement.dependency_error = err;
+            defer CapturingIncrement.dependency_error = null;
+            try self.expectInterpretationError(task, work.occurrence, err);
+        }
+        const database = self.namespace.store.database;
+        const limit = try database.blobLimit();
+        const interpretations = CapturingIncrement.interpretations;
+        try database.limitLength(1024 * 1024);
+        const retention = self.expectInterpretationError(task, work.occurrence, error.Capacity);
+        try database.limitLength(@intCast(limit));
+        try retention;
+        try std.testing.expectEqual(interpretations + 1, CapturingIncrement.interpretations);
+        for ([_]bool{ false, true }) |secondary|
+            try self.storageFailure(task, work.occurrence, secondary);
+        const bytes = (try self.namespace.store.recordBytes(
+            self.frame,
+            "capture",
+            work.attempt,
+            task,
+        )).?;
+        const Capture = native.testing.state.Capture;
+        const original = (try protean.contracts.decodeOwned(Capture, self.frame, bytes)).value;
+        var corrupted = original;
+        corrupted.request = original.response.?;
+        try self.rewriteCapture(task, work.attempt, corrupted);
+        try self.expectInterpretationError(task, work.occurrence, error.CorruptState);
+        try self.rewriteCapture(task, work.attempt, original);
+        try self.pumpUntilIdle();
+        const settled = try self.occurrenceRecord(task, work.occurrence);
+        try std.testing.expect(settled.state == .admitted and settled.state.admitted == .reply);
+        try std.testing.expect(!self.namespace.store.fenced);
+    }
+
+    fn expectInterpretationError(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        occurrence_id: [32]u8,
+        expected: anyerror,
+    ) !void {
+        const failure = for (0..32) |_| {
+            const step = self.service.pump(self.frame) catch |err| break err;
+            try std.testing.expect(step != .work);
+            if (step == .idle) return error.TestExpectedError;
+        } else return error.PumpDidNotSettle;
+        try std.testing.expectEqual(expected, failure);
+        try std.testing.expect((try self.occurrenceRecord(task, occurrence_id)).state == .captured);
+        var current = try self.service.task(self.frame, task);
+        defer current.deinit();
+        try std.testing.expect(current.value.schedule != .parked);
+        try std.testing.expectEqual(null, current.value.blocker);
+        try std.testing.expect(!self.namespace.store.fenced);
+    }
+
+    fn rewriteCapture(
+        self: *OwnerRecoveryFixture,
+        task: [16]u8,
+        attempt: [32]u8,
+        capture: native.testing.state.Capture,
+    ) !void {
+        try self.namespace.store.begin();
+        try self.namespace.store.putRecord(
+            native.testing.state.Capture,
+            "capture",
+            attempt,
+            task,
+            capture,
+        );
+        try self.namespace.commit("test.capture-record");
     }
 
     fn failedCapturePublication(self: *OwnerRecoveryFixture) !void {
@@ -2036,6 +2562,7 @@ fn presentReferenceQuestion(a: std.mem.Allocator, service: *native.tasks.Service
                 .task_id = "test",
                 .profile = service.profile.bytes,
                 .environment = service.profile.environment,
+                .checks = service.workChecks(),
             };
             const reply = try step.work.entry.declaration.invoke.?(
                 ctx,
@@ -2322,7 +2849,7 @@ fn checkLargeArtifactBudget(
 ) !void {
     // Test-local allocation pressure proves bounded chunk reads. These bytes
     // are not a production SQLite, worker, or host heap policy.
-    var budget: kosmos.AllocationBudget = .{ .parent = a, .limit = 64 * 1024 * 1024 };
+    var budget: AllocationBudget = .{ .parent = a, .limit = 64 * 1024 * 1024 };
     const bounded = budget.allocator();
     const reservation = try bounded.alloc(u8, 32 * 1024 * 1024);
     defer bounded.free(reservation);
@@ -3242,6 +3769,366 @@ fn exerciseCleanupQuestion(
     try std.testing.expectEqual(.idle, try service.pump(frame));
     try std.testing.expect(!try service.shutdownIncomplete(frame));
 }
+
+test "receipt lookup retains unsent natural cleanup through cancellation until resume" {
+    var f: FairSchedulingFixture = .{};
+    defer f.deinit();
+    var lookup: LookupFixture = .{ .kind = .not_sent };
+    try RootCleanup.init(&f, null, &lookup);
+    const a = f.frame;
+    const service = &f.service;
+    const id = (try service.submit(a, "root", 11)).receipt.task;
+    _ = try RootCleanup.capture(&f, id, 1, false);
+    const work = try RootCleanup.dispatch(&f, id, 2);
+    try RootCleanup.proveUnsent(&f, work, &lookup);
+    try RootCleanup.drain(&f);
+    const held = try fairOccurrence(&f, id);
+    try std.testing.expectEqualDeep(work.occurrence, held.id);
+    try std.testing.expect(held.state == .not_sent);
+    try std.testing.expectEqualDeep(work.attempt, held.state.not_sent.id);
+    const paused = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.parked, paused.schedule);
+    try std.testing.expectEqual(.unavailable_environment, paused.blocker.?);
+    try std.testing.expectEqual(.blocked, try service.status(a, paused));
+    try std.testing.expectEqual(.idle, try service.pump(a));
+    try std.testing.expectEqualDeep(held, try fairOccurrence(&f, id));
+    _ = try service.resumeTask(a, "resume", id, paused.revision);
+    const resumed = try RootCleanup.capture(&f, id, 2, false);
+    try std.testing.expectEqualDeep(held.id, resumed.id);
+    try std.testing.expectEqualDeep(held.request, resumed.request);
+    try std.testing.expect(!contracts.eql(work.attempt, resumed.state.captured.id));
+    try RootCleanup.drain(&f);
+    const task = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.cancelled, task.outcome_kind);
+    try std.testing.expect(try service.taskCleanupComplete(a, task));
+    const saved = try fairOccurrenceRecord(&f, id, held.id);
+    try std.testing.expect(saved.state == .admitted and saved.state.admitted == .reply);
+    try std.testing.expectEqualDeep(resumed.state.captured.id, saved.state.admitted.reply.attempt);
+}
+
+test "receipt lookup retains cancellation priority over an unsent body request" {
+    var f: FairSchedulingFixture = .{};
+    defer f.deinit();
+    var lookup: LookupFixture = .{ .kind = .not_sent };
+    try RootCleanup.init(&f, null, &lookup);
+    const a = f.frame;
+    const service = &f.service;
+    const id = (try service.submit(a, "root", 11)).receipt.task;
+    const body = try RootCleanup.dispatch(&f, id, 1);
+    try RootCleanup.proveUnsent(&f, body, &lookup);
+    const ready = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.queued, ready.schedule);
+    try std.testing.expect(ready.blocker == null);
+    const cleanup = try RootCleanup.capture(&f, id, 2, false);
+    try std.testing.expect(!contracts.eql(body.occurrence, cleanup.id));
+    const cancelled = try fairOccurrenceRecord(&f, id, body.occurrence);
+    try std.testing.expect(cancelled.state == .admitted and cancelled.state.admitted == .cancelled);
+    try std.testing.expect(cancelled.state.admitted.cancelled == null);
+    try RootCleanup.drain(&f);
+    const final = (try service.task(a, id)).value;
+    try std.testing.expectEqual(.cancelled, final.outcome_kind);
+    try std.testing.expect(try service.taskCleanupComplete(a, final));
+    const saved = try fairOccurrenceRecord(&f, id, cleanup.id);
+    try std.testing.expect(saved.state == .admitted and saved.state.admitted == .reply);
+    try std.testing.expectEqualDeep(cleanup.state.captured.id, saved.state.admitted.reply.attempt);
+}
+
+const RootCleanup = struct {
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const capability = "fair.question.v1";
+
+    ordinary: bool = false,
+    cancel_first: bool = false,
+    reopen: bool = false,
+    renew: bool = false,
+
+    fn init(
+        f: *FairSchedulingFixture,
+        comptime rejection: ?[2]bool,
+        lookup: ?*LookupFixture,
+    ) !void {
+        try f.initAssetsWith(CleanupQuestionApplication);
+        f.leaf = native.leaf(u32, u32, .{
+            .identity = capability,
+            .resource_role = "user",
+            .background = true,
+            .inference = rejection != null,
+        }, increment);
+        f.leaf.capture = .{
+            .prepare = if (rejection) |local|
+                AttemptIdentity.adapter(local)
+            else
+                FairCapture.prepare,
+            .reject_preparation = if (rejection != null) AttemptIdentity.reject else null,
+            .acquire = FairCapture.acquire,
+            .interpret = interpret,
+            .dependencies = native.registry.opaqueProjection,
+        };
+        f.leaf.invoke = null;
+        if (lookup != null) f.leaf.recovery = .{
+            .identity = "signed-fixture-receipt.v1",
+            .version = 1,
+            .lookup = .{ .acquire = LookupFixture.lookup, .verify = LookupFixture.verify },
+        };
+        f.handlers = try native.Registry.init(f.a, &.{f.leaf});
+        f.handlers_ready = true;
+        f.profile = .{
+            .id = "offline",
+            .runtime_identity = @splat(42),
+            .bytes = "cleanup-capture-profile",
+            .environment = lookup,
+            .authority = .{
+                .grants = f.grants[0..1],
+                .inference = rejection != null,
+                .principal = "test",
+                .tenant = "test",
+            },
+        };
+        f.grants[0] = .{
+            .identity = capability,
+            .resource_role = "user",
+            .resource_identity = try f.profile.resourceIdentity(f.a, f.application.image_identity),
+        };
+        try f.initOwner();
+        f.held_cleanup = true;
+    }
+
+    fn interpret(
+        ctx: native.registry.ProjectionContext,
+        payload: []const u8,
+        prepared: []const u8,
+        raw: []const u8,
+    ) !native.registry.CaptureVerdict {
+        if (std.mem.eql(u8, raw, "refuse")) return .refused;
+        return FairCapture.interpret(ctx, payload, prepared, raw);
+    }
+
+    fn dispatch(f: *FairSchedulingFixture, id: [16]u8, payload: u32) !native.tasks.Work {
+        const a = f.frame;
+        const work = for (0..64) |_| {
+            const step = try f.service.pump(a);
+            if (step == .work) break step.work;
+        } else return error.MissingRootDispatch;
+        try std.testing.expectEqualDeep(id, work.task);
+        try std.testing.expect(work.subject_work == null and work.subject_residual == null);
+        try std.testing.expectEqualStrings(capability, work.entry.declaration.identity);
+        const expected = try contracts.encodeOwned(u32, a, payload);
+        try std.testing.expectEqualSlices(u8, expected, work.prepared.?);
+        return work;
+    }
+
+    fn capture(f: *FairSchedulingFixture, id: [16]u8, payload: u32, refuse: bool) !Occurrence {
+        const a = f.frame;
+        const work = try dispatch(f, id, payload);
+        const raw: []const u8 = if (refuse) "refuse" else try contracts.encodeOwned(u32, a, 99);
+        try f.service.acquire(a, work, raw);
+        const saved = try fairOccurrence(f, id);
+        try std.testing.expectEqualDeep(work.occurrence, saved.id);
+        try std.testing.expect(saved.state == .captured);
+        try std.testing.expectEqualDeep(work.attempt, saved.state.captured.id);
+        return saved;
+    }
+
+    fn proveUnsent(
+        f: *FairSchedulingFixture,
+        work: native.tasks.Work,
+        lookup: *LookupFixture,
+    ) !void {
+        const a = f.frame;
+        const service = &f.service;
+        const id = work.task;
+        try service.unknown(a, work);
+        _ = try service.requestCancel(a, "stop", id, "stop");
+        const pending = (try service.task(a, id)).value;
+        try std.testing.expect(pending.cancellation != null and !pending.cancellation_applied);
+        const admission = try service.reconcile(
+            a,
+            "proof",
+            id,
+            pending.revision,
+            work.occurrence,
+            work.attempt,
+            .lookup,
+        );
+        try finishRecoveryWorker(f.a, f.io, a, service);
+        try std.testing.expectEqual(1, lookup.calls.load(.acquire));
+        const proof = (try service.reconciliation(a, id, admission.receipt.reconciliation.?)).value;
+        try std.testing.expect(proof.outcome == .not_sent and proof.provenance == .authoritative);
+        try std.testing.expectEqualDeep(work.occurrence, proof.occurrence);
+        try std.testing.expectEqualDeep(work.attempt, proof.attempt);
+    }
+
+    fn run(options: RootCleanup) !void {
+        var f: FairSchedulingFixture = .{};
+        defer f.deinit();
+        try init(&f, null, null);
+        const a = f.frame;
+        const service = &f.service;
+        const id = (try service.submit(a, "root", 11)).receipt.task;
+        const body = try capture(&f, id, 1, options.ordinary);
+        const target = if (options.ordinary) body else try capture(&f, id, 2, true);
+        if (!options.ordinary) {
+            const first = try fairOccurrenceRecord(&f, id, body.id);
+            try std.testing.expect(first.state == .admitted and first.state.admitted == .reply);
+            const reply = first.state.admitted.reply;
+            try std.testing.expectEqualDeep(body.state.captured.id, reply.attempt);
+            try std.testing.expect(!contracts.eql(body.id, target.id));
+        }
+        var refused = target;
+        refused.state = .{ .refused = target.state.captured };
+        if (!options.cancel_first) {
+            try std.testing.expectEqual(.waiting, try service.pump(a));
+            try std.testing.expectEqualDeep(refused, try fairOccurrence(&f, id));
+        }
+        if (options.reopen) {
+            try sessionPublicationReopen(&f);
+            const expected = if (options.cancel_first) target else refused;
+            try std.testing.expectEqualDeep(expected, try fairOccurrence(&f, id));
+        }
+        _ = try service.requestCancel(a, "stop", id, "stop");
+        if (options.cancel_first) {
+            try std.testing.expect(try service.pump(a) != .work);
+            try std.testing.expectEqualDeep(refused, try fairOccurrence(&f, id));
+        }
+        if (options.ordinary) {
+            const cleanup = try capture(&f, id, 2, false);
+            if (options.renew) _ = try service.requestCancel(a, "again", id, "again");
+            try finish(&f, refused, cleanup);
+        } else {
+            try parked(&f, refused);
+            if (options.renew) _ = try service.requestCancel(a, "again", id, "again");
+            try parked(&f, refused);
+        }
+        try std.testing.expect((try service.requestCancel(a, "stop", id, "stop")).replayed);
+        try std.testing.expectEqual(2, try f.namespace.store.capabilityAttempts(id, capability));
+        try service.validateWorkspace(a, id);
+    }
+
+    fn drain(f: *FairSchedulingFixture) !void {
+        for (0..32) |_| {
+            const step = try f.service.pump(f.frame);
+            if (step == .work) return error.UnexpectedCleanupDispatch;
+            if (step == .idle) return;
+        }
+        return error.CleanupDidNotQuiesce;
+    }
+
+    fn parked(f: *FairSchedulingFixture, refused: Occurrence) !void {
+        try drain(f);
+        const a = f.frame;
+        const task = (try f.service.task(a, refused.task)).value;
+        try std.testing.expect(!task.terminal());
+        try std.testing.expectEqualStrings("stop", task.cancellation.?.bytes);
+        try std.testing.expectEqual(.parked, task.schedule);
+        try std.testing.expectEqual(.blocked, try f.service.status(a, task));
+        try std.testing.expectEqualDeep(refused, try fairOccurrence(f, refused.task));
+        try std.testing.expect(!try f.service.taskCleanupComplete(a, task));
+        try std.testing.expect(try f.service.shutdownIncomplete(a));
+        try std.testing.expectEqual(.idle, try f.service.pump(a));
+        try std.testing.expectEqualDeep(task, (try f.service.task(a, task.id)).value);
+    }
+
+    fn finish(f: *FairSchedulingFixture, refused: Occurrence, cleanup: Occurrence) !void {
+        try drain(f);
+        const a = f.frame;
+        const id = refused.task;
+        const task = (try f.service.task(a, id)).value;
+        try std.testing.expectEqual(.cancelled, task.outcome_kind);
+        try std.testing.expect(try f.service.taskCleanupComplete(a, task));
+        try std.testing.expect(!try f.service.shutdownIncomplete(a));
+        var expected = refused;
+        expected.state = .{ .admitted = .{ .disposed = refused.state.refused } };
+        try std.testing.expectEqualDeep(expected, try fairOccurrenceRecord(f, id, refused.id));
+        const last = try fairOccurrenceRecord(f, id, cleanup.id);
+        try std.testing.expect(last.state == .admitted and last.state.admitted == .reply);
+        const reply = last.state.admitted.reply;
+        try std.testing.expectEqualDeep(cleanup.state.captured.id, reply.attempt);
+    }
+};
+
+const AttemptIdentity = struct {
+    const Task = native.testing.state.Task;
+
+    const Prepare = *const fn (native.registry.ProjectionContext, []const u8) anyerror![]u8;
+
+    fn adapter(comptime local: [2]bool) Prepare {
+        return struct {
+            fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+                var parsed = try contracts.decodeOwned(u32, ctx.allocator, payload);
+                defer parsed.deinit();
+                if (local[parsed.value - 1]) return error.StaleConsumer;
+                return ctx.allocator.dupe(u8, payload);
+            }
+        }.prepare;
+    }
+
+    fn reject(ctx: native.registry.ProjectionContext, _: []const u8, err: anyerror) !?[]u8 {
+        if (err != error.StaleConsumer) return err;
+        return try contracts.encodeOwned(u32, ctx.allocator, 99);
+    }
+
+    fn ready(f: *FairSchedulingFixture, task: [16]u8) !Task {
+        for (0..64) |_| {
+            const row = (try f.service.task(f.frame, task)).value;
+            if (row.current_occurrence != null and (try fairOccurrence(f, task)).state == .ready)
+                return row;
+            try std.testing.expect(try f.service.pump(f.frame) != .work);
+        }
+        return error.MissingRootDispatch;
+    }
+
+    fn issue(f: *FairSchedulingFixture, row: Task, attempt: [32]u8, local: bool) !void {
+        const saved = f.service.io;
+        var table = saved.vtable.*;
+        table.randomSecure = RecoveryEpoch.draw;
+        f.service.io.vtable = &table;
+        defer f.service.io = saved;
+        RecoveryEpoch.next = attempt;
+        defer RecoveryEpoch.next = null;
+
+        const step = try f.service.pump(f.frame);
+        try std.testing.expect(RecoveryEpoch.next == null);
+        if (local) {
+            try std.testing.expect(step == .progressed);
+            const acquired = (try fairOccurrence(f, row.id)).state.settled_reply;
+            try std.testing.expectEqualDeep(attempt, acquired.attempt);
+        } else {
+            try std.testing.expect(step == .work);
+            try std.testing.expectEqualDeep(attempt, step.work.attempt);
+            const reply = try contracts.encodeOwned(u32, f.frame, 99);
+            try f.service.acquire(f.frame, step.work, reply);
+        }
+    }
+
+    fn run(comptime local: [2]bool, reopen: bool) !void {
+        var f: FairSchedulingFixture = .{};
+        defer f.deinit();
+        try RootCleanup.init(&f, local, null);
+        const id = (try f.service.submit(f.frame, "disjoint", 1)).receipt.task;
+        const prior: [32]u8 = @splat(7);
+        try issue(&f, try ready(&f, id), prior, local[0]);
+        if (reopen) {
+            try sessionPublicationReopen(&f);
+            const task = (try f.service.task(f.frame, id)).value;
+            _ = try f.service.resumeTask(f.frame, "resume", id, task.revision);
+        }
+        const next = try ready(&f, id);
+        const head = f.namespace.store.head;
+        const before = try fairOccurrence(&f, id);
+        try std.testing.expectError(error.Constraint, issue(&f, next, prior, local[1]));
+        try std.testing.expectEqualDeep(head, f.namespace.store.head);
+        try std.testing.expectEqualDeep(next, (try f.service.task(f.frame, id)).value);
+        try std.testing.expectEqualDeep(before, try fairOccurrence(&f, id));
+        try std.testing.expect(f.service.attempts.first() == null);
+        try issue(&f, next, @splat(8), local[1]);
+        try RootCleanup.drain(&f);
+        const result = (try f.service.task(f.frame, id)).value;
+        try std.testing.expectEqual(.completed, result.outcome_kind);
+        const total: u64 = @as(u64, @intFromBool(!local[0])) + @intFromBool(!local[1]);
+        try std.testing.expectEqual(total, result.inference_attempts);
+        try f.service.validateWorkspace(f.frame, id);
+    }
+};
 
 const CleanupArchiveOwners = struct {
     assets: native.discovery.Assets,
@@ -4277,15 +5164,51 @@ pub const FairApplication = struct {
         return b.module(entry, unit);
     }
 };
+const FairGate = struct {
+    held: [2]?[32]u8 = .{ null, null },
+    released: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
+    entered: std.atomic.Value(u32) = .init(0),
+    open: std.atomic.Value(bool) = .init(false),
+    release_event: ?*std.Io.Event = null,
+
+    fn hold(self: *FairGate, slot: usize, task: [16]u8) void {
+        self.held[slot] = std.fmt.bytesToHex(task, .lower);
+    }
+
+    fn release(self: *FairGate, slot: usize) void {
+        self.released[slot].store(true, .release);
+    }
+
+    fn slotOf(self: *const FairGate, task_id: []const u8) ?usize {
+        for (self.held, 0..) |held, slot| if (held) |hex| {
+            if (std.mem.eql(u8, &hex, task_id)) return slot;
+        };
+        return null;
+    }
+
+    fn pass(self: *FairGate, ctx: native.Context) !void {
+        const slot = self.slotOf(ctx.task_id) orelse return;
+        _ = self.entered.fetchAdd(1, .acq_rel);
+        if (self.release_event) |event| return event.waitUncancelable(ctx.io);
+        for (0..60_000) |_| {
+            if (self.open.load(.acquire) or self.released[slot].load(.acquire)) return;
+            try ctx.checkCancellation();
+            try ctx.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+};
 const FairCapture = struct {
     var preparations: usize = 0;
     var acquisitions: usize = 0;
+    var gate: FairGate = .{ .open = .init(true) };
     fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         preparations += 1;
         return ctx.allocator.dupe(u8, payload);
     }
     fn acquire(ctx: native.Context, _: []const u8) !native.registry.Acquisition {
-        acquisitions += 1;
+        _ = @atomicRmw(usize, &acquisitions, .Add, 1, .monotonic);
+        try gate.pass(ctx);
         return .{ .captured = try protean.contracts.encodeOwned(u32, ctx.allocator, 99) };
     }
     fn interpret(
@@ -4293,13 +5216,66 @@ const FairCapture = struct {
         _: []const u8,
         _: []const u8,
         raw: []const u8,
-    ) !native.registry.Projection {
-        return .{ .reply = try ctx.allocator.dupe(u8, raw) };
+    ) !native.registry.CaptureVerdict {
+        return .{ .accepted = .{ .reply = try ctx.allocator.dupe(u8, raw) } };
     }
     fn present(ctx: native.Context, input: u32) !native.json.Value {
         return native.json.number(ctx.allocator, input);
     }
 };
+
+test "launch realization selects the service program outside the durable profile" {
+    try law(launchRealizationLaw());
+}
+
+fn launchRealizationLaw() !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const yielder = try fixture.service.submit(fixture.frame, "relaunched-yielder", 0);
+    try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
+    var execution: u64 = 1;
+    for ([_]evaluator.Realization{ .direct, .lockstep, .core }) |selected| {
+        execution = try relaunchYielder(&fixture, yielder.receipt.task, selected, execution);
+    }
+    try std.testing.expectEqual(4, execution);
+    const root = fixture.service.residents.active.?.driver.root;
+    try std.testing.expectEqual(.core, try fixture.launch.witness().rootRealization(root));
+}
+
+fn relaunchYielder(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    selected: evaluator.Realization,
+    execution: u64,
+) !u64 {
+    try fixture.service.close(fixture.a);
+    fixture.service_live = false;
+    try fixture.launch.select(fixture.a, fixture.application.image, &fixture.profile, selected);
+    fixture.service = try native.tasks.Service(FairTypes).init(
+        fixture.failing.allocator(),
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        fixture.profile,
+    );
+    fixture.service_live = true;
+    try std.testing.expectEqual(selected, fixture.launch.witness().realization());
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    try std.testing.expectEqual(execution, saved.value.execution_revision);
+    const operation = try std.fmt.allocPrint(fixture.frame, "resume-{s}", .{@tagName(selected)});
+    _ = try fixture.service.resumeTask(fixture.frame, operation, id, saved.value.revision);
+    try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
+    var advanced = try fixture.service.task(fixture.frame, id);
+    defer advanced.deinit();
+    try std.testing.expectEqual(execution + 1, advanced.value.execution_revision);
+    return execution + 1;
+}
 
 test "public session owns worker lifetime and publishes acquired results" {
     var fixture: FairSchedulingFixture = .{};
@@ -4356,6 +5332,16 @@ test "public session owns worker lifetime and publishes acquired results" {
         }
     }
     return error.SessionDidNotComplete;
+}
+
+fn stageBoundaryFixture(fixture: *FairSchedulingFixture) !u64 {
+    const namespace = &fixture.namespace;
+    const generation = namespace.store.head.generation;
+    try namespace.store.begin();
+    defer namespace.store.rollback();
+    try namespace.stage("boundary.fixture");
+    try std.testing.expect(namespace.store.sealed_generation == null);
+    return generation + 1;
 }
 
 test "public session owns worker lifetime across retryable publication failure" {
@@ -4515,6 +5501,91 @@ test "public session owns worker lifetime after failed launch and publication" {
     }
 }
 
+fn peerDispatch(open_late: bool, cancel: bool) !void {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const a = fixture.frame;
+    const service = &fixture.service;
+    var peer = if (!open_late) try peerService(&fixture) else null;
+    defer if (peer) |*other| expectCleanup(other.close(a));
+    const id = (try service.submit(a, "peer-dispatch", 1)).receipt.task;
+    const work = for (0..8) |_| {
+        const step = try service.pump(a);
+        if (step == .work) break step.work;
+    } else return error.DispatchNotReached;
+    errdefer if (service.holdsAttempt(work)) expectCleanup(service.notSent(a, work));
+    if (open_late) peer = try peerService(&fixture);
+    const other = &peer.?;
+    const status = try other.status(a, (try other.task(a, id)).value);
+    try std.testing.expectError(error.StaleOccurrence, other.notSent(a, work));
+    if (cancel) _ = try other.requestCancel(a, "cancel-dispatch", id, "stop");
+    const signaled = try service.shouldCancelWork(work);
+    const completion = service.notSent(a, work);
+    try std.testing.expectEqual(.running, status);
+    try std.testing.expectEqual(cancel, signaled);
+    try completion;
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const saved = try fairOccurrenceRecord(&fixture, id, work.occurrence);
+    try std.testing.expectEqual(.not_sent, std.meta.activeTag(saved.state));
+}
+
+test "worker start rejects foreign completion after a peer opens during dispatch" {
+    try peerDispatch(true, false);
+}
+
+test "worker start rejects foreign completion and accepts cancellation through a peer" {
+    try peerDispatch(false, true);
+}
+
+test "worker start rejects unsealed and stale attempts and executes the retained dispatch" {
+    var fixture: FairSchedulingFixture = .{};
+    defer fixture.deinit();
+    try fixture.initAssets();
+    try fixture.initHandlers();
+    try fixture.initOwner();
+    const service = &fixture.service;
+    _ = try service.submit(fixture.frame, "retained-dispatch", 1);
+    const work = for (0..8) |_| {
+        const step = try service.pump(fixture.frame);
+        if (step == .work) break step.work;
+    } else return error.DispatchNotReached;
+    const worker = try native.testing.Worker.init(fixture.a, fixture.io);
+    defer expectCleanup(worker.deinit(fixture.a));
+    {
+        var forged = work;
+        forged.task[0] ^= 1;
+        forged.attempt[0] ^= 1;
+        forged.sealed_at = fixture.namespace.store.sealed_generation.?;
+        _ = try service.attempts.insert(forged);
+        defer service.attempts.discard(forged);
+        try std.testing.expectError(
+            error.Unsealed,
+            worker.start(forged, service, null),
+        );
+    }
+    _ = try stageBoundaryFixture(&fixture);
+    try std.testing.expectError(error.Unsealed, worker.start(work, service, null));
+    try std.testing.expect(worker.future == null);
+    try fixture.namespace.barrier();
+    var swapped = work;
+    swapped.attempt[0] ^= 1;
+    try std.testing.expectError(
+        error.StaleOccurrence,
+        worker.start(swapped, service, null),
+    );
+    try std.testing.expect(worker.future == null);
+    swapped = work;
+    swapped.request = "";
+    try worker.start(swapped, service, null);
+    try awaitLookup(fixture.io, worker);
+    defer expectCleanup(worker.release());
+    try service.completeWork(fixture.frame, work, worker.result.?);
+    try std.testing.expectEqual(1, FairCapture.acquisitions);
+}
+
 test "read-only namespace task audit preserves retained bindings and callback order" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -4560,7 +5631,7 @@ test "derived attempt index preserves sealed history and read-only admission" {
     try std.testing.expect(task.value.terminal());
     const head = fixture.namespace.store.head;
     const identity = fixture.namespace.identity;
-    const seal = try indexSealBytes(&fixture);
+    const seal = try indexSeal(&fixture);
     try fixture.service.close(fixture.frame);
     fixture.service_live = false;
     try fixture.namespace.store.database.exec("DROP INDEX attempt_tasks;");
@@ -4574,7 +5645,7 @@ test "derived attempt index preserves sealed history and read-only admission" {
     try expectAttemptIndex(&fixture, true);
     try std.testing.expectEqualDeep(head, fixture.namespace.store.head);
     try std.testing.expectEqualDeep(identity, fixture.namespace.identity);
-    try std.testing.expectEqualSlices(u8, seal, try indexSealBytes(&fixture));
+    try expectSealPreserved(seal, try indexSeal(&fixture));
     var current = try fixture.service.task(fixture.frame, admitted.receipt.task);
     defer current.deinit();
     try std.testing.expectEqualDeep(task.value, current.value);
@@ -4596,6 +5667,55 @@ fn indexSealBytes(fixture: *FairSchedulingFixture) ![]u8 {
         fixture.frame,
         .unlimited,
     );
+}
+
+const IndexSeal = struct {
+    rest: []u8,
+    claims: [2]KeyClaim,
+
+    const KeyClaim = struct { high_water: u64, serial: u64 };
+    const claim_start = 8192;
+    const claim_stride = 4096;
+    const claim_bytes = 56;
+
+    fn latest(self: IndexSeal) KeyClaim {
+        return if (self.claims[0].serial > self.claims[1].serial)
+            self.claims[0]
+        else
+            self.claims[1];
+    }
+};
+
+fn indexSeal(fixture: *FairSchedulingFixture) !IndexSeal {
+    const seal = try std.Io.Dir.cwd().readFileAlloc(
+        fixture.io,
+        try std.fmt.allocPrint(fixture.frame, "{s}/seal", .{fixture.path}),
+        fixture.frame,
+        .unlimited,
+    );
+    try std.testing.expectEqual(2 * 65536, seal.len);
+    var result: IndexSeal = .{ .rest = seal, .claims = undefined };
+    for (&result.claims, 0..) |*claim, index| {
+        const offset = IndexSeal.claim_start + index * IndexSeal.claim_stride;
+        const record = seal[offset..][0..IndexSeal.claim_bytes];
+        claim.* = .{
+            .high_water = std.mem.readInt(u64, record[8..16], .little),
+            .serial = std.mem.readInt(u64, record[16..24], .little),
+        };
+        @memset(record, 0);
+    }
+    try std.testing.expect(result.latest().serial > 0);
+    return result;
+}
+
+fn expectSealPreserved(before: IndexSeal, after: IndexSeal) !void {
+    try std.testing.expectEqualSlices(u8, before.rest, after.rest);
+    for (before.claims, after.claims) |old, new| {
+        try std.testing.expect(new.serial >= old.serial);
+        try std.testing.expect(new.high_water >= old.high_water);
+    }
+    try std.testing.expect(after.latest().serial > before.latest().serial);
+    try std.testing.expect(after.latest().high_water > before.latest().high_water);
 }
 
 fn checkUnindexedAudit(fixture: *FairSchedulingFixture) !void {
@@ -4786,11 +5906,12 @@ fn namespaceAuditBytes(fixture: *FairSchedulingFixture) ![32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{
         "owner.lock",
-        "identity",
+        std.fmt.comptimePrint("identity.{d}", .{native.testing.state_format}),
         "state.sqlite",
         "state.sqlite-journal",
         "seal",
-        "seal.next",
+        "state.sqlite-wal",
+        std.fmt.comptimePrint("creating.{d}", .{native.testing.state_format}),
     }) |name| {
         hash.update(name);
         const path = try std.fmt.allocPrint(fixture.frame, "{s}/{s}", .{ fixture.path, name });
@@ -5061,6 +6182,7 @@ const FairSchedulingFixture = struct {
     handlers: native.Registry = undefined,
     grants: [3]native.registry.Grant = undefined,
     profile: native.tasks.Profile = undefined,
+    launch: Launch = .{},
     temporary: std.testing.TmpDir = undefined,
     path_buffer: [4096]u8 = undefined,
     length: usize = undefined,
@@ -5126,20 +6248,29 @@ const FairSchedulingFixture = struct {
     held_cleanup: bool = false,
 
     fn initAssets(self: *@This()) !void {
+        try self.initAssetsWith(FairApplication);
+    }
+
+    fn initAssetsWith(self: *@This(), comptime Program: type) !void {
         FairCapture.preparations = 0;
         FairCapture.acquisitions = 0;
+        FairCapture.gate = .{ .open = .init(true) };
         self.compiled = try protean.compile(
             self.a,
             protean.system(.{
                 .InitialArgs = u32,
                 .Result = u32,
                 .Failure = void,
-                .application = FairApplication,
+                .application = Program,
             }),
         );
         self.compiled_ready = true;
-        self.image = try self.compiled.encode(self.a);
+        self.image = try self.a.alloc(
+            u8,
+            try horos.data.program_image.encodedLength(self.compiled.image()),
+        );
         self.image_ready = true;
+        _ = try horos.data.program_image.encode(self.a, self.compiled.image(), self.image);
         self.admitted = try horos.data.program_image.Admitted.decode(self.a, self.image);
         self.admitted_ready = true;
         self.manifest = try ownerManifest(
@@ -5185,8 +6316,12 @@ const FairSchedulingFixture = struct {
         };
         self.leaf.invoke = null;
         self.leaf.background = true;
+        try self.initHandlersWith(self.leaf);
+    }
+
+    fn initHandlersWith(self: *@This(), first: native.Declaration) !void {
         self.handlers = try native.Registry.init(self.a, &.{
-            self.leaf,
+            first,
             native.question(
                 u32,
                 u32,
@@ -5232,6 +6367,7 @@ const FairSchedulingFixture = struct {
         self.namespace = try native.Namespace.open(self.a, self.io, self.path);
         self.namespace_live = true;
         self.failing = std.testing.FailingAllocator.init(self.a, .{});
+        try self.launch.roots(self.a, self.application.image, &self.profile);
         self.service = try native.tasks.Service(FairTypes).init(
             self.failing.allocator(),
             self.io,
@@ -5343,10 +6479,20 @@ const FairSchedulingFixture = struct {
             self.cancelled.receipt.task,
             "stop",
         );
-        for (0..35) |_| try std.testing.expect(try self.service.pump(self.frame) != .work);
-        try std.testing.expectEqual(1, FairCapture.preparations);
+        var concurrent: usize = 0;
+        for (0..35) |_| switch (try self.service.pump(self.frame)) {
+            .work => |work| {
+                concurrent += 1;
+                try std.testing.expectEqualSlices(u8, &self.queued.receipt.task, &work.task);
+                const reply = try protean.contracts.encodeOwned(u32, self.frame, 98);
+                try self.service.acquire(self.frame, work, reply);
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(1, concurrent);
+        try std.testing.expectEqual(2, FairCapture.preparations);
         try std.testing.expectEqual(
-            0,
+            1,
             try self.namespace.store.capabilityAttempts(self.queued.receipt.task, "fair.leaf.v1"),
         );
     }
@@ -5378,6 +6524,7 @@ const FairSchedulingFixture = struct {
         inline for (.{
             .{ self.finite.receipt.task, .completed },
             .{ self.inbox.receipt.task, .completed },
+            .{ self.queued.receipt.task, .completed },
             .{ self.cancelled.receipt.task, .cancelled },
         }) |expected| {
             var task = try self.service.task(self.frame, expected[0]);
@@ -5426,18 +6573,13 @@ const FairSchedulingFixture = struct {
                 error.StaleOccurrence,
                 self.service.acquire(self.frame, stale, &.{}),
             );
-            try std.testing.expectEqualSlices(u8, &self.held.attempt, &self.service.work.?.attempt);
+            const retained = self.service.attempts.first().?;
+            try std.testing.expectEqualSlices(u8, &self.held.attempt, &retained.attempt);
         }
         _ = try self.service.requestCancel(
             self.frame,
             "cancel-infinite",
             self.infinite.receipt.task,
-            "stop",
-        );
-        _ = try self.service.requestCancel(
-            self.frame,
-            "cancel-queued",
-            self.queued.receipt.task,
             "stop",
         );
         for (0..8) |_| try std.testing.expect(try self.service.pump(self.frame) != .work);
@@ -5461,7 +6603,7 @@ const FairSchedulingFixture = struct {
                 "status",
             ).?.string,
         );
-        try std.testing.expectEqual(1, FairCapture.preparations);
+        try std.testing.expectEqual(2, FairCapture.preparations);
         try std.testing.expectEqual(
             1,
             try self.namespace.store.capabilityAttempts(self.slow.receipt.task, "fair.leaf.v1"),
@@ -5516,9 +6658,9 @@ const FairSchedulingFixture = struct {
         try self.namespace.store.database.exec("PRAGMA query_only=ON;");
         try std.testing.expectError(error.StorageUnavailable, self.service.pump(self.frame));
         try std.testing.expect(self.namespace.store.fenced);
-        try std.testing.expect(self.service.active != null);
+        try std.testing.expect(self.service.residents.active != null);
         try std.testing.expectError(error.StorageUnavailable, self.service.pump(self.frame));
-        try std.testing.expectEqual(1, FairCapture.preparations);
+        try std.testing.expectEqual(2, FairCapture.preparations);
         try self.namespace.store.database.exec("PRAGMA query_only=OFF;");
         // Closing the fenced owner transfers its last receipt with no allocation.
         self.failing.fail_index = self.failing.alloc_index;
@@ -5555,6 +6697,8 @@ const FairSchedulingFixture = struct {
         try std.testing.expect(try self.service.pump(self.frame) == .idle);
     }
     fn deinit(self: *@This()) void {
+        self.failing.fail_index = std.math.maxInt(usize);
+        self.failing.resize_fail_index = std.math.maxInt(usize);
         if (self.recovered_ready) self.recovered.deinit();
         if (self.resumed_second_ready) self.resumed_second.deinit();
         if (self.resumed_first_ready) self.resumed_first.deinit();
@@ -5565,13 +6709,17 @@ const FairSchedulingFixture = struct {
         if (self.live_ready) self.live.deinit();
         if (self.unchanged_slow_ready) self.unchanged_slow.deinit();
         if (self.held_cleanup and self.service_live) {
-            if (self.service.work) |work| expectCleanup(self.service.notSent(self.frame, work));
+            for (0..self.service.attempts.count_max) |_| {
+                const work = self.service.attempts.first() orelse break;
+                expectCleanup(self.service.notSent(self.frame, work));
+            }
         }
         if (self.original_slow_ready) self.original_slow.deinit();
         if (self.still_queued_ready) self.still_queued.deinit();
         if (self.second_turn_ready) self.second_turn.deinit();
         if (self.arena_ready) self.arena.deinit();
         if (self.service_live) expectCleanup(self.service.close(self.a));
+        self.launch.close();
         if (self.namespace_live) expectCleanup(self.namespace.close());
         if (self.path_ready) self.a.free(self.path);
         if (self.temporary_ready) self.temporary.cleanup();
@@ -5719,11 +6867,11 @@ pub const LookupFixture = struct {
         _: []const u8,
         _: []const u8,
         raw: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
         var value = try C.decodeOwned(u32, ctx.allocator, raw);
         defer value.deinit();
-        if (value.value != 99) return error.InvalidCapture;
-        return .{ .reply = try ctx.allocator.dupe(u8, raw), .output_tokens = 7 };
+        if (value.value != 99) return .refused;
+        return .{ .accepted = .{ .reply = try ctx.allocator.dupe(u8, raw), .output_tokens = 7 } };
     }
 };
 
@@ -6061,6 +7209,21 @@ fn finishRetainedPure(
     const worker = try native.testing.Worker.init(a, io);
     defer expectCleanup(worker.deinit(a));
     try worker.start(computation, profile.authority, null);
+    try awaitLookup(io, worker);
+    defer expectCleanup(worker.release());
+    try service.completeWork(frame, computation, worker.result.?);
+}
+
+fn finishRecoveryWorker(
+    a: std.mem.Allocator,
+    io: std.Io,
+    frame: std.mem.Allocator,
+    service: *native.tasks.Service(FairTypes),
+) !void {
+    const computation = (try service.pump(frame)).work;
+    const worker = try native.testing.Worker.init(a, io);
+    defer expectCleanup(worker.deinit(a));
+    try worker.start(computation, service, null);
     try awaitLookup(io, worker);
     defer expectCleanup(worker.release());
     try service.completeWork(frame, computation, worker.result.?);
@@ -8517,6 +9680,8 @@ fn controllerMicroprogress(comptime moving: bool) !void {
     try fixture.deferredPublications();
 }
 
+const microprogress_pace: u64 = 16384;
+
 const ControllerMicroprogressFixture = struct {
     const p = native.placement;
     moving: bool,
@@ -8531,6 +9696,7 @@ const ControllerMicroprogressFixture = struct {
     application: native.discovery.Application = undefined,
     handlers: native.Registry = undefined,
     profile: native.tasks.Profile = undefined,
+    launch: Launch = .{ .selection = .core, .pace = microprogress_pace },
     temporary: std.testing.TmpDir = undefined,
     path_buffer: [4096]u8 = undefined,
     length: usize = undefined,
@@ -8564,6 +9730,7 @@ const ControllerMicroprogressFixture = struct {
     destination: native.Namespace = undefined,
     failing: std.testing.FailingAllocator = undefined,
     destination_profile: native.tasks.Profile = undefined,
+    destination_launch: Launch = .{ .pace = microprogress_pace },
     imported: native.tasks.Service(FairTypes) = undefined,
     restored: protean.contracts.Decoded(native.testing.state.Task) = undefined,
     retry: native.tasks.Admission = undefined,
@@ -8707,6 +9874,7 @@ const ControllerMicroprogressFixture = struct {
     fn initOwner(self: *ControllerMicroprogressFixture) !void {
         self.namespace = try native.Namespace.open(self.a, self.io, self.path);
         self.namespace_live = true;
+        try self.launch.roots(self.a, self.application.image, &self.profile);
         self.service = try native.tasks.Service(FairTypes).init(
             self.a,
             self.io,
@@ -8723,6 +9891,7 @@ const ControllerMicroprogressFixture = struct {
         self.submitted = try self.service.submit(self.frame, "long-controller", 10);
         self.original = try self.service.task(self.frame, self.submitted.receipt.task);
         self.original_live = true;
+        try handRoot(self, self.submitted.receipt.task);
         try std.testing.expectEqual(.progressed, try self.service.pump(self.frame));
         self.partial = try self.service.task(self.frame, self.submitted.receipt.task);
         self.partial_live = true;
@@ -8769,7 +9938,7 @@ const ControllerMicroprogressFixture = struct {
             } else {
                 forged.pending.?.dependencies.items = &.{};
             }
-            try self.namespace.store.putRecord(
+            try self.namespace.store.putTurnRecord(
                 native.testing.state.RootOperation,
                 "root_operation",
                 forged.id,
@@ -8782,7 +9951,7 @@ const ControllerMicroprogressFixture = struct {
                 self.service.exportCheckpoint(self.frame, self.submitted.receipt.task, self.bundle),
             );
             try self.namespace.store.begin();
-            try self.namespace.store.putRecord(
+            try self.namespace.store.putTurnRecord(
                 native.testing.state.RootOperation,
                 "root_operation",
                 self.root_original.id,
@@ -8807,9 +9976,9 @@ const ControllerMicroprogressFixture = struct {
             .namespace = self.destination_identity,
         };
         self.subject = .{ .task = self.submitted.receipt.task };
-        try std.testing.expect(self.service.active == null);
+        try std.testing.expect(self.service.residents.active == null);
         self.compatibility = try self.service.placementCompatibility(self.frame, self.subject);
-        try std.testing.expect(self.service.active == null);
+        try std.testing.expect(self.service.residents.active == null);
         self.resources = try self.profile.resourceIdentity(
             self.frame,
             self.application.image_identity,
@@ -8982,27 +10151,75 @@ const ControllerMicroprogressFixture = struct {
 
     fn retryPublication(self: *ControllerMicroprogressFixture) !void {
         self.retry = try self.imported.submit(self.frame, "retry-cut-publication", 12);
+        try self.handImportedRoot(self.retry.receipt.task);
         try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
-        try std.testing.expect(self.imported.active.?.root_control != null);
-        // Stop at the owner boundary immediately after physical completion. The
-        // next service turn must publish this cut without pumping the command again.
+        try std.testing.expect(self.imported.residents.active.?.root_control != null);
         try self.finishPhysicalCut();
         self.failing.fail_index = self.failing.alloc_index;
         self.failing.resize_fail_index = self.failing.resize_index;
-        try std.testing.expectError(error.OutOfMemory, self.imported.pump(self.frame));
+        try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
         try std.testing.expect(!self.destination.store.fenced);
-        try std.testing.expect(self.imported.active.?.root_cut_ready);
-        try std.testing.expect(self.imported.active.?.root_control != null);
+        const id = self.retry.receipt.task;
+        const refusal = (try rootRow(&self.destination, self.frame, id)).cut.?;
+        try std.testing.expectEqual(.transient, refusal.class.?);
+        try std.testing.expectEqualStrings("OutOfMemory", try refusal.@"error".text());
         self.failing.fail_index = std.math.maxInt(usize);
         self.failing.resize_fail_index = std.math.maxInt(usize);
-        try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
+        for (0..64) |_| {
+            for (self.imported.runnable.items(.until)) |*until| until.* = 0;
+            _ = try self.imported.pump(self.frame);
+            var current = try self.imported.task(self.frame, id);
+            defer current.deinit();
+            if (current.value.execution_revision != 0) break;
+        } else return error.TurnNotSettled;
+        try std.testing.expect((try rootRow(&self.destination, self.frame, id)).cut == null);
         self.retried = try self.imported.task(self.frame, self.retry.receipt.task);
         self.retried_live = true;
         try std.testing.expectEqual(1, self.retried.value.execution_revision);
-        if (self.imported.active) |active| {
+        if (self.imported.residents.active) |active| {
             try std.testing.expect(active.root_control == null);
-            try std.testing.expect(!active.root_cut_ready);
+            try std.testing.expect(!active.driver.root.awaitingPublication());
         }
+    }
+
+    fn lostPublication(self: *ControllerMicroprogressFixture) !void {
+        for (0..256) |_| {
+            if (try self.imported.pump(self.frame) == .idle) break;
+        } else return error.TurnNotSettled;
+        const lost = try self.imported.submit(self.frame, "lost-cut-publication", 12);
+        const id = lost.receipt.task;
+        try self.handImportedRoot(id);
+        try self.finishPhysicalCut();
+        defer evaluator.kosmos_refusals = .{};
+        evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1 };
+        try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
+        try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+        try std.testing.expect(!self.destination.store.fenced);
+        try std.testing.expect(self.imported.residents.active == null);
+        try self.imported.park(self.frame);
+        const row = try rootRow(&self.destination, self.frame, id);
+        try std.testing.expect(row.pending == null);
+        try std.testing.expectEqual(.transient, row.cut.?.class.?);
+        try self.closeDestination();
+        try self.openDestination(self.path, self.destination_profile);
+        var reopened = try self.imported.task(self.frame, id);
+        defer reopened.deinit();
+        try std.testing.expectEqual(0, reopened.value.execution_revision);
+        const revision = reopened.value.revision;
+        _ = try self.imported.resumeTask(self.frame, "lost-cut-resume", id, revision);
+        for (0..64) |_| {
+            var current = try self.imported.task(self.frame, id);
+            defer current.deinit();
+            if (current.value.execution_revision != 0) break;
+            try std.testing.expect(try self.imported.pump(self.frame) != .idle);
+        } else return error.TurnNotSettled;
+        var published = try self.imported.task(self.frame, id);
+        defer published.deinit();
+        const retried = self.retried.value;
+        try std.testing.expectEqual(retried.execution_revision, published.value.execution_revision);
+        try std.testing.expectEqualDeep(retried.checkpoint, published.value.checkpoint);
+        try std.testing.expectEqualDeep(retried.outcome, published.value.outcome);
+        try std.testing.expect(!self.destination.store.fenced);
     }
 
     fn deferredPublications(self: *ControllerMicroprogressFixture) !void {
@@ -9050,15 +10267,15 @@ const ControllerMicroprogressFixture = struct {
         try std.testing.expect(!self.destination.store.fenced);
     }
 
+    fn handImportedRoot(self: *ControllerMicroprogressFixture, task: [16]u8) !void {
+        try handTurn(&self.imported, &self.destination, self.frame, task);
+    }
+
     fn finishPhysicalCut(self: *ControllerMicroprogressFixture) !void {
-        try std.testing.expect(!self.imported.active.?.root_cut_ready);
-        while (!self.imported.active.?.root_cut_ready) {
-            var progress = try self.imported.active.?.driver.pump(65536);
-            defer progress.deinit();
-            if (progress == .suspended) continue;
-            try std.testing.expect(progress == .event and progress.event.value == .cut);
-            self.imported.active.?.root_cut_ready = true;
-        }
+        const root = self.imported.residents.active.?.driver.root;
+        try std.testing.expect(!root.awaitingPublication());
+        try self.launch.witness().finishCut(root);
+        try std.testing.expect(root.awaitingPublication());
     }
 
     fn closeDestination(self: *ControllerMicroprogressFixture) !void {
@@ -9115,19 +10332,15 @@ const ControllerMicroprogressFixture = struct {
     }
 
     fn deferPhysicalPublication(self: *ControllerMicroprogressFixture, task: [16]u8) !void {
-        while (self.imported.active == null or !std.meta.eql(
-            self.imported.active.?.task,
-            task,
-        ) or self.imported.active.?.root_control == null) {
+        for (0..1024) |_| {
+            if (self.imported.residents.active) |active|
+                if (active.subject == .root and contracts.eql(active.task, task)) {
+                    if (active.root_control != null) break;
+                    try self.handImportedRoot(task);
+                };
             try std.testing.expectEqual(.progressed, try self.imported.pump(self.frame));
-        }
+        } else return error.TestUnexpectedResult;
         try self.finishPhysicalCut();
-        self.failing.fail_index = self.failing.alloc_index;
-        self.failing.resize_fail_index = self.failing.resize_index;
-        try std.testing.expectError(error.OutOfMemory, self.imported.pump(self.frame));
-        try std.testing.expect(!self.destination.store.fenced);
-        self.failing.fail_index = std.math.maxInt(usize);
-        self.failing.resize_fail_index = std.math.maxInt(usize);
     }
 
     fn transferDeferred(
@@ -9259,14 +10472,18 @@ const ControllerMicroprogressFixture = struct {
     }
 
     fn deinit(self: *ControllerMicroprogressFixture) void {
+        self.failing.fail_index = std.math.maxInt(usize);
+        self.failing.resize_fail_index = std.math.maxInt(usize);
         if (self.retried_live) self.retried.deinit();
         if (self.restored_live) self.restored.deinit();
         if (self.imported_live) expectCleanup(self.imported.close(self.frame));
+        self.destination_launch.close();
         if (self.destination_live) expectCleanup(self.destination.close());
         if (self.root_record_live) self.root_record.deinit();
         if (self.partial_live) self.partial.deinit();
         if (self.original_live) self.original.deinit();
         if (self.service_live) expectCleanup(self.service.close(self.frame));
+        self.launch.close();
         if (self.namespace_live) expectCleanup(self.namespace.close());
         if (self.temporary_live) self.temporary.cleanup();
         if (self.handlers_live) self.handlers.deinit();
@@ -9275,6 +10492,221 @@ const ControllerMicroprogressFixture = struct {
         if (self.arena_live) self.arena.deinit();
     }
 };
+
+fn law(outcome: anyerror!void) anyerror!void {
+    outcome catch |err| {
+        std.debug.print("law failed with error.{s}\n", .{@errorName(err)});
+        return err;
+    };
+}
+
+fn fairOccurrence(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+) !native.testing.occurrence.Occurrence {
+    var saved = try fixture.service.task(fixture.frame, id);
+    defer saved.deinit();
+    const current = saved.value.current_occurrence orelse return error.MissingOccurrence;
+    return fairOccurrenceRecord(fixture, id, current);
+}
+
+fn fairOccurrenceRecord(
+    fixture: *FairSchedulingFixture,
+    id: [16]u8,
+    occurrence_id: [32]u8,
+) !native.testing.occurrence.Occurrence {
+    const bytes = (try fixture.namespace.store.recordBytes(
+        fixture.frame,
+        "occurrence",
+        occurrence_id,
+        id,
+    )) orelse return error.MissingOccurrence;
+    return (try protean.contracts.decodeOwned(
+        native.testing.occurrence.Occurrence,
+        fixture.frame,
+        bytes,
+    )).value;
+}
+
+fn handRoot(fixture: *ControllerMicroprogressFixture, id: [16]u8) !void {
+    try handTurn(&fixture.service, &fixture.namespace, fixture.frame, id);
+}
+
+pub fn handTurn(
+    service: anytype,
+    namespace: *native.Namespace,
+    frame: std.mem.Allocator,
+    id: [16]u8,
+) !void {
+    var saved = try service.task(frame, id);
+    defer saved.deinit();
+    try std.testing.expect(saved.value.current_occurrence == null);
+    try std.testing.expect(saved.value.cancellation == null);
+    if (service.residents.active) |previous| {
+        try previous.driver.retire();
+        try previous.driver.destroy();
+        service.residents.active = null;
+    }
+    const checkpoint = try namespace.store.object(frame, saved.value.checkpoint, null);
+    const root = try service.roots.start(
+        service.allocator,
+        id,
+        .{ .state = checkpoint },
+        service.execution(.{ .task = id }, saved.value.execution_revision + 1),
+    );
+    const control: protocol.Control =
+        if (saved.value.outcome_kind == .yielded) .resume_yield else .none;
+    const request = native.testing.root_turns.request(control, false);
+    try root.begin(request);
+    var custody: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&id, &custody, .{});
+    const suspension = try (try root.retainTurn(service.allocator, .{
+        .execution = native.testing.state.controllerExecutionIdentity(id),
+        .custody = custody,
+        .publication = .{
+            .digest = saved.value.checkpoint.digest,
+            .bytes = saved.value.checkpoint.bytes,
+        },
+    })).value(root);
+    defer suspension.deinit(service.allocator);
+    service.residents.active = .{
+        .task = id,
+        .execution_revision = saved.value.execution_revision,
+        .realization_revision = saved.value.realization_revision,
+        .driver = .{ .root = root },
+        .root_control = try protean.contracts.encodeOwned(
+            protocol.Control,
+            service.allocator,
+            control,
+        ),
+        .root_quantum = request.quantum,
+    };
+}
+
+fn rootPending(namespace: *native.Namespace, frame: std.mem.Allocator, id: [16]u8) !bool {
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const bytes = (try namespace.store.recordBytes(frame, "root_operation", identity, id)) orelse
+        return false;
+    const saved =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, frame, bytes);
+    return saved.value.pending != null;
+}
+
+fn legacyOwner(fixture: *ControllerMicroprogressFixture) !void {
+    try fixture.initImageWithLength(law_image_length);
+    try fixture.initApplication();
+    try fixture.initPaths();
+    try fixture.initOwner();
+    try std.testing.expectEqual(.core, fixture.launch.witness().realization());
+}
+
+fn legacyPark(fixture: *ControllerMicroprogressFixture) ![16]u8 {
+    fixture.submitted = try fixture.service.submit(fixture.frame, "legacy-operation", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(fixture, id);
+    try std.testing.expectEqual(.progressed, try fixture.service.pump(fixture.frame));
+    try std.testing.expect(fixture.service.residents.active.?.root_control != null);
+    try fixture.service.park(fixture.frame);
+    var parked = try fixture.service.task(fixture.frame, id);
+    defer parked.deinit();
+    try std.testing.expectEqual(0, parked.value.execution_revision);
+    try std.testing.expect(try rootPending(&fixture.namespace, fixture.frame, id));
+    return id;
+}
+
+test "read-only namespace distinguishes a null pair from a missing field" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    try legacyOwner(&fixture);
+    const task = try legacyPark(&fixture);
+    const a = fixture.frame;
+    try fixture.service.close(a);
+    fixture.service_live = false;
+    const store = &fixture.namespace.store;
+    const image = fixture.application.image_identity;
+    _ = try store.auditRetention(fixture.handlers, image);
+    const State = native.testing.state;
+    const row = try rootRow(&fixture.namespace, a, task);
+    const pending = row.pending.?;
+    try std.testing.expect(pending.pair == null);
+    const full = try contracts.encodeOwned(State.RootOperation, a, row);
+    const turn = try contracts.encodeOwned(State.OuterOperation, a, pending);
+    const prior = try std.mem.replaceOwned(u8, a, full, turn, turn[0 .. turn.len - 1]);
+    try std.testing.expectEqual(full.len, prior.len + 1);
+    const digest = native.testing.digest(full);
+    {
+        try store.begin();
+        defer store.rollback();
+        const body = try store.putObject(prior);
+        try store.database.run(
+            "INSERT INTO dependencies SELECT ?,?,child,child_bytes " ++
+                "FROM dependencies WHERE parent=?",
+            &.{
+                .{ .blob = &body.digest },
+                .{ .integer = @intCast(body.bytes) },
+                .{ .blob = &digest },
+            },
+        );
+        try store.database.run("UPDATE records SET body=? WHERE body=?", &.{
+            .{ .blob = &body.digest }, .{ .blob = &digest },
+        });
+        try std.testing.expectEqual(1, try store.database.changes());
+        try std.testing.expectError(error.Truncated, store.auditRetention(fixture.handlers, image));
+        try std.testing.expect(store.fenced);
+    }
+    try fixture.namespace.close();
+    fixture.namespace_live = false;
+    fixture.namespace = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_live = true;
+    _ = try fixture.namespace.store.auditRetention(fixture.handlers, image);
+    try std.testing.expectEqualDeep(row, try rootRow(&fixture.namespace, a, task));
+}
+
+fn rootRow(
+    namespace: *native.Namespace,
+    frame: std.mem.Allocator,
+    id: [16]u8,
+) !native.testing.state.RootOperation {
+    const identity = native.testing.state.controllerExecutionIdentity(id);
+    const bytes = (try namespace.store.recordBytes(frame, "root_operation", identity, id)).?;
+    const saved =
+        try protean.contracts.decodeOwned(native.testing.state.RootOperation, frame, bytes);
+    return saved.value;
+}
+
+fn injectedFired() u32 {
+    return evaluator.refusals.fired + evaluator.kosmos_refusals.fired;
+}
+
+fn clearInjections() void {
+    evaluator.refusals = .{};
+    evaluator.kosmos_refusals = .{};
+    evaluator.outcomes = .{};
+}
+
+fn peerService(fixture: anytype) !native.tasks.Service(FairTypes) {
+    return try native.tasks.Service(FairTypes).init(
+        fixture.a,
+        fixture.io,
+        &fixture.namespace,
+        fixture.assets,
+        &fixture.application,
+        fixture.handlers,
+        fixture.profile,
+    );
+}
+
+var refusal_fault: struct { transition: []const u8 = "", fired: u32 = 0 } = .{};
+
+fn failRefusalTransition(
+    _: *@FieldType(native.Namespace, "store"),
+    transition: []const u8,
+) !void {
+    if (injectedFired() == 0 or refusal_fault.fired != 0) return;
+    if (!std.mem.eql(u8, transition, refusal_fault.transition)) return;
+    refusal_fault.fired += 1;
+    return error.InjectedFault;
+}
 
 const ImageIdentityOwner = struct {
     image: []u8,
@@ -9534,4 +10966,241 @@ fn admitImageIdentity(a: std.mem.Allocator, owner: *ImageIdentityOwner) !void {
     defer frame.deinit();
     try owner.admit(a, frame.allocator());
     owner.deinit();
+}
+test "a write-protected checkpointed namespace audits through read-only access" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    var buffer: [4096]u8 = undefined;
+    const length = try temporary.dir.realPath(io, &buffer);
+    const path = try std.fmt.allocPrint(a, "{s}/protected", .{buffer[0..length]});
+    defer a.free(path);
+    var owner = try native.Namespace.open(a, io, path);
+    try owner.store.begin();
+    try owner.commit("before-protection");
+    try owner.database.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    try owner.close();
+    var dir = try temporary.dir.openDir(io, "protected", .{});
+    defer dir.close(io);
+    try dir.deleteFile(io, "state.sqlite-wal");
+    try dir.setFilePermissions(io, "state.sqlite", .fromMode(0o400), .{});
+    var handlers = try native.Registry.init(a, &.{});
+    defer handlers.deinit();
+    const report = try native.Namespace.audit(a, io, path, handlers, null);
+    try std.testing.expectEqual(0, report.tasks);
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "state.sqlite-wal", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "state.sqlite-shm", .{}));
+}
+
+test "T-m6 reaped endActive outside refuseCut fences namespace storage" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    _ = try fixture.service.submit(fixture.frame, "e4-reap-fence", 10);
+    _ = try fixture.service.pump(fixture.frame);
+    try std.testing.expect(fixture.service.residents.active != null);
+    evaluator.teardown_faults = .{ .times = 1 };
+    defer evaluator.teardown_faults = .{};
+    const ended = fixture.service.park(fixture.frame);
+    try std.testing.expect(std.meta.isError(ended));
+    try std.testing.expect(fixture.namespace.store.fenced);
+    const reaper = fixture.service.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}
+
+test "worker start rejects stale dispatch after a peer's earlier resume" {
+    try BlockedDispatch.run(.{});
+}
+
+test "worker start rejects stale entries and honors an explicit resume" {
+    try BlockedDispatch.run(.{ .paired = false });
+    try BlockedDispatch.run(.{ .reverse = true, .probe = false });
+}
+
+const BlockedDispatch = struct {
+    const Service = native.tasks.Service(T);
+    threadlocal var preparations: usize = 0;
+
+    paired: bool = true,
+    reverse: bool = false,
+    probe: bool = true,
+    resume_first: bool = false,
+
+    fn prepare(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+        preparations += 1;
+        if (preparations == 1) return error.Capacity;
+        return CapturingIncrement.prepare(ctx, payload);
+    }
+
+    fn run(options: BlockedDispatch) !void {
+        const a = std.testing.allocator;
+        var compiled = try protean.compile(a, protean.system(.{
+            .InitialArgs = T.Input,
+            .Result = T.Output,
+            .Failure = T.Failure,
+            .application = Application,
+        }));
+        defer compiled.deinit();
+        const image = try a.alloc(u8, try horos.data.program_image.encodedLength(compiled.image()));
+        defer a.free(image);
+        _ = try horos.data.program_image.encode(a, compiled.image(), image);
+        var f: OwnerRecoveryFixture = .{ .captured = true, .image = image };
+        defer f.deinit();
+        try f.initAssets();
+        try f.initHandlers();
+        var entries = f.handlers.entries[0..f.grants.len].*;
+        const leaf = &entries[0].declaration;
+        try std.testing.expectEqualStrings("task-owner.increment.v1", leaf.identity);
+        try std.testing.expect(!leaf.inference);
+        preparations = 0;
+        leaf.capture.?.prepare = prepare;
+        f.handlers.entries = &entries;
+        try f.initProfile();
+        try f.initOwner();
+        var peer = if (options.paired) try Service.init(
+            a,
+            f.io,
+            &f.namespace,
+            f.assets,
+            &f.application,
+            f.handlers,
+            f.profile,
+        ) else null;
+        defer if (peer) |*service| expectCleanup(service.close(f.frame));
+        const other = if (peer) |*service| service else &f.service;
+        const first = if (options.reverse) other else &f.service;
+        const second = if (options.reverse) &f.service else other;
+        try options.exercise(&f, first, second);
+    }
+
+    fn withoutWork(service: *Service, frame: std.mem.Allocator) !native.tasks.Step {
+        const step = try service.pump(frame);
+        if (step != .work) return step;
+        try service.notSent(frame, step.work);
+        return error.DispatchWithoutFreshResume;
+    }
+
+    fn exercise(
+        options: BlockedDispatch,
+        f: *OwnerRecoveryFixture,
+        first: *Service,
+        second: *Service,
+    ) !void {
+        const frame = f.frame;
+        const id = (try first.submit(frame, "submit", 20)).receipt.task;
+        const ready = for (0..32) |_| {
+            const task = (try first.task(frame, id)).value;
+            if (task.current_occurrence != null) break task;
+            _ = try withoutWork(first, frame);
+        } else return error.MissingOccurrence;
+        const occurrence = ready.current_occurrence.?;
+        try std.testing.expect((try f.occurrenceRecord(id, occurrence)).state == .ready);
+        if (options.paired) _ = try second.resumeTask(frame, "early", id, ready.revision);
+        try std.testing.expectEqual(.waiting, try withoutWork(first, frame));
+        const blocked = (try second.task(frame, id)).value;
+        try std.testing.expect(blocked.schedule == .parked and blocked.blocker == .capacity);
+        try std.testing.expectEqual(.blocked, try first.status(frame, blocked));
+        try std.testing.expectEqual(.blocked, try second.status(frame, blocked));
+        if (options.probe) {
+            _ = try withoutWork(second, frame);
+            const after = (try second.task(frame, id)).value;
+            try std.testing.expectEqualDeep(blocked, after);
+            try std.testing.expectEqual(.blocked, try second.status(frame, after));
+        }
+        try std.testing.expectEqual(1, preparations);
+        try std.testing.expect((try f.occurrenceRecord(id, occurrence)).state == .ready);
+        const retry = if (options.resume_first) first else second;
+        _ = try retry.resumeTask(frame, "fresh", id, blocked.revision);
+        const step = try retry.pump(frame);
+        try std.testing.expect(step == .work);
+        defer expectCleanup(retry.notSent(frame, step.work));
+        try std.testing.expectEqualDeep(occurrence, step.work.occurrence);
+        try std.testing.expectEqualStrings("increment:20", step.work.prepared.?);
+        try std.testing.expectEqual(2, preparations);
+    }
+};
+
+const RecoveryEpoch = struct {
+    table: std.Io.VTable = undefined,
+
+    threadlocal var next: ?[32]u8 = null;
+
+    fn draw(userdata: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+        if (next) |id| {
+            if (bytes.len == id.len) {
+                @memcpy(bytes, &id);
+                next = null;
+                return;
+            }
+        }
+        return std.testing.io.vtable.randomSecure(userdata, bytes);
+    }
+
+    fn open(
+        self: *RecoveryEpoch,
+        fixture: *PureRecoveryFixture,
+        epoch: [32]u8,
+        profile: native.tasks.Profile,
+    ) !native.tasks.Service(FairTypes) {
+        var io = fixture.io;
+        self.table = io.vtable.*;
+        io.vtable = &self.table;
+        self.table.randomSecure = draw;
+        defer self.table.randomSecure = fixture.io.vtable.randomSecure;
+        next = epoch;
+        defer next = null;
+        var service = try native.tasks.Service(FairTypes).init(
+            fixture.a,
+            io,
+            &fixture.namespace,
+            fixture.assets,
+            &fixture.application,
+            fixture.handlers,
+            profile,
+        );
+        errdefer expectCleanup(service.close(fixture.frame));
+        try std.testing.expect(next == null);
+        return service;
+    }
+};
+
+test "root cut refusal: E18 F32 refuseCut failure after discard with live_drop fences namespace" {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    service.roots.pace(1);
+    fixture.submitted = try service.submit(frame, "e18-f32-root", 10);
+    const id = fixture.submitted.receipt.task;
+    try handRoot(&fixture, id);
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expect(!try rootPending(&fixture.namespace, frame, id));
+    const armed_key = service.residents.active.?.driver.custodyKey() orelse
+        return error.MissingKey;
+    evaluator.kosmos_refusals = .{ .err = error.OutOfMemory, .times = 1, .site = .pump };
+    try std.testing.expectEqual(.progressed, try service.pump(frame));
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    clearInjections();
+    const live_drop = service.residents.active.?.driver.root.droppedOmission() orelse
+        return error.MissingDroppedReport;
+    try std.testing.expect(contracts.eql(armed_key, live_drop.dropped.?.key));
+    try std.testing.expect(live_drop.dropped.?.bytes > 0);
+    try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = id }));
+    evaluator.kosmos_refusals = .{ .err = error.Busy, .times = 1, .site = .pump };
+    refusal_fault = .{ .transition = "controller.cut-refused" };
+    defer refusal_fault = .{};
+    fixture.namespace.store.observe_transition = failRefusalTransition;
+    defer fixture.namespace.store.observe_transition = null;
+    try std.testing.expectError(error.InjectedFault, service.pump(frame));
+    try std.testing.expectEqual(@as(u32, 1), refusal_fault.fired);
+    try std.testing.expectEqual(@as(u32, 1), injectedFired());
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try std.testing.expect(service.residents.active == null);
+    try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(.{ .task = id }));
 }
