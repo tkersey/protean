@@ -31,7 +31,7 @@ fn F(comptime Input: type, comptime Output: type) type {
     return *const a.Function(a.Signature(a.Shape(Input).contract.product, a.Shape(Output)));
 }
 const Branch = a.Body(native.Fields(&.{}, &.{}));
-const Emit = struct {
+pub const Emit = struct {
     c: *a.Context,
     unit: *const a.Schema(a.Shape(void)),
     integer: *const a.Schema(a.Shape(u64)),
@@ -80,7 +80,14 @@ const Emit = struct {
     }
 };
 
-fn counter(
+pub const line_feed: u8 = 10;
+pub const ordinary_bytes = class: {
+    var bytes: [32]u8 = @splat(0xff);
+    bytes[line_feed >> 3] &= ~(@as(u8, 1) << (line_feed & 7));
+    break :class bytes;
+};
+
+pub fn counter(
     e: Emit,
 ) !F(struct { bytes: contracts.Bytes(chunk_bytes), index: u64, count: u64 }, u64) {
     const c = e.c;
@@ -93,91 +100,28 @@ fn counter(
     const value = try body.parameter("bytes");
     const index = try body.parameter("index");
     const count = try body.parameter("count");
-    const active = try body.branch();
+    const size = try body.blobLength(value);
+    const Class = contracts.Bytes(ordinary_bytes.len);
+    const class = try a.interop.encodedLiteral(c, try c.schema(Class), try contracts.encodeOwned(
+        Class,
+        a.interop.builder(c).allocator(),
+        .{ .bytes = &ordinary_bytes },
+    ));
+    const found = try body.blobSpan(value, index, size, class);
+    const newline = try body.branch();
     const ended = try body.branch();
-    const byte = try active.blobByte(value, index);
-    const missing = try active.caseOf(byte, "none");
-    const present = try active.caseOf(byte, "some");
-    const some = present.body();
-    const next = try e.add(some, index, try some.constant(u64, 1));
-    const newline = try some.branch();
-    const ordinary = try some.branch();
-    const yes = try newline.call(function, .{
+    const counted = try newline.call(function, .{
         .bytes = value,
-        .index = next,
+        .index = try e.add(newline, found, try newline.constant(u64, 1)),
         .count = try e.add(newline, count, try newline.constant(u64, 1)),
     });
-    const no = try ordinary.call(function, .{ .bytes = value, .index = next, .count = count });
-    const counted = try some.conditional(
-        try some.equal(present.payload(), try some.constant(u8, 10)),
-        try newline.ret(yes),
-        try ordinary.ret(no),
-    );
-    const selected = try active.match(byte, .{
-        .none = try missing.fail(e.integer, try missing.body().constant(void, {})),
-        .some = try present.ret(counted),
-    });
     try c.define(
         function,
         try body.ret(
             try body.conditional(
-                try body.less(index, try body.blobLength(value)),
-                try active.ret(selected),
+                try body.less(found, size),
+                try newline.ret(counted),
                 try ended.ret(count),
-            ),
-        ),
-    );
-    return function;
-}
-
-fn versionEquality(e: Emit) !F(struct { left: [32]u8, right: [32]u8, index: u64 }, bool) {
-    const c = e.c;
-    const version = try e.c.schema([32]u8);
-    const boolean = try c.schema(bool);
-    const function = try c.function("compare versions", .{
-        .left = version,
-        .right = version,
-        .index = e.integer,
-    }, boolean, &.{});
-    const body = try c.body(function);
-    const left = try body.parameter("left");
-    const right = try body.parameter("right");
-    const index = try body.parameter("index");
-    const active = try body.branch();
-    const ended = try body.branch();
-    const l = try active.sequenceGet(left, index);
-    const l_none = try active.caseOf(l, "none");
-    const l_some = try active.caseOf(l, "some");
-    const r = try l_some.body().sequenceGet(right, index);
-    const r_none = try l_some.body().caseOf(r, "none");
-    const r_some = try l_some.body().caseOf(r, "some");
-    const equal = try r_some.body().branch();
-    const different = try r_some.body().branch();
-    const next = try equal.call(function, .{
-        .left = left,
-        .right = right,
-        .index = try e.add(equal, index, try equal.constant(u64, 1)),
-    });
-    const compared = try r_some.body().conditional(
-        try r_some.body().equal(l_some.payload(), r_some.payload()),
-        try equal.ret(next),
-        try different.ret(try different.constant(bool, false)),
-    );
-    const right_match = try l_some.body().match(r, .{
-        .none = try r_none.fail(boolean, try r_none.body().constant(void, {})),
-        .some = try r_some.ret(compared),
-    });
-    const left_match = try active.match(l, .{
-        .none = try l_none.fail(boolean, try l_none.body().constant(void, {})),
-        .some = try l_some.ret(right_match),
-    });
-    try c.define(
-        function,
-        try body.ret(
-            try body.conditional(
-                try body.less(index, try body.constant(u64, 32)),
-                try active.ret(left_match),
-                try ended.ret(try ended.constant(bool, true)),
             ),
         ),
     );
@@ -192,7 +136,6 @@ fn fold(e: Emit, read: anytype) !F(struct { subject: Subject, offset: u64, lines
         .lines = e.integer,
     }, try e.c.schema(Result), &.{read});
     const count = try counter(e);
-    const versions = try versionEquality(e);
     const body = try c.body(function);
     const subject = try body.parameter("subject");
     const offset = try body.parameter("offset");
@@ -206,7 +149,6 @@ fn fold(e: Emit, read: anytype) !F(struct { subject: Subject, offset: u64, lines
     const chunk = try body.caseOf(reply, "chunk");
     const result = try chunkResult(e, .{
         .chunk = chunk,
-        .versions = versions,
         .subject = subject,
         .offset = offset,
         .count = count,
@@ -288,11 +230,10 @@ fn chunkResult(e: Emit, s: anytype) !V(Result) {
     var guards: std.ArrayList(Emit.Guard) = .empty;
     defer guards.deinit(a.interop.builder(e.c).allocator());
     const value = s.chunk.payload();
-    const same_version = try work.call(s.versions, .{
-        .left = try work.field(value, "version"),
-        .right = try work.field(s.subject, "version"),
-        .index = try work.constant(u64, 0),
-    });
+    const same_version = try work.equal(
+        try work.field(value, "version"),
+        try work.field(s.subject, "version"),
+    );
     try e.guard(&work, &guards, same_version, true);
     try e.guard(&work, &guards, try work.equal(try work.field(value, "offset"), s.offset), true);
     const content = try work.field(value, "bytes");
