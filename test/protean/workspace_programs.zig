@@ -1049,7 +1049,7 @@ fn expectWorkInputHistoryBound(
     try store.begin();
     defer store.rollback();
     work.value.inputs.items = inputs;
-    try store.putRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
     try rewriteWorkInputs(store, a, task, work_id, inputs, extra);
     try std.testing.expectError(
         error.InvalidArchive,
@@ -1080,7 +1080,7 @@ fn expectWorkInputProvenanceBound(
     defer store.rollback();
     const replacement = try store.putObject(artifact_bytes);
     work.value.input_value = replacement;
-    try store.putRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work_id, task, work.value);
     try rewriteInputProvenanceEvents(store, a, task, work_id, replacement);
     try std.testing.expectError(
         error.InvalidArchive,
@@ -1117,7 +1117,7 @@ fn expectWorkCancellationReasonBound(
     defer store.rollback();
     var forged = child;
     forged.checkpoint = try store.putObject(try data.state_image.emit(a, graph.state));
-    try store.putRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", child.id, child.task, forged);
     try rewriteCancellationCheckpoint(store, a, child, forged.checkpoint);
     // Native reason, command, event control facts and operation identity stay
     // unchanged; only the kernel checkpoint and its content references differ.
@@ -4712,6 +4712,14 @@ test "workspace commands reuse worker runtime validation across realization, sta
     try withContextOwner(workerValidationReuse);
 }
 
+test "workspace commands share a worker's durable validation with the owner's checks" {
+    try withContextOwner(durableValidationSharing);
+}
+
+test "workspace commands build a validated plan in the worker while another subject runs" {
+    try withContextOwner(heldWorkerPlan);
+}
+
 fn planBuilds(service: anytype) u64 {
     return kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.builds;
 }
@@ -4800,6 +4808,14 @@ fn peerProceeds(service: anytype, a: std.mem.Allocator) !void {
         if (step == .work) return error.PeerNeedsWorker;
     }
     return error.PeerDidNotProceed;
+}
+
+test "workspace commands reject a held switch once when a fence lands and then run fenced" {
+    try withContextOwner(heldFencedSwitch);
+}
+
+test "workspace commands arm the first turn after a switch on the target pair" {
+    try withContextOwner(switchedTurnArmed);
 }
 
 const Validated = struct { task: [16]u8, program: [32]u8, runtime: contracts.workspace.Ref };
@@ -5005,6 +5021,10 @@ fn packagedReturnAfterRevocation(fixture: anytype) !void {
     const returned = (try service.workspaceWork(a, validated.task, work.id)).value;
     try std.testing.expectEqual(null, returned.runtime);
     try std.testing.expect(returned.realization_revision > derived.realization_revision);
+}
+
+test "workspace commands return a derived runtime's work to packaged after revocation" {
+    try withContextOwner(packagedReturnAfterRevocation);
 }
 
 fn cancelledAfterRevocation(fixture: anytype) !void {
@@ -5230,6 +5250,128 @@ fn expectRevokedUse(
     );
 }
 
+fn authoredAfterRevocation(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "revoked-authored-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const work = try startedWork(service, a, task, start, "revoked-authored-start");
+    const held = try startedWork(service, a, task, start, "revoked-authored-held");
+    try parkAtOuterOperation(service, a, task, held);
+    try service.park(a);
+    service.profile.semantic_construction = null;
+    service.checked_workspace_runtimes.clearRetainingCapacity();
+    const replayed = try service.workspaceCommand(a, "revoked-authored-start", task, start);
+    try std.testing.expectEqual(.observed, replayed.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, replayed.observation_json.bytes, "\"replayed\":true") != null,
+    );
+    const current = (try service.workspaceWork(a, task, work)).value;
+    var command = try switchCommand(a, current, start.work.start.runtime.selected);
+    command.runtime = .{ .packaged = .{} };
+    const refused =
+        try service.workspaceCommand(a, "revoked-authored-return", task, .{ .work = .{
+            .realize = command,
+        } });
+    try std.testing.expectEqual(.rejected, refused.disposition);
+    try std.testing.expectEqualStrings(
+        "{\"error\":\"IncompatibleRuntime\"}",
+        refused.observation_json.bytes,
+    );
+    for ([_][32]u8{ work, held }) |id| {
+        try cancelRevoked(service, a, task, id);
+        const ended = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+        try std.testing.expectEqual(null, ended.outer_operation);
+        try std.testing.expect(!holdsTurn(service, task, id));
+    }
+    try service.validateWorkspace(a, task);
+}
+
+fn authoredWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "authored-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const whole = try startedWork(service, a, task, start, "authored-whole");
+    const sliced = try startedWork(service, a, task, start, "authored-sliced");
+    const parked = try startedWork(service, a, task, start, "authored-parked");
+    const cancelled = try startedWork(service, a, task, start, "authored-cancelled");
+    const finished = try pumpFinished(service, a, task, whole, 1048576);
+    try parkAtOuterOperation(service, a, task, parked);
+    try service.park(a);
+    const slices = try pumpFinished(service, a, task, sliced, 256);
+    try std.testing.expect(slices.pumps > finished.pumps);
+    try expectSameRun(finished.work, slices.work);
+    try expectSameRun(finished.work, (try pumpFinished(service, a, task, parked, 1048576)).work);
+    try cancelRevoked(service, a, task, cancelled);
+    const ended = (try service.workspaceWork(a, task, cancelled)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try expectSpinRefused(service, a, authored);
+}
+
+fn spin(b: *source.Builder) !source.Module {
+    const u = try b.scalar(u64);
+    const recur = try b.declare(&.{u}, u, &.{}, &.{});
+    const entry = try b.declare(&.{u}, u, &.{}, &.{});
+    const again = try b.reference(b.parameter(recur, 0));
+    try b.define(recur, try b.term(.{ .call = .{ .function = recur, .arguments = &.{again} } }));
+    const start = try b.reference(b.parameter(entry, 0));
+    try b.define(entry, try b.term(.{ .call = .{ .function = recur, .arguments = &.{start} } }));
+    return b.module(entry, try b.scalar(void));
+}
+
+fn expectSpinRefused(service: anytype, a: std.mem.Allocator, authored: []const u8) !void {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    var lowered = try horos.source.lower(a, try spin(&builder));
+    defer lowered.deinit();
+    const image = try a.alloc(u8, try data.program_image.encodedLength(lowered.image()));
+    _ = try data.program_image.encode(a, lowered.image(), image);
+    const package = service.roots.host();
+    const host = native.kosmos.recordingHost(package);
+    const runtime = try host.admitRuntime(a, authored, native.testing.digest(authored));
+    defer support.expectCleanup(host.releaseRuntime(runtime));
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const driver = try native.evaluator.Driver.openSelected(
+        a,
+        package,
+        .of(image),
+        .{ .initial_args = input },
+        runtime,
+        .reference,
+    );
+    defer support.expectCleanup(driver.destroy());
+    for (0..2) |_|
+        try std.testing.expectError(error.Limit, driver.drive(a, .none, std.math.maxInt(u64)));
+    _ = try (try driver.beginAdvance(.none, std.math.maxInt(u64))).value(driver);
+    for (0..4) |_| {
+        const pumped = try driver.pump(native.evaluator.root_base_quantum);
+        try std.testing.expect(try pumped.value(driver) == .suspended);
+    }
+    try driver.discard();
+}
+
 fn startedWork(
     service: anytype,
     a: std.mem.Allocator,
@@ -5277,12 +5419,644 @@ fn expectSameRun(expected: native.workspace.Work, actual: native.workspace.Work)
     try std.testing.expectEqual(expected.guest_work, actual.guest_work);
 }
 
+fn checkWorkCancellation(fixture: anytype, mode: CleanupRuntime) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try cleanupRuntime(service, a, mode);
+    try validatedPolicy(service, native.testing.digest(authored));
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile.* = profile;
+    }
+    const subject = try s6cFenceWorkSubject(fixture, .sliced, authored);
+    const task = subject.task;
+    const id = subject.work;
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(before.runtime != null and !before.terminal());
+    try exportGuestWorkspace(service, a, task);
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "cancel");
+    const after = for (0..16) |step| {
+        const row = (try service.workspaceWork(a, task, id)).value;
+        if (row.outer_operation == null or row.blocker != null) break row;
+        const op = try std.fmt.allocPrint(a, "finish-cancel-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+    } else return error.CancellationDidNotSettle;
+    try exportGuestWorkspace(service, a, task);
+    const reason = after.cancellation orelse return error.LostCancellation;
+    try std.testing.expectEqualStrings("stop", reason.bytes);
+    try std.testing.expectEqual(!mode.refuses(), after.cancellation_applied);
+    if (!mode.refuses()) return std.testing.expectEqual(.cancelled, after.outcome_kind);
+    try std.testing.expectEqual(.publication_refused, after.blocker);
+    const refused = after.cut orelse return error.MissingCancellationRefusal;
+    try std.testing.expect(refused.cancel);
+    try std.testing.expectEqualDeep(before.checkpoint, after.checkpoint);
+    try std.testing.expectEqualDeep(before.outcome, after.outcome);
+    try std.testing.expectEqual(before.outcome_kind, after.outcome_kind);
+    try std.testing.expectEqual(before.guest_work, after.guest_work);
+}
+
+test "workspace commands block an authored work whose cut is refused" {
+    try withContextOwner(refusedWork);
+}
+
+fn expectPublicationRefused(reply: anytype) !void {
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const observation = reply.observation_json.bytes;
+    try std.testing.expect(std.mem.indexOf(u8, observation, "PublicationRefused") != null);
+}
+
+fn refusedWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "refused-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "refused-sliced");
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = std.math.maxInt(u32) };
+    var work = (try service.workspaceWork(a, task, id)).value;
+    for (0..1 << 14) |pumps| {
+        if (work.blocker == .publication_refused) break;
+        try std.testing.expect(!work.terminal());
+        const expected: contracts.workspace.Expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        };
+        const operation = try std.fmt.allocPrint(a, "refused-pump-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = expected,
+            .base_quantum = 256,
+        });
+        work = (try service.workspaceWork(a, task, id)).value;
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(.parked, work.schedule);
+    try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    try std.testing.expectEqual(1, work.cut.?.refusals);
+    try std.testing.expectEqual(1, refusals.fired);
+    const advanced = try service.workspaceCommand(a, "refused-advance", task, .{ .work = .{
+        .advance = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+    } });
+    try expectPublicationRefused(advanced);
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    try std.testing.expectEqualStrings("cancel_or_change_premises", client.refusalHint());
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.workspacePump(a, "refused-pump", task, .{ .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        }, .base_quantum = 256 }),
+    );
+    refusals.* = .{};
+    try service.validateWorkspace(a, task);
+}
+
+const RefusedWorkReply = struct {
+    const Work = native.workspace.Work;
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const cancel: native.workspace.Command = .{ .cancel = .{ .bytes = "stop" } };
+
+    fn settled(fixture: anytype) !Work {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const task = (try service.submit(a, "reply-task", .{ .program = .{ .describe = .{
+            .section = .runtimes,
+            .page = .{},
+        } } })).receipt.task;
+        var builder = source.Builder.init(a);
+        defer builder.deinit();
+        const encoded = try native.source_records.encode(a, try alternatives(&builder, true));
+        const built = try service.workspaceCommand(a, "reply-program", task, .{
+            .program = .{ .build = .{
+                .source = .{ .json_text = .{ .bytes = encoded } },
+                .source_kind = .source_records,
+                .exposures = .{ .items = &.{
+                    .{ .effect = 0, .class = .observation },
+                    .{ .effect = 1, .class = .alternative },
+                } },
+            } },
+        });
+        try std.testing.expectEqual(.observed, built.disposition);
+        const program = try nativeIdentity(built.program.?);
+        const input = try contracts.encodeOwned(u64, a, 100);
+        const started = try service.workspaceStart(a, "reply-work", task, program, input, .{});
+        const id = started.receipt.workspace.?;
+        const initial = (try service.workspaceWork(a, task, id)).value;
+        const bytes = try fixture.namespace.store.object(a, initial.current_port.?, null);
+        const port = (try contracts.decodeOwned(native.workspace.Port, a, bytes)).value;
+        _ = try service.workspaceInteract(a, "reply-answer", task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = initial.execution_revision,
+                .control_revision = initial.control_revision,
+            },
+            .port = try workspaceRef(a, .port, port.id),
+            .generation = port.generation,
+            .command = .{ .resume_value = .{ .inline_json = .{
+                .schema = try workspaceRef(a, .schema, port.interface.argument.digest),
+                .json_text = .{ .bytes = "{}" },
+            } } },
+        });
+        return (try service.workspaceWork(a, task, id)).value;
+    }
+
+    fn occurrence(fixture: anytype, work: Work) !Occurrence {
+        const a = fixture.scratch;
+        const id = work.current_occurrence orelse return error.MissingOccurrence;
+        const bytes = (try fixture.namespace.store.recordBytes(a, "occurrence", id, work.task)).?;
+        return (try contracts.decodeOwned(Occurrence, a, bytes)).value;
+    }
+
+    fn exercise(fixture: anytype) !void {
+        const service = fixture.service;
+        const a = fixture.scratch;
+        const initial = try settled(fixture);
+        const task = initial.task;
+        const id = initial.id;
+        const earned = try occurrence(fixture, initial);
+        try std.testing.expect(earned.state == .settled_reply);
+        const probe = native.evaluator.kosmosRefusals();
+        defer probe.* = .{};
+        probe.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+        try controlWork(service, a, task, id, .advance, "refuse-reply");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        try reopenSharing(fixture);
+        const before = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.publication_refused, before.blocker.?);
+        try std.testing.expectEqual(.deterministic, before.cut.?.class.?);
+        try std.testing.expect(!before.cut.?.cancel and before.cancellation == null);
+        try std.testing.expectEqualDeep(earned, try occurrence(fixture, before));
+        try controlWork(service, a, task, id, cancel, "cancel-reply");
+        const queued = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(before.execution_revision + 1, queued.execution_revision);
+        try std.testing.expectEqual(before.control_revision + 1, queued.control_revision);
+        try std.testing.expectEqualDeep(before.checkpoint, queued.checkpoint);
+        try std.testing.expectEqualDeep(before.outcome, queued.outcome);
+        try std.testing.expectEqual(before.guest_work, queued.guest_work);
+        try std.testing.expect(queued.cut == null and queued.blocker == null);
+        try std.testing.expect(queued.outer_operation == null and !queued.cancellation_applied);
+        try std.testing.expectEqualStrings("stop", queued.cancellation.?.bytes);
+        try std.testing.expectEqual(.queued, queued.schedule);
+        try std.testing.expectEqualDeep(earned, try occurrence(fixture, queued));
+        try service.validateWorkspace(a, task);
+        for (0..2) |i| {
+            probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+            const command: native.workspace.Command = if (i == 0) .advance else cancel;
+            const name = if (i == 0) "delivery-refuse" else "delivery-retry";
+            try controlWork(service, a, task, id, command, name);
+            try std.testing.expectEqual(1, probe.fired);
+            probe.* = .{};
+            const pending = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expectEqual(queued.execution_revision, pending.execution_revision);
+            try std.testing.expectEqualDeep(queued.cancellation, pending.cancellation);
+            try std.testing.expect(!pending.cut.?.cancel and !pending.cancellation_applied);
+            try std.testing.expectEqual(i + 1, pending.cut.?.refusals);
+            try std.testing.expectEqualDeep(earned, try occurrence(fixture, pending));
+            try awaitWorkRetry(service, pending);
+        }
+        try service.validateWorkspace(a, task);
+        try deliver(fixture, queued, earned);
+    }
+
+    fn interrupted(fixture: anytype) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const work = try settled(fixture);
+        const earned = try occurrence(fixture, work);
+        try pumpQuantum(service, a, work.task, work.id, "start-reply", 1);
+        const before = (try service.workspaceWork(a, work.task, work.id)).value;
+        try std.testing.expect(before.outer_operation.?.guest_quantum > 0);
+        const probe = native.evaluator.kosmosRefusals();
+        defer probe.* = .{};
+        probe.* = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+        try controlWork(service, a, work.task, work.id, cancel, "interrupt-reply");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        const after = (try service.workspaceWork(a, work.task, work.id)).value;
+        try expectAbandonedWork(before, after);
+        try std.testing.expectEqualDeep(earned, try occurrence(fixture, after));
+        try service.validateWorkspace(a, work.task);
+        try deliver(fixture, after, earned);
+    }
+
+    fn blocked(fixture: anytype, prior: bool) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const work = try settled(fixture);
+        const task = work.task;
+        const id = work.id;
+        const earned = try occurrence(fixture, work);
+        const probe = native.evaluator.kosmosRefusals();
+        defer probe.* = .{};
+        probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        try controlWork(service, a, task, id, if (prior) cancel else .advance, "refuse");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try awaitWorkRetry(service, refused);
+        const observer_id = try blockReplySource(fixture, refused, work.input_value.?.digest);
+        try controlWork(service, a, task, id, cancel, "stop-source");
+        const held = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.observation_blocked, held.blocker.?);
+        try std.testing.expectEqual(work.execution_revision, held.execution_revision);
+        try std.testing.expectEqualDeep(refused.cut, held.cut);
+        const observer = (try service.workspaceWork(a, task, observer_id)).value;
+        _ = try service.workspaceStopObserving(a, "stop-fold", task, .{
+            .work = try workspaceRef(a, .work, observer_id),
+            .execution_revision = observer.execution_revision,
+            .control_revision = observer.control_revision,
+        });
+        try reopenSharing(fixture);
+        if (!prior) {
+            try controlWork(service, a, task, id, .advance, "end-turn");
+            const ended = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expectEqual(work.execution_revision + 1, ended.execution_revision);
+            try std.testing.expect(ended.cut == null and ended.blocker == null);
+            try std.testing.expectEqualDeep(earned, try occurrence(fixture, ended));
+        }
+        probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        try controlWork(service, a, task, id, .advance, "delivery-attempt");
+        try std.testing.expectEqual(1, probe.fired);
+        probe.* = .{};
+        const pending = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(@as(u32, if (prior) 2 else 1), pending.cut.?.refusals);
+        try service.validateWorkspace(a, task);
+        try awaitWorkRetry(service, pending);
+        try deliver(fixture, pending, earned);
+    }
+
+    fn clientCut(fixture: anytype, attempted: bool) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const work = try settled(fixture);
+        const task = work.task;
+        const id = work.id;
+        const earned = try occurrence(fixture, work);
+        if (attempted) {
+            const probe = native.evaluator.kosmosRefusals();
+            defer probe.* = .{};
+            probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+            try controlWork(service, a, task, id, cancel, "try-delivery");
+            try std.testing.expectEqual(1, probe.fired);
+            try awaitWorkRetry(service, (try service.workspaceWork(a, task, id)).value);
+        }
+        const source_work = (try service.workspaceWork(a, task, id)).value;
+        const observer_id = try blockReplySource(fixture, source_work, work.input_value.?.digest);
+        try controlWork(service, a, task, id, cancel, "stop-source");
+        const held = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.observation_blocked, held.blocker.?);
+        try std.testing.expectEqual(attempted, held.cut != null);
+        try refuseGuestCut(service, a, held, "client-cut", error.InvalidInput);
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(held.execution_revision, refused.execution_revision);
+        try std.testing.expectEqual(@as(u32, if (attempted) 2 else 1), refused.cut.?.refusals);
+        const observer = (try service.workspaceWork(a, task, observer_id)).value;
+        _ = try service.workspaceStopObserving(a, "stop-fold", task, .{
+            .work = try workspaceRef(a, .work, observer_id),
+            .execution_revision = observer.execution_revision,
+            .control_revision = observer.control_revision,
+        });
+        try reopenSharing(fixture);
+        if (attempted) {
+            try std.testing.expectError(
+                error.PublicationRefused,
+                controlWork(service, a, task, id, cancel, "again"),
+            );
+            const retained = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expectEqualDeep(refused.cut, retained.cut);
+            return service.validateWorkspace(a, task);
+        }
+        try controlWork(service, a, task, id, .advance, "end-turn");
+        const ended = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(work.execution_revision + 1, ended.execution_revision);
+        try std.testing.expect(ended.cut == null and ended.blocker == null);
+        try std.testing.expectEqualDeep(earned, try occurrence(fixture, ended));
+        try deliver(fixture, ended, earned);
+    }
+
+    fn deliver(fixture: anytype, pending: Work, earned: Occurrence) !void {
+        const service = fixture.service;
+        const a = fixture.scratch;
+        const task = pending.task;
+        const id = pending.id;
+        try controlWork(service, a, task, id, .advance, "delivery");
+        const delivered = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(pending.execution_revision + 1, delivered.execution_revision);
+        try std.testing.expectEqual(0, delivered.guest_work);
+        try std.testing.expect(delivered.current_occurrence == null and delivered.cut == null);
+        try std.testing.expect(!delivered.cancellation_applied);
+        const consumed = try occurrence(fixture, pending);
+        try std.testing.expect(consumed.state == .admitted and consumed.state.admitted == .reply);
+        try std.testing.expectEqualDeep(earned.state.settled_reply, consumed.state.admitted.reply);
+        try service.validateWorkspace(a, task);
+        try controlWork(service, a, task, id, .advance, "delivery-stop");
+        const ended = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(delivered.execution_revision + 1, ended.execution_revision);
+        try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+        try std.testing.expect(ended.cancellation_applied);
+        try std.testing.expectEqualDeep(consumed, try occurrence(fixture, pending));
+        try service.validateWorkspace(a, task);
+    }
+};
+
+fn suspendedReplyReopens(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const initial = try RefusedWorkReply.settled(fixture);
+    const task = initial.task;
+    const id = initial.id;
+    try pumpQuantum(service, a, task, id, "reply-slice", 1);
+    const source_work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(source_work.outer_operation.?.guest_quantum > 0);
+    const fold = try blockReplySource(fixture, source_work, initial.input_value.?.digest);
+    try controlWork(service, a, task, id, RefusedWorkReply.cancel, "defer");
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.observation_blocked, held.blocker.?);
+    const observer = (try service.workspaceWork(a, task, fold)).value;
+    _ = try service.workspaceStopObserving(a, "stop-fold", task, .{
+        .work = try workspaceRef(a, .work, fold),
+        .execution_revision = observer.execution_revision,
+        .control_revision = observer.control_revision,
+    });
+    for (1..9) |count| {
+        const parent = (try service.task(a, task)).value;
+        const op = try std.fmt.allocPrint(a, "reply-resume-{d}", .{count});
+        _ = try service.resumeTask(a, op, task, parent.revision);
+        const row = (try service.workspaceWork(a, task, id)).value;
+        if (count == 8) {
+            try expectAbandonedWork(held, row);
+        } else {
+            try std.testing.expectEqual(count, row.cut.?.reopens);
+            try std.testing.expectEqualDeep(held.outer_operation, row.outer_operation);
+            if (count == 1 or count == 7) try rejectPrematureReplyDrop(service, a, row);
+        }
+    }
+    try service.validateWorkspace(a, task);
+}
+
+fn rejectPrematureReplyDrop(
+    service: anytype,
+    a: std.mem.Allocator,
+    row: native.workspace.Work,
+) !void {
+    const Service = @TypeOf(service.*);
+    const Verdict = native.testing.turn_verdict;
+    const Turns = Verdict.Operations(ContextTypes, Service);
+    const Publisher = native.testing.workspace_publication.Operations(ContextTypes, Service);
+    const store = &service.namespace.store;
+    var facts = try service.prepareWorkspaceValidation(row.task);
+    defer facts.deinit();
+    var parent = (try service.task(a, row.task)).value;
+    var dropped = row;
+    const turn: Verdict.Turn = .{ .work = &dropped };
+    try Verdict.abandon(&parent, turn, try Turns.abandonFloor(service, a, turn));
+    try store.begin();
+    defer store.rollback();
+    var item: native.testing.state.WorkPublication = undefined;
+    _ = try Publisher.publishObservation(service, a, row.task, dropped, &item);
+    try replacePublicationAt(service, a, row, item);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", row.id, row.task, dropped);
+    const manifest = service.assets.manifest;
+    const index = try store.archiveIndex(a, row.task, .{
+        .digest = native.testing.digest(manifest),
+        .bytes = manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, row.task, index.records.items, &facts),
+    );
+}
+
+test "workspace commands abandon a suspended ordinary reply only once it refuses" {
+    try withContextOwner(RefusedWorkReply.interrupted);
+}
+
+test "workspace commands block a one-call work whose outcome needs capacity" {
+    try withContextOwner(capacityWork);
+}
+
+test "workspace commands keep a transient refusal's class inside the refusal scope" {
+    try withContextOwner(scopedTransientWork);
+}
+
+test "workspace commands keep a refused turn's count and class across guest progress" {
+    try withContextOwner(progressKeepsRefusal);
+}
+
+test "workspace commands validation refuses a cut record changed outside a resume or refusal" {
+    try withContextOwner(forgedCutWork);
+}
+
+fn awaitWorkRetry(service: anytype, work: native.workspace.Work) !void {
+    const deadline = std.Io.Clock.awake.now(service.io).toMilliseconds() + 5_000;
+    while (service.runnableWaits(.{ .task = work.task, .work = work.id })) {
+        if (std.Io.Clock.awake.now(service.io).toMilliseconds() >= deadline)
+            return error.TestTimeout;
+        try service.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
+
+fn progressKeepsRefusal(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const sliced = try authoredSliced(fixture, authored, "kept-refusal");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    for (0..1 << 14) |pumps| {
+        if (refusals.fired != 0) break;
+        const operation = try std.fmt.allocPrint(a, "kept-refusal-{d}", .{pumps});
+        try pumpSlice(service, a, sliced.task, sliced.work, operation);
+    } else return error.UnfinishedWork;
+    const refused = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    const record = refused.cut.?;
+    try std.testing.expectEqual(.transient, record.class.?);
+    try awaitWorkRetry(service, refused);
+    const progressed = for (0..1 << 14) |pumps| {
+        const operation = try std.fmt.allocPrint(a, "kept-refusal-progress-{d}", .{pumps});
+        try pumpQuantum(service, a, sliced.task, sliced.work, operation, 1);
+        const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+        try std.testing.expect(!work.terminal());
+        if (!contracts.eql(work.outer_operation, refused.outer_operation)) break work;
+    } else return error.UnfinishedWork;
+    try std.testing.expect(progressed.outer_operation != null);
+    const kept = progressed.cut.?;
+    try std.testing.expectEqual(record.refusals, kept.refusals);
+    try std.testing.expectEqual(record.class, kept.class);
+    try std.testing.expectEqual(record.premises, kept.premises);
+    try std.testing.expectEqualStrings("Busy", try kept.@"error".text());
+    try std.testing.expectEqual(0, kept.reopens);
+    try service.validateWorkspace(a, sliced.task);
+}
+
+test "workspace commands keep the origin of a suspended turn across park" {
+    try withContextOwner(parkedOrigin);
+}
+
+fn parkedOrigin(fixture: anytype) !void {
+    try suspendedHistory(fixture, false, false, false, 1);
+}
+
+test "workspace commands advance a reopened cut on the next suspension" {
+    try withContextOwner(suspendedCut);
+}
+
+fn suspendedCut(fixture: anytype) !void {
+    try suspendedHistory(fixture, true, true, true, 1);
+}
+
+fn suspendedHistory(
+    fixture: anytype,
+    reopen: bool,
+    advance: bool,
+    stale: bool,
+    quantum: u64,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "suspended-input");
+    var start = try authoredStart(service, a, validated, input, authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "suspend");
+    try pumpQuantum(service, a, task, id, "first-slice", quantum);
+    try pumpQuantum(service, a, task, id, "second-slice", quantum);
+    if (reopen) {
+        const parent = (try service.task(a, task)).value;
+        _ = try service.resumeTask(a, "resume-suspended", task, parent.revision);
+    }
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const first = before.outer_operation orelse return error.MissingOperation;
+    try std.testing.expectEqual(reopen, before.cut != null);
+    if (reopen) try std.testing.expectEqual(1, before.cut.?.reopens);
+    if (advance) {
+        try pumpQuantum(service, a, task, id, "third-slice", quantum);
+    } else try controlWork(service, a, task, id, .park, "park-suspended");
+    var work = (try service.workspaceWork(a, task, id)).value;
+    const pending = work.outer_operation orelse return error.MissingOperation;
+    try std.testing.expectEqual(first.origin, pending.origin);
+    try std.testing.expectEqual(advance, !contracts.eql(first.capsule, pending.capsule));
+    const bytes = try service.namespace.store.object(a, pending.capsule, null);
+    var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, bytes);
+    defer cap.deinit();
+    try std.testing.expect(cap.value.record.outer_revision > pending.origin + 1);
+    if (reopen) try std.testing.expectEqual(@intFromBool(!advance), work.cut.?.reopens);
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    if (publicationCheck(.parked_suspension)) |inject|
+        return checkBlockedPublication(service, a, work, inject, .wake);
+    if (stale) {
+        try std.testing.expect(reopen and advance);
+        work.cut = before.cut;
+    } else work.outer_operation.?.origin += 1;
+    try rejectForgedWork(checks, work);
+}
+
+fn forgedCutWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const sliced = try authoredSliced(fixture, authored, "forged-cut");
+    if (publicationCheck(.floor)) |inject| return checkFreshWorkFloor(fixture, sliced, inject);
+    try pumpSlice(service, a, sliced.task, sliced.work, "forged-cut-slice");
+    const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    try std.testing.expect(work.outer_operation != null and work.cut == null);
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, sliced.task);
+    try rejectForgedCut(checks, work, .{ .premises = @splat(1), .reopens = 1 });
+}
+
 fn validateCutHistory(checks: anytype, task: [16]u8) !void {
     const service = checks.service;
     const prior = service.compiler_facts;
     service.compiler_facts = checks.facts;
     defer service.compiler_facts = prior;
     try service.validateWorkspace(checks.scratch, task);
+}
+
+fn rejectForgedCut(
+    checks: anytype,
+    work: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+) !void {
+    var forged = work;
+    forged.cut = cut;
+    try rejectForgedWork(checks, forged);
+}
+
+fn rejectForgedWork(checks: anytype, work: native.workspace.Work) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastWork(service, a, work);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, work.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, checks.facts),
+    );
+}
+
+fn forgeLastCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+) !void {
+    var forged = work;
+    forged.cut = cut;
+    try forgeLastWork(service, a, forged);
 }
 
 fn forgeLastWork(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
@@ -5310,6 +6084,33 @@ fn forgeLastWork(service: anytype, a: std.mem.Allocator, work: native.workspace.
     try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, work.task, work);
 }
 
+fn pumpRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    var work = (try service.workspaceWork(a, task, id)).value;
+    for (0..1 << 14) |pumps| {
+        if (work.blocker == .publication_refused) return work;
+        try std.testing.expect(!work.terminal());
+        const operation = try std.fmt.allocPrint(a, "refused-{x}-{d}", .{ id[0..4], pumps });
+        try pumpSlice(service, a, task, id, operation);
+        work = (try service.workspaceWork(a, task, id)).value;
+    }
+    return error.UnfinishedWork;
+}
+
+fn pumpSlice(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+) !void {
+    return pumpQuantum(service, a, task, id, operation, 256);
+}
+
 fn pumpQuantum(
     service: anytype,
     a: std.mem.Allocator,
@@ -5329,8 +6130,741 @@ fn pumpQuantum(
     });
 }
 
+const AuthoredFixture = struct { task: [16]u8, work: [32]u8 };
+
+fn authoredSliced(fixture: anytype, authored: []const u8, name: []const u8) !AuthoredFixture {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const validated = try validatedRuntime(fixture);
+    const input = try gcdWork(service, a, validated, "sliced-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const work = try startedWork(service, a, validated.task, start, name);
+    return .{ .task = validated.task, .work = work };
+}
+
+fn refusedPackagedCancel(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "refused-packaged")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const work = try pumpRefused(service, a, task, id);
+    try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    _ = try service.workspaceControl(
+        a,
+        "refused-packaged-cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    const abandoned = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(work.control_revision + 1, abandoned.control_revision);
+    try expectAbandonedWork(work, abandoned);
+    try service.validateWorkspace(a, task);
+    try cancelRevoked(service, a, task, id);
+    const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+    try cancelUnsuspendedWork(service, a, validated);
+    try delegatedRefusalWait(service, a, validated);
+}
+
+fn holdWorkRetry(service: anytype, work: native.workspace.Work) !void {
+    const key: native.workspace.Subject = .{ .task = work.task, .work = work.id };
+    for (service.runnable.items(.subject), service.runnable.items(.until)) |subject, *until| {
+        if (!contracts.eql(subject, key)) continue;
+        try std.testing.expect(until.* != 0);
+        until.* = std.Io.Clock.awake.now(service.io).nanoseconds + 60 * std.time.ns_per_s;
+        return;
+    }
+    return error.MissingRunnable;
+}
+
+fn delegatedRefusalWait(service: anytype, a: std.mem.Allocator, validated: anytype) !void {
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "delegate-wait")).id;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, id, "before-delegate", 65536);
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, refusals.fired);
+    try holdWorkRetry(service, refused);
+    try controlWork(
+        service,
+        a,
+        task,
+        id,
+        .{ .delegate = .{ .continuation = .explicit_only } },
+        "explicit-delegate",
+    );
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    try std.testing.expectError(
+        error.Overloaded,
+        pumpQuantum(service, a, task, id, "delegated-early", 65536),
+    );
+    try service.validateWorkspace(a, task);
+}
+
+fn cancelUnsuspendedWork(service: anytype, a: std.mem.Allocator, validated: anytype) !void {
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "unsuspended-work")).id;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, id, "unsuspended-pump", 65536);
+    const work = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(.transient, work.cut.?.class.?);
+    try std.testing.expect(work.outer_operation == null and !work.cut.?.cancel);
+    _ = try service.workspaceControl(
+        a,
+        "unsuspended-cancel",
+        task,
+        id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const row = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(work.control_revision + 1, row.control_revision);
+    try std.testing.expectEqual(work.execution_revision + 1, row.execution_revision);
+    try std.testing.expect(contracts.eql(work.checkpoint, row.checkpoint));
+    try std.testing.expect(row.outer_operation == null and row.cut == null);
+    try std.testing.expect(row.cancellation != null and !row.cancellation_applied);
+    try std.testing.expectEqual(.queued, row.schedule);
+    try service.validateWorkspace(a, task);
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, id, "refuse-cancel", 65536);
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expect(held.cut.?.cancel);
+    try holdWorkRetry(service, held);
+    const cancel = native.workspace.Command{ .cancel = .{ .bytes = "stop" } };
+    try std.testing.expectError(
+        error.Overloaded,
+        controlWork(service, a, task, id, cancel, "cancel-again"),
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(held.control_revision, after.control_revision);
+    try std.testing.expectEqual(held.execution_revision, after.execution_revision);
+    try service.validateWorkspace(a, task);
+}
+
+fn expectAbandonedWork(refused: native.workspace.Work, abandoned: native.workspace.Work) !void {
+    try std.testing.expectEqual(refused.execution_revision + 1, abandoned.execution_revision);
+    try std.testing.expect(contracts.eql(refused.checkpoint, abandoned.checkpoint));
+    try std.testing.expect(contracts.eql(refused.outcome, abandoned.outcome));
+    try std.testing.expectEqual(refused.outcome_kind, abandoned.outcome_kind);
+    try std.testing.expectEqual(refused.guest_work, abandoned.guest_work);
+    try std.testing.expect(!contracts.eql(abandoned.outer_operation, refused.outer_operation));
+    try std.testing.expectEqual(null, abandoned.cut);
+    try std.testing.expectEqual(null, abandoned.blocker);
+    try std.testing.expect(abandoned.cancellation != null and !abandoned.cancellation_applied);
+}
+
+fn expectHeldRefusalAbandoned(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    parked: native.workspace.Work,
+) !native.workspace.Work {
+    try std.testing.expect(parked.outer_operation != null and parked.cut == null);
+    try std.testing.expectEqual(1, native.evaluator.refusals().fired);
+    const abandoned = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(parked.control_revision + 1, abandoned.control_revision);
+    try std.testing.expectEqual(null, abandoned.outer_operation);
+    try std.testing.expectEqual(.queued, abandoned.schedule);
+    try expectAbandonedWork(parked, abandoned);
+    return abandoned;
+}
+
+fn refusedPackagedCancelSuspends(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, completeSuspendedCancel);
+}
+
+fn suspendedPackagedCancel(fixture: anytype, comptime check: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "suspended-cancel")).id;
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try parkAtOuterOperation(service, a, task, id);
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "suspended-cancel-control",
+        task,
+        id,
+        parked.execution_revision,
+        parked.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    const abandoned = try expectHeldRefusalAbandoned(service, a, task, id, parked);
+    try validateCutHistory(checks, task);
+    _ = try service.workspacePump(a, "suspended-cancel-turn", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = abandoned.execution_revision,
+            .control_revision = abandoned.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const suspended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(!suspended.terminal());
+    try std.testing.expect(suspended.outer_operation != null);
+    try validateCutHistory(checks, task);
+    try check(checks, suspended);
+}
+
+fn completeSuspendedCancel(fixture: anytype, suspended: native.workspace.Work) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = suspended.task;
+    const ended = (try pumpFinished(service, a, task, suspended.id, 256)).work;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try std.testing.expectEqual(1, native.evaluator.refusals().fired);
+    try validateCutHistory(fixture, task);
+}
+
+fn fencedCancelCut(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, refuseFencedCancelCut);
+}
+
+fn refuseFencedCancelCut(fixture: anytype, suspended: native.workspace.Work) !void {
+    try refuseOuterCut(fixture, suspended, true, false, false);
+}
+
+fn refuseOuterCut(
+    fixture: anytype,
+    suspended: native.workspace.Work,
+    fence: bool,
+    transient: bool,
+    runtime: bool,
+) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = suspended.task;
+    const id = suspended.id;
+    const pending = suspended.outer_operation orelse return error.NoPendingCancel;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    try std.testing.expectEqual(null, suspended.cut);
+    const control = try service.namespace.store.object(a, pending.control, null);
+    const command = try contracts.decodeOwned(data.invocation.Control, a, control);
+    try std.testing.expect(command.value == .cancel);
+    if (fence) {
+        try service.namespace.store.begin();
+        errdefer service.namespace.store.rollback();
+        try service.certifier.?.importFence(.{
+            .artifact = attempt.artifact,
+            .compiler = attempt.compiler,
+            .code = attempt.code,
+        }, .{});
+        try service.namespace.commit("workspace.test-cancel-fence");
+    }
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{
+        .err = if (transient) error.Busy else error.InvalidInput,
+        .site = if (runtime) .runtime else .capsule,
+        .times = 1,
+    };
+    const reply = try service.workspaceCommand(a, "cancel-cut", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = suspended.execution_revision,
+                .control_revision = suspended.control_revision,
+            },
+            .level = .outer_execution,
+        } },
+    });
+    try std.testing.expectEqual(1, fault.fired);
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(fence and !transient, after.outer_operation == null);
+    var cut = after.cut orelse return error.MissingCut;
+    try std.testing.expect(cut.cancel);
+    try validateCutHistory(fixture, task);
+    cut.cancel = false;
+    try rejectForgedCut(fixture, after, cut);
+}
+
+fn refusedCancelTurnHint(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "hinted-cancel")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 2 };
+    _ = try service.workspaceControl(
+        a,
+        "hinted-cancel-control",
+        task,
+        id,
+        parked.execution_revision,
+        parked.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    _ = try expectHeldRefusalAbandoned(service, a, task, id, parked);
+    const refused = try pumpRefused(service, a, task, id);
+    try std.testing.expect(refused.cut.?.cancel);
+    try std.testing.expectEqual(2, refusals.fired);
+    try expectPublicationRefused(try service.workspaceCommand(a, "hinted-advance", task, .{
+        .work = .{ .advance = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = refused.execution_revision,
+            .control_revision = refused.control_revision,
+        } },
+    }));
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    try std.testing.expectEqualStrings("change_premises", client.refusalHint());
+    try service.validateWorkspace(a, task);
+    try checkRefusedChildCleanup(service, a, refused);
+}
+
+fn checkRefusedChildCleanup(
+    service: anytype,
+    a: std.mem.Allocator,
+    refused: native.workspace.Work,
+) !void {
+    const task = refused.task;
+    _ = try service.requestCancel(a, "parent-after-refusal", task, "stop");
+    for (0..64) |_| {
+        const step = try service.pump(a);
+        if (step == .idle) break;
+        try std.testing.expect(step != .work);
+    } else return error.UnfinishedWork;
+    const held = (try service.workspaceWork(a, task, refused.id)).value;
+    try std.testing.expect(contracts.eql(refused, held));
+    try std.testing.expectError(error.PublicationRefused, service.workspaceControl(
+        a,
+        "direct-after-refusal",
+        task,
+        refused.id,
+        refused.execution_revision,
+        refused.control_revision,
+        .{ .cancel = .{ .bytes = "explicit" } },
+    ));
+    try service.validateWorkspace(a, task);
+}
+
+fn childBlockAfterCompletion(fixture: anytype) !void {
+    try childBlockAfterRoot(fixture, false);
+}
+
+fn childBlockAfterHold(fixture: anytype) !void {
+    try childBlockAfterRoot(fixture, true);
+}
+
+fn childBlockAfterRoot(fixture: anytype, held: bool) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const subject = try s6cFenceWorkSubject(fixture, .one_call, "");
+    const task = subject.task;
+    const store = &fixture.namespace.store;
+    const stages = native.certification.request_stage;
+    if (held) {
+        const prior = (try service.task(a, task)).value;
+        try stages.save(service.certifier.?, .{ .task = task }, .{
+            .revision = prior.execution_revision,
+            .control = @splat(23),
+            .control_revision = prior.revision,
+        }, service.roots.source(), .{
+            .checkpoint = "held checkpoint",
+            .outcome = try a.dupe(u8, "held request"),
+            .certified = .{ .pair = std.mem.zeroes(native.certification.Pair), .attempt = null },
+        }, null);
+        const active = stages.requireParked(a, store, task);
+        try std.testing.expectError(error.UnsettledOccurrence, active);
+    }
+    try pumpIdle(service, a);
+    const root = (try service.task(a, task)).value;
+    try std.testing.expect(if (held) root.blocker == .denied else root.terminal());
+    try stages.requireParked(a, store, task);
+    const work = (try service.workspaceWork(a, task, subject.work)).value;
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "cancel-child",
+        task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const after = (try service.workspaceWork(a, task, work.id)).value;
+    try std.testing.expectEqual(1, probe.fired);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try stages.requireParked(a, store, task);
+    try service.validateWorkspace(a, task);
+    const dir = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(a, "{s}/child-block", .{dir});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+test "workspace commands validation refuses a deferred hold that drops its turn's attempt key" {
+    try withContextOwner(deferredDroppedTurn);
+}
+
+fn refusedCancelResumed(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "resumed-cancel")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "resumed-cancel-control",
+        task,
+        id,
+        parked.execution_revision,
+        parked.control_revision,
+        .{ .cancel = .{ .bytes = "policy revoked" } },
+    );
+    const abandoned = try expectHeldRefusalAbandoned(service, a, task, id, parked);
+    try service.park(a);
+    const before = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "resumed-cancel-resume", task, before.revision);
+    const resumed = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, resumed.blocker);
+    try std.testing.expectEqual(.queued, resumed.schedule);
+    try std.testing.expectEqual(null, resumed.cut);
+    try std.testing.expectEqual(abandoned.execution_revision, resumed.execution_revision);
+    try service.validateWorkspace(a, task);
+    const ended = (try pumpFinished(service, a, task, id, 256)).work;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+var deferred_releases: u32 = 0;
+
+fn deferRelease() anyerror!void {
+    if (deferred_releases == 0) return;
+    deferred_releases -= 1;
+    return error.OutOfMemory;
+}
+
+fn deferredDroppedTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "deferred-dropped")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const owner = service.certifier.?;
+    owner.probe.releasing = deferRelease;
+    defer owner.probe.releasing = null;
+    deferred_releases = 1;
+    defer deferred_releases = 0;
+    const before = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceControl(
+        a,
+        "deferred-dropped-advance",
+        task,
+        id,
+        before.execution_revision,
+        before.control_revision,
+        .advance,
+    );
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.outer_operation != null);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeDroppedTurn(service, a, held);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, task, index.records.items, &facts),
+    );
+}
+
+fn forgeDroppedTurn(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    var event_value = (try contracts.decodeOwned(
+        native.testing.state.Event,
+        a,
+        try events.bytes(0),
+    )).value;
+    const items = try a.dupe(
+        native.testing.state.WorkPublication,
+        event_value.workspace_publications.items,
+    );
+    for (items) |*item| if (contracts.eql(item.work, work.id)) {
+        var snapshot = (try contracts.decodeOwned(
+            native.workspace.WorkObservation,
+            a,
+            try store.acquiredObject(a, item.observation, null),
+        )).value;
+        snapshot.work.outer_operation = null;
+        const rewritten = try store.putObject(
+            try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
+        );
+        try replaceObservationReceipts(store, a, work.task, item.observation, rewritten);
+        item.observation = rewritten.digest;
+        item.outer_operation = null;
+    };
+    event_value.workspace_publications.items = items;
+    const event_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, event_value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{ .{
+        .blob = &event_ref.digest,
+    }, .{ .blob = &work.task }, .{ .integer = @intCast(event_value.seq) } });
+    var forged = work;
+    forged.outer_operation = null;
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, work.task, forged);
+}
+
 test "workspace commands admit a refused work after its own runtime switch" {
     try withContextOwner(refusedRuntimeSwitch);
+}
+
+test "workspace commands resume active and shelved work only for the selected task" {
+    try withContextOwner(liveWorkReopens);
+}
+
+fn liveWorkReopens(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const Service = @TypeOf(service.*);
+    const Execution = native.testing.workspace_execution.Operations(
+        Service.ApplicationTypes,
+        Service,
+    );
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "live-input");
+    var start = try authoredStart(service, a, validated, input, authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const ids = [_][32]u8{
+        try startedWork(service, a, task, start, "shelved-work"),
+        try startedWork(service, a, task, start, "active-work"),
+    };
+    const other = try service.submit(a, "other", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const parent = (try service.task(a, task)).value;
+    for (ids) |id| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        _ = try Execution.workspacePumpWork(service, a, parent, work, 1, null, @splat(0), null);
+        try std.testing.expect(service.residents.active.?.turn != null);
+    }
+    const revision = parent.revision;
+    const stale = service.resumeTask(a, "live", task, revision - 1);
+    try std.testing.expectError(error.StaleRevision, stale);
+    const peer = (try service.task(a, other.receipt.task)).value;
+    _ = try service.resumeTask(a, "resume-peer", peer.id, peer.revision);
+    for (ids) |id| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expect(work.outer_operation == null and work.cut == null);
+    }
+    const admitted = try service.resumeTask(a, "live", task, revision);
+    const repeated = try service.resumeTask(a, "live", task, revision);
+    try std.testing.expect(repeated.replayed and contracts.eql(admitted.receipt, repeated.receipt));
+    for (ids) |id| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(1, work.cut.?.reopens);
+        try std.testing.expectEqual(work.outer_operation.?.capsule, work.cut.?.at.?.capsule.?);
+    }
+    try service.validateWorkspace(a, task);
+}
+
+fn cancelGuardReference(fixture: anytype) !void {
+    try queuedGuardReference(fixture, true);
+}
+
+fn queuedWorkReopens(fixture: anytype) !void {
+    try queuedGuardReference(fixture, false);
+}
+
+fn queuedGuardReference(fixture: anytype, cancel: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "queued-input");
+    var start = try authoredStart(service, a, validated, input, authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const waiting = try startedWork(service, a, task, start, "queued-waiting");
+    const idle = (try service.workspaceWork(a, task, waiting)).value;
+    try std.testing.expectEqual(.queued, idle.schedule);
+    const id = try startedWork(service, a, task, start, "queued-guard");
+    try guardCandidate(service, a, task, id, start.work.start.runtime.selected, "guard-own");
+    for (0..8) |i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        if (work.guard.?.candidate_segment != null) break;
+        const op = try std.fmt.allocPrint(a, "candidate-{d}", .{i});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+    } else return error.UnfinishedWork;
+    try pumpQuantum(service, a, task, id, "stash-reference", 1);
+    const ready = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(ready.outer_operation == null and ready.cut == null);
+    try std.testing.expect(ready.guard.?.reference_operation != null);
+    try expectGuardExclusion(ready);
+    const probe = native.evaluator.kosmosRefusals();
+    if (cancel) {
+        try History.reopen(service, a, task, 7);
+        const counted = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(7, counted.cut.?.reopens);
+        return History.cancelRecordedWork(service, a, counted, probe);
+    }
+    defer probe.* = .{};
+    probe.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try pumpQuantum(service, a, task, input.id, "early-refusal", 65536);
+    const busy = (try service.workspaceWork(a, task, input.id)).value;
+    try std.testing.expectEqual(1, probe.fired);
+    try std.testing.expect(busy.outer_operation == null and busy.cut.?.class == .transient);
+    try checkWorkReopens(service, a, ready, busy, idle);
+}
+
+fn expectGuardExclusion(ready: native.workspace.Work) !void {
+    try ready.validateGuardExclusion();
+    var mixed = ready;
+    mixed.outer_operation = ready.guard.?.reference_operation;
+    try std.testing.expectError(error.InvalidArchive, mixed.validateGuardExclusion());
+    mixed.cancellation = .{ .bytes = "stop" };
+    try std.testing.expectError(error.InvalidArchive, mixed.validateGuardExclusion());
+    mixed.guard = null;
+    try mixed.validateGuardExclusion();
+    mixed.outer_operation = null;
+    mixed.guard = ready.guard;
+    try std.testing.expectError(error.InvalidArchive, mixed.validateGuardExclusion());
+}
+
+fn checkWorkReopens(
+    service: anytype,
+    a: std.mem.Allocator,
+    ready: native.workspace.Work,
+    busy: native.workspace.Work,
+    idle: native.workspace.Work,
+) !void {
+    const task = ready.task;
+    for (1..10) |count| {
+        const parent = (try service.task(a, task)).value;
+        const op = try std.fmt.allocPrint(a, "queued-reopen-{d}", .{count});
+        _ = try service.resumeTask(a, op, task, parent.revision);
+        const refused = (try service.workspaceWork(a, task, busy.id)).value;
+        try std.testing.expectEqual(@min(count, 8), refused.cut.?.reopens);
+        try std.testing.expectEqual(.parked, refused.schedule);
+        try std.testing.expectEqual(busy.execution_revision, refused.execution_revision);
+        try std.testing.expectEqual(busy.control_revision, refused.control_revision);
+        try std.testing.expectEqual(1, refused.cut.?.refusals);
+        try std.testing.expectEqual(count >= 8, refused.blocker == .publication_refused);
+        const work = (try service.workspaceWork(a, task, ready.id)).value;
+        try std.testing.expectEqual(if (count == 1) count else count - 1, work.cut.?.reopens);
+        try std.testing.expectEqual(count == 9, work.blocker == .publication_refused);
+        const capsule = work.guard.?.reference_operation.?.capsule;
+        try std.testing.expect(contracts.eql(capsule, work.cut.?.at.?.capsule.?));
+        if (count == 1) {
+            try pumpQuantum(service, a, task, ready.id, "advance-reference", 1);
+            const next = (try service.workspaceWork(a, task, ready.id)).value;
+            try std.testing.expectEqual(0, next.cut.?.reopens);
+            try std.testing.expect(!contracts.eql(capsule, next.cut.?.at.?.capsule.?));
+        }
+    }
+    const untouched = (try service.workspaceWork(a, task, idle.id)).value;
+    try std.testing.expect(contracts.eql(idle, untouched));
+    try service.validateWorkspace(a, task);
 }
 
 fn refusedRuntimeSwitch(fixture: anytype) !void {
@@ -5362,6 +6896,165 @@ fn refusedRuntimeSwitch(fixture: anytype) !void {
     try service.validateWorkspace(a, task);
 }
 
+fn refusedGuardCut(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "refused-guard-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "refused-guard");
+    const own = start.work.start.runtime.selected;
+    try guardCandidate(service, a, task, id, own, "refused-guard-own");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    const blocked = try pumpGuardRefused(service, a, task, id, refusals);
+    try std.testing.expectEqual(.deterministic, blocked.cut.?.class.?);
+    try std.testing.expectEqualStrings("InvalidInput", try blocked.cut.?.@"error".text());
+    try std.testing.expect(blocked.guard.?.candidate_segment != null);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn pumpGuardRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    refusals: anytype,
+) !native.workspace.Work {
+    for (0..1 << 10) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.blocker == .publication_refused) return current;
+        try std.testing.expect(!current.terminal());
+        const armed = refusals.fired != 0 or refusals.times != 0;
+        if (!armed and current.guard.?.candidate_segment != null)
+            refusals.* = .{ .err = error.InvalidInput, .times = 1 };
+        const operation = try std.fmt.allocPrint(a, "refused-guard-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 1048576,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn importedAbandon(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        fixture.a.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "imported-abandon")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    _ = try pumpRefused(service, a, task, id);
+    try cancelRevoked(service, a, task, id);
+    const ended = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.cancelled, ended.outcome_kind);
+    try moveCutHistory(fixture, task, .abandoned);
+}
+
+const MovedCut = union(enum) {
+    abandoned,
+    lifted: native.workspace.Work,
+    parked: [32]u8,
+};
+
+fn moveCutHistory(fixture: anytype, task: [16]u8, cut: MovedCut) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(a, "{s}/cut-archive", .{root});
+    _ = try service.exportCheckpoint(a, task, archive);
+    var moved = service.profile.*;
+    moved.runtime_identity = @splat(43);
+    try service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    try validateMoved(fixture, moved, task, archive, cut);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        &fixture.application.*,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    fixture.service_open.* = true;
+}
+
+fn validateMoved(
+    fixture: anytype,
+    moved: native.tasks.Profile,
+    task: [16]u8,
+    archive: []const u8,
+    cut: MovedCut,
+) !void {
+    const a = fixture.scratch;
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const moved_path = try std.fmt.allocPrint(a, "{s}/cut-moved", .{root});
+    var moved_namespace = try native.Namespace.open(fixture.a, fixture.io, moved_path);
+    defer support.expectCleanup(moved_namespace.close());
+    var imported = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        &moved_namespace,
+        fixture.assets,
+        &fixture.application.*,
+        fixture.handlers.*,
+        moved,
+    );
+    defer support.expectCleanup(imported.close(fixture.a));
+    _ = try imported.importCheckpoint(a, "cut-import", archive);
+    const landed = try imported.task(a, task);
+    try std.testing.expectEqual(moved.runtime_identity, landed.value.runtime_identity);
+    try imported.validateWorkspace(a, task);
+    switch (cut) {
+        .abandoned => {},
+        .lifted => |refused| {
+            const writer = refused.cut.?.executable;
+            try std.testing.expect(!contracts.eql(writer, moved.runtime_identity));
+            var facts = try imported.prepareWorkspaceValidation(task);
+            defer facts.deinit();
+            const checks = .{ .service = &imported, .scratch = a, .facts = &facts };
+            try checkLiftedBlocker(checks, refused);
+        },
+        .parked => |id| {
+            const work = (try imported.workspaceWork(a, task, id)).value;
+            try std.testing.expect(!contracts.eql(work.cut.?.executable, moved.runtime_identity));
+            try (BoundedPumpRetry{}).checkSchedule(&imported, a, work);
+        },
+    }
+    const exported = try std.fmt.allocPrint(a, "{s}/cut-exported", .{root});
+    _ = try imported.exportCheckpoint(a, task, exported);
+}
+
 fn pumpWholeRefused(
     service: anytype,
     a: std.mem.Allocator,
@@ -5383,6 +7076,181 @@ fn pumpWholeRefused(
         });
     }
     return error.UnfinishedWork;
+}
+
+fn capacityWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "capacity-packaged")).id;
+    const outcomes = native.evaluator.outcomes();
+    defer outcomes.* = .{};
+    outcomes.* = .{ .kind = .needs_capacity, .times = 1 };
+    const work = try pumpRefused(service, a, task, id);
+    try std.testing.expectEqual(.deterministic, work.cut.?.class.?);
+    try std.testing.expectEqualStrings("Capacity", try work.cut.?.@"error".text());
+    try std.testing.expect(!service.namespace.store.fenced);
+    try std.testing.expectEqual(1, outcomes.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn scopedTransientWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const sliced = try authoredSliced(fixture, authored, "scoped-transient");
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    for (0..1 << 14) |pumps| {
+        if (refusals.fired != 0) break;
+        const operation = try std.fmt.allocPrint(a, "scoped-transient-{d}", .{pumps});
+        try pumpSlice(service, a, sliced.task, sliced.work, operation);
+    } else return error.UnfinishedWork;
+    const work = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    try std.testing.expectEqual(null, work.blocker);
+    try std.testing.expectEqual(.transient, work.cut.?.class.?);
+    try std.testing.expectEqualStrings("Busy", try work.cut.?.@"error".text());
+    try awaitWorkRetry(service, work);
+    _ = try pumpFinished(service, a, sliced.task, sliced.work, 256);
+    try service.validateWorkspace(a, sliced.task);
+}
+
+test "workspace commands leave storage open when a sliced transient refusal fails to record" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try std.testing.expect(!try faultedWorkRefusal(fixture, .sliced, "workspace.publish"));
+        }
+    }.run);
+}
+
+test "workspace commands leave storage open when a one-call transient refusal fails to record" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            const transition = "workspace.publish";
+            try std.testing.expect(!try faultedWorkRefusal(fixture, .one_call, transition));
+        }
+    }.run);
+}
+
+var work_fault: struct { transition: []const u8 = "", fired: u32 = 0 } = .{};
+
+fn failWorkTransition(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (native.evaluator.kosmosRefusals().fired == 0 or work_fault.fired != 0) return;
+    if (!std.mem.eql(u8, transition, work_fault.transition)) return;
+    work_fault.fired += 1;
+    return error.InjectedFault;
+}
+
+const RefusedPath = enum { sliced, one_call };
+
+fn faultedWorkRefusal(fixture: anytype, path: RefusedPath, transition: []const u8) !bool {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const subject: AuthoredFixture = switch (path) {
+        .sliced => try authoredSliced(fixture, authored, "faulted-sliced"),
+        .one_call => packaged: {
+            const validated = try validatedRuntime(fixture);
+            const id = (try gcdWork(service, a, validated, "faulted-packaged")).id;
+            break :packaged .{ .task = validated.task, .work = id };
+        },
+    };
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    work_fault = .{ .transition = transition };
+    defer work_fault = .{};
+    service.namespace.store.observe_transition = failWorkTransition;
+    defer service.namespace.store.observe_transition = null;
+    for (0..1 << 14) |pumps| {
+        const quiet = refusals.fired == 0;
+        const operation = try std.fmt.allocPrint(a, "faulted-{d}", .{pumps});
+        stepRefusedPath(service, a, subject, path, operation) catch |err| {
+            if (work_fault.fired == 0) return err;
+            try std.testing.expect(quiet);
+            break;
+        };
+        if (work_fault.fired != 0) return error.FaultSwallowed;
+        if (!quiet) return error.FaultNotReached;
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(1, refusals.fired);
+    return service.namespace.store.fenced;
+}
+
+fn stepRefusedPath(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: AuthoredFixture,
+    path: RefusedPath,
+    operation: []const u8,
+) !void {
+    if (path == .sliced)
+        return pumpQuantum(service, a, subject.task, subject.work, operation, 1 << 20);
+    const work = (try service.workspaceWork(a, subject.task, subject.work)).value;
+    _ = try service.workspaceControl(
+        a,
+        operation,
+        subject.task,
+        subject.work,
+        work.execution_revision,
+        work.control_revision,
+        .advance,
+    );
+}
+
+fn authoredGuard(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "guard-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const plain = try startedWork(service, a, task, start, "guard-plain");
+    const guarded = try startedWork(service, a, task, start, "guard-authored");
+    try std.testing.expectError(
+        error.IncompatibleRuntime,
+        guardCandidate(service, a, task, guarded, validated.runtime, "guard-packaged"),
+    );
+    const own = start.work.start.runtime.selected;
+    try guardCandidate(service, a, task, guarded, own, "guard-own");
+    const finished = try pumpFinished(service, a, task, plain, 1048576);
+    const agreed = try pumpGuarded(service, a, task, guarded);
+    try expectSameRun(finished.work, agreed);
+    try std.testing.expect(agreed.guard.?.agreed_segments != 0);
+    try service.validateWorkspace(a, task);
 }
 
 test "workspace commands reject a compiled prior for an authored pending turn" {
@@ -5511,6 +7379,392 @@ fn pumpGuarded(
     return error.UnfinishedWork;
 }
 
+const Authored = struct {
+    validated: Validated,
+    authored: []const u8,
+    roots: []const [32]u8,
+    held: @FieldType(native.tasks.Step, "work"),
+};
+
+fn authoredFixture(fixture: anytype) !Authored {
+    const service = fixture.service;
+    const authored = try authoredRoot(service, fixture.scratch);
+    const profile = service.profile.*;
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    errdefer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const live = try prepareWorkerValidation(fixture);
+    for (0..64) |_| {
+        const step = try service.pump(fixture.scratch);
+        if (step == .work) return .{
+            .validated = .{
+                .task = live.task,
+                .program = live.derived.program,
+                .runtime = undefined,
+            },
+            .authored = authored,
+            .roots = roots,
+            .held = step.work,
+        };
+    }
+    return error.UnfinishedWork;
+}
+
+fn settleValidation(service: anytype, a: std.mem.Allocator, held: anytype) !void {
+    const worker = try native.testing.Worker.init(a, service.io);
+    defer support.expectCleanup(worker.deinit(a));
+    try worker.start(held, service, null);
+    while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
+    try worker.join();
+    try service.completeWork(a, held, worker.result.?);
+    try worker.release();
+}
+
+fn ownerSteps(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    done: fn (native.workspace.Work) bool,
+) !native.workspace.Work {
+    for (0..64) |_| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (done(current)) return current;
+        _ = try service.pump(a);
+    }
+    return error.UnfinishedWork;
+}
+
+fn ownerHolds(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    for (0..64) |_| {
+        if (holdsTurn(service, task, id)) return (try service.workspaceWork(a, task, id)).value;
+        _ = try service.pump(a);
+    }
+    return error.UnfinishedWork;
+}
+
+fn holdsTurn(service: anytype, task: [16]u8, id: [32]u8) bool {
+    if (service.residents.active) |active| if (heldFor(active, task, id)) return true;
+    for (service.residents.entries[0..service.residents.count]) |entry|
+        if (heldFor(entry.active, task, id)) return true;
+    return false;
+}
+
+fn heldFor(active: anytype, task: [16]u8, id: [32]u8) bool {
+    return active.turn != null and contracts.eql(active.task, task) and
+        active.subject == .work and contracts.eql(active.subject.work, id);
+}
+
+fn turnFinished(work: native.workspace.Work) bool {
+    return work.execution_revision > 1;
+}
+
+test "workspace commands preserve the previous turn when control encoding fails" {
+    try withContextOwner(failTurnEncoding);
+}
+
+fn failTurnEncoding(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    const input = try gcdWork(service, a, owned.validated, "turn-input");
+    const start = try authoredStart(service, a, owned.validated, input, owned.authored);
+    const id = try startedWork(service, a, task, start, "turn-start");
+    try service.completeWork(a, owned.held, .not_sent);
+    const Service = @TypeOf(service.*);
+    const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+    const initial = (try service.workspaceWork(a, task, id)).value;
+    var parent = (try service.task(a, task)).value;
+    _ = try Execution.workspaceResident(service, a, &parent, initial);
+    try service.runnable.ensureUnusedCapacity(service.allocator, 1);
+    _ = try Execution.workspacePumpWork(service, a, parent, initial, 1, null, @splat(0), null);
+    const prior = service.residents.active.?.turn.?;
+    const original = service.allocator;
+    var fault = std.testing.FailingAllocator.init(original, .{ .fail_index = 0 });
+    service.allocator = fault.allocator();
+    const result = Execution.pumpWorkspace(service, a, task, id);
+    service.allocator = original;
+    const active = &service.residents.active.?;
+    if (fault.freed_bytes != 0 and fixture.namespace.store.fenced) active.turn = null;
+    try std.testing.expectError(error.OutOfMemory, result);
+    try std.testing.expect(fixture.namespace.store.fenced);
+    try std.testing.expectEqual(0, fault.freed_bytes);
+    try std.testing.expectEqual(prior.control.ptr, active.turn.?.control.ptr);
+    try std.testing.expectEqualDeep(prior, active.turn.?);
+}
+
+fn authoredOwnerTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        fixture.a.free(owned.roots);
+        if (fixture.service_open.*) service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    const input = try gcdWork(service, a, owned.validated, "owner-input");
+    const start = try authoredStart(service, a, owned.validated, input, owned.authored);
+    const id = try startedWork(service, a, task, start, "owner-start");
+    const started = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(@as(u64, 1), started.execution_revision);
+    try std.testing.expectEqual(.progressed, started.outcome_kind);
+    try std.testing.expectEqual(@as(u64, 0), started.guest_work);
+    try std.testing.expectEqual(.queued, started.schedule);
+    try std.testing.expectEqual(.explicit_only, started.policy.continuation);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const reference = try startedWork(service, a, task, start, "owner-reference");
+    const uninterrupted = try explicitPumps(service, a, task, reference, turnFinished);
+    try service.completeWork(a, owned.held, .not_sent);
+    if (peer_turn) |plan|
+        return checkPeerTurn(fixture, task, start, id, uninterrupted, plan);
+    const held = try ownerHolds(service, a, task, id);
+    try std.testing.expectEqual(@as(u64, 1), held.execution_revision);
+    try std.testing.expectEqual(null, held.outer_operation);
+    try Lifecycle.dropTurn(service, .{ .task = task, .work = id });
+    try std.testing.expect(!holdsTurn(service, task, id));
+    try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
+    _ = try ownerHolds(service, a, task, id);
+    const live = service.profile.*;
+    try reopenSharing(fixture);
+    service.profile.* = live;
+    const pending = try expectFlushed(service, a, task, id, uninterrupted);
+    const second = try startedWork(service, a, task, start, "owner-second");
+    _ = try ownerHolds(service, a, task, second);
+    try shutdownStep(service, fixture.application, .park);
+    _ = try expectFlushed(service, a, task, second, uninterrupted);
+    const replays = service.guest_segment_replays;
+    try service.validateWorkspace(a, task);
+    try std.testing.expectEqual(replays, service.guest_segment_replays);
+    try expectFrozenControlRefused(service, a, task, pending);
+}
+
+const PeerTurn = struct { same_work: bool, requeue: bool, cached: bool };
+var peer_turn: ?PeerTurn = null;
+
+fn peerTurnCase(plan: PeerTurn) !void {
+    peer_turn = plan;
+    defer peer_turn = null;
+    try withContextOwner(authoredOwnerTurn);
+    try std.testing.expectEqual(null, peer_turn);
+}
+
+fn checkPeerTurn(
+    fixture: anytype,
+    task: [16]u8,
+    start: anytype,
+    id: [32]u8,
+    expected: native.workspace.Work,
+    plan: PeerTurn,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const Service = @TypeOf(service.*);
+    var peer = try Service.init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        service.profile.*,
+    );
+    defer support.expectCleanup(peer.close(fixture.a));
+    const held = try ownerHolds(service, a, task, id);
+    try std.testing.expectEqual(1, held.execution_revision);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
+    if (plan.cached) try Lifecycle.shelve(service, a);
+    const other = if (plan.same_work) id else try startedWork(&peer, a, task, start, "sibling");
+    try std.testing.expect(holdsTurn(service, task, id));
+    try controlWork(&peer, a, task, other, .park, "peer-park");
+    const parked = (try service.workspaceWork(a, task, other)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expectEqual(!plan.same_work, holdsTurn(service, task, id));
+    if (plan.same_work) {
+        try std.testing.expectEqualDeep(held.checkpoint, parked.checkpoint);
+        try std.testing.expectEqual(held.execution_revision, parked.execution_revision);
+        try std.testing.expectEqual(null, parked.outer_operation);
+    }
+    if (plan.requeue) {
+        const policy = native.workspace.RunPolicy{
+            .continuation = .owner_scheduled,
+            .stop = .terminal,
+        };
+        try controlWork(&peer, a, task, other, .{ .delegate = policy }, "peer-queue");
+        const opens = service.scheduling.resident_opens;
+        const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+        try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
+        const expected_opens = opens + @as(u64, @intFromBool(plan.same_work));
+        try std.testing.expectEqual(expected_opens, service.scheduling.resident_opens);
+    }
+    try shutdownStep(service, fixture.application, .park);
+    try std.testing.expect(!holdsTurn(service, task, id));
+    if (plan.same_work and !plan.requeue) {
+        try std.testing.expectEqualDeep(parked, (try service.workspaceWork(a, task, id)).value);
+    } else if (!plan.same_work and plan.requeue) {
+        try expectOwnerResult((try service.workspaceWork(a, task, id)).value, expected);
+    } else {
+        _ = try expectFlushed(service, a, task, id, expected);
+    }
+    try service.validateWorkspace(a, task);
+    peer_turn = null;
+}
+
+test "workspace commands peer park ends an unpublished turn before shutdown" {
+    try peerTurnCase(.{ .same_work = true, .requeue = false, .cached = false });
+}
+
+test "workspace commands peer requeue starts from the published work" {
+    try peerTurnCase(.{ .same_work = true, .requeue = true, .cached = true });
+}
+
+fn expectFlushed(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    expected: native.workspace.Work,
+) !native.workspace.Work {
+    try std.testing.expect(!holdsTurn(service, task, id));
+    const pending = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(@as(u64, 1), pending.execution_revision);
+    try std.testing.expect(pending.outer_operation != null);
+    try std.testing.expectEqual(.queued, pending.schedule);
+    const turned = try explicitPumps(service, a, task, id, turnFinished);
+    try expectOwnerResult(turned, expected);
+    return pending;
+}
+
+fn expectOwnerResult(turned: native.workspace.Work, expected: native.workspace.Work) !void {
+    try std.testing.expectEqual(@as(u64, 2), turned.execution_revision);
+    try std.testing.expectEqual(null, turned.outer_operation);
+    try std.testing.expect(turned.guest_work != 0);
+    try std.testing.expectEqualDeep(expected.checkpoint, turned.checkpoint);
+    try std.testing.expectEqualDeep(expected.outcome, turned.outcome);
+    try std.testing.expectEqual(expected.guest_work, turned.guest_work);
+}
+
+fn explicitPumps(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    done: fn (native.workspace.Work) bool,
+) !native.workspace.Work {
+    for (0..64) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (done(current)) return current;
+        _ = try service.workspacePump(a, try std.fmt.allocPrint(a, "turn-{x}-{d}", .{
+            id[0..4],
+            pumps,
+        }), task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = native.evaluator.turn_slice,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn expectFrozenControlRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    pending: native.workspace.Work,
+) !void {
+    const store = &service.namespace.store;
+    var manifest_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest_digest, .{});
+    const index = try store.archiveIndex(a, task, .{
+        .digest = manifest_digest,
+        .bytes = service.assets.manifest.len,
+    });
+    var compiler_facts = try service.prepareWorkspaceValidation(task);
+    defer compiler_facts.deinit();
+    const records = index.records.items;
+    try service.validateWorkspaceRecordsPrepared(a, task, records, &compiler_facts);
+    const forged_cancel: data.invocation.Control = .{ .cancel = .{ .text = "forged" } };
+    for ([_]data.invocation.Control{ .resume_yield, forged_cancel }) |control| {
+        try store.begin();
+        defer store.rollback();
+        var forged = pending;
+        forged.outer_operation.?.control = try store.putObject(
+            try contracts.encodeOwned(data.invocation.Control, a, control),
+        );
+        try rewriteObservation(a, service, forged);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            service.validateWorkspaceRecordsPrepared(a, task, records, &compiler_facts),
+        );
+    }
+}
+
+fn rewriteObservation(a: std.mem.Allocator, service: anytype, work: native.workspace.Work) !void {
+    const observation = try service.namespace.store.putObject(try contracts.encodeOwned(
+        native.workspace.WorkObservation,
+        a,
+        .{ .work = work, .occurrence = null },
+    ));
+    var query = try service.namespace.store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer query.deinit();
+    try std.testing.expect(try query.step() == .row);
+    var event = try contracts.decodeOwned(native.testing.state.Event, a, try query.bytes(0));
+    const publications = try a.dupe(
+        native.testing.state.WorkPublication,
+        event.value.workspace_publications.items,
+    );
+    for (publications) |*item| if (contracts.eql(item.work, work.id)) {
+        item.observation = observation.digest;
+    };
+    event.value.workspace_publications.items = publications;
+    const body = try service.namespace.store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, event.value),
+    );
+    try service.namespace.store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &body.digest },
+        .{ .blob = &work.task },
+        .{ .integer = @intCast(work.event_watermark) },
+    });
+}
+
+test "workspace commands defer an approved authored root's first turn to the owner" {
+    try withContextOwner(authoredOwnerTurn);
+}
+
+fn spinProgram(service: anytype, a: std.mem.Allocator, validated: Validated) !Validated {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const document = try native.source_records.encode(a, try spin(&builder));
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const built =
+        try service.workspaceBuild(a, "spin-build", validated.task, document, &diagnostic);
+    return .{
+        .task = validated.task,
+        .program = built.receipt.workspace.?,
+        .runtime = validated.runtime,
+    };
+}
+
 fn controlWork(
     service: anytype,
     a: std.mem.Allocator,
@@ -5529,6 +7783,424 @@ fn controlWork(
         current.control_revision,
         command,
     );
+}
+
+fn authoredLoop(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "spin-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(service, a, spinning, seeded, owned.authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const looping = try startedWork(service, a, task, start, "spin-looping");
+    const early = try startedWork(service, a, task, start, "spin-early");
+    try controlWork(service, a, task, early, .{ .cancel = .{ .bytes = "early" } }, "early-cancel");
+    const cancelled_early = (try service.workspaceWork(a, task, early)).value;
+    try std.testing.expectEqual(.cancelled, cancelled_early.outcome_kind);
+    try std.testing.expectEqual(@as(u64, 2), cancelled_early.execution_revision);
+    const other = try service.workspaceStart(
+        a,
+        "loop-other",
+        task,
+        owned.validated.program,
+        try contracts.encodeOwned(
+            struct { u64, u64 },
+            a,
+            .{ 7540113804746346429, 4660046610375530309 },
+        ),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    const other_id = other.receipt.workspace.?;
+    try std.testing.expect(!(try service.workspaceWork(a, task, other_id)).value.terminal());
+    for (0..32) |_| _ = try service.pump(a);
+    const finished = (try service.workspaceWork(a, task, other_id)).value;
+    try std.testing.expectEqual(.completed, finished.outcome_kind);
+    const spun = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expect(!spun.terminal());
+    try std.testing.expect(spun.execution_revision > 2);
+    const pending = try ownerHolds(service, a, task, looping);
+    try controlWork(service, a, task, looping, .park, "loop-park");
+    const parked = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expect(!holdsTurn(service, task, looping));
+    try std.testing.expectEqual(pending.execution_revision, parked.execution_revision);
+    try std.testing.expectEqual(null, parked.outer_operation);
+    for (0..4) |_| _ = try service.pump(a);
+    const still = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expectEqual(parked.execution_revision, still.execution_revision);
+    try controlWork(service, a, task, looping, .{ .cancel = .{ .bytes = "loop" } }, "loop-cancel");
+    const cancelled = (try service.workspaceWork(a, task, looping)).value;
+    try std.testing.expectEqual(.cancelled, cancelled.outcome_kind);
+    try std.testing.expectEqual(pending.execution_revision + 1, cancelled.execution_revision);
+    try std.testing.expectEqual(null, cancelled.outer_operation);
+    try settleValidation(service, a, owned.held);
+    try service.validateWorkspace(a, task);
+}
+
+fn authoredRecheck(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "recheck-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const id = try startedWork(service, a, task, start, "recheck-work");
+    _ = try pumpFinished(service, a, task, id, native.evaluator.turn_slice);
+    const spin_id = try spinTurns(service, a, validated, authored);
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    Validation.forgetGuestSegmentProofs();
+    const replays = service.guest_segment_replays;
+    try service.validateWorkspace(a, task);
+    try std.testing.expect(service.guest_segment_replays > replays);
+    Validation.forgetGuestSegmentProofs();
+    const subject: native.placement.Subject = .{ .task = task, .work = id };
+    var disclosure: u8 = 0;
+    const destination = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(95));
+    var peers = [_]native.placement.Peer{
+        try reconstructionDestinationPeer(service, a, task, @splat(96), destination, &disclosure),
+    };
+    const config: native.placement.Configuration = .{
+        .signing_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(97)),
+        .peers = &peers,
+    };
+    service.profile.placement = &config;
+    const spinner: native.placement.Subject = .{ .task = task, .work = spin_id };
+    peers[0].compatibility = try service.placementCompatibility(a, spinner);
+    try recheckRotation(service, a, spinner, try service.placementCut(a, spinner));
+    Validation.forgetGuestSegmentProofs();
+    peers[0].compatibility = try service.placementCompatibility(a, subject);
+    const cut = try service.placementCut(a, subject);
+    try recheckFreeze(service, fixture.application, a, subject, cut);
+}
+
+fn spinTurns(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    authored: []const u8,
+) ![32]u8 {
+    const task = validated.task;
+    const spinning = try spinProgram(service, a, validated);
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const seed = try service.workspaceStart(a, "recheck-seed", task, spinning.program, input, .{});
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    const start = try authoredStart(service, a, spinning, seeded, authored);
+    const id = try startedWork(service, a, task, start, "recheck-spin");
+    _ = try explicitPumps(service, a, task, id, threeTurns);
+    return id;
+}
+
+fn threeTurns(work: native.workspace.Work) bool {
+    return work.execution_revision > 3 and work.outer_operation == null;
+}
+
+fn readyPlacementDuringRecheck(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    transfer: [32]u8,
+) !void {
+    const queue = &service.placement_pending;
+    try std.testing.expectEqual(0, queue.items.len);
+    defer queue.clearRetainingCapacity();
+    try queue.append(service.allocator, .{
+        .id = transfer,
+        .subject = subject,
+        .kind = .move,
+        .waiting_at = service.rechecks.completed,
+    });
+    const site: native.placement.Site = .{
+        .key = service.profile.placement.?.signing_key.public_key.toBytes(),
+        .namespace = service.namespace.identity,
+    };
+    const label = "withdrawn-sibling";
+    const task = subject.task;
+    const id = native.placement.operationId(site, task, label, .move);
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.createRecord(native.placement.Move, "placement_move", id, task, .{
+        .id = id,
+        .task = task,
+        .owner = site,
+        .subject = .{ .task = task },
+        .action = try store.putObject("withdrawn move"),
+        .expected = null,
+        .cancelled = true,
+        .request = .{
+            .operation = .{ .bytes = label },
+            .subject = .{ .controller = .{} },
+            .site = .{ .bytes = "destination" },
+            .custody_epoch = 1,
+        },
+    });
+    const sibling: native.placement.Subject = .{ .task = task };
+    try queue.append(service.allocator, .{ .id = id, .subject = sibling, .kind = .move });
+    try std.testing.expectEqual(.progressed, try service.pump(a));
+    try std.testing.expectEqual(1, queue.items.len);
+    try std.testing.expectEqual(transfer, queue.items[0].id);
+    try std.testing.expectEqual(1, service.rechecks.jobs.items.len);
+}
+
+fn recheckRotation(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    cut: anytype,
+) !void {
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    const rechecks = &service.rechecks;
+    const transfer: [32]u8 = @splat(99);
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    const queued = rechecks.jobs.items.len;
+    try std.testing.expect(queued > 1);
+    const jobs = rechecks.jobs.items;
+    {
+        const original = jobs[0].control;
+        const cancel: data.invocation.Control = .{ .cancel = .{ .text = "stop" } };
+        jobs[0].control = try contracts.encodeOwned(data.invocation.Control, a, cancel);
+        defer {
+            a.free(jobs[0].control);
+            jobs[0].control = original;
+        }
+        var empty: [0]u8 = .{};
+        var limited = std.heap.FixedBufferAllocator.init(&empty);
+        for (0..2) |_| {
+            const attempt = Validation.pumpRecheck(service, limited.allocator());
+            try std.testing.expectError(error.OutOfMemory, attempt);
+            try std.testing.expect(jobs[0].resident == null);
+            try std.testing.expectEqual(queued, rechecks.jobs.items.len);
+        }
+    }
+    std.mem.swap(@TypeOf(jobs[0]), &jobs[0], &jobs[queued - 1]);
+    jobs[0].quantum = std.math.maxInt(u64);
+    const looping = jobs[0].key;
+    for (0..4 * queued) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
+    try std.testing.expectEqual(@as(usize, 1), rechecks.jobs.items.len);
+    try std.testing.expectEqualDeep(looping, rechecks.jobs.items[0].key);
+    try readyPlacementDuringRecheck(service, a, subject, transfer);
+    const host = service.recordingHost();
+    rechecks.finish(service.allocator, host, error.Busy);
+    Validation.forgetGuestSegmentProofs();
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqual(@as(usize, 1), rechecks.jobs.items.len);
+    rechecks.finish(service.allocator, host, error.InvalidArchive);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqual(@as(usize, 0), rechecks.jobs.items.len);
+    try std.testing.expectEqual(0, rechecks.transfers.count());
+    rechecks.refusals = @splat(null);
+}
+
+fn shutdownStep(
+    service: anytype,
+    application: *native.discovery.Application,
+    mode: anytype,
+) !void {
+    const parent = std.testing.allocator;
+    var session = try native.Session(ContextTypes).init(service);
+    defer support.expectCleanup(session.deinit());
+    var client: native.client.Client(ContextTypes) = .{ .service = service };
+    var connection: native.testing.Connection(ContextTypes) = .{
+        .application = application,
+        .instance = "recheck-shutdown",
+        .artifact_identity = @splat(0),
+        .client = &client,
+        .shutdown = mode,
+    };
+    var transport = try native.testing.Transport.init(parent, service.io, connection.limits);
+    defer transport.deinit();
+    const start = transport.now();
+    var loop: native.testing.HostLoop(ContextTypes) = .{
+        .connection = &connection,
+        .transport = &transport,
+        .worker = &session,
+        .shutdown_at = start,
+        .writable = false,
+        .cancelled_owned = true,
+    };
+    var frame = std.heap.ArenaAllocator.init(parent);
+    defer frame.deinit();
+    try loop.progress(frame.allocator(), start, mode);
+}
+
+fn recheckRecovery(
+    service: anytype,
+    application: *native.discovery.Application,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    transfer: [32]u8,
+) !void {
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    const checks = &service.rechecks;
+    const queued = checks.jobs.items.len;
+    const before = checks.completed;
+    var empty: [0]u8 = .{};
+    var limited = std.heap.FixedBufferAllocator.init(&empty);
+    for (0..256) |_| {
+        const job = checks.next() orelse return error.MissingReplay;
+        if (job.resident == null) {
+            try std.testing.expect(try Validation.pumpRecheck(service, a));
+            continue;
+        }
+        const key = job.key;
+        const attempt = Validation.pumpRecheck(service, limited.allocator());
+        if (attempt) |_| continue else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(before, checks.completed);
+        try std.testing.expectEqual(queued, checks.jobs.items.len);
+        try std.testing.expectEqualDeep(key, checks.next().?.key);
+        try std.testing.expect(checks.next().?.resident == null);
+        try std.testing.expect(checks.refusal(key) == null);
+        break;
+    } else return error.PublicationNotReached;
+    const queue = &service.placement_pending;
+    try std.testing.expectEqual(0, queue.items.len);
+    try queue.append(service.allocator, .{
+        .id = transfer,
+        .subject = subject,
+        .kind = .move,
+        .waiting_at = before,
+    });
+    defer queue.clearRetainingCapacity();
+    for (0..256) |_| {
+        try shutdownStep(service, application, .cancel);
+        try std.testing.expectEqual(1, queue.items.len);
+        if (checks.completed != before) break;
+    } else return error.RecheckDidNotAdvance;
+    try std.testing.expectEqual(before + 1, checks.completed);
+    try std.testing.expectEqual(queued - 1, checks.jobs.items.len);
+    try std.testing.expect(checks.transfers.contains(transfer));
+}
+
+fn recheckFreeze(
+    service: anytype,
+    application: *native.discovery.Application,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    cut: anytype,
+) !void {
+    const Validation = native.testing.workspace_guest_validation
+        .Operations(ContextTypes, @TypeOf(service.*));
+    const task = subject.task;
+    const id = subject.work.?;
+    const transfer: [32]u8 = @splat(98);
+    const head = service.namespace.store.head;
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqualDeep(head, service.namespace.store.head);
+    const queued = service.rechecks.jobs.items.len;
+    try std.testing.expect(queued > 1);
+    for (0..2) |_| try std.testing.expect(try Validation.pumpRecheck(service, a));
+    try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
+    try std.testing.expect(service.rechecks.jobs.items[0].resident != null);
+    const inspected = try service.workspaceCommand(a, "recheck-inspect", task, .{
+        .work = .{ .inspect = .{ .work = try workspaceRef(a, .work, id) } },
+    });
+    try std.testing.expectEqual(.observed, inspected.disposition);
+    const answered = service.namespace.store.head;
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try std.testing.expectEqual(queued, service.rechecks.jobs.items.len);
+    try std.testing.expectEqualDeep(answered, service.namespace.store.head);
+    try shutdownStep(service, application, .cancel);
+    try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectEqual(0, service.rechecks.transfers.count());
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try service.park(a);
+    try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectEqual(0, service.rechecks.transfers.count());
+    try std.testing.expectError(
+        error.PreparationPending,
+        service.placementFreeze(a, subject, "destination", cut, transfer),
+    );
+    try recheckRecovery(service, application, a, subject, transfer);
+    for (0..256) |_| {
+        if (service.rechecks.jobs.items.len == 0) break;
+        _ = try service.pump(a);
+    }
+    try std.testing.expectEqual(@as(usize, 0), service.rechecks.jobs.items.len);
+    try std.testing.expectEqual(1, service.rechecks.transfers.count());
+    Validation.forgetGuestSegmentProofs();
+    _ = try service.placementFreeze(a, subject, "destination", cut, transfer);
+    try std.testing.expectEqual(0, service.rechecks.transfers.count());
+    try std.testing.expectEqual(.frozen, (try service.placementStatus(a, subject)).?.phase);
+}
+
+fn switchedTurnArmed(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile.* = profile;
+    }
+    var stage: []const u8 = "validate";
+    errdefer std.debug.print("armed switch: {s}\n", .{stage});
+    const validated = try validatedRuntime(fixture);
+    stage = "start";
+    const work = try gcdWork(service, a, validated, "base-armed");
+    stage = "probe";
+    const pair = try compiledPair(service, a, validated, work);
+    stage = "realize";
+    _ = try service.workspaceRealize(
+        a,
+        "approve-armed",
+        validated.task,
+        try switchCommand(a, work, validated.runtime),
+    );
+    const owner = service.certifier.?;
+    const before = try owner.pairState(pair);
+    stage = "turn";
+    try switchedTurn(service, a, validated, work.id);
+    const after = try owner.pairState(pair);
+    try std.testing.expectEqual(captures(before) + 1, captures(after));
+    try std.testing.expectEqual(before.omitted_publications, after.omitted_publications);
+    const active = service.residents.active orelse return error.MissingResident;
+    const described = try active.driver.work.description();
+    try std.testing.expectEqual(.compiled, described.executor);
+    try std.testing.expectEqualDeep(pair, described.pair.?);
 }
 
 test "workspace commands keep digests, refusals, captures and store bytes without sharing" {
@@ -5646,7 +8318,7 @@ fn withContextOwnerIo(comptime exercise: anytype, io: std.Io) !void {
     });
 }
 
-fn snapshotContextEvidence(fixture: anytype) !void {
+fn snapshotContextEvidence(comptime exercise: anytype, fixture: anytype) !void {
     const text = "ordinary rows agree\nrare exception: missing invoice\n";
     var file_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(text, &file_digest, .{});
@@ -5680,7 +8352,7 @@ fn snapshotContextEvidence(fixture: anytype) !void {
         .{ .items = &.{.{ .id = .{ .bytes = "gcd" }, .object = .{ .bytes = component_bytes } }} },
     );
     defer fixture.a.free(catalog);
-    try snapshotContextFrozenInput(.{
+    try snapshotContextFrozenInput(exercise, .{
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -5693,7 +8365,7 @@ fn snapshotContextEvidence(fixture: anytype) !void {
     });
 }
 
-fn snapshotContextFrozenInput(fixture: anytype) !void {
+fn snapshotContextFrozenInput(comptime exercise: anytype, fixture: anytype) !void {
     const compact_schema = try data.schema.encodeOwned(
         fixture.a,
         &.{ .{ .array = .{ .element = 1, .length = 1_000_000_000 } }, .unit },
@@ -5722,7 +8394,7 @@ fn snapshotContextFrozenInput(fixture: anytype) !void {
         fixture.a,
         fixture.application.*.image_identity,
     );
-    try snapshotContextOwner(.{
+    try snapshotContextOwner(exercise, .{
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -5734,7 +8406,7 @@ fn snapshotContextFrozenInput(fixture: anytype) !void {
     });
 }
 
-fn snapshotContextOwner(fixture: anytype) !void {
+fn snapshotContextOwner(comptime exercise: anytype, fixture: anytype) !void {
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     var path_buffer: [4096]u8 = undefined;
@@ -5758,7 +8430,7 @@ fn snapshotContextOwner(fixture: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(fixture.a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    try snapshotContextRun(.{
+    try exercise(.{
         .a = fixture.a,
         .io = fixture.io,
         .application = fixture.application,
@@ -5845,6 +8517,88 @@ fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
     const derived = try deriveValidationCandidate(service, a, task, document, proposal);
     try std.testing.expectEqualDeep(seeded.candidate, derived.candidate);
     return .{ .task = task, .derived = derived, .document = document, .proposal = proposal };
+}
+
+fn durableValidationSharing(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile.*;
+    service.profile.semantic_construction = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    defer service.profile.* = profile;
+    const checks = service.roots.checks();
+    const prepared = try prepareWorkerValidation(fixture);
+    var input: []const u8 = &.{};
+    const before = kosmos.Diagnostics.checkStatistics(checks);
+    const captured =
+        try captureSemanticKept(service, fixture.a, prepared.task, true, .{
+            .allocator = a,
+            .bytes = &input,
+        });
+    const worked = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expect(worked.lineages.?.records > before.lineages.?.records);
+    try std.testing.expect(worked.exports.?.hits > before.exports.?.hits);
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    const acquired = kosmos.Diagnostics.checkStatistics(checks);
+    const grandchild = try ownerValidatesChild(fixture, prepared, runtime, input);
+    const inherited = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expect(inherited.lineages.?.hits > acquired.lineages.?.hits);
+    try expectNoNewMiss(acquired, inherited);
+    service.checked_workspace_runtimes.clearRetainingCapacity();
+    const validations = service.runtime_compiler_validations;
+    _ = try realizeSelected(service, a, prepared.task, prepared.derived.program, runtime);
+    try std.testing.expect(service.runtime_compiler_validations > validations);
+    const owned = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expectEqual(inherited.lineages.?.records, owned.lineages.?.records);
+    try std.testing.expect(owned.exports.?.hits > inherited.exports.?.hits);
+    try expectNoNewMiss(inherited, owned);
+    try expectWrongAncestorRefused(a, checks, input, grandchild);
+}
+
+fn ownerValidatesChild(
+    fixture: anytype,
+    prepared: WorkerValidation,
+    runtime: contracts.workspace.Ref,
+    validated: []const u8,
+) ![]const u8 {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    var input = try contracts.decodeOwned(native.testing.workspace_build.Input, a, validated);
+    defer input.deinit();
+    const parent = input.value.validate.candidate.bytes;
+    const exported =
+        try kosmos.Compiler.exportSource(a, parent, native.testing.digest(parent), .{});
+    const proposal = try native.source_records.encodeRecord(
+        native.program_construction.CandidateDocument,
+        a,
+        .{ .version = 1, .proposal = .{
+            .selected = exported.source.lowering.selected.module,
+            .steps = &.{},
+        } },
+    );
+    const task = prepared.task;
+    const reply = try service.workspaceCommand(a, "child-derive", task, .{ .program = .{
+        .derive = .{
+            .ancestor = .{ .runtime = runtime },
+            .program = try workspaceRef(a, .program, prepared.derived.program),
+            .proposal = .{ .json_text = .{ .bytes = proposal } },
+        },
+    } });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    const checked = try service.workspaceCommand(a, "child-validate", task, .{
+        .program = .{ .validate = .{ .candidate = reply.evidence.? } },
+    });
+    try std.testing.expectEqual(.observed, checked.disposition);
+    var derived = try service.workspaceCandidate(
+        a,
+        task,
+        try support.nativeIdentity(reply.evidence.?),
+    );
+    defer derived.deinit();
+    return service.namespace.store.object(a, derived.value.description.code, null);
 }
 
 fn expectNoNewMiss(before: anytype, after: anytype) !void {
@@ -9358,6 +12112,14 @@ test "OWN-02 OWN-05 OWN-10 typed answers preserve occurrence and root message in
     return delegatedAnswerFixture(struct {});
 }
 
+test "workspace commands preserve the root request and selected view during read replay" {
+    try delegatedAnswerFixture(ViewReplay(.before));
+}
+
+test "workspace commands preserve an earlier rejection after acquiring the missing view" {
+    try delegatedAnswerFixture(ViewReplay(.after));
+}
+
 fn ViewReplay(comptime selection: enum { before, after }) type {
     return struct {
         pub fn run(fixture: anytype) !void {
@@ -9450,6 +12212,10 @@ fn ViewReplay(comptime selection: enum { before, after }) type {
 
 test "workspace commands keep starting realizations after peer deliveries" {
     try delegatedAnswerFixture(PeerDelivery(.repeat));
+}
+
+test "workspace commands discard a queued switch after a peer rejects the request" {
+    try delegatedAnswerFixture(PeerDelivery(.denied));
 }
 
 fn PeerDelivery(comptime check: enum { repeat, validate, denied }) type {
@@ -15018,6 +17784,16 @@ fn capturedCleanupController(b: *source.Builder) !source.Module {
     return b.module(entry, unit);
 }
 
+fn exportGuestWorkspace(service: anytype, a: std.mem.Allocator, task: [16]u8) !void {
+    try service.validateWorkspace(a, task);
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path: [4096]u8 = undefined;
+    const len = try temp.dir.realPath(service.io, &path);
+    const name = try std.fmt.allocPrint(a, "{s}/guest.par", .{path[0..len]});
+    _ = try service.exportCheckpoint(a, task, name);
+}
+
 fn trialOccurrence(
     service: anytype,
     a: std.mem.Allocator,
@@ -15026,6 +17802,30 @@ fn trialOccurrence(
 ) !native.testing.occurrence.Occurrence {
     const bytes = (try service.namespace.store.recordBytes(a, "occurrence", occurrence, task)).?;
     return (try contracts.decodeOwned(native.testing.occurrence.Occurrence, a, bytes)).value;
+}
+
+fn refuseGuestCut(
+    service: anytype,
+    a: std.mem.Allocator,
+    before: native.workspace.Work,
+    operation_id: []const u8,
+    failure: native.kosmos.Error,
+) !void {
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    probe.* = .{ .err = failure, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, operation_id, before.task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, before.id),
+                .execution_revision = before.execution_revision,
+                .control_revision = before.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(1, probe.fired);
+    try std.testing.expectEqual(.rejected, reply.disposition);
 }
 
 fn reconstructionPostterminalCleanup(owner: anytype) !void {
@@ -18752,6 +21552,80 @@ fn reconstructionInvalidOffer(fixture: anytype, frame: std.mem.Allocator, curren
     return false;
 }
 
+const RequestStages = native.certification.request_stage;
+const StagePublisher = RequestStages.Publisher;
+
+const BootResume = struct {
+    var phase: enum { idle, held, resumed } = .idle;
+    var task: ?[16]u8 = null;
+    var succession: ?[32]u8 = null;
+    var staged: ?native.certification.Id = null;
+    var compared: ?native.certification.Id = null;
+    var comparisons: usize = 0;
+    var comparing = false;
+    var replays: usize = 0;
+
+    fn compare(
+        owner: *native.certification.Owner,
+        subject: native.certification.Subject,
+        candidate: native.certification.Certified,
+    ) anyerror!void {
+        comparing = contracts.eql(subject.work, succession);
+        if (!comparing) return;
+        _ = try owner.namespace.sealedHead();
+        const store = &owner.namespace.store;
+        const publisher = StagePublisher.of(subject, .boot);
+        var saved = try RequestStages.loadFor(owner.allocator, store, publisher) orelse
+            return error.UnsealedControllerBoot;
+        defer saved.deinit();
+        try std.testing.expectEqual(
+            candidate.attempt.?.key,
+            saved.value.key.?,
+        );
+        compared = saved.value.key;
+        comparisons += 1;
+    }
+
+    fn verdict(value: native.certification.Verdict) native.certification.Verdict {
+        const boot = comparing;
+        comparing = false;
+        if (boot and phase == .resumed) replays += 1;
+        if (!boot or phase != .held) return value;
+        return switch (value) {
+            .agreement => |agreed| .{ .incomplete = .{ .key = agreed.key, .reason = .capture } },
+            else => value,
+        };
+    }
+
+    fn stage(fixture: anytype, frame: std.mem.Allocator) !?[]u8 {
+        return RequestStages.bytesFor(
+            frame,
+            &fixture.namespace.store,
+            StagePublisher.of(.{ .task = fixture.task, .work = succession.? }, .boot),
+        );
+    }
+};
+
+fn bootRefusal(fixture: anytype, frame: std.mem.Allocator, count: u32) !struct { i96, i96 } {
+    const refusals = native.evaluator.kosmosRefusals();
+    for (0..4096) |_| {
+        const before = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        _ = try fixture.service.pump(frame);
+        const after = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        if (refusals.fired == count) return .{ before, after };
+        if (refusals.fired > count) return error.BootRefusedTwice;
+    } else return error.UnrefusedBoot;
+}
+
+fn runnableUntil(service: anytype, task: [16]u8) ?*i96 {
+    const Subject = @TypeOf(service.runnable.items(.subject)[0]);
+    const subject: Subject = .{ .task = task };
+    for (service.runnable.items(.subject), 0..) |item, index| {
+        if (contracts.eql(item, subject)) return &service.runnable.items(.until)[index];
+    }
+    return null;
+}
+
 fn reconstructionPreparation(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     if (current.value.controller_succession) |operation_id| {
         const operation_value = try reconstructionRecord(
@@ -18996,6 +21870,65 @@ fn reconstructionPump(
     };
     try reconstructionOuterResidual(fixture, frame);
     return step;
+}
+
+fn replayResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+    receipt: ?native.testing.state.ControllerResidual,
+) !void {
+    const service = fixture.service;
+    var facts = try service.prepareWorkspaceValidation(row.task);
+    defer facts.deinit();
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    if (receipt) |actual| try replaceResidualResult(fixture, a, actual, row);
+    try store.putTurnRecord(@TypeOf(row), "controller_residual", row.id, row.task, row);
+    const manifest = service.assets.manifest;
+    const index = try store.archiveIndex(a, row.task, .{
+        .digest = native.testing.digest(manifest),
+        .bytes = manifest.len,
+    });
+    return service.validateWorkspaceRecordsPrepared(a, row.task, index.records.items, &facts);
+}
+
+fn replaceResidualResult(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    actual: native.testing.state.ControllerResidual,
+    next: native.testing.state.ControllerResidual,
+) !void {
+    const State = native.testing.state;
+    const store = &fixture.namespace.store;
+    const task = (try fixture.service.task(a, actual.task)).value;
+    const events = try store.eventsAfter(a, task.id, task.event_high - 1, 1);
+    var event = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    try std.testing.expectEqual(.workspace, event.kind);
+    const items = try a.dupe(State.SubjectPublication, event.subject_publications.items);
+    try std.testing.expectEqual(1, items.len);
+    const publication = &items[0].residual;
+    try std.testing.expectEqual(actual.id, publication.value.id);
+    publication.value = .from(next);
+    publication.cut = next.cut;
+    event.subject_publications.items = items;
+    const previous = native.testing.digest(try contracts.encodeOwned(@TypeOf(actual), a, actual));
+    const snapshot = try store.putObject(try contracts.encodeOwned(@TypeOf(next), a, next));
+    try replaceObservationReceipts(store, a, task.id, previous, snapshot);
+    const ref = try store.putObject(try contracts.encodeOwned(State.Event, a, event));
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &ref.digest }, .{ .blob = &task.id }, .{ .integer = @intCast(event.seq) },
+    });
+}
+
+fn pumpIdle(service: anytype, frame: std.mem.Allocator) !void {
+    for (0..256) |_| {
+        const step = try service.pump(frame);
+        if (step == .idle) return;
+        if (step == .work) try service.acquire(frame, step.work, &.{});
+    }
+    return error.UnfinishedWork;
 }
 
 fn reconstructionAcquisition(
@@ -22036,6 +24969,107 @@ test "OWN-02 sibling control reaches the peer while a model call holds its move 
     try delegatedAnswerFixture(@import("workspace_placement_attempts.zig"));
 }
 
+fn boundedFamilies(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const input = try gcdWork(service, a, validated, "bounded-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const families = &service.runtime_cache.families;
+    const root = native.testing.digest(authored);
+    _ = families.remove(root);
+    const bound = native.evaluator.host_capacities.runtime;
+    var filler: u32 = 0;
+    while (families.count() < bound) : (filler += 1) {
+        var other: [32]u8 = @splat(0xa5);
+        std.mem.writeInt(u32, other[0..4], filler, .little);
+        try families.put(service.allocator, other, .{ .family = .packaged, .stamp = 0 });
+    }
+    const work = try startedWork(service, a, validated.task, start, "bounded-start");
+    try parkAtOuterOperation(service, a, validated.task, work);
+    try service.park(a);
+    const finished = try pumpFinished(service, a, validated.task, work, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expect(families.count() <= bound);
+    const checked = families.get(root) orelse return error.UnclassifiedRoot;
+    try std.testing.expect(checked.family == .authored);
+}
+
+test "T-F3 root family checks stay within the runtime bound and still classify a new root" {
+    try withContextOwner(boundedFamilies);
+}
+
+fn parkOuterAs(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspacePump(a, operation, task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(parked.outer_operation != null);
+}
+
+fn reclassifiedFamily(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const input = try gcdWork(service, a, validated, "reclassified-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const first = try startedWork(service, a, validated.task, start, "reclassified-first");
+    try parkOuterAs(service, a, validated.task, first, "reclassified-held-first");
+    try service.park(a);
+    _ = try pumpFinished(service, a, validated.task, first, 1048576);
+    const caches = &service.runtime_cache;
+    const root = native.testing.digest(authored);
+    const classified = (caches.families.get(root) orelse return error.UnclassifiedRoot).family;
+    const bound = native.evaluator.host_capacities.runtime;
+    var filler: u32 = 0;
+    while (caches.families.contains(root)) : (filler += 1) {
+        if (filler > bound) return error.FamiliesNeverCleared;
+        var other: [32]u8 = @splat(0x5a);
+        std.mem.writeInt(u32, other[0..4], filler, .little);
+        try caches.rememberFamily(service.allocator, other, .{ .family = .packaged, .stamp = 0 });
+        try std.testing.expect(caches.families.count() <= bound);
+    }
+    const second = try startedWork(service, a, validated.task, start, "reclassified-second");
+    try parkOuterAs(service, a, validated.task, second, "reclassified-held-second");
+    try service.park(a);
+    const finished = try pumpFinished(service, a, validated.task, second, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    const again = caches.families.get(root) orelse return error.UnclassifiedRoot;
+    try std.testing.expectEqualDeep(classified, again.family);
+}
+
+test "T-F3 a root classified again after the family cache clears keeps its family" {
+    try withContextOwner(reclassifiedFamily);
+}
+
 fn reapedRealization(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -22064,6 +25098,250 @@ fn reapedRealization(fixture: anytype) !void {
 
 test "T-B13 a realization whose discard fails twice still decides and leaves no host behind" {
     try withContextOwner(reapedRealization);
+}
+
+fn forgedCutValidation(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+) !void {
+    var facts = try service.prepareWorkspaceValidation(work.task);
+    defer facts.deinit();
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastCut(service, a, work, cut);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, work.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    return service.validateWorkspaceRecordsPrepared(a, work.task, index.records.items, &facts);
+}
+
+fn forgedFirstRefusal(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "forged-premise")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    const record = refused.cut.?;
+    try std.testing.expectEqual(1, record.refusals);
+    try std.testing.expectEqual(0, record.reopens);
+    try service.validateWorkspace(a, task);
+    try forgedCutValidation(service, a, refused, record);
+    var forged = record;
+    forged.premises = @splat(7);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedCutValidation(service, a, refused, forged),
+    );
+    forged = record;
+    forged.class = .unclassified;
+    forged.@"error" = .of("ReopenLimit");
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedCutValidation(service, a, refused, forged),
+    );
+    var row = refused;
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    forged = record;
+    forged.executable[0] ^= 1;
+    forged.premises = native.testing.turn_verdict.premises(
+        parent.value,
+        .{ .work = &row },
+        forged.executable,
+    );
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedCutValidation(service, a, refused, forged),
+    );
+}
+
+test "B-6 a first refusal under a premise digest the validator does not recompute is rejected" {
+    try withContextOwner(forgedFirstRefusal);
+}
+
+test "B-6 first refusal and reopen use the premises of their own turn" {
+    const turns = native.testing.turn_verdict;
+    const first: [32]u8 = @splat(1);
+    const second: [32]u8 = @splat(2);
+    const base = turns.under(null, first, false);
+    const record = turns.refused(base, .{
+        .origin = .{ .kosmos = .{ .err = error.Busy, .reason = "busy" } },
+    }, false);
+    const reopen = turns.reopened(base, null);
+    try std.testing.expect(turns.refusalOf(null, record, first));
+    try std.testing.expect(!turns.refusalOf(null, record, second));
+    try std.testing.expect(turns.reopenOf(null, reopen, first));
+    try std.testing.expect(!turns.reopenOf(null, reopen, second));
+    try std.testing.expect(!turns.refusalOf(null, reopen, first));
+    try std.testing.expect(!turns.reopenOf(null, record, first));
+    var wrong = record;
+    wrong.class = .deterministic;
+    try std.testing.expect(!turns.refusalOf(null, wrong, first));
+    wrong = record;
+    wrong.@"error" = .of("Capacity");
+    try std.testing.expect(!turns.refusalOf(null, wrong, first));
+}
+
+fn forgedEarlierCut(
+    checks: anytype,
+    earlier: native.workspace.Work,
+    cut: native.testing.state.CutRecord,
+    current: native.workspace.Work,
+) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastCut(service, a, earlier, cut);
+    const Work = native.workspace.Work;
+    try store.putTurnRecord(Work, "workspace_work", current.id, current.task, current);
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(a, current.task, .{
+        .digest = manifest,
+        .bytes = service.assets.manifest.len,
+    });
+    const records = index.records.items;
+    return service.validateWorkspaceRecordsPrepared(a, current.task, records, checks.facts);
+}
+
+fn liftedAt(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !u64 {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? ORDER BY e.seq",
+        &.{.{ .blob = &task }},
+    );
+    defer events.deinit();
+    var found: ?u64 = null;
+    while (try events.step() == .row) {
+        const bytes = try events.bytes(1);
+        const event_value = (try contracts.decodeOwned(native.testing.state.Event, a, bytes)).value;
+        const ref = event_value.workspace_command orelse continue;
+        if (event_value.kind != .workspace_progress) continue;
+        const object = try store.object(a, ref, null);
+        const command =
+            (try contracts.decodeOwned(native.workspace.PublicationCommand, a, object)).value;
+        if (command != .lift) continue;
+        for (event_value.workspace_publications.items) |item| if (contracts.eql(item.work, id)) {
+            try std.testing.expectEqual(null, found);
+            found = @intCast(try events.integer(0));
+        };
+    }
+    return found orelse error.MissingLift;
+}
+
+fn checkLiftedBlocker(checks: anytype, refused: native.workspace.Work) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const task = refused.task;
+    const id = refused.id;
+    const record = refused.cut.?;
+    const current = (try service.workspaceWork(a, task, id)).value;
+    var lifted = refused;
+    lifted.event_watermark = try liftedAt(service, a, task, id);
+    try std.testing.expect(lifted.event_watermark > refused.event_watermark);
+    const recomputed: native.testing.state.CutRecord = .{
+        .premises = record.premises,
+        .executable = record.executable,
+        .at = record.at,
+    };
+    try std.testing.expectEqual(.publication_refused, lifted.blocker.?);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        forgedEarlierCut(checks, lifted, recomputed, current),
+    );
+    lifted.blocker = null;
+    try forgedEarlierCut(checks, lifted, recomputed, current);
+    var forged = recomputed;
+    forged.premises = @splat(9);
+    const forged_result = forgedEarlierCut(checks, lifted, forged, current);
+    try std.testing.expectError(error.InvalidArchive, forged_result);
+    var elsewhere = recomputed;
+    elsewhere.executable = @splat(9);
+    const elsewhere_result = forgedEarlierCut(checks, lifted, elsewhere, current);
+    try std.testing.expectError(error.InvalidArchive, elsewhere_result);
+}
+
+var s6b_refused_residual: ?struct {
+    id: [32]u8,
+    execution: u64,
+    capsule: native.testing.state.Reference,
+} = null;
+var s6b_residual_progressed = false;
+var s6b_residual_published = false;
+
+fn parkProgressedResidual(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+) !void {
+    const service = fixture.service;
+    fixture.stage.* = "reference progressed residual";
+    var expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .residual, row.id),
+        .execution_revision = row.execution_revision,
+        .control_revision = row.control_revision,
+    };
+    const task = fixture.task;
+    fixture.stage.* = "park progressed residual";
+    const parked = try service.workspaceCommand(frame, "pause-progress", task, .{
+        .work = .{ .park = expected },
+    });
+    fixture.stage.* = "check residual park disposition";
+    try std.testing.expect(parked.disposition != .rejected);
+    const Residual = native.testing.state.ControllerResidual;
+    fixture.stage.* = "read parked residual";
+    const held = try reconstructionRecord(Residual, fixture, frame, "controller_residual", row.id);
+    fixture.stage.* = "check parked residual schedule";
+    try std.testing.expectEqual(.parked, held.schedule);
+    fixture.stage.* = "check parked residual revision";
+    try std.testing.expectEqual(row.control_revision + 1, held.control_revision);
+    fixture.stage.* = "check parked residual cut";
+    try std.testing.expect(contracts.eql(row.cut, held.cut));
+    fixture.stage.* = "validate parked residual";
+    try service.validateWorkspace(frame, task);
+    if (publication_case) |plan| {
+        if (plan.subject == .parked_execution and plan.inject) {
+            var queued = held;
+            queued.schedule = .queued;
+            const store = &service.namespace.store;
+            try store.begin();
+            defer store.rollback();
+            try store.putTurnRecord(Residual, "controller_residual", row.id, task, queued);
+            try service.namespace.commit("test.residual-schedule");
+            try service.runnable.append(service.allocator, .{
+                .subject = .{ .task = task, .residual = row.id },
+            });
+            return;
+        }
+    }
+    expected.control_revision = held.control_revision;
+    fixture.stage.* = "advance parked residual";
+    const resumed = try service.workspaceCommand(frame, "continue-progress", task, .{
+        .work = .{ .advance = expected },
+    });
+    fixture.stage.* = "check parked residual advance disposition";
+    try std.testing.expect(resumed.disposition != .rejected);
 }
 
 fn publicationAt(
@@ -22117,6 +25395,3259 @@ fn replacePublicationAt(
     try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{ .{
         .blob = &event_ref.digest,
     }, .{ .blob = &work.task }, .{ .integer = @intCast(event_value.seq) } });
+}
+
+const S6cSite = @FieldType(@TypeOf(native.evaluator.kosmosRefusals().*), "site");
+const S6cExpect = enum { transient, deterministic, absorbed };
+const S6cFault = struct { err: kosmos.Error, drops: bool, expect: S6cExpect };
+
+const S6cSubject = enum { boot, residual, root };
+
+const S6cCell = struct {
+    subject: S6cSubject,
+    site: S6cSite,
+    fault: S6cFault,
+    reached: bool = false,
+
+    fn fires(self: S6cCell) u32 {
+        return switch (self.site) {
+            .adopt, .copy => 1,
+            else => if (self.fault.drops) 2 else 1,
+        };
+    }
+    fn expect(self: S6cCell) S6cExpect {
+        if (self.site == .copy and self.fault.drops) return .absorbed;
+        return self.fault.expect;
+    }
+    fn inject(self: S6cCell) void {
+        native.evaluator.kosmosRefusals().* = .{
+            .err = self.fault.err,
+            .site = self.site,
+            .times = self.fires(),
+        };
+    }
+    fn report(self: S6cCell, err: anyerror) void {
+        std.debug.print("L6 cell {s} {s} {s} x{d}: {s}\n", .{
+            @tagName(self.subject),
+            @tagName(self.site),
+            @errorName(self.fault.err),
+            self.fires(),
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+var s6c_cell: ?S6cCell = null;
+
+fn s6cExpectRecord(record: anytype, cell: S6cCell) !void {
+    switch (cell.expect()) {
+        .absorbed => if (record) |held| try std.testing.expectEqual(null, held.class),
+        .transient, .deterministic => |class| {
+            const held = record orelse return error.MissingRefusalRecord;
+            try std.testing.expectEqualStrings(@tagName(class), @tagName(held.class.?));
+            const name = try held.@"error".text();
+            try std.testing.expectEqualStrings(@errorName(cell.fault.err), name);
+        },
+    }
+}
+
+fn s6cBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (try s6cBootFenceCell(fixture, frame, current)) return true;
+    const cell = if (s6c_cell) |*held| held else return false;
+    if (cell.subject != .boot) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    fixture.stage.* = "s6c refused controller boot";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    cell.inject();
+    _ = try bootRefusal(fixture, frame, cell.fires());
+    cell.reached = true;
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.failed, row.phase);
+        const name = @errorName(cell.fault.err);
+        try std.testing.expectEqualStrings(name, row.diagnostic.?.code.bytes);
+        try std.testing.expectEqual(null, row.cut);
+        return true;
+    }
+    try s6cExpectRecord(row.cut, cell.*);
+    refusals.* = .{};
+    for (0..4096) |_| {
+        if (runnableUntil(fixture.service, fixture.task)) |until| until.* = 0;
+        _ = try fixture.service.pump(frame);
+        const later = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (later.phase != .preparing or later.boot != null) break;
+    } else return error.BootNotServed;
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+const S6cFenceClass = enum {
+    kosmos_transient,
+    kosmos_deterministic,
+    owner_certified,
+    owner_uncertified,
+};
+const S6cFenceFailure = enum { record, teardown };
+
+fn s6cInjectFence(class: S6cFenceClass, failure: S6cFenceFailure) void {
+    switch (class) {
+        .kosmos_transient => native.evaluator.kosmosRefusals().* = .{
+            .err = error.Busy,
+            .times = 1,
+        },
+        .kosmos_deterministic => native.evaluator.kosmosRefusals().* = .{
+            .err = error.InvalidInput,
+            .times = 1,
+        },
+        .owner_certified, .owner_uncertified => native.evaluator.refusals().* = .{
+            .cause = .producer,
+            .times = 1,
+        },
+    }
+    switch (failure) {
+        .record => s6c_record.armed = true,
+        .teardown => native.evaluator.teardownFaults().* = .{
+            .times = 1,
+            .after = switch (class) {
+                .owner_certified, .owner_uncertified => &native.evaluator.refusals().fired,
+                else => &native.evaluator.kosmosRefusals().fired,
+            },
+        },
+    }
+}
+
+const S6cFenceCell = struct {
+    path: RefusedPath,
+    class: S6cFenceClass,
+    failure: S6cFenceFailure,
+    cancelling: bool = false,
+
+    fn settles(self: S6cFenceCell) bool {
+        return self.path == .one_call and self.class != .kosmos_transient;
+    }
+    fn fired() u32 {
+        return native.evaluator.refusals().fired + native.evaluator.kosmosRefusals().fired;
+    }
+    fn faulted() u32 {
+        return s6c_record.fired + native.evaluator.teardownFaults().fired;
+    }
+    fn report(self: S6cFenceCell, err: anyerror) void {
+        std.debug.print("L9 cell work {s} {s} {s} cancelling={}: {s}\n", .{
+            @tagName(self.path),
+            @tagName(self.class),
+            @tagName(self.failure),
+            self.cancelling,
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+var s6c_record: struct {
+    armed: bool = false,
+    fired: u32 = 0,
+    owner: ?*native.certification.Owner = null,
+    before: u64 = 0,
+    settled: ?bool = null,
+} = .{};
+var s6c_fence: ?S6cFenceCell = null;
+
+const s6c_record_transitions = [_][]const u8{
+    "certification.refusal",
+    "workspace.publish",
+    "task.blocked",
+    "controller.preparation",
+    "controller.cut-refused",
+    "controller.turn-abandoned",
+    "controller.residual-held",
+    "controller.reopen-limit",
+};
+
+fn s6cFailRecord(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    const held = &s6c_record;
+    if (held.settled != null or S6cFenceCell.fired() == 0) return;
+    for (s6c_record_transitions) |name| if (std.mem.eql(u8, name, transition)) {
+        const owner = held.owner orelse return error.MissingOwner;
+        held.settled = (try owner.statistics(std.testing.allocator)).refusals > held.before;
+        if (!held.armed) return;
+        held.fired += 1;
+        return error.InjectedFault;
+    };
+}
+
+fn s6cClearFence() void {
+    native.evaluator.refusals().* = .{};
+    native.evaluator.kosmosRefusals().* = .{};
+    native.evaluator.teardownFaults().* = .{};
+    s6c_record = .{};
+}
+
+fn s6cFenceWorkSubject(fixture: anytype, path: RefusedPath, authored: []const u8) !AuthoredFixture {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const parent = try service.submit(a, "seed", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const task = parent.receipt.task;
+    const document = try native.source_records.encode(a, fixture.gcd_module);
+    var diagnostic: native.program_construction.Diagnostic = .{};
+    const build = try service.workspaceBuild(a, "fence-program", task, document, &diagnostic);
+    const program = .{ .task = task, .program = build.receipt.workspace.? };
+    const name = if (path == .sliced) "sliced-input" else "s6c-fence-packaged";
+    const work = try gcdWork(service, a, program, name);
+    if (path == .one_call) return .{ .task = task, .work = work.id };
+    const start = try authoredStart(service, a, program, work, authored);
+    const id = try startedWork(service, a, task, start, "s6c-fence-sliced");
+    return .{ .task = task, .work = id };
+}
+
+fn s6cL9Work(fixture: anytype) !void {
+    const cell = s6c_fence.?;
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const subject = try s6cFenceWorkSubject(fixture, cell.path, authored);
+    defer s6cClearFence();
+    if (cell.cancelling) {
+        try parkAtOuterOperation(service, a, subject.task, subject.work);
+        try service.park(a);
+    }
+    const owner = service.certifier.?;
+    s6c_record = .{ .owner = owner, .before = (try owner.statistics(a)).refusals };
+    s6cInjectFence(cell.class, cell.failure);
+    service.namespace.store.observe_transition = s6cFailRecord;
+    defer service.namespace.store.observe_transition = null;
+    if (cell.cancelling) {
+        const parked = (try service.workspaceWork(a, subject.task, subject.work)).value;
+        if (service.workspaceControl(
+            a,
+            "s6c-fence-cancel",
+            subject.task,
+            subject.work,
+            parked.execution_revision,
+            parked.control_revision,
+            .{ .cancel = .{ .bytes = "s6c cancelling" } },
+        )) |_| return error.FaultNotReached else |err| if (S6cFenceCell.faulted() == 0) return err;
+    } else for (0..1 << 14) |pumps| {
+        const operation = try std.fmt.allocPrint(a, "s6c-fence-{d}", .{pumps});
+        stepRefusedPath(service, a, subject, cell.path, operation) catch |err| {
+            if (S6cFenceCell.faulted() == 0) return err;
+            break;
+        };
+        if (S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+        if (S6cFenceCell.fired() != 0) return error.FaultNotReached;
+    } else return error.FaultNotReached;
+    try s6cExpectFence(service, a, cell.failure, cell.settles());
+}
+
+fn s6cExpectFence(
+    service: anytype,
+    a: std.mem.Allocator,
+    failure: S6cFenceFailure,
+    settles: bool,
+) !void {
+    try std.testing.expectEqual(1, S6cFenceCell.fired());
+    try std.testing.expectEqual(1, S6cFenceCell.faulted());
+    const fenced = service.namespace.store.fenced;
+    switch (failure) {
+        .teardown => try std.testing.expect(fenced),
+        .record => {
+            try std.testing.expectEqual(settles, s6c_record.settled.?);
+            try std.testing.expectEqual(settles, fenced);
+        },
+    }
+    if (fenced) return;
+    try service.namespace.barrier();
+    try std.testing.expectEqual(0, service.namespace.refusals.count);
+    try support.expectKeyLinearity(service, a);
+}
+
+const S6cScenarioFence = struct {
+    subject: enum { residual, boot },
+    class: S6cFenceClass,
+    failure: S6cFenceFailure,
+    cancelling: bool = false,
+    reached: bool = false,
+    reference_ready: bool = false,
+    capsule: bool = false,
+    storage: bool = false,
+    approved: [1][32]u8 = .{@splat(0)},
+
+    fn settles(self: S6cScenarioFence) bool {
+        return self.class == .kosmos_deterministic or self.class == .owner_certified;
+    }
+    fn scenario(self: S6cScenarioFence) ReconstructionCase {
+        return switch (self.subject) {
+            .boot => .boot_refused,
+            .residual => if (self.cancelling) .residual_refused else .residual_refused_record,
+        };
+    }
+    fn report(self: S6cScenarioFence, err: anyerror) void {
+        std.debug.print("L9 cell {s} {s} {s} cancelling={}: {s}\n", .{
+            @tagName(self.subject),
+            @tagName(self.class),
+            @tagName(self.failure),
+            self.cancelling,
+            @errorName(err),
+        });
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+    }
+};
+
+var s6c_scenario_fence: ?S6cScenarioFence = null;
+
+fn s6cFenceStep(fixture: anytype, frame: std.mem.Allocator, subject: anytype) !void {
+    const service = fixture.service;
+    const owner = service.certifier.?;
+    s6c_record = .{ .owner = owner, .before = (try owner.statistics(frame)).refusals };
+    const cell = s6c_scenario_fence.?;
+    s6cInjectFence(cell.class, cell.failure);
+    if (cell.capsule) {
+        owner.hold = true;
+        native.evaluator.kosmosRefusals().site = .capsule;
+    }
+    service.namespace.store.observe_transition = s6cFailRecord;
+    defer service.namespace.store.observe_transition = null;
+    for (0..4096) |_| {
+        const items = service.runnable.items(.subject);
+        for (items, service.runnable.items(.until), 0..) |item, *until, at| {
+            if (!contracts.eql(item, subject)) continue;
+            service.runnable.cursor = at;
+            until.* = 0;
+        }
+        _ = service.pump(frame) catch |err| {
+            if (S6cFenceCell.faulted() == 0) return err;
+            break;
+        };
+        if (S6cFenceCell.faulted() != 0) return error.FaultSwallowed;
+        if (S6cFenceCell.fired() != 0) return error.FaultNotReached;
+    } else return error.FaultNotReached;
+    s6c_scenario_fence.?.reached = true;
+    try s6cExpectFence(service, frame, cell.failure, cell.settles());
+    if (cell.failure == .teardown) try service.roots.reaper().drain();
+}
+
+fn s6cBootFenceCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const cell = s6c_scenario_fence orelse return false;
+    if (cell.reached) return false;
+    if (cell.subject == .residual) {
+        if (cell.class == .owner_uncertified and !cell.reference_ready) {
+            const prepared = fixture.service.roots.source().prepared;
+            try support.requireUnpairedReference(fixture.service, prepared);
+            s6c_scenario_fence.?.reference_ready = true;
+        }
+        return false;
+    }
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    fixture.stage.* = "s6c fenced controller boot";
+    defer s6cClearFence();
+    if (cell.class == .owner_uncertified) {
+        const service = fixture.service;
+        const program_id = succession.successor orelse return error.MissingSuccessor;
+        var program = try service.workspaceProgram(frame, fixture.task, program_id);
+        defer program.deinit();
+        const candidate = try service.prepareStoredProgram(frame, program.value.description.image);
+        defer support.expectCleanup(service.recordingHost().releasePrepared(candidate.prepared));
+        try support.requireUnpairedReference(service, candidate.prepared);
+        s6c_scenario_fence.?.reference_ready = true;
+    }
+    const Subject = @TypeOf(fixture.service.runnable.items(.subject)[0]);
+    try s6cFenceStep(fixture, frame, Subject{ .task = fixture.task });
+    return true;
+}
+
+fn s6cL9WorkCells(failure: S6cFenceFailure) !void {
+    var failed: u32 = 0;
+    for ([_]RefusedPath{ .sliced, .one_call }) |path| for ([_]bool{ false, true }) |cancelling| {
+        const owner: S6cFenceClass = if (path == .sliced) .owner_uncertified else .owner_certified;
+        for ([_]S6cFenceClass{ .kosmos_transient, .kosmos_deterministic, owner }) |class| {
+            const cell: S6cFenceCell = .{
+                .path = path,
+                .class = class,
+                .failure = failure,
+                .cancelling = cancelling,
+            };
+            s6c_fence = cell;
+            defer s6c_fence = null;
+            withContextOwner(struct {
+                fn run(fixture: anytype) !void {
+                    try s6cL9Work(fixture);
+                }
+            }.run) catch |err| {
+                cell.report(err);
+                failed += 1;
+            };
+        }
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "workspace commands L9 the fence matrix: work record failures" {
+    try s6cL9WorkCells(.record);
+}
+
+test "workspace commands L9 the fence matrix: work teardown failures" {
+    try s6cL9WorkCells(.teardown);
+}
+
+fn spinCleanup(b: *source.Builder) !source.Module {
+    const unit = try b.scalar(void);
+    const u = try b.scalar(u64);
+    const info = try horos.source.library.cleanup.exitInfo(b, unit);
+    const recur_u = try b.declare(&.{u}, u, &.{}, &.{});
+    const next_u = try b.reference(b.parameter(recur_u, 0));
+    try b.define(recur_u, try b.term(.{ .call = .{
+        .function = recur_u,
+        .arguments = &.{next_u},
+    } }));
+    const recur_clean = try b.declare(&.{info}, unit, &.{}, &.{});
+    const next_clean = try b.reference(b.parameter(recur_clean, 0));
+    try b.define(recur_clean, try b.term(.{ .call = .{
+        .function = recur_clean,
+        .arguments = &.{next_clean},
+    } }));
+    const body = try b.declare(&.{}, u, &.{}, &.{});
+    const zero = try b.constant(u64, 0);
+    const loop = try b.term(.{ .call = .{
+        .function = recur_u,
+        .arguments = &.{zero},
+    } });
+    try b.define(body, try b.term(.{ .yield_then = loop }));
+    const body_type = try b.schema(.{ .internal = .{ .computation = .{
+        .parameters = &.{},
+        .result = u,
+    } } });
+    const clean_type = try b.schema(.{ .internal = .{ .computation = .{
+        .parameters = &.{info},
+        .result = unit,
+    } } });
+    const entry = try b.declare(&.{u}, u, &.{}, &.{});
+    try b.define(entry, try b.term(.{ .protect = .{
+        .body = try b.lambda(body, body_type),
+        .cleanup = try b.lambda(recur_clean, clean_type),
+    } }));
+    return b.module(entry, unit);
+}
+
+const buildSourceModule = support.buildSourceModule;
+
+const observeSourceWork = support.observeSourceWork;
+
+fn cancelCompletingObserver(fixture: anytype) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = (try service.submit(a, "observer-parent", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    try service.park(a);
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(service, a, task, "source", try spin(&builder));
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const seed = try service.workspaceStart(a, "running", task, program, input, .{});
+    const initial = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var fold = source.Builder.init(a);
+    defer fold.deinit();
+    const observer = try buildSourceModule(
+        service,
+        a,
+        task,
+        "fold",
+        try @import("workspace_sources.zig").yieldingCutObserver(&fold),
+    );
+    const id = try observeSourceWork(
+        service,
+        a,
+        "observe",
+        initial,
+        observer,
+        try workspaceRef(a, .value, initial.input_value.?.digest),
+        .guest_cut,
+        .{ .delivery = .lossless, .continuation = .owner_scheduled },
+    );
+    try pumpQuantum(service, a, task, id, "one", 1);
+    const pending = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(pending.outer_operation != null and pending.outcome_kind == .yielded);
+    try reopenSharing(fixture);
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "cancel");
+    const completed = try explicitPumps(service, a, task, id, native.workspace.Work.terminal);
+    try std.testing.expectEqual(.completed, completed.outcome_kind);
+    try std.testing.expect(completed.cancellation != null and !completed.cancellation_applied);
+    try controlWork(service, a, task, initial.id, .advance, "source-next");
+    for (0..8) |_| {
+        const step = try service.pump(a);
+        try std.testing.expect(step != .work);
+        if (step == .idle) break;
+    } else return error.UnexpectedObserverWork;
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqualDeep(completed, after);
+    try std.testing.expect(!after.observer.?.stopped and after.observer.?.successor == null);
+    try std.testing.expectError(
+        error.ObservationBlocked,
+        controlWork(service, a, task, initial.id, .advance, "remains-blocked"),
+    );
+    _ = try service.workspaceStopObserving(a, "end", task, .{
+        .work = try workspaceRef(a, .work, id),
+        .execution_revision = after.execution_revision,
+        .control_revision = after.control_revision,
+    });
+    try controlWork(service, a, task, initial.id, .advance, "source-again");
+    try service.validateWorkspace(a, task);
+}
+
+fn blockReplySource(
+    fixture: anytype,
+    refused: native.workspace.Work,
+    seed: [32]u8,
+) ![32]u8 {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = refused.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const observer_program = try buildSourceModule(
+        service,
+        a,
+        task,
+        "failed-fold",
+        try @import("workspace_sources.zig").cutObserver(&builder, true),
+    );
+    return observeSourceWork(
+        service,
+        a,
+        "subscribe",
+        refused,
+        observer_program,
+        try workspaceRef(a, .value, seed),
+        .guest_cut,
+        .{ .delivery = .lossless, .granularity = .one_guest_step },
+    );
+}
+
+fn refusedObservationSchedule(fixture: anytype) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const spin_program = try spinProgram(service, a, validated);
+    const seed = try service.workspaceStart(
+        a,
+        "deferred-observer-seed",
+        task,
+        spin_program.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    const id = (try gcdWork(service, a, validated, "observed-source")).id;
+    try parkAtOuterOperation(service, a, task, id);
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    try std.testing.expect(refused.outer_operation != null and !refused.cut.?.cancel);
+    const observer_id = try blockReplySource(fixture, refused, seeded.input_value.?.digest);
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop" } }, "cancel-source");
+    const pending = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.observation_blocked, pending.blocker.?);
+    try std.testing.expectEqualDeep(refused.cut, pending.cut);
+    const observer = (try service.workspaceWork(a, task, observer_id)).value;
+    _ = try service.workspaceStopObserving(a, "stop-observing", task, .{
+        .work = try workspaceRef(a, .work, observer_id),
+        .execution_revision = observer.execution_revision,
+        .control_revision = observer.control_revision,
+    });
+    try service.validateWorkspace(a, task);
+    try controlWork(service, a, task, id, .park, "park-after-stop");
+    try service.validateWorkspace(a, task);
+    const command: native.workspace.Command = .{ .delegate = .{ .continuation = .explicit_only } };
+    try controlWork(service, a, task, id, command, "delegate-after-stop");
+    try service.validateWorkspace(a, task);
+}
+
+fn abandonedSlicedCancelFlush(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(service, a, task, "ab-prog", try spinCleanup(&builder));
+    const seed = try service.workspaceStart(
+        a,
+        "ab-seed",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(
+        service,
+        a,
+        .{ .task = task, .program = program, .runtime = owned.validated.runtime },
+        seeded,
+        owned.authored,
+    );
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "ab-work");
+    const yielded = try explicitPumps(service, a, task, id, turnFinished);
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    _ = try service.workspacePump(a, "ab-pump-1", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = yielded.execution_revision,
+            .control_revision = yielded.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    try settleValidation(service, a, owned.held);
+    try abandonedSlicedCancelObserve(service, a, task, id, seeded.input_value.?.digest);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-abandoned.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+fn abandonedSlicedCancelObserve(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    acc_digest: [32]u8,
+) !void {
+    var obs_builder = source.Builder.init(a);
+    defer obs_builder.deinit();
+    const obs_prog = try buildSourceModule(
+        service,
+        a,
+        task,
+        "ab-obs-prog",
+        try @import("workspace_sources.zig").outerCutObserver(&obs_builder),
+    );
+    const acc = try workspaceRef(a, .value, acc_digest);
+    const flight = (try service.workspaceWork(a, task, id)).value;
+    const obs_id = try observeSourceWork(
+        service,
+        a,
+        "ab-obs",
+        flight,
+        obs_prog,
+        acc,
+        .outer_execution,
+        .{ .delivery = .lossless, .granularity = .publication },
+    );
+    _ = try service.workspacePump(a, "ab-pump-2", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = flight.execution_revision,
+            .control_revision = flight.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "abandon-sliced" } }, "ab-cxl");
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "ab-resume-1", task, parked.revision);
+    const obs = (try service.workspaceWork(a, task, obs_id)).value;
+    _ = try service.workspaceStopObserving(a, "ab-obs-stop", task, .{
+        .work = try workspaceRef(a, .work, obs_id),
+        .execution_revision = obs.execution_revision,
+        .control_revision = obs.control_revision,
+    });
+    try verifyAbandonedControlFlushed(service, a, task, id);
+}
+
+fn verifyAbandonedControlFlushed(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(before.cut != null);
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        if (holdsTurn(service, task, id)) break;
+        const now = (try service.workspaceWork(a, task, id)).value;
+        if (now.outer_operation) |pending| {
+            if (!contracts.eql(pending.capsule, before.outer_operation.?.capsule)) break;
+        }
+    }
+    try std.testing.expect(holdsTurn(service, task, id));
+    try service.park(a);
+    const flushed = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, flushed.cut);
+    const control_bytes =
+        try service.namespace.store.object(a, flushed.outer_operation.?.control, null);
+    var decoded = try contracts.decodeOwned(data.invocation.Control, a, control_bytes);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .cancel);
+    _ = try service.workspacePump(a, "ab-reopen-pump", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = flushed.execution_revision,
+            .control_revision = flushed.control_revision,
+        },
+        .base_quantum = 1,
+    });
+}
+
+test "workspace commands preserve abandoned sliced outer control across flush and reopen" {
+    try withContextOwner(abandonedSlicedCancelFlush);
+}
+
+fn observerBlocksCachedSlicedTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "obs-turn-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(service, a, spinning, seeded, owned.authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "obs-turn-work");
+    if (held_turn_case) |plan| {
+        try service.completeWork(a, owned.held, .not_sent);
+        const runtime = start.work.start.runtime.selected;
+        try checkHeldTurn(fixture, seeded, id, runtime, plan);
+        held_turn_case = null;
+        return;
+    }
+    const held = try ownerHolds(service, a, task, id);
+    try std.testing.expect(holdsTurn(service, task, id));
+    try std.testing.expectEqual(@as(u64, 1), held.execution_revision);
+    try verifyObserverDropsAndPaces(service, a, task, held, seeded.input_value.?.digest);
+    try settleValidation(service, a, owned.held);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-obs-turn.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+fn verifyObserverDropsAndPaces(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    held: native.workspace.Work,
+    acc_digest: [32]u8,
+) !void {
+    var fail_builder = source.Builder.init(a);
+    defer fail_builder.deinit();
+    const fail_prog = try buildSourceModule(
+        service,
+        a,
+        task,
+        "obs-fail-prog",
+        try @import("workspace_sources.zig").cutObserver(&fail_builder, true),
+    );
+    const acc = try workspaceRef(a, .value, acc_digest);
+    const blocker_id = try observeSourceWork(
+        service,
+        a,
+        "obs-fail",
+        held,
+        fail_prog,
+        acc,
+        .guest_cut,
+        .{ .delivery = .lossless, .granularity = .publication },
+    );
+    try std.testing.expect(!holdsTurn(service, task, held.id));
+    for (0..4) |_| _ = try service.pump(a);
+    const blocked = (try service.workspaceWork(a, task, held.id)).value;
+    try std.testing.expectEqual(@as(u64, 1), blocked.execution_revision);
+    try std.testing.expectEqual(null, blocked.outer_operation);
+    const blocker = (try service.workspaceWork(a, task, blocker_id)).value;
+    _ = try service.workspaceStopObserving(a, "obs-fail-stop", task, .{
+        .work = try workspaceRef(a, .work, blocker_id),
+        .execution_revision = blocker.execution_revision,
+        .control_revision = blocker.control_revision,
+    });
+    _ = try ownerHolds(service, a, task, held.id);
+    try std.testing.expect(holdsTurn(service, task, held.id));
+    var step_builder = source.Builder.init(a);
+    defer step_builder.deinit();
+    const step_prog = try buildSourceModule(
+        service,
+        a,
+        task,
+        "obs-step-prog",
+        try @import("workspace_sources.zig").cutObserver(&step_builder, false),
+    );
+    _ = try observeSourceWork(
+        service,
+        a,
+        "obs-step",
+        (try service.workspaceWork(a, task, held.id)).value,
+        step_prog,
+        acc,
+        .guest_cut,
+        .{ .delivery = .lossless, .granularity = .one_guest_step },
+    );
+    try std.testing.expect(!holdsTurn(service, task, held.id));
+    for (0..64) |_| {
+        _ = try service.pump(a);
+        const now = (try service.workspaceWork(a, task, held.id)).value;
+        if (now.execution_revision == 2) {
+            try std.testing.expectEqual(@as(u64, 1), now.guest_work);
+            return;
+        }
+    }
+    return error.UnfinishedWork;
+}
+
+const HeldTurnCase = struct {
+    change: enum { peer_step, peer_publication, peer_sibling, pending_step, lift },
+    cached: bool = false,
+    pump_again: bool = false,
+};
+var held_turn_case: ?HeldTurnCase = null;
+
+fn heldTurnCase(plan: HeldTurnCase) !void {
+    held_turn_case = plan;
+    defer held_turn_case = null;
+    try withContextOwner(observerBlocksCachedSlicedTurn);
+    try std.testing.expectEqual(null, held_turn_case);
+}
+
+fn checkHeldTurn(
+    fixture: anytype,
+    seeded: native.workspace.Work,
+    id: [32]u8,
+    runtime: contracts.workspace.Ref,
+    plan: HeldTurnCase,
+) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const task = seeded.task;
+    const Service = @TypeOf(service.*);
+    var peer: ?Service = null;
+    defer if (peer) |*other| support.expectCleanup(other.close(fixture.a));
+    if (plan.change == .lift) {
+        try realizeRefusedTurn(service, a, task, id, runtime);
+    } else {
+        peer = try Service.init(
+            fixture.a,
+            fixture.io,
+            fixture.namespace,
+            fixture.assets,
+            fixture.application,
+            fixture.handlers.*,
+            service.profile.*,
+        );
+    }
+    if (plan.change == .pending_step) try pumpQuantum(service, a, task, id, "pending-first", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.queued, before.schedule);
+    try std.testing.expectEqual(1, before.execution_revision);
+    try std.testing.expectEqual(plan.change == .pending_step, before.outer_operation != null);
+    const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+    try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
+    try std.testing.expect(holdsTurn(service, task, id));
+    const held = (try service.workspaceWork(a, task, id)).value;
+    if (plan.change == .lift) {
+        try std.testing.expect(held.event_watermark > before.event_watermark);
+        try std.testing.expectEqual(0, held.cut.?.refusals);
+    } else try std.testing.expectEqualDeep(before, held);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
+    if (plan.cached) try Lifecycle.shelve(service, a);
+    try std.testing.expect(holdsTurn(service, task, id));
+    if (peer) |*other| try observeHeldTurn(other, a, seeded, held, plan);
+    const preserved = plan.change == .peer_sibling or plan.change == .lift;
+    try std.testing.expectEqual(preserved, holdsTurn(service, task, id));
+    try std.testing.expectEqualDeep(held, (try service.workspaceWork(a, task, id)).value);
+    if (plan.pump_again) {
+        const opens = service.scheduling.resident_opens;
+        try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
+        const expected_opens = opens + @as(u64, @intFromBool(!preserved));
+        try std.testing.expectEqual(expected_opens, service.scheduling.resident_opens);
+    }
+    try shutdownStep(service, fixture.application, .park);
+    try std.testing.expect(!holdsTurn(service, task, id));
+    try expectHeldPublication(held, (try service.workspaceWork(a, task, id)).value, plan);
+    try service.validateWorkspace(a, task);
+}
+
+fn observeHeldTurn(
+    peer: anytype,
+    a: std.mem.Allocator,
+    seeded: native.workspace.Work,
+    held: native.workspace.Work,
+    plan: HeldTurnCase,
+) !void {
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(
+        peer,
+        a,
+        held.task,
+        "peer-observer",
+        try @import("workspace_sources.zig").cutObserver(&builder, false),
+    );
+    _ = try observeSourceWork(
+        peer,
+        a,
+        "peer-subscribe",
+        if (plan.change == .peer_sibling) seeded else held,
+        program,
+        try workspaceRef(a, .value, seeded.input_value.?.digest),
+        .guest_cut,
+        .{
+            .delivery = .sampled,
+            .granularity = if (plan.change == .peer_publication) .publication else .one_guest_step,
+        },
+    );
+}
+
+fn realizeRefusedTurn(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    runtime: contracts.workspace.Ref,
+) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .err = error.OutOfMemory, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, "lift-cut", task, .{
+        .work = .{ .request_cut = .{
+            .expected = (try switchCommand(a, before, runtime)).expected,
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(1, fault.fired);
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+    try std.testing.expectEqual(null, refused.outer_operation);
+    const command = try switchCommand(a, refused, runtime);
+    _ = try service.workspaceRealize(a, "lift-realize", task, command);
+    const realized = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(refused.realization_revision + 1, realized.realization_revision);
+    try std.testing.expectEqualDeep(refused.runtime, realized.runtime);
+    try std.testing.expectEqualDeep(refused.cut, realized.cut);
+}
+
+fn expectHeldPublication(
+    held: native.workspace.Work,
+    stored: native.workspace.Work,
+    plan: HeldTurnCase,
+) !void {
+    const changed = plan.change == .peer_step;
+    if ((changed or plan.change == .pending_step) and !plan.pump_again) {
+        if (changed and stored.outer_operation != null) return error.StaleObserverTurnFlushed;
+        return std.testing.expectEqualDeep(held, stored);
+    }
+    if (plan.pump_again and held.outer_operation == null and
+        stored.execution_revision == held.execution_revision + 1)
+    {
+        try std.testing.expectEqual(null, stored.outer_operation);
+        try std.testing.expectEqual(@as(u64, if (changed) 1 else 256), stored.guest_work);
+        return;
+    }
+    try std.testing.expectEqual(held.execution_revision, stored.execution_revision);
+    if (plan.change == .lift and stored.outer_operation == null) return error.LiftedTurnLost;
+    const pending = stored.outer_operation orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(@as(u64, if (changed) 1 else 256), pending.guest_quantum);
+    if (held.outer_operation) |prior| {
+        try std.testing.expect(!contracts.eql(prior.capsule, pending.capsule));
+        try std.testing.expectEqualDeep(prior.control, pending.control);
+    }
+}
+
+fn controllerPublicationRefusedExport(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const seed = try service.submit(a, "refusal-seed", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    const seed_prog = try buildSourceModule(
+        service,
+        a,
+        seed.receipt.task,
+        "refusal-prog",
+        fixture.gcd_module,
+    );
+    const input_bytes = try contracts.encodeOwned(struct { u64, u64 }, a, .{ 25, 5 });
+    const seed_work = try service.workspaceStart(
+        a,
+        "refusal-seed-work",
+        seed.receipt.task,
+        seed_prog,
+        input_bytes,
+        .{},
+    );
+    const seed_row = (try service.workspaceWork(
+        a,
+        seed.receipt.task,
+        seed_work.receipt.workspace.?,
+    )).value;
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        if ((try service.task(a, seed.receipt.task)).value.terminal()) break;
+    }
+    const parent = try service.submit(a, "refusal-parent", .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, seed_prog),
+        .input = .{ .reference = try workspaceRef(a, .value, seed_row.input_value.?.digest) },
+        .policy = .{},
+    } } });
+    const task = parent.receipt.task;
+    const target_prog =
+        try buildSourceModule(service, a, task, "refusal-target-prog", fixture.gcd_module);
+    try std.testing.expectEqualDeep(seed_prog, target_prog);
+    const target_work = try service.workspaceStart(
+        a,
+        "refusal-target-work",
+        task,
+        target_prog,
+        input_bytes,
+        .{},
+    );
+    const target_row = (try service.workspaceWork(a, task, target_work.receipt.workspace.?)).value;
+    try std.testing.expectEqualDeep(seed_row.input_value.?, target_row.input_value.?);
+    try verifyControllerRefusalArchive(fixture, service, a, task);
+}
+
+fn verifyControllerRefusalArchive(
+    fixture: anytype,
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !void {
+    for (0..16) |_| {
+        const current = (try service.task(a, task)).value;
+        if (current.outcome_kind == .requested) break;
+        _ = try service.pump(a);
+    }
+    try std.testing.expectEqual(.requested, (try service.task(a, task)).value.outcome_kind);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{
+        .err = error.InvalidInput,
+        .site = .publish,
+        .times = 1,
+    };
+    _ = try service.pump(a);
+    try std.testing.expectEqual(@as(u32, 1), refusals.fired);
+    refusals.* = .{};
+    for (0..32) |_| {
+        const now = (try service.task(a, task)).value;
+        if (now.terminal()) break;
+        _ = try service.pump(a);
+    }
+    const finished = (try service.task(a, task)).value;
+    try std.testing.expectEqual(.completed, finished.outcome_kind);
+    const result_bytes = try service.namespace.store.object(a, finished.result.?, null);
+    var reply = try contracts.decodeOwned(contracts.workspace.Reply, a, result_bytes);
+    defer reply.deinit();
+    try std.testing.expectEqual(.rejected, reply.value.disposition);
+    const parsed = (try native.json.parseAsset(
+        a,
+        reply.value.observation_json.bytes,
+        reply.value.observation_json.bytes.len,
+    )).value;
+    try std.testing.expectEqualStrings("PublicationRefused", parsed.object.get("error").?.string);
+    const refusal = (parsed.object.get("refusal") orelse return error.MissingRefusal).object;
+    try std.testing.expectEqualStrings("InvalidInput", refusal.get("error").?.string);
+    try std.testing.expectEqualStrings("deterministic", refusal.get("class").?.string);
+    try std.testing.expectEqualStrings("1", refusal.get("count").?.string);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-refusal-reply.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+fn cancelAbandonAfterReopen(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = try buildSourceModule(service, a, task, "rc-prog", try spinCleanup(&builder));
+    const seed = try service.workspaceStart(
+        a,
+        "rc-seed",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(
+        service,
+        a,
+        .{ .task = task, .program = program, .runtime = owned.validated.runtime },
+        seeded,
+        owned.authored,
+    );
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "rc-work");
+    const yielded = try explicitPumps(service, a, task, id, turnFinished);
+    try std.testing.expectEqual(.yielded, yielded.outcome_kind);
+    try pumpQuantum(service, a, task, id, "rc-pump-1", 1);
+    try settleValidation(service, a, owned.held);
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "rc-resume", task, parked.revision);
+    const reopened = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(reopened.outer_operation != null);
+    try std.testing.expect(reopened.cut != null and reopened.cut.?.class == null);
+    try verifyCancelAbandonAfterReopen(fixture, service, a, task, id, reopened);
+}
+
+fn verifyCancelAbandonAfterReopen(
+    fixture: anytype,
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    reopened: native.workspace.Work,
+) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .advance, .times = 1 };
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "reopen-abandon" } }, "rc-cxl");
+    try std.testing.expectEqual(@as(u32, 0), refusals.fired);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(reopened.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(null, after.outer_operation);
+    try std.testing.expectEqual(null, after.cut);
+    try std.testing.expect(!after.cancellation_applied);
+    try service.validateWorkspace(a, task);
+    for (0..8) |_| {
+        _ = try service.pump(a);
+        if (refusals.fired != 0) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), refusals.fired);
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expect(blocked.cut != null and blocked.cut.?.cancel);
+    try service.validateWorkspace(a, task);
+    const archive = try std.fmt.allocPrint(a, "{s}-reopen-cancel-abandon.tar", .{fixture.path});
+    _ = try service.exportCheckpoint(a, task, archive);
+}
+
+fn spinRequest(b: *source.Builder) !source.Module {
+    const u = try b.scalar(u64);
+    const unit = try b.scalar(void);
+    const boolean = try b.scalar(bool);
+    const ask = try b.effect(.{
+        .identity = "example/binary-question",
+        .payload = unit,
+        .result = boolean,
+        .external = false,
+    });
+    const recur = try b.declare(&.{u}, boolean, &.{ask}, &.{});
+    const n = try b.reference(b.parameter(recur, 0));
+    const zero = try b.constant(u64, 0);
+    const one = try b.constant(u64, 1);
+    const condition = try b.primitive(boolean, .equal, &.{ n, zero }, 0);
+    const fault = try b.failureLiteral(try b.constant(void, {}));
+    const dec = try b.value(.{
+        .schema = u,
+        .expression = .{ .primitive = .{
+            .opcode = .integer_sub,
+            .operands = &.{ n, one },
+            .failures = &.{.{ .kind = .arithmetic_overflow, .value = fault }},
+        } },
+    });
+    const done = try b.term(.{
+        .perform = .{ .effect = ask, .payload = try b.constant(void, {}) },
+    });
+    const again = try b.term(.{ .call = .{ .function = recur, .arguments = &.{dec} } });
+    try b.define(recur, try b.term(.{ .conditional = .{
+        .condition = condition,
+        .when_true = done,
+        .when_false = again,
+    } }));
+    const entry = try b.declare(&.{u}, boolean, &.{ask}, &.{});
+    const start_call = try b.term(.{ .call = .{
+        .function = recur,
+        .arguments = &.{try b.reference(b.parameter(entry, 0))},
+    } });
+    try b.define(entry, try b.term(.{ .yield_then = start_call }));
+    return b.module(entry, unit);
+}
+
+const GuardRestartFence = struct {
+    var owner: ?*native.certification.Owner = null;
+    var pair: ?kosmos.Diagnostics.Certification.Pair = null;
+    var fired = false;
+    var site: enum { none, advance, pump } = .none;
+    var transient = false;
+
+    fn fence() anyerror!void {
+        const current = owner orelse return;
+        const target = pair orelse return;
+        current.namespace.fences.committed.?.commit(target);
+        current.probe.releasing = null;
+        fired = true;
+        if (site != .none) native.evaluator.kosmosRefusals().* = .{
+            .site = if (site == .advance) .advance else .pump,
+            .err = if (transient) error.OutOfMemory else error.InvalidInput,
+            .times = 1,
+        };
+    }
+};
+
+fn guardedFencedRestartFloor(fixture: anytype) !void {
+    try workspaceRetention(fixture, null);
+}
+
+fn workspaceRetention(fixture: anytype, fault: ?RetentionFault) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const task = (try service.submit(a, "gf-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const encoded = try native.source_records.encode(a, try spinRequest(&builder));
+    const built = try service.workspaceCommand(a, "gf-prog", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    const program = try nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(
+        a,
+        "gf-work",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 40),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    const id = started.receipt.workspace.?;
+    if (fault) |f| if (!f.guarded) return f.inject(service, a, task, id);
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        program,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const own = try workspaceRef(a, .runtime, binding.digest);
+    try guardCandidate(service, a, task, id, own, "gf-guard");
+    for (0..16) |i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        if (work.guard.?.candidate_segment != null) break;
+        try pumpQuantum(service, a, task, id, try std.fmt.allocPrint(a, "gf-c-{d}", .{i}), 1048576);
+    } else return error.UnfinishedWork;
+    if (fault) |f| return f.inject(service, a, task, id);
+    try verifyGuardedRestartFloor(service, a, task, id);
+}
+
+fn verifyGuardedRestartFloor(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    try pumpQuantum(service, a, task, id, "gf-stash", 1);
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    try service.park(a);
+    const parked = (try service.task(a, task)).value;
+    _ = try service.resumeTask(a, "gf-resume", task, parked.revision);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(@as(u32, 1), before.cut.?.reopens);
+    const prior_rev = before.cut.?.at.?.revision;
+    GuardRestartFence.owner = service.certifier.?;
+    GuardRestartFence.pair = pair;
+    GuardRestartFence.fired = false;
+    service.certifier.?.probe.releasing = GuardRestartFence.fence;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        GuardRestartFence.owner = null;
+        GuardRestartFence.pair = null;
+    }
+    try pumpQuantum(service, a, task, id, "gf-restart", 1048576);
+    try std.testing.expect(GuardRestartFence.fired);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    if (GuardRestartFence.site != .none) {
+        try std.testing.expectEqual(1, native.evaluator.kosmosRefusals().fired);
+        try std.testing.expectEqual(null, after.guard.?.reference_operation);
+        try std.testing.expectEqual(before.guard.?.revision + 1, after.guard.?.revision);
+        try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+        const candidate = before.guard.?.candidate_segment;
+        try std.testing.expectEqualDeep(candidate, after.guard.?.candidate_segment);
+        try std.testing.expect(after.floor.? > prior_rev);
+        if (GuardRestartFence.transient) {
+            try std.testing.expectEqual(.transient, after.cut.?.class.?);
+            try std.testing.expectEqual(null, after.blocker);
+        } else {
+            try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+            try std.testing.expectEqual(.publication_refused, after.blocker.?);
+        }
+        return service.validateWorkspace(a, task);
+    }
+    const ref_op = after.guard.?.reference_operation orelse return error.MissingReference;
+    const cap_bytes = try service.namespace.store.object(a, ref_op.capsule, null);
+    var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, cap_bytes);
+    defer cap.deinit();
+    try std.testing.expect(cap.value.record.outer_revision > prior_rev + 1);
+    try std.testing.expectEqual(null, after.floor);
+    var progressed = after;
+    for (0..16) |step| {
+        if (progressed.cut == null or progressed.cut.?.reopens == 0) break;
+        const op = try std.fmt.allocPrint(a, "gf-step-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 65536);
+        progressed = (try service.workspaceWork(a, task, id)).value;
+    }
+    try std.testing.expect(progressed.cut == null or
+        (progressed.cut.?.reopens == 0 and progressed.cut.?.at.?.revision > prior_rev));
+    try service.validateWorkspace(a, task);
+}
+
+fn refusedGuardRestart(advance: bool, transient: bool) !void {
+    GuardRestartFence.site = if (advance) .advance else .pump;
+    GuardRestartFence.transient = transient;
+    defer {
+        GuardRestartFence.site = .none;
+        GuardRestartFence.transient = false;
+        native.evaluator.kosmosRefusals().* = .{};
+    }
+    try withContextOwner(guardedFencedRestartFloor);
+}
+
+fn flushOomPreservesActiveTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "fo-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const seeded = (try service.workspaceWork(a, task, seed.receipt.workspace.?)).value;
+    var start = try authoredStart(service, a, spinning, seeded, owned.authored);
+    start.work.start.policy = .{ .stop = .terminal, .continuation = .owner_scheduled };
+    const id = try startedWork(service, a, task, start, "fo-work-1");
+    _ = try ownerHolds(service, a, task, id);
+    try settleValidation(service, a, owned.held);
+    const last_fail = try verifyFlushOomPreservesTurn(service, a, task, id);
+    try std.testing.expect(last_fail >= 2);
+    const id2 = try startedWork(service, a, task, start, "fo-work-2");
+    _ = try ownerHolds(service, a, task, id2);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = last_fail });
+    try std.testing.expectError(error.OutOfMemory, service.park(failing.allocator()));
+    try std.testing.expect(!service.namespace.store.fenced);
+    try std.testing.expect(holdsTurn(service, task, id2));
+    try controlWork(service, a, task, id2, .{ .cancel = .{ .bytes = "flush-oom" } }, "fo-cxl");
+    try std.testing.expect(!holdsTurn(service, task, id2));
+    try service.validateWorkspace(a, task);
+}
+
+fn verifyFlushOomPreservesTurn(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !usize {
+    var last_fail: usize = 0;
+    for (0..256) |index| {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = index });
+        const result = service.park(failing.allocator());
+        if (result) |_| {
+            try std.testing.expect(!holdsTurn(service, task, id));
+            const work = (try service.workspaceWork(a, task, id)).value;
+            try std.testing.expect(work.outer_operation != null);
+            return last_fail;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(!service.namespace.store.fenced);
+            const work = (try service.workspaceWork(a, task, id)).value;
+            if (work.outer_operation != null) {
+                try std.testing.expect(!holdsTurn(service, task, id));
+                return last_fail;
+            }
+            try std.testing.expect(holdsTurn(service, task, id));
+            last_fail = index;
+        }
+    }
+    return error.UnfinishedWork;
+}
+
+test "workspace commands preserve active turn ownership across flush OOM" {
+    try withContextOwner(flushOomPreservesActiveTurn);
+}
+
+fn requestCutPreservesParkedAndRejectsForgedHold(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "rc-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const before = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, before.schedule);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.OutOfMemory, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, "rc-oom", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = before.execution_revision,
+                .control_revision = before.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, reply.observation_json.bytes, "\"refusal\":") != null,
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expect(after.cut != null);
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    try service.validateWorkspace(a, task);
+}
+
+fn cancellingParkedRequestCutCountsAndPaces(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "rc-cxl-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const started = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop-work" } }, "rc-cxl");
+    const cancelled = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(cancelled.cancellation != null and !cancelled.cancellation_applied);
+    try controlWork(service, a, task, id, .park, "rc-cxl-park");
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    if (publicationCheck(.parked_retry)) |inject|
+        return checkBlockedPublication(service, a, parked, inject, .second);
+    try awaitWorkRetry(service, parked);
+    refusals.* = .{ .err = error.OutOfMemory, .site = .capsule, .times = 1 };
+    const reply = try service.workspaceCommand(a, "rc-cxl-oom", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = parked.execution_revision,
+                .control_revision = parked.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, reply.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, reply.observation_json.bytes, "\"error\":\"OutOfMemory\"") != null,
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(started.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expect(after.cut != null and after.cut.?.cancel);
+    try std.testing.expectEqual(@as(u32, 2), after.cut.?.refusals);
+    try std.testing.expect(service.runnableWaits(.{ .task = task, .work = id }));
+    try service.validateWorkspace(a, task);
+}
+
+fn liftClearsWorkBlockerAndValidates(fixture: anytype) !void {
+    try workLiftHistory(fixture, &.{ .watermark, .schedule, .task });
+}
+
+const LiftMismatch = enum { watermark, schedule, task };
+
+fn workLiftHistory(fixture: anytype, changes: []const LiftMismatch) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "e4-lift-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .times = 1 };
+    try controlWork(service, a, task, id, .advance, "e4-lift-refuse");
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    const pair = blocked.cut.?.pair orelse return error.MissingCutPair;
+    try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
+    try service.certifier.?.importFence(.{
+        .artifact = pair.artifact,
+        .compiler = pair.compiler,
+        .code = pair.code,
+    }, .{ .issuer = 7, .sequence = 1, .step = 1, .field = 1 });
+    try service.namespace.commit("test.e4-lift-fence");
+    try controlWork(
+        service,
+        a,
+        task,
+        id,
+        .{ .delegate = .{ .continuation = .explicit_only } },
+        "e4-lift-delegate",
+    );
+    const after = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(blocked.execution_revision, after.execution_revision);
+    var lifted = blocked;
+    lifted.event_watermark = try liftedAt(service, a, task, id);
+    try std.testing.expect(blocked.event_watermark < lifted.event_watermark);
+    try std.testing.expect(lifted.event_watermark < after.event_watermark);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    for (changes) |change| try rejectLiftMismatch(checks, lifted, change);
+}
+
+fn rejectLiftMismatch(checks: anytype, lifted: native.workspace.Work, change: LiftMismatch) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const store = &service.namespace.store;
+    var item = try publicationAt(service, a, lifted);
+    try store.begin();
+    defer store.rollback();
+    switch (change) {
+        .schedule => {
+            try std.testing.expectEqual(.parked, item.control.schedule);
+            item.control.schedule = .queued;
+        },
+        .watermark, .task => {
+            const Observation = native.workspace.WorkObservation;
+            const bytes = try store.acquiredObject(a, item.observation, null);
+            defer a.free(bytes);
+            var observed = try contracts.decodeOwned(Observation, a, bytes);
+            defer observed.deinit();
+            const work = &observed.value.work;
+            try std.testing.expectEqual(lifted.event_watermark, work.event_watermark);
+            try std.testing.expectEqual(lifted.task, work.task);
+            if (change == .watermark) work.event_watermark -= 1 else work.task[0] ^= 1;
+            const rewritten = try store.putObject(try contracts.encodeOwned(
+                Observation,
+                a,
+                observed.value,
+            ));
+            item.observation = rewritten.digest;
+        },
+    }
+    try replacePublicationAt(service, a, lifted, item);
+    const index = try store.archiveIndex(a, lifted.task, .{
+        .digest = native.testing.digest(service.assets.manifest),
+        .bytes = service.assets.manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, lifted.task, index.records.items, checks.facts),
+    );
+}
+
+fn autoCleanupHonorsThirdAttemptTransientBlock(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    const task = owned.validated.task;
+    try settleValidation(service, a, owned.held);
+    const spinning = try spinProgram(service, a, owned.validated);
+    const seed = try service.workspaceStart(
+        a,
+        "e4-t3-seed",
+        task,
+        spinning.program,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    const id = seed.receipt.workspace.?;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .times = 1 };
+    try controlWork(service, a, task, id, .{ .cancel = .{ .bytes = "stop-work" } }, "e4-t3-1");
+    for (1..3) |attempt| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        try awaitWorkRetry(service, current);
+        refusals.* = .{ .err = error.Busy, .times = 1 };
+        const op = try std.fmt.allocPrint(a, "e4-t3-{d}", .{attempt + 1});
+        try controlWork(service, a, task, id, .advance, op);
+    }
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expectEqual(.parked, blocked.schedule);
+    try std.testing.expectEqual(@as(u32, 3), blocked.cut.?.refusals);
+    if (publicationCheck(.delegated) != null) return delegateBlocked(service, a, blocked);
+    if (publicationCheck(.work)) |inject|
+        return checkBlockedPublication(service, a, blocked, inject, .retry);
+    if (publicationCheck(.abandon)) |inject|
+        return checkBlockedPublication(service, a, blocked, inject, .abandon);
+    if (publicationCheck(.shutdown_work) != null)
+        return checkShutdownWorkRetry(service, a, task, id);
+    if (publicationCheck(.terminal_work) != null)
+        return checkTerminalWorkRetry(service, a, task, id);
+    _ = try service.requestCancel(a, "e4-t3-parent-cancel", task, "stop");
+    for (0..16) |_| _ = try service.pump(a);
+    const still_blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, still_blocked.blocker.?);
+    try std.testing.expectEqual(.parked, still_blocked.schedule);
+    try std.testing.expectEqual(@as(u32, 3), still_blocked.cut.?.refusals);
+    try service.validateWorkspace(a, task);
+}
+
+fn delegateBlocked(service: anytype, a: std.mem.Allocator, blocked: native.workspace.Work) !void {
+    const task = blocked.task;
+    const id = blocked.id;
+    try controlWork(
+        service,
+        a,
+        task,
+        id,
+        .{ .delegate = .{ .continuation = .owner_scheduled, .stop = .terminal } },
+        "delegate-blocked",
+    );
+    const queued = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.queued, queued.schedule);
+    try std.testing.expectEqual(.publication_refused, queued.blocker.?);
+    try service.validateWorkspace(a, task);
+    for (0..16) |_| {
+        _ = try service.pump(a);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (after.event_watermark == queued.event_watermark) continue;
+        try std.testing.expectEqual(queued.execution_revision + 1, after.execution_revision);
+        try std.testing.expect(after.cancellation_applied);
+        try std.testing.expectEqual(null, after.cut);
+        try std.testing.expectEqual(null, after.blocker);
+        return service.validateWorkspace(a, task);
+    }
+    return error.MissingDelegatedRetry;
+}
+
+const PublicationCase = enum {
+    residual,
+    residual_retry,
+    boot,
+    work,
+    abandon,
+    delegated,
+    shutdown_work,
+    terminal_work,
+    floor,
+    parked_retry,
+    parked_suspension,
+    parked_execution,
+    parked_reply,
+};
+var publication_case: ?struct { subject: PublicationCase, inject: bool } = null;
+
+fn publicationCheck(subject: PublicationCase) ?bool {
+    const selected = publication_case orelse return null;
+    if (selected.subject != subject) return null;
+    publication_case = null;
+    return selected.inject;
+}
+
+fn blockedPublicationCase(subject: PublicationCase, inject: bool) !void {
+    publication_case = .{ .subject = subject, .inject = inject };
+    defer publication_case = null;
+    switch (subject) {
+        .residual, .residual_retry => try reconstructionContinuity(null, .residual_refused),
+        .boot => try reconstructionContinuity(null, .boot_refused),
+        .work,
+        .abandon,
+        .delegated,
+        .shutdown_work,
+        .terminal_work,
+        => try withContextOwner(autoCleanupHonorsThirdAttemptTransientBlock),
+        .parked_retry => try withContextOwner(cancellingParkedRequestCutCountsAndPaces),
+        .parked_suspension => try withContextOwner(parkedOrigin),
+        .parked_reply => try reconstructionContinuity(null, .residual_retry_cancel),
+        .parked_execution => {
+            s6b_refused_residual = null;
+            s6b_residual_progressed = false;
+            s6b_residual_published = false;
+            try reconstructionContinuity(null, .residual_retain_published);
+            try std.testing.expect(s6b_residual_progressed and s6b_residual_published);
+        },
+        .floor => try withContextOwner(forgedCutWork),
+    }
+    try std.testing.expectEqual(null, publication_case);
+}
+
+fn checkShutdownWorkRetry(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    try awaitWorkRetry(service, blocked);
+    try service.cancelOwned(a, "f12c-shutdown", "stop");
+    for (0..64) |_| {
+        _ = try service.pump(a);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (after.execution_revision > blocked.execution_revision) {
+            try std.testing.expectEqual(null, after.blocker);
+            try std.testing.expectEqual(null, after.cut);
+            return service.validateWorkspace(a, task);
+        }
+    }
+    return error.ShutdownWorkRetryStalled;
+}
+
+fn checkTerminalWorkRetry(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    const blocked = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.requestCancel(a, "f12c-term-parent", task, "stop");
+    for (0..32) |_| _ = try service.pump(a);
+    try std.testing.expect((try service.task(a, task)).value.terminal());
+    const still_blocked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.publication_refused, still_blocked.blocker.?);
+    try std.testing.expectEqual(@as(u32, 3), still_blocked.cut.?.refusals);
+    try awaitWorkRetry(service, still_blocked);
+    _ = try service.requestCancel(a, "f12c-term-retry", task, "retry");
+    for (0..64) |_| {
+        _ = try service.pump(a);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (after.execution_revision > blocked.execution_revision) {
+            try std.testing.expectEqual(null, after.blocker);
+            try std.testing.expectEqual(null, after.cut);
+            return service.validateWorkspace(a, task);
+        }
+    }
+    return error.TerminalWorkRetryStalled;
+}
+
+fn abandonBlockedWork(row: *native.workspace.Work) !void {
+    try std.testing.expect(row.cut.?.cancel and row.cancellation != null);
+    try std.testing.expect(row.outer_operation == null and row.guard == null);
+    row.execution_revision += 1;
+    row.cut = null;
+}
+
+fn checkBlockedPublication(
+    service: anytype,
+    a: std.mem.Allocator,
+    blocked: anytype,
+    inject: bool,
+    action: enum { retry, abandon, second, wake },
+) !void {
+    const State = native.testing.state;
+    const T = @TypeOf(blocked);
+    const store = &service.namespace.store;
+    if (action != .wake) {
+        try std.testing.expectEqual(.transient, blocked.cut.?.class.?);
+        const count: u32 = if (action == .second) 1 else 3;
+        try std.testing.expectEqual(count, blocked.cut.?.refusals);
+    }
+    try service.validateWorkspace(a, blocked.task);
+    if (!inject) return;
+    var facts = try service.prepareWorkspaceValidation(blocked.task);
+    defer facts.deinit();
+    var task = (try service.task(a, blocked.task)).value;
+    const events = try store.eventsAfter(a, task.id, task.event_high - 1, 1);
+    var event = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    task.event_high += 1;
+    task.revision += 1;
+    event.seq = task.event_high;
+    event.revision = task.revision;
+    var row = blocked;
+    if (T == native.workspace.Work and action == .abandon) {
+        try abandonBlockedWork(&row);
+    } else if (action != .wake) row.cut.?.refusals += 1;
+    try store.begin();
+    defer store.rollback();
+    if (T == native.workspace.Work) {
+        const Publication = native.testing.workspace_publication.Operations(
+            ContextTypes,
+            @TypeOf(service.*),
+        );
+        row.event_watermark = event.seq;
+        row.blocker = null;
+        row.schedule = .queued;
+        try store.putTurnRecord(T, "workspace_work", row.id, row.task, row);
+        const items = try a.alloc(State.WorkPublication, 1);
+        _ = try Publication.publishObservation(service, a, task.id, row, &items[0]);
+        event.kind = .workspace_progress;
+        event.workspace_command = null;
+        event.workspace_publications.items = items;
+    } else {
+        const items = try a.dupe(State.SubjectPublication, event.subject_publications.items);
+        try std.testing.expectEqual(1, items.len);
+        if (T == State.ControllerResidual) {
+            row.blocker = null;
+            if (action == .wake) {
+                try std.testing.expect(items[0].residual.occurrence.?.state == .settled_reply);
+                event.kind = .workspace_progress;
+                event.workspace_command = null;
+                row.schedule = .queued;
+            }
+            try store.putTurnRecord(T, "controller_residual", row.id, row.task, row);
+            items[0].residual.value = .from(row);
+            items[0].residual.cut = row.cut;
+        } else {
+            try store.putRecord(T, "controller_succession", row.id, row.task, row);
+            const bytes = try contracts.encodeOwned(T, a, row);
+            items[0].succession.observation = try store.putObject(bytes);
+        }
+        event.subject_publications.items = items;
+    }
+    try rejectPublication(service, a, task, event, &facts);
+}
+
+fn rejectPublication(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.Task,
+    event: native.testing.state.Event,
+    facts: anytype,
+) !void {
+    const store = &service.namespace.store;
+    try store.putEvent(event);
+    try store.putTask(task, task.revision - 1);
+    const manifest = service.assets.manifest;
+    const index = try store.archiveIndex(a, task.id, .{
+        .digest = native.testing.digest(manifest),
+        .bytes = manifest.len,
+    });
+    try std.testing.expectError(
+        error.InvalidArchive,
+        service.validateWorkspaceRecordsPrepared(a, task.id, index.records.items, facts),
+    );
+}
+
+fn checkFreshWorkFloor(fixture: anytype, sliced: AuthoredFixture, inject: bool) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    var row = (try service.workspaceWork(a, sliced.task, sliced.work)).value;
+    try std.testing.expectEqual(1, row.execution_revision);
+    try std.testing.expect(row.outer_operation == null and row.floor == null);
+    var facts = try service.prepareWorkspaceValidation(sliced.task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, sliced.task);
+    if (!inject) return;
+    row.floor = std.math.maxInt(u64);
+    try rejectForgedWork(checks, row);
+}
+
+test "workspace commands blocked work cannot publish another refusal" {
+    try blockedPublicationCase(.work, true);
+}
+
+test "workspace commands delegating blocked work allows a retry" {
+    try blockedPublicationCase(.delegated, false);
+}
+
+test "workspace commands fresh work starts without a restart floor" {
+    try blockedPublicationCase(.floor, true);
+}
+
+test "workspace commands a fenced work restart preserves the dropped report after a guest cut" {
+    try withContextOwner(droppedWorkRestart);
+}
+
+fn droppedWorkRestart(fixture: anytype) !void {
+    try replayWorkRestart(fixture, true, true, true, true);
+}
+
+fn replayWorkRestart(fixture: anytype, advance: bool, drop: bool, fence: bool, cold: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        service.allocator.free(owned.roots);
+        service.profile.* = profile;
+    }
+    try service.completeWork(a, owned.held, .not_sent);
+    const task = owned.validated.task;
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    const spinning = try spinProgram(service, a, owned.validated);
+    const input = try contracts.encodeOwned(u64, a, 1);
+    const seed = try service.workspaceStart(a, "spin-report", task, spinning.program, input, .{});
+    const id = seed.receipt.workspace.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    if (advance) {
+        _ = try explicitPumps(service, a, task, id, turnFinished);
+    } else if (service.residents.active != null) try Lifecycle.endActive(service, .discard);
+    try parkAtOuterOperation(service, a, task, id);
+    const armed = (try service.workspaceWork(a, task, id)).value.outer_operation.?.attempt orelse
+        return error.MissingAttempt;
+    if (drop) {
+        const fault = native.evaluator.kosmosRefusals();
+        defer fault.* = .{};
+        fault.* = .{ .site = .copy, .err = error.OutOfMemory, .times = 1 };
+        try pumpQuantum(service, a, task, id, "drop-report", 1);
+        try std.testing.expectEqual(1, fault.fired);
+    }
+    const prior = (try service.workspaceWork(a, task, id)).value.outer_operation.?;
+    const bytes = try service.namespace.store.object(a, prior.capsule, null);
+    var cap = try contracts.decodeOwned(kosmos.Capsule.Envelope, a, bytes);
+    defer cap.deinit();
+    try std.testing.expectEqual(advance, cap.value.record.guest_revision > 0);
+    try std.testing.expectEqual(drop, prior.omission != null);
+    try validateCutHistory(checks, task);
+    if (fence) {
+        const prepared = (try service.residents.active.?.driver.work.source()).prepared;
+        try support.requireUnpairedReference(service, prepared);
+    }
+    if (cold) try Lifecycle.endActive(service, .discard);
+    try pumpQuantum(service, a, task, id, "after-report", 1);
+    var restarted = (try service.workspaceWork(a, task, id)).value;
+    const current = restarted.outer_operation.?;
+    try std.testing.expectEqual(prior.control, current.control);
+    try std.testing.expectEqual(prior.guest_quantum, current.guest_quantum);
+    if (drop) {
+        const report = (current.omission orelse return error.LostOmission).dropped orelse
+            return error.LostDroppedKey;
+        try std.testing.expectEqual(armed.key, report.key);
+        try std.testing.expectEqualDeep(prior.omission.?.dropped, current.omission.?.dropped);
+        try std.testing.expectEqualDeep(prior.omission.?.pair, current.omission.?.pair);
+    }
+    try validateCutHistory(checks, task);
+    const Refusals = native.testing.turn_verdict.Operations(ContextTypes, @TypeOf(service.*));
+    try std.testing.expect(!try Refusals.fencedOperation(service, current));
+    if (fence) {
+        try std.testing.expectEqual(cap.value.record.outer_revision + 1, current.origin);
+        restarted.outer_operation.?.origin += 1;
+        try rejectForgedWork(checks, restarted);
+    }
+}
+
+fn bootMarkerRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !void {
+    const task = fixture.task;
+    const store = &fixture.namespace.store;
+    const subject: native.certification.Subject = .{ .task = task, .work = BootResume.succession };
+    const boot = StagePublisher.of(subject, .boot);
+    {
+        try store.begin();
+        defer store.rollback();
+        try RequestStages.discardStaged(fixture.namespace, fixture.service.certifier, boot);
+        try RequestStages.importParked(a, store, task, &.{.{ .child = boot.child }});
+        try fixture.namespace.commit("test.boot-marker");
+    }
+    _ = try fixture.service.resumeTask(a, "boot-marker-resume", task, revision);
+    fixture.service.profile.runtime_identity[0] ^= 1;
+    defer fixture.service.profile.runtime_identity[0] ^= 1;
+    _ = try fixture.service.requestCancel(a, "cancel-released-boot", task, "Cancel");
+    const cancelled = (try fixture.service.task(a, task)).value;
+    try std.testing.expectEqual(.incompatible_profile, cancelled.blocker.?);
+    try std.testing.expect(cancelled.cancellation != null);
+    try std.testing.expectError(
+        error.UnsettledOccurrence,
+        RequestStages.requireParked(a, store, task),
+    );
+    try std.testing.expectError(
+        error.PrivateStageUnavailable,
+        RequestStages.loadFor(a, store, boot),
+    );
+}
+
+const BoundedPumpRetry = struct {
+    authored: bool = false,
+    suspended: bool = false,
+    quantum: u64 = 1,
+    grant: enum { explicit, owner, advance, start } = .explicit,
+    site: S6cSite = .pump,
+    check: enum { retry, schedule, resume_limit } = .retry,
+
+    fn issue(
+        scenario: BoundedPumpRetry,
+        service: anytype,
+        a: std.mem.Allocator,
+        work: native.workspace.Work,
+        name: []const u8,
+    ) !native.tasks.Admission {
+        if (scenario.grant == .advance) return service.workspaceControl(
+            a,
+            name,
+            work.task,
+            work.id,
+            work.execution_revision,
+            work.control_revision,
+            .advance,
+        );
+        return service.workspacePump(a, name, work.task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, work.id),
+                .execution_revision = work.execution_revision,
+                .control_revision = work.control_revision,
+            },
+            .base_quantum = scenario.quantum,
+        });
+    }
+
+    fn checkSchedule(
+        scenario: BoundedPumpRetry,
+        service: anytype,
+        a: std.mem.Allocator,
+        refused: native.workspace.Work,
+    ) !void {
+        const parked = scenario.grant == .explicit;
+        try std.testing.expectEqual(parked, refused.schedule == .parked);
+        var facts = try service.prepareWorkspaceValidation(refused.task);
+        defer facts.deinit();
+        const checks = .{ .service = service, .scratch = a, .facts = &facts };
+        try validateCutHistory(checks, refused.task);
+        var other = refused;
+        other.schedule = if (parked) .queued else .parked;
+        try rejectForgedCut(checks, other, refused.cut.?);
+    }
+
+    fn checkResumeWait(
+        service: anytype,
+        a: std.mem.Allocator,
+        refused: native.workspace.Work,
+    ) !void {
+        const task = refused.task;
+        const subject: native.workspace.Subject = .{ .task = task, .work = refused.id };
+        for (1..9) |count| {
+            const parent = (try service.task(a, task)).value;
+            const op = try std.fmt.allocPrint(a, "wait-reopen-{d}", .{count});
+            _ = try service.resumeTask(a, op, task, parent.revision);
+            const work = (try service.workspaceWork(a, task, refused.id)).value;
+            try std.testing.expectEqual(count, work.cut.?.reopens);
+            try std.testing.expectEqual(count == 8, work.blocker == .publication_refused);
+            try std.testing.expectEqual(count < 8, service.runnableWaits(subject));
+        }
+        try std.testing.expectEqual(null, service.runnable.find(subject, 0));
+    }
+
+    fn exercise(
+        scenario: BoundedPumpRetry,
+        service: anytype,
+        a: std.mem.Allocator,
+        before: native.workspace.Work,
+        index: usize,
+    ) !void {
+        const task = before.task;
+        const id = before.id;
+        const subject: native.workspace.Subject = .{ .task = task, .work = id };
+        const name = try std.fmt.allocPrint(a, "bounded-refusal-{d}", .{index});
+        const early = try std.fmt.allocPrint(a, "bounded-early-{d}", .{index});
+        const faults = native.evaluator.kosmosRefusals();
+        defer faults.* = .{};
+        faults.* = .{ .err = error.Busy, .site = scenario.site, .times = 1 };
+        const admitted = try scenario.issue(service, a, before, name);
+        try std.testing.expectEqual(1, faults.fired);
+        faults.* = .{};
+        const refused = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+        try std.testing.expectEqual(1, refused.cut.?.refusals);
+        try std.testing.expectEqual(before.execution_revision, refused.execution_revision);
+        try std.testing.expect(contracts.eql(before.outer_operation, refused.outer_operation));
+        try holdWorkRetry(service, refused);
+        switch (scenario.check) {
+            .retry => {},
+            .schedule => return scenario.checkSchedule(service, a, refused),
+            .resume_limit => return checkResumeWait(service, a, refused),
+        }
+        const replay = try scenario.issue(service, a, before, name);
+        try std.testing.expect(replay.replayed and contracts.eql(admitted.receipt, replay.receipt));
+        try std.testing.expectError(error.Overloaded, scenario.issue(service, a, refused, early));
+        _ = try service.pump(a);
+        try std.testing.expect(service.runnableWaits(subject));
+        try std.testing.expect(!holdsTurn(service, task, id));
+        const waiting = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expect(contracts.eql(refused, waiting));
+        const at = service.runnable.find(subject, 0) orelse return error.MissingRunnable;
+        service.runnable.items(.until)[at] = std.Io.Clock.awake.now(service.io).nanoseconds;
+        service.runnable.cursor = at;
+        for (0..16) |_| {
+            _ = try service.pump(a);
+            if (service.runnable.find(subject, 0) == null or holdsTurn(service, task, id)) break;
+            if (!contracts.eql(refused, (try service.workspaceWork(a, task, id)).value)) break;
+        } else return error.UnfinishedWork;
+        const after = (try service.workspaceWork(a, task, id)).value;
+        if (scenario.grant != .explicit) {
+            try std.testing.expectEqual(.queued, refused.schedule);
+            try std.testing.expect(holdsTurn(service, task, id) or
+                after.execution_revision > refused.execution_revision or
+                !contracts.eql(after.outer_operation, refused.outer_operation));
+            return;
+        }
+        try std.testing.expect(!holdsTurn(service, task, id));
+        try std.testing.expect(contracts.eql(refused, after));
+        try std.testing.expectEqual(.parked, after.schedule);
+        try std.testing.expectEqual(null, service.runnable.find(subject, 0));
+        _ = try scenario.issue(service, a, after, early);
+        const retried = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.parked, retried.schedule);
+        try std.testing.expectEqual(after.execution_revision, retried.execution_revision);
+        try std.testing.expectEqual(after.control_revision + 1, retried.control_revision);
+        try std.testing.expect(retried.outer_operation != null);
+        try std.testing.expect(!contracts.eql(after.outer_operation, retried.outer_operation));
+    }
+};
+
+fn boundedPumpRetry(fixture: anytype, cases: []const BoundedPumpRetry) !void {
+    const service = fixture.service;
+    const a = fixture.scratch;
+    const profile = service.profile.*;
+    const owned = try authoredFixture(fixture);
+    defer {
+        fixture.a.free(owned.roots);
+        service.profile.* = profile;
+    }
+    try service.completeWork(a, owned.held, .not_sent);
+    const task = owned.validated.task;
+    const seed = try gcdWork(service, a, owned.validated, "bounded-input");
+    const start = try authoredStart(service, a, owned.validated, seed, owned.authored);
+    var parked: ?[32]u8 = null;
+    for (cases, 0..) |scenario, index| {
+        errdefer std.debug.print("bounded pump case {d} {any}\n", .{ index, scenario });
+        var selection = start;
+        if (!scenario.authored) selection.work.start.runtime = .{ .packaged = .{} };
+        if (scenario.grant == .owner) selection.work.start.policy.continuation = .owner_scheduled;
+        const name = try std.fmt.allocPrint(a, "bounded-start-{d}", .{index});
+        const id = try startedWork(service, a, task, selection, name);
+        if (scenario.suspended) {
+            const pump = try std.fmt.allocPrint(a, "bounded-first-{d}", .{index});
+            try pumpQuantum(service, a, task, id, pump, 1);
+        } else if (scenario.authored and scenario.grant != .start and scenario.grant != .owner) {
+            const park = try std.fmt.allocPrint(a, "bounded-park-{d}", .{index});
+            try controlWork(service, a, task, id, .park, park);
+        }
+        const before = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(scenario.suspended, before.outer_operation != null);
+        if (scenario.grant == .explicit or scenario.grant == .advance)
+            try std.testing.expectEqual(.parked, before.schedule);
+        try scenario.exercise(service, a, before, index);
+        if (scenario.check == .schedule and scenario.grant == .explicit) parked = id;
+    }
+    try service.validateWorkspace(a, task);
+    if (parked) |id| try moveCutHistory(fixture, task, .{ .parked = id });
+}
+
+test "workspace commands a transient bounded pump preserves its continuation grant" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try boundedPumpRetry(fixture, &.{
+                .{},
+                .{ .suspended = true },
+                .{ .authored = true },
+                .{ .authored = true, .suspended = true },
+                .{ .grant = .advance, .suspended = true },
+                .{ .grant = .owner },
+                .{ .grant = .start, .authored = true },
+            });
+        }
+    }.run);
+}
+
+test "workspace commands replay checks the refused continuation grant" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try boundedPumpRetry(fixture, &.{
+                .{ .check = .schedule },
+                .{ .check = .schedule, .grant = .advance, .suspended = true },
+            });
+        }
+    }.run);
+}
+
+test "workspace commands resume retires the blocked retry deadline" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try boundedPumpRetry(fixture, &.{.{ .check = .resume_limit }});
+        }
+    }.run);
+}
+
+const RetentionFault = struct {
+    guarded: bool,
+    early: bool = false,
+
+    fn inject(
+        fault: RetentionFault,
+        service: anytype,
+        a: std.mem.Allocator,
+        task: [16]u8,
+        id: [32]u8,
+    ) !void {
+        const store = &service.namespace.store;
+        const db = store.database;
+        try db.exec(
+            \\CREATE TEMP TABLE remaining(n INTEGER);
+            \\CREATE TEMP TRIGGER fail_retention BEFORE INSERT ON objects BEGIN
+            \\UPDATE remaining SET n = n - 1;
+            \\SELECT RAISE(ABORT,'write fault') WHERE (SELECT n FROM remaining) = 0;
+            \\END;
+        );
+        const target: i64 = if (fault.guarded) 4 else 3;
+        try db.run("INSERT INTO remaining VALUES(?)", &.{
+            .{ .integer = target - @as(i64, @intFromBool(fault.early)) },
+        });
+        const before = (try service.workspaceWork(a, task, id)).value;
+        const head = store.head;
+        var counter = std.testing.FailingAllocator.init(a, .{});
+        try std.testing.expectError(error.Constraint, service.workspacePump(
+            counter.allocator(),
+            "fault-control",
+            task,
+            .{
+                .expected = .{
+                    .work = try workspaceRef(a, .work, id),
+                    .execution_revision = before.execution_revision,
+                    .control_revision = before.control_revision,
+                },
+                .base_quantum = 1,
+            },
+        ));
+        try std.testing.expect(!store.transaction);
+        try std.testing.expectEqualDeep(head, store.head);
+        try std.testing.expectEqual(counter.allocated_bytes, counter.freed_bytes);
+    }
+};
+
+test "workspace commands release pump dependencies on a failed control write" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try workspaceRetention(fixture, .{ .guarded = false });
+        }
+    }.run);
+}
+
+const ControllerCutReplay = struct {
+    const Order = enum { root_only, boot_then_root, root_then_boot };
+    const busy: S6cFault = .{ .err = error.Busy, .drops = false, .expect = .transient };
+    const boot: S6cCell = .{ .subject = .boot, .site = .publish, .fault = busy };
+    const root: S6cCell = .{ .subject = .root, .site = .advance, .fault = busy };
+
+    var order: ?Order = null;
+    var shared: bool = false;
+    var next_id: ?[32]u8 = null;
+
+    fn draw(userdata: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+        if (next_id) |id| {
+            if (bytes.len == id.len) {
+                @memcpy(bytes, &id);
+                next_id = null;
+                return;
+            }
+        }
+        return std.testing.io.vtable.randomSecure(userdata, bytes);
+    }
+
+    fn adopt(fixture: anytype, client: anytype, params: native.json.Value) !native.json.Value {
+        const a = fixture.scratch;
+        if (order == null) return client.call(a, .@"task.adopt", params);
+        var id = native.testing.state.controllerExecutionIdentity(fixture.task);
+        if (!shared) id[0] ^= 1;
+        next_id = id;
+        defer next_id = null;
+        const service = fixture.service;
+        const io = service.io;
+        var table = io.vtable.*;
+        table.randomSecure = draw;
+        service.io.vtable = &table;
+        defer service.io = io;
+        const result = try client.call(a, .@"task.adopt", params);
+        var task = try service.task(a, fixture.task);
+        defer task.deinit();
+        try std.testing.expectEqual(id, task.value.controller_succession.?);
+        return result;
+    }
+
+    fn beforePump(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+        const selected = order orelse return false;
+        if (s6c_cell != null) return false;
+        if (selected == .boot_then_root and current.value.controller_succession != null) {
+            s6c_cell = boot;
+            defer s6c_cell = null;
+            return s6cBootCell(fixture, frame, current);
+        }
+        if (current.value.controller_epoch != 1) return false;
+        const row = try reconstructionRecord(
+            native.testing.state.ControllerSuccession,
+            fixture,
+            frame,
+            "controller_succession",
+            fixture.progress.first_succession.?,
+        );
+        try std.testing.expectEqual(.activated, row.phase);
+        try std.testing.expectEqual(selected == .boot_then_root, row.cut != null);
+        try fixture.service.validateWorkspace(frame, fixture.task);
+        s6c_cell = root;
+        return false;
+    }
+
+    fn afterPump(fixture: anytype) void {
+        if (order != .root_then_boot or !fixture.progress.residual_refused) return;
+        fixture.progress.residual_refused = false;
+        if (runnableUntil(fixture.service, fixture.task)) |until| until.* = 0;
+        s6c_cell = boot;
+    }
+
+    fn run(selected: Order, shared_id: bool) !void {
+        order = selected;
+        defer order = null;
+        shared = shared_id;
+        s6c_cell = if (selected == .root_then_boot) root else null;
+        defer s6c_cell = null;
+        defer native.evaluator.kosmosRefusals().* = .{};
+        try reconstructionContinuity(null, .operator);
+        const last = s6c_cell orelse return error.MissingCut;
+        try std.testing.expect(last.reached);
+        const expected: S6cSubject = if (selected == .root_then_boot) .boot else .root;
+        try std.testing.expectEqual(expected, last.subject);
+    }
+};
+
+test "workspace commands replay controller cuts by record kind and id" {
+    for ([_]ControllerCutReplay.Order{ .root_only, .boot_then_root, .root_then_boot }) |order| {
+        try ControllerCutReplay.run(order, false);
+        try ControllerCutReplay.run(order, true);
+    }
+}
+
+const ResidualMove = struct { build: u8, inspect: bool };
+var residual_move: ?ResidualMove = null;
+
+fn selectPlacementResidual(fixture: anytype, a: std.mem.Allocator) !void {
+    const first = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const queue = fixture.service.runnable;
+    const index = queue.find(.{ .task = fixture.task, .residual = first.residual.? }, 0) orelse
+        return error.MissingRunnable;
+    if (index >= queue.len) return error.SubjectSuspended;
+    const until = @max(queue.items(.until)[index], queue.items(.comparison_after)[index]);
+    if (until > std.Io.Clock.awake.now(fixture.io).nanoseconds) {
+        const ready: std.Io.Clock.Timestamp = .{
+            .clock = .awake,
+            .raw = .{ .nanoseconds = until },
+        };
+        try ready.wait(fixture.io);
+    }
+    queue.cursor = index;
+}
+
+fn offerProgressedResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    subject: native.placement.Subject,
+    peer: []const u8,
+    bundle: []const u8,
+) !native.placement.Signed(native.placement.Offer) {
+    const sender = fixture.service;
+    fixture.stage.* = "cut residual for placement";
+    const cut = try sender.placementCut(a, subject);
+    fixture.stage.* = "check settled controller before residual placement";
+    const parent = (try sender.task(a, subject.task)).value;
+    try std.testing.expectEqual(1, parent.controller_epoch);
+    try std.testing.expectEqual(null, parent.controller_succession);
+    fixture.stage.* = "freeze residual for placement";
+    _ = try sender.placementFreeze(a, subject, peer, cut, @splat(85));
+    fixture.stage.* = "offer residual placement";
+    const offer = try sender.placementOffer(a, subject, peer, bundle);
+    fixture.stage.* = "close residual sender";
+    try sender.close(fixture.a);
+    fixture.service_open.* = false;
+    fixture.stage.* = "close residual source namespace";
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    return offer;
+}
+
+fn moveProgressedResidual(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    row: native.testing.state.ControllerResidual,
+    route: ResidualMove,
+) !void {
+    const p = native.placement;
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const path = try std.fmt.allocPrint(a, "{s}/model-destination", .{root});
+    const bundle = try std.fmt.allocPrint(a, "{s}/residual.par", .{root});
+    const sender = fixture.service;
+    fixture.stage.* = "prepare residual destination peer";
+    const key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(82));
+    var disclosure: u8 = 0;
+    const identity = fixture.destination_identity.?;
+    var remote = try reconstructionDestinationPeer(sender, a, row.task, identity, key, &disclosure);
+    var local = remote;
+    local.name = "source";
+    local.site = .{
+        .key = fixture.placement.signing_key.public_key.toBytes(),
+        .namespace = sender.namespace.identity,
+    };
+    remote.native_build = @splat(route.build);
+    try std.testing.expectEqual(sender.profile.runtime_identity, row.cut.?.executable);
+    try std.testing.expect(!contracts.eql(remote.native_build, row.cut.?.executable));
+    var sending = fixture.placement.*;
+    sending.peers = &.{remote};
+    const prior = sender.profile.placement;
+    defer if (fixture.service_open.*) {
+        sender.profile.placement = prior;
+    };
+    sender.profile.placement = &sending;
+    const subject: p.Subject = .{ .task = row.task };
+    const offer = try offerProgressedResidual(fixture, a, subject, remote.name, bundle);
+    fixture.stage.* = "open residual destination namespace";
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, path);
+    defer support.expectCleanup(namespace.close());
+    const receiving: p.Configuration = .{ .signing_key = key, .peers = &.{local} };
+    var profile = fixture.profile;
+    profile.placement = &receiving;
+    profile.runtime_identity = remote.native_build;
+    fixture.stage.* = "start residual destination";
+    var destination = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        profile,
+    );
+    defer support.expectCleanup(destination.close(fixture.a));
+    errdefer std.debug.print("destination fenced={}\n", .{namespace.store.fenced});
+    fixture.stage.* = "accept residual placement";
+    const arrived = try destination.placementAccept(a, "move", local.name, offer, bundle);
+    fixture.stage.* = "check residual placement verdict";
+    try std.testing.expectEqual(.accepted, arrived.value.verdict);
+    fixture.stage.* = "validate accepted residual";
+    if (route.inspect) try destination.validateWorkspace(a, row.task);
+    try parkProgressedResidual(.{
+        .service = &destination,
+        .namespace = &namespace,
+        .task = row.task,
+        .stage = fixture.stage,
+    }, a, row);
+    const archive = try std.fmt.allocPrint(a, "{s}/after-progress.par", .{root});
+    fixture.stage.* = "export destination after residual advance";
+    _ = try destination.exportCheckpoint(a, row.task, archive);
+}
+
+fn movedProgress(build: u8, inspect: bool) !void {
+    residual_move = .{ .build = build, .inspect = inspect };
+    defer residual_move = null;
+    s6b_refused_residual = null;
+    s6b_residual_progressed = false;
+    s6b_residual_published = false;
+    try reconstructionContinuity(null, .residual_retain_published);
+    try std.testing.expect(s6b_residual_published);
+}
+
+const ResidualRelease = struct {
+    placement: bool = false,
+    progress: bool = false,
+    oom: bool = false,
+    inspect: bool = false,
+    position: ?ResidualPositionChange = null,
+};
+
+var resident_residual: ?ResidualRelease = null;
+
+fn residentResidualCase(plan: ResidualRelease) !void {
+    resident_residual = plan;
+    defer resident_residual = null;
+    try reconstructionContinuity(null, .residual_retain_refused);
+    try std.testing.expectEqual(null, resident_residual);
+}
+
+fn releaseResidentResidual(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    plan: ResidualRelease,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    const limit = native.testing.turn_verdict.limit;
+    const resumes: usize = if (plan.progress) limit - 1 else limit;
+    for (0..resumes) |n| {
+        const revision = (try service.task(frame, task)).value.revision;
+        const operation = try std.fmt.allocPrint(frame, "resident-residual-{d}", .{n});
+        _ = try service.resumeTask(frame, operation, task, revision);
+    }
+    if (plan.progress) {
+        service.roots.pace(1);
+        const at = service.runnable.find(.{ .task = task, .residual = id }, 0);
+        service.runnable.cursor = at orelse return error.MissingRetry;
+        try std.testing.expectEqual(.progressed, try service.pump(frame));
+        try std.testing.expect(service.residents.active.?.advanced);
+        try std.testing.expectEqual(id, service.residents.active.?.subject.residual);
+    }
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    const before = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    try std.testing.expect(before.outer_operation.?.attempt != null);
+    try std.testing.expectEqual(0, before.cut.?.refusals);
+    try std.testing.expectEqual(resumes, before.cut.?.reopens);
+    const parent = (try service.task(frame, task)).value;
+    if (plan.inspect) try service.validateWorkspace(frame, task);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    const fault: kosmos.Error = if (plan.oom) error.OutOfMemory else error.Busy;
+    const times: u32 = if (plan.oom) 2 else 1;
+    refusals.* = .{ .err = fault, .site = .retain, .times = times };
+    if (plan.placement) {
+        _ = try service.placementCut(frame, .{ .task = task });
+    } else try service.park(frame);
+    const fired = refusals.fired;
+    refusals.* = .{};
+    try std.testing.expect(!service.namespace.store.fenced);
+    const after = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    if (plan.progress) {
+        try std.testing.expectEqual(times, fired);
+        try std.testing.expectEqual(1, after.cut.?.refusals);
+        try std.testing.expectEqual(.transient, after.cut.?.class.?);
+        try std.testing.expectEqualStrings(@errorName(fault), try after.cut.?.@"error".text());
+        try std.testing.expect(contracts.eql(before.outer_operation, after.outer_operation));
+    } else {
+        try std.testing.expectEqual(.publication_refused, before.blocker.?);
+        try std.testing.expectEqual(.unclassified, before.cut.?.class.?);
+        try std.testing.expectEqualStrings("ReopenLimit", try before.cut.?.@"error".text());
+        try std.testing.expect(before.cut.?.cancel and !before.cancellation_applied);
+        try std.testing.expect(contracts.eql(before, after));
+        const revision = parent.revision + @as(u64, @intFromBool(!plan.placement));
+        try std.testing.expectEqual(revision, (try service.task(frame, task)).value.revision);
+    }
+    try service.validateWorkspace(frame, task);
+    if (plan.position) |change| try change.check(fixture, frame, after);
+    fixture.progress.residual_refused = true;
+    resident_residual = null;
+}
+
+const ResidualPositionChange = struct {
+    drop: bool,
+    park: bool,
+    gap: u64,
+
+    fn check(
+        change: ResidualPositionChange,
+        fixture: anytype,
+        a: std.mem.Allocator,
+        blocked: native.testing.state.ControllerResidual,
+    ) !void {
+        var row = blocked;
+        if (change.park) {
+            try reconstructionParkCancelledResidual(fixture, a, &row, blocked.id);
+            row = try reconstructionRecord(@TypeOf(row), fixture, a, "controller_residual", row.id);
+            try std.testing.expectEqual(blocked.control_revision + 1, row.control_revision);
+            try std.testing.expectEqual(.parked, row.schedule);
+            try std.testing.expect(contracts.eql(blocked.outer_operation, row.outer_operation));
+        }
+        const at = blocked.cut.?.at.?;
+        try std.testing.expectEqualDeep(at.capsule.?, row.outer_operation.?.capsule);
+        try std.testing.expectEqual(null, row.floor);
+        try replayResidual(fixture, a, row, null);
+        row.floor = try std.math.add(u64, at.revision, change.gap);
+        if (change.drop) row.outer_operation = null;
+        try std.testing.expectError(error.InvalidArchive, replayResidual(fixture, a, row, null));
+        try fixture.service.validateWorkspace(a, blocked.task);
+    }
+};
+
+fn cancelAfterFloor(fixture: anytype, suspended: native.workspace.Work) !void {
+    var changed = suspended;
+    const origin = suspended.outer_operation.?.origin;
+    try std.testing.expect(origin > 1);
+    changed.outer_operation.?.origin = 1;
+    try rejectForgedWork(fixture, changed);
+}
+
+fn cancelFloorHistory(fixture: anytype) !void {
+    try suspendedPackagedCancel(fixture, cancelAfterFloor);
+}
+
+test "workspace commands preserve the floor of an abandoned turn at the next begin" {
+    try withContextOwner(cancelFloorHistory);
+}
+
+const ChildOrder = struct {
+    peer: bool = true,
+    stop: bool = true,
+    readmit: bool = true,
+    replay: bool = false,
+
+    const policy: native.workspace.RunPolicy = .{
+        .continuation = .owner_scheduled,
+        .stop = .terminal,
+    };
+    const Service = native.tasks.Service(WaitTypes);
+
+    fn run(plan: ChildOrder) !void {
+        const protean = @import("protean");
+        var compiled = try protean.compile(
+            std.testing.allocator,
+            protean.system(.{
+                .InitialArgs = void,
+                .Result = WaitTypes.Output,
+                .Failure = void,
+                .application = WaitApplication,
+            }),
+        );
+        defer compiled.deinit();
+        var fixture: AuthoredWaitFixture = .{};
+        defer fixture.deinit();
+        try fixture.initImage(&compiled);
+        try fixture.initHandlers();
+        try fixture.initProfile();
+        try fixture.initOwner();
+        try fixture.initSource();
+        var selected: AuthoredWaitCase = .{
+            .fixture = &fixture,
+            .scenario = .owned_message,
+            .index = 0,
+        };
+        defer selected.deinit();
+        try selected.submit();
+        try selected.selectAndWait();
+        var other = try Service.init(
+            fixture.a,
+            fixture.io,
+            &fixture.namespace,
+            fixture.assets,
+            &fixture.application,
+            fixture.handlers,
+            fixture.profile,
+        );
+        defer support.expectCleanup(other.close(fixture.a));
+        try plan.exercise(&fixture, selected.initial.value, &other);
+    }
+
+    fn exercise(
+        plan: ChildOrder,
+        fixture: *AuthoredWaitFixture,
+        waiting: native.workspace.Work,
+        other: *Service,
+    ) !void {
+        const owner = &fixture.service;
+        const writer = if (plan.peer) other else owner;
+        const a = fixture.scratch;
+        const task = waiting.task;
+        const program = waiting.program;
+        const first = try owner.workspaceStart(a, "order-x", task, program, fixture.input, policy);
+        const x = first.receipt.workspace.?;
+        const initial = (try owner.workspaceWork(a, task, x)).value;
+        try std.testing.expectEqual(.queued, initial.schedule);
+        const changed = try plan.change(writer, a, initial);
+        try std.testing.expect(!changed.replayed);
+        const now = (try owner.workspaceWork(a, task, x)).value;
+        try std.testing.expectEqual(plan.stop, now.schedule == .parked);
+        const second = try owner.workspaceStart(a, "order-y", task, program, fixture.input, policy);
+        const y = second.receipt.workspace.?;
+        if (plan.readmit)
+            try controlWork(owner, a, task, x, .{ .delegate = policy }, "order-readmit");
+        if (plan.replay) {
+            const replayed = try plan.change(writer, a, initial);
+            try std.testing.expect(replayed.replayed);
+            try std.testing.expect(contracts.eql(changed.receipt, replayed.receipt));
+        }
+        const before_x = (try owner.workspaceWork(a, task, x)).value;
+        const before_y = (try owner.workspaceWork(a, task, y)).value;
+        const parked = plan.stop and !plan.readmit;
+        try std.testing.expectEqual(!parked, before_x.schedule == .queued);
+        try std.testing.expectEqual(.queued, before_y.schedule);
+        const ahead = if (plan.stop) before_y else before_x;
+        const behind = if (plan.stop) before_x else before_y;
+        const advanced = try expectTurn(owner, a, ahead, behind);
+        _ = if (parked)
+            try expectTurn(owner, a, advanced, behind)
+        else
+            try expectTurn(owner, a, behind, advanced);
+        const still = (try owner.workspaceWork(a, task, waiting.id)).value;
+        try std.testing.expect(contracts.eql(waiting, still));
+    }
+
+    fn expectTurn(
+        owner: *Service,
+        a: std.mem.Allocator,
+        next: native.workspace.Work,
+        other: native.workspace.Work,
+    ) !native.workspace.Work {
+        try std.testing.expectEqual(.progressed, try owner.pump(a));
+        const advanced = (try owner.workspaceWork(a, next.task, next.id)).value;
+        try std.testing.expectEqual(next.execution_revision + 1, advanced.execution_revision);
+        const unchanged = (try owner.workspaceWork(a, other.task, other.id)).value;
+        try std.testing.expect(contracts.eql(other, unchanged));
+        return advanced;
+    }
+
+    fn change(
+        plan: ChildOrder,
+        writer: *Service,
+        a: std.mem.Allocator,
+        initial: native.workspace.Work,
+    ) !native.tasks.Admission {
+        return writer.workspaceControl(
+            a,
+            "order-control",
+            initial.task,
+            initial.id,
+            initial.execution_revision,
+            initial.control_revision,
+            if (plan.stop) .park else .{ .delegate = policy },
+        );
+    }
+};
+
+test "workspace commands uninterrupted delegation keeps the first child ahead" {
+    try ChildOrder.run(.{ .stop = false, .replay = true });
+}
+
+const E16WorkOmitted = struct {
+    rows: usize = 0,
+    bytes: u64 = 0,
+    outcome: ?native.certification.Outcome = null,
+    key: ?native.certification.Key = null,
+    pair: ?native.certification.Pair = null,
+};
+
+fn e16WorkOmitted(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+) !E16WorkOmitted {
+    var found: E16WorkOmitted = .{};
+    const kind = @backingInt(native.certification.Kind.overflow);
+    for (try service.namespace.store.certifications(a, kind)) |raw| {
+        const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+        if (!contracts.eql(row.task, task) or row.has_work == 0 or
+            !contracts.eql(row.work, work_id)) continue;
+        try std.testing.expect(row.bytes > 0);
+        found.rows += 1;
+        found.bytes = row.bytes;
+        found.outcome = row.outcome;
+        found.key = row.key;
+        found.pair = row.pair.toPair();
+    }
+    return found;
+}
+
+fn e16RewriteAttemptBytes(
+    a: std.mem.Allocator,
+    store: anytype,
+    attempt: *native.testing.state.OpenAttempt,
+    compiler: [32]u8,
+) !native.certification.Pair {
+    const raw = try store.object(a, attempt.record, null);
+    defer a.free(raw);
+    const copy = try a.dupe(u8, raw);
+    defer a.free(copy);
+    var reader: data.wire.Reader = .{ .input = copy };
+    const len = try reader.natural();
+    _ = try reader.take(len);
+    _ = try reader.fixed(u64);
+    _ = try reader.fixed(u64);
+    _ = try reader.take(32);
+    try std.testing.expectEqual(@as(u64, 1), try reader.natural());
+    _ = try reader.take(32);
+    const off = reader.position;
+    try std.testing.expectEqualSlices(u8, &attempt.compiler, copy[off..][0..32]);
+    @memcpy(copy[off..][0..32], &compiler);
+    attempt.compiler = compiler;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try std.testing.expect(native.evaluator.matchAttemptRecord(copy, attempt.key, pair));
+    attempt.record = try store.putObject(copy);
+    return pair;
+}
+
+fn e16UpdateReceiptObs(
+    a: std.mem.Allocator,
+    store: anytype,
+    task: [16]u8,
+    revision: u64,
+    obs_ref: native.testing.state.Reference,
+) !void {
+    var ops = try store.database.prepare(
+        "SELECT p.id, o.body FROM operations p JOIN objects o ON o.digest = p.receipt " ++
+            "WHERE p.task=?",
+        &.{.{ .blob = &task }},
+    );
+    defer ops.deinit();
+    while (try ops.step() == .row) {
+        var receipt = (try contracts.decodeOwned(
+            native.testing.state.Receipt,
+            a,
+            try ops.bytes(1),
+        )).value;
+        if (receipt.revision != revision) continue;
+        receipt.workspace_observation = obs_ref;
+        const next_ref = try store.putObject(
+            try contracts.encodeOwned(native.testing.state.Receipt, a, receipt),
+        );
+        try store.database.run("UPDATE operations SET receipt=? WHERE id=?", &.{
+            .{ .blob = &next_ref.digest }, .{ .text = try ops.bytes(0) },
+        });
+    }
+}
+
+fn e16RewriteWorkAttempt(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    compiler: [32]u8,
+) !native.certification.Pair {
+    var work = (try service.workspaceWork(a, task, id)).value;
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const attempt = if (work.outer_operation != null)
+        &work.outer_operation.?.attempt.?
+    else
+        &work.guard.?.reference_operation.?.attempt.?;
+    const pair = try e16RewriteAttemptBytes(a, store, attempt, compiler);
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, task, work);
+    var q = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest = e.body " ++
+            "WHERE e.task=? ORDER BY e.seq DESC LIMIT 1",
+        &.{.{ .blob = &task }},
+    );
+    defer q.deinit();
+    try std.testing.expectEqual(.row, try q.step());
+    const seq = try q.integer(0);
+    var ev = try contracts.decodeOwned(native.testing.state.Event, a, try q.bytes(1));
+    defer ev.deinit();
+    const pubs = try a.dupe(
+        native.testing.state.WorkPublication,
+        ev.value.workspace_publications.items,
+    );
+    var new_obs: ?native.testing.state.Reference = null;
+    for (pubs) |*item| {
+        if (!contracts.eql(item.work, id)) continue;
+        const obs_ref = try store.objectReference(item.observation, null);
+        var obs = try contracts.decodeOwned(
+            native.workspace.WorkObservation,
+            a,
+            try store.object(a, obs_ref, null),
+        );
+        defer obs.deinit();
+        obs.value.work = work;
+        const written = try store.putObject(
+            try contracts.encodeOwned(native.workspace.WorkObservation, a, obs.value),
+        );
+        item.observation = written.digest;
+        item.guard = work.guard;
+        new_obs = written;
+    }
+    ev.value.workspace_publications = .{ .items = pubs };
+    const ev_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, ev.value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &ev_ref.digest }, .{ .blob = &task }, .{ .integer = seq },
+    });
+    if (new_obs) |obs_ref| try e16UpdateReceiptObs(a, store, task, ev.value.revision, obs_ref);
+    try service.namespace.commit("test.e16-work-pair");
+    return pair;
+}
+
+fn e16SetupSpinRequestWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    guarded: bool,
+) !struct { task: [16]u8, id: [32]u8 } {
+    const task = (try service.submit(a, "e16-f2-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const encoded = try native.source_records.encode(a, try spinRequest(&builder));
+    const built = try service.workspaceCommand(a, "e16-f2-prog", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    const program = try nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(
+        a,
+        "e16-f2-work",
+        task,
+        program,
+        try contracts.encodeOwned(u64, a, 40),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    const id = started.receipt.workspace.?;
+    if (!guarded) return .{ .task = task, .id = id };
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        program,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const own = try workspaceRef(a, .runtime, binding.digest);
+    try guardCandidate(service, a, task, id, own, "e16-f2-guard");
+    for (0..16) |i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        if (work.guard.?.candidate_segment != null) break;
+        const op = try std.fmt.allocPrint(a, "e16-c-{d}", .{i});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+    } else return error.UnfinishedWork;
+    return .{ .task = task, .id = id };
+}
+
+fn e16AssertWorkLiveDropSettled(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    guarded: bool,
+    before_rev: u64,
+    armed_key: native.certification.Key,
+    pair1: native.certification.Pair,
+) !void {
+    var current = (try service.workspaceWork(a, task, id)).value;
+    if (current.execution_revision == before_rev) {
+        const mid_op = (if (guarded)
+            current.guard.?.reference_operation
+        else
+            current.outer_operation) orelse return error.MissingPendingTurn;
+        try std.testing.expectEqual(null, mid_op.attempt);
+        const mid_drop = (mid_op.omission orelse return error.MissingOmission).dropped orelse
+            return error.MissingDroppedReport;
+        try std.testing.expectEqualDeep(armed_key, mid_drop.key);
+        for (0..16) |step| {
+            const op = try std.fmt.allocPrint(a, "e16-fin-{d}", .{step});
+            try pumpQuantum(service, a, task, id, op, 1048576);
+            current = (try service.workspaceWork(a, task, id)).value;
+            if (current.execution_revision > before_rev) break;
+        }
+    }
+    try std.testing.expectEqual(before_rev + 1, current.execution_revision);
+    try std.testing.expectEqual(.requested, current.outcome_kind);
+    if (guarded) {
+        try std.testing.expectEqual(null, current.guard.?.reference_operation);
+        try std.testing.expectEqual(.agreed, current.guard.?.disposition);
+    } else try std.testing.expectEqual(null, current.outer_operation);
+    const omitted = try e16WorkOmitted(service, a, task, id);
+    try std.testing.expectEqual(@as(usize, 1), omitted.rows);
+    try std.testing.expectEqual(.publication, omitted.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, omitted.key.?);
+    try std.testing.expect(!contracts.eql(pair1, omitted.pair.?));
+    try support.expectKeyLinearity(service, a);
+    try service.validateWorkspace(a, task);
+}
+
+fn e16AutomaticWorkLiveDropSuspend(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const Service = @TypeOf(service.*);
+    const Execution = native.testing.workspace_execution.Operations(ContextTypes, Service);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, Service);
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const seeded = try e16SetupSpinRequestWork(service, a, false);
+    const task = seeded.task;
+    const id = seeded.id;
+    try pumpQuantum(service, a, task, id, "e16-f3-park", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const armed_key = before.outer_operation.?.attempt.?.key;
+    try std.testing.expectEqual(null, before.outer_operation.?.omission);
+    const pair1 = try e16RewriteWorkAttempt(service, a, task, id, @splat(0x5c));
+    try Lifecycle.endActive(service, .discard);
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    try std.testing.expectEqual(.progressed, try Execution.pumpWorkspace(service, a, task, id));
+    try std.testing.expectEqual(@as(u32, 1), fault.fired);
+    fault.* = .{};
+    try std.testing.expect(!holdsTurn(service, task, id));
+    const mid = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(before.execution_revision, mid.execution_revision);
+    const pending = mid.outer_operation orelse return error.MissingPendingTurn;
+    try std.testing.expectEqual(null, pending.attempt);
+    const dropped = (pending.omission orelse return error.MissingOmission).dropped orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, dropped.key);
+    try std.testing.expect(dropped.bytes > 0);
+    {
+        try service.namespace.store.begin();
+        errdefer service.namespace.store.rollback();
+        try service.certifier.?.importFence(pair1, .{});
+        try service.namespace.commit("test.e16-f3-work-fence");
+    }
+    var final = mid;
+    for (0..64) |_| {
+        _ = try Execution.pumpWorkspace(service, a, task, id);
+        final = (try service.workspaceWork(a, task, id)).value;
+        if (final.execution_revision > before.execution_revision) break;
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(.requested, final.outcome_kind);
+    try std.testing.expectEqual(null, final.outer_operation);
+    const omitted = try e16WorkOmitted(service, a, task, id);
+    try std.testing.expectEqual(@as(usize, 1), omitted.rows);
+    try std.testing.expectEqual(.publication, omitted.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, omitted.key.?);
+    try std.testing.expectEqual(dropped.bytes, omitted.bytes);
+    try std.testing.expect(!contracts.eql(pair1, omitted.pair.?));
+    try support.expectKeyLinearity(service, a);
+    try service.validateWorkspace(a, task);
+}
+
+test "workspace commands E16 F3 automatic sliced work live drop on suspend survives fence" {
+    try withContextOwner(e16AutomaticWorkLiveDropSuspend);
+}
+
+const E17F05Probe = struct {
+    var owner: ?*native.certification.Owner = null;
+    var pair: ?kosmos.Diagnostics.Certification.Pair = null;
+    var phase: u8 = 0;
+
+    fn releasing() anyerror!void {
+        const current = owner orelse return;
+        const target = pair orelse return;
+        if (phase == 0) {
+            current.namespace.fences.committed.?.commit(target);
+            phase = 1;
+            return;
+        }
+        phase = 2;
+        current.probe.releasing = null;
+        return error.OutOfMemory;
+    }
+};
+
+fn e17F05Run(fixture: anytype, guarded: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const seeded = try e16SetupSpinRequestWork(service, a, guarded);
+    const task = seeded.task;
+    const id = seeded.id;
+    try pumpQuantum(service, a, task, id, "e17-f05-park", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const before_op = if (guarded)
+        before.guard.?.reference_operation.?
+    else
+        before.outer_operation.?;
+    const armed_key = before_op.attempt.?.key;
+    const pair1 = try e16RewriteWorkAttempt(service, a, task, id, @splat(0x5c));
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    E17F05Probe.owner = service.certifier.?;
+    E17F05Probe.pair = pair1;
+    E17F05Probe.phase = 0;
+    service.certifier.?.probe.releasing = E17F05Probe.releasing;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        E17F05Probe.owner = null;
+        E17F05Probe.pair = null;
+    }
+    for (0..8) |step| {
+        const op = try std.fmt.allocPrint(a, "e17-f05-go-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+        if (E17F05Probe.phase == 2) break;
+    }
+    try std.testing.expectEqual(@as(u32, 1), fault.fired);
+    try std.testing.expectEqual(@as(u8, 2), E17F05Probe.phase);
+    fault.* = .{};
+    try e17F05FinishDeferred(
+        service,
+        a,
+        task,
+        id,
+        guarded,
+        before.execution_revision,
+        armed_key,
+        pair1,
+    );
+}
+
+fn e17F05FinishDeferred(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    guarded: bool,
+    before_rev: u64,
+    armed_key: native.certification.Key,
+    pair1: native.certification.Pair,
+) !void {
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(before_rev, held.execution_revision);
+    const pub_work = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    const pending = (try service.certifier.?.pendingDrop(pub_work)) orelse
+        return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, pending.dropped.?.key);
+    try std.testing.expect(pending.dropped.?.bytes > 0);
+    for (0..16) |step| {
+        const op = try std.fmt.allocPrint(a, "e17-f05-fin-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.execution_revision > before_rev) break;
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(null, try service.certifier.?.pendingDrop(pub_work));
+    try e16AssertWorkLiveDropSettled(service, a, task, id, guarded, before_rev, armed_key, pair1);
+}
+
+fn e17F05Unguarded(fixture: anytype) !void {
+    try e17F05Run(fixture, false);
+}
+
+fn e17F05Guarded(fixture: anytype) !void {
+    try e17F05Run(fixture, true);
+}
+
+test "workspace commands E17 F05 retained work restart drop survives deferred retry" {
+    try withContextOwner(e17F05Unguarded);
+    try withContextOwner(e17F05Guarded);
 }
 
 fn e18DummyDrop(pair: native.certification.Pair, seq: u64) native.evaluator.Omission {
