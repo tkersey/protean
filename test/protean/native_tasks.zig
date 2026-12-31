@@ -12401,6 +12401,55 @@ test "T-m6 a root swap fences only while the predecessor remains resident" {
     }
 }
 
+fn refusedRootSwap(fail_discard: bool) !void {
+    var fixture: ControllerMicroprogressFixture = .{ .moving = false };
+    defer fixture.deinit();
+    defer clearInjections();
+    defer evaluator.teardown_faults = .{};
+    try legacyOwner(&fixture);
+    const frame = fixture.frame;
+    const service = &fixture.service;
+    const id = (try service.submit(frame, "swap-attempt", 10)).receipt.task;
+    var task = try service.task(frame, id);
+    defer task.deinit();
+    const root = try s6bOpenedRoot(&fixture, id);
+    const previous = evaluator.rootDriver(root);
+    evaluator.kosmos_refusals = .{ .site = .publish, .err = error.Busy, .times = 1 };
+    const first = try root.completed(frame, native.testing.root_turns.request(.none, false));
+    try std.testing.expect(first == .refused);
+    try std.testing.expectEqual(error.Busy, first.refused.cause());
+    try std.testing.expect(root.attemptOpen());
+    const key = previous.custodyKey() orelse return error.MissingKey;
+    const reaper = service.roots.reaper();
+    try std.testing.expect(reaper.empty());
+    const before = try kosmos.Diagnostics.census(service.roots.host());
+    evaluator.kosmos_refusals = .{ .site = .copy, .err = error.RegistryFull, .times = 1 };
+    if (fail_discard) evaluator.teardown_faults = .{ .times = 1 };
+    const kept = try root.retainTurn(frame, s6bProvenance(task.value));
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(kept == .refused);
+    try std.testing.expectEqual(error.RegistryFull, kept.refused.cause());
+    try std.testing.expectEqualDeep(first.refused.pair, kept.refused.pair);
+    try std.testing.expectEqual(null, kept.refused.settlement);
+    try std.testing.expectEqual(previous, evaluator.rootDriver(root));
+    try std.testing.expectEqualDeep(key, previous.custodyKey().?);
+    try std.testing.expectEqual(.discard, evaluator.teardown_faults.requested_teardown.?);
+    try std.testing.expectEqual(@intFromBool(fail_discard), evaluator.teardown_faults.fired);
+    try std.testing.expectEqual(fail_discard, !reaper.empty());
+    try std.testing.expect(!reaper.holds(previous));
+    const after = try kosmos.Diagnostics.census(service.roots.host());
+    try std.testing.expectEqual(@intFromBool(fail_discard), after.resident - before.resident);
+    try std.testing.expectEqual(fail_discard, fixture.namespace.store.fenced);
+    try reaper.drain();
+    const cleaned = try kosmos.Diagnostics.census(service.roots.host());
+    try std.testing.expectEqual(before.resident, cleaned.resident);
+}
+
+test "T-m6 a refused root swap fences a surviving successor and keeps the original refusal" {
+    try refusedRootSwap(true);
+    try refusedRootSwap(false);
+}
+
 fn controllerRealizationLaw() !void {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();

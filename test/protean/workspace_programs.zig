@@ -7,6 +7,7 @@ const horos = @import("horos");
 const data = @import("horos_data");
 const kosmos = @import("kosmos");
 const kosmos_invocation = @import("invocation.zig");
+const AllocationBudget = @import("allocation_budget.zig").Budget;
 const native = @import("protean_native");
 const contracts = @import("protean_contracts");
 const source = horos.source;
@@ -17419,13 +17420,14 @@ const ReconstructionModel = struct {
         payload: []const u8,
         prepared: []const u8,
         response: []const u8,
-    ) !native.registry.Projection {
+    ) !native.registry.CaptureVerdict {
+        if (std.mem.eql(u8, response, "refuse")) return .refused;
         const expected = try prepare(ctx, payload);
         defer ctx.allocator.free(expected);
-        if (!std.mem.eql(u8, prepared, expected)) return error.InvalidProjection;
-        return .{ .reply = try ctx.allocator.dupe(u8, response) };
+        if (!std.mem.eql(u8, prepared, expected)) return .refused;
+        return .{ .accepted = .{ .reply = try ctx.allocator.dupe(u8, response) } };
     }
-    fn declaration() native.Declaration {
+    fn declaration(plain: bool) native.Declaration {
         var model = native.registry.controllerImport(
             .deliberate,
             native.leaf(
@@ -17442,6 +17444,7 @@ const ReconstructionModel = struct {
         model.controller_choice = selection;
         model.controller_permission = permission;
         model.controller_offer = offer;
+        if (plain) return model;
         model.invoke = null;
         model.background = true;
         model.capture = .{
@@ -17553,7 +17556,7 @@ fn observerHistoricalReadScaling(
     task: [16]u8,
     source_work: native.workspace.Work,
     accumulator: contracts.workspace.Ref,
-    meter: *kosmos.AllocationBudget,
+    meter: *AllocationBudget,
 ) !void {
     const observer = try archiveReadObserver(service, a, source_work, accumulator);
     const source_ref = try workspaceRef(a, .work, source_work.id);
@@ -17607,7 +17610,7 @@ fn archiveHistoryReads(
     service: anytype,
     a: std.mem.Allocator,
     task: [16]u8,
-    meter: *kosmos.AllocationBudget,
+    meter: *AllocationBudget,
 ) !ControllerOverlayTrace {
     var parent = try service.task(a, task);
     defer parent.deinit();
@@ -20335,22 +20338,97 @@ fn reconstructionDestinationPeer(
 
 pub const ReconstructionCase = enum {
     round_trip,
+    missing_successor,
     conversion_failure,
     conversion_schema,
     conversion_interrupt,
+    pending_move,
+    refused_move,
     instructions,
     cancellation,
     held_cleanup,
     recovery_cleanup,
+    refused_cleanup,
     residual_read,
+    residual_missing_read,
+    residual_missing_wait,
     residual_history,
     residual_wait,
     residual_wait_park,
     residual_wait_complete,
+    residual_wait_cancel,
+    residual_wait_commit,
+    residual_wait_abandon,
+    residual_wait_peer,
+    residual_wait_peer_reopen,
+    residual_wait_child,
     residual_mutation,
     residual_cancel,
     residual_custody,
+    residual_request_hold,
+    residual_request_retry,
+    traced_residual_retry,
+    denied_controller,
+    denied_boot,
+    peer_denied_boot,
+    peer_restored_boot,
+    unknown_trial,
+    placed_unknown_trial,
+    unknown_exit,
+    unknown_exit_cut,
+    refused_exit_cut,
+    unknown_unwind,
+    repeat_ready,
+    repeat_unsent,
+    rollback_unsent,
+    unsent_eager,
+    unsent_direct,
+    unsent_stopped,
+    unsent_consumed,
+    unsent_consumed_direct,
+    rearmed_exit,
+    unsent_exit_cut,
+    unsent_parent_cut,
+    refused_exit,
+    refused_trial,
+    advance_unknown_trial,
+    reselect_unknown_trial,
+    plain_unknown_trial,
+    residual_request_retry_alias,
+    residual_selected_alias,
+    boot_hold,
+    boot_resume,
+    boot_resume_alias,
+    boot_archive_alias,
+    boot_marker_release,
+    boot_marker_release_alias,
+    boot_release_retry,
+    boot_diagnostic,
+    boot_held_cancel,
+    boot_refused,
+    boot_refused_deterministic,
+    boot_refused_reopen,
+    boot_refused_stale_message,
+    boot_resumed_ready,
+    boot_refused_cancel,
+    boot_retry_cancel,
+    boot_refused_lift,
+    conversion_refused,
+    conversion_refused_memory,
+    conversion_deferred,
     residual_outer,
+    residual_refused,
+    residual_refused_cancel,
+    residual_retry_cancel,
+    residual_refused_cleanup,
+    residual_refused_record,
+    residual_refused_retire,
+    residual_refused_blocked_cleanup,
+    residual_cleanup_alternate,
+    residual_cleanup_park,
+    residual_retain_refused,
+    residual_retain_published,
+    residual_retain_adopt,
     late_placement,
     model_mobility,
     invalid_offer,
@@ -20359,7 +20437,59 @@ pub const ReconstructionCase = enum {
     operator_unrearmed_cancel,
     operator_failure,
     operator_failure_plain,
+    adopt_body,
+    adopt_boot,
+    adopt_boot_teardown,
+    adopt_boot_private,
+    adopt_denied_offer,
+    adopt_question,
+    adopt_inbox,
+    adopt_unsent_failed,
+    adopt_ready_failed,
+    adopt_unsent,
+    adopt_ready,
+    adopt_handoff,
+    adopt_handoff_reopen,
+    adopt_handoff_again,
+    adopt_handoff_full,
     operator_cancel,
+    captured_trial,
+    observed_capture,
+    cancel_after_fold,
+    dispatch_cancel,
+    cleanup_identity,
+    adopt_question_alias,
+    adopt_question_missing,
+
+    fn asksQuestion(self: ReconstructionCase) bool {
+        return self == .adopt_question or self == .adopt_question_alias or
+            self == .adopt_question_missing;
+    }
+
+    fn interaction(self: ReconstructionCase) bool {
+        return self.asksQuestion() or self == .adopt_inbox;
+    }
+
+    fn bootFault(self: ReconstructionCase) ?native.evaluator.EndEffect {
+        return switch (self) {
+            .adopt_boot_teardown => .teardown,
+            .adopt_boot_private => .private,
+            else => null,
+        };
+    }
+
+    fn missingView(self: ReconstructionCase) bool {
+        return self == .residual_missing_read or self == .residual_missing_wait;
+    }
+
+    fn bootAlias(self: ReconstructionCase) bool {
+        return self == .boot_resume_alias or self == .boot_archive_alias or
+            self == .boot_marker_release_alias;
+    }
+
+    fn residualAlias(self: ReconstructionCase) bool {
+        return self == .residual_request_retry_alias or self == .residual_selected_alias;
+    }
 };
 
 test "WORK-C07 certification gates a controller residual cleanup request" {
@@ -20386,6 +20516,10 @@ test "WORK-C07 a blocked automatic residual cancel records one transition and id
     try reconstructionContinuity(null, .residual_refused_blocked_cleanup);
 }
 
+test "WORK-C07 alternate cleanup spellings preserve a refused cancellation" {
+    try reconstructionContinuity(null, .residual_cleanup_alternate);
+}
+
 test "WORK-C07 ordinary blocks cannot suppress residual cleanup" {
     try checkCleanupProjection(.{ .ordinary = true }, false);
 }
@@ -20410,12 +20544,137 @@ test "WORK-C07 traced cleanup retries the request after an earlier residual publ
     try reconstructionContinuity(null, .traced_residual_retry);
 }
 
+test "WORK-C07 a denied controller with a verdict lets its child run until policy returns" {
+    try reconstructionContinuity(null, .denied_controller);
+}
+
+test "WORK-C07 a denied successor with a boot verdict lets its child run until policy returns" {
+    try reconstructionContinuity(null, .denied_boot);
+}
+
+test "WORK-C07 a peer can run a child while the boot owner lacks permission" {
+    try reconstructionContinuity(null, .peer_denied_boot);
+}
+
+test "WORK-C07 a peer respects a restored boot verdict before the owner pumps again" {
+    try reconstructionContinuity(null, .peer_restored_boot);
+}
+
 test "WORK-C07 equal IDs preserve the deferred residual across a new work start" {
     try reconstructionContinuity(null, .residual_request_retry_alias);
 }
 
 test "WORK-C07 a residual stage keeps its selection across an equal-ID work start" {
     try reconstructionContinuity(null, .residual_selected_alias);
+}
+
+test "WORK-C07 certification parks a suspect controller boot before publication" {
+    try reconstructionContinuity(null, .boot_hold);
+}
+
+test "WORK-C07 certification resumes a held controller boot with its own hold" {
+    try reconstructionContinuity(null, .boot_resume);
+}
+
+test "WORK-C07 equal IDs compare a controller boot against its own execution revision" {
+    try reconstructionContinuity(null, .boot_resume_alias);
+}
+
+test "WORK-C07 a deferred controller boot release keeps the completed replay" {
+    try reconstructionContinuity(null, .boot_release_retry);
+}
+
+test "WORK-C07 certification deletes a held controller boot stage on its diagnostic" {
+    try reconstructionContinuity(null, .boot_diagnostic);
+}
+
+test "WORK-C07 cancellation retires a held controller boot without resume" {
+    try reconstructionContinuity(null, .boot_held_cancel);
+}
+
+test "WORK-C07 a controller boot's transient refusals back off and never fail the host" {
+    try reconstructionContinuity(null, .boot_refused);
+    try s6cScenarioFenceCell(.{
+        .subject = .boot,
+        .class = .kosmos_transient,
+        .failure = .record,
+        .capsule = true,
+    });
+}
+
+test "WORK-C07 a controller boot's deterministic refusal fails its succession with the reason" {
+    try reconstructionContinuity(null, .boot_refused_deterministic);
+}
+
+test "WORK-C07 a refused conversion start fails its succession with the reason" {
+    try reconstructionContinuity(null, .conversion_refused);
+}
+
+test "WORK-C07 a memory refusal at a conversion start never fails the host" {
+    try reconstructionContinuity(null, .conversion_refused_memory);
+}
+
+test "WORK-C07 deferred certification on controller conversion retries lawfully" {
+    try History.check(conversionHistory, .conversion, 2, &.{ 4, 9, 3, 1, 2, 26, 5, 47, 8, 6, 34 });
+}
+
+fn conversionHistory(tape: *History.Tape, _: u8) !void {
+    const stage: ConversionDeferred.Stage = if (try tape.choose(2) == 0) .start else .yield;
+    const fault_err: anyerror = switch (try tape.choose(3)) {
+        0 => error.Busy,
+        1 => error.RegistryFull,
+        2 => error.OutOfMemory,
+        else => unreachable,
+    };
+    const action: ConversionDeferred.Action = switch (try tape.choose(10)) {
+        0 => .single,
+        1 => .repeat_paced,
+        2 => .reopen,
+        3 => .explicit_park,
+        4 => .cancel_deferred,
+        5 => .stale_message,
+        6 => .non_deferred_refusal,
+        7 => .delegate_explicit_only,
+        8 => .stale_abort_deferred_cancel,
+        9 => .stale_after_cancel_deferred,
+        else => unreachable,
+    };
+    ConversionDeferred.state = .{ .stage = stage, .fault = fault_err, .action = action };
+    defer ConversionDeferred.state = null;
+    try reconstructionContinuity(null, .conversion_deferred);
+    try std.testing.expect(ConversionDeferred.state.?.verified);
+}
+
+test "WORK-C07 a blocked boot resumes, counts reopens and reports its refusal" {
+    try reconstructionContinuity(null, .boot_refused_reopen);
+}
+
+test "WORK-C07 a completed boot keeps its history without counting another reopen" {
+    try reconstructionContinuity(null, .boot_resumed_ready);
+}
+
+test "WORK-C07 a cancelled blocked boot aborts and clears its blocker" {
+    try reconstructionContinuity(null, .boot_refused_cancel);
+    try reconstructionContinuity(null, .boot_retry_cancel);
+}
+
+test "WORK-C07 a succession's premises change with its successor runtime" {
+    const turns = native.testing.turn_verdict;
+    const task: native.testing.state.Task = undefined;
+    var row: native.testing.state.ControllerSuccession = undefined;
+    row.successor = @splat(1);
+    row.converter = null;
+    row.policy.digest = @splat(2);
+    var parent = task;
+    parent.runtime_identity = @splat(3);
+    parent.profile.digest = @splat(4);
+    const executable = parent.runtime_identity;
+    const before = turns.premises(parent, .{ .succession = &row }, executable);
+    const again = turns.premises(parent, .{ .succession = &row }, executable);
+    try std.testing.expectEqual(before, again);
+    row.successor = @splat(5);
+    const changed = turns.premises(parent, .{ .succession = &row }, executable);
+    try std.testing.expect(!contracts.eql(before, changed));
 }
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
@@ -20465,6 +20724,7 @@ fn replaceWorkPublicationEvent(
     work_id: [32]u8,
     watermark: u64,
     snapshot: native.testing.state.Reference,
+    control: ?*const native.workspace.Work,
 ) !void {
     var events = try store.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
@@ -20484,6 +20744,10 @@ fn replaceWorkPublicationEvent(
     );
     for (publications) |*item| if (std.meta.eql(item.work, work_id)) {
         item.observation = snapshot.digest;
+        if (control) |work| {
+            item.control.schedule = work.schedule;
+            item.control.blocker = work.blocker;
+        }
     };
     event_value.workspace_publications.items = publications;
     const event_ref = try store.putObject(
@@ -20539,6 +20803,7 @@ fn rewriteWorkInputs(
             work_id,
             observation.work.event_watermark,
             snapshot,
+            null,
         );
         changed += 1;
     }
@@ -20589,6 +20854,7 @@ fn rewriteCancellationCheckpoint(
             child.id,
             observation.work.event_watermark,
             snapshot,
+            null,
         );
         changed += 1;
     }
@@ -23203,6 +23469,15 @@ test "WORK-C09 retired controller polls its inbox" {
     try reconstructionContinuity(null, .adopt_inbox);
 }
 
+test "WORK-C07 authored controller boot yields across restart and allows a peer to run" {
+    try reconstructionContinuity(null, .adopt_boot);
+}
+
+test "WORK-C07 cancelling a sliced boot fences only while its resident remains" {
+    try reconstructionContinuity(null, .adopt_boot_private);
+    try reconstructionContinuity(null, .adopt_boot_teardown);
+}
+
 test "WORK-C09 a denied residual offer parks without preventing successor progress" {
     try reconstructionContinuity(null, .adopt_denied_offer);
 }
@@ -25424,6 +25699,26 @@ fn reconstructionInitialSource(
     scenario: ReconstructionCase,
     cleanup_command: ?contracts.workspace.Command,
 ) ![]const u8 {
+    if (scenario.interaction()) return native.source_records.encode(
+        scratch,
+        try interactionCleanupController(
+            source_builder,
+            try Reconstruction.controller(source_builder, false, false),
+            scenario.asksQuestion(),
+        ),
+    );
+    if (scenario == .residual_wait_child)
+        return native.source_records.encode(scratch, try ChildResumeWait.initial(source_builder));
+    if (scenario == .adopt_handoff_again or scenario == .adopt_denied_offer)
+        return native.source_records.encode(
+            scratch,
+            try handoffCleanupController(
+                source_builder,
+                if (scenario == .adopt_handoff_again) .twice else .denied,
+            ),
+        );
+    if (adoptionDuringExit(scenario))
+        return native.source_records.encode(scratch, try capturedCleanupController(source_builder));
     const original_source = try native.source_records.encode(
         scratch,
         try Reconstruction.controllerWithActions(
@@ -25431,7 +25726,8 @@ fn reconstructionInitialSource(
             false,
             true,
             cleanup_command,
-            if (scenario == .residual_outer) 256 else 0,
+            if (scenario == .residual_outer or scenario == .traced_residual_retry or
+                refusedResidualCase(scenario)) 256 else 0,
             scenario == .conversion_failure or scenario == .residual_history,
             scenario == .round_trip,
         ),
@@ -25482,12 +25778,22 @@ fn reconstructionExecution(fixture: anytype) !bool {
         fixture.progress.last_attempts = current.value.inference_attempts;
         try reconstructionLatePlacement(fixture, frame, &current);
         if (try reconstructionInvalidOffer(fixture, frame, &current)) return true;
+        if (try reconstructionBootHold(fixture, frame, &current)) return true;
+        if (try reconstructionBootResume(fixture, frame, &current)) return true;
+        if (try ControllerCutReplay.beforePump(fixture, frame, &current)) continue;
+        if (try s6cBootCell(fixture, frame, &current)) return true;
+        if (try s6eBootCell(fixture, frame, &current)) return true;
+        if (try reconstructionBootRefused(fixture, frame, &current)) return true;
+        if (try reconstructionConversionRefused(fixture, frame, &current)) return true;
+        if (try reconstructionConversionDeferred(fixture, frame, &current)) return true;
         if (try reconstructionPreparation(fixture, frame, &current)) continue;
         if (try reconstructionRejectedCandidate(fixture, frame, &current)) return true;
         try reconstructionProcessCrash(fixture, frame, &current);
         if (try reconstructionEpochAdvance(fixture, frame, &current)) return true;
         if (try reconstructionTerminalCleanup(fixture, frame, &current)) break;
         const step = try reconstructionPump(fixture, frame, &current);
+        ControllerCutReplay.afterPump(fixture);
+        if (fixture.progress.residual_refused) return true;
         if (step != .work) continue;
         const work = step.work;
         if (try reconstructionAcquisition(fixture, frame, &current, work)) return true;
@@ -25556,8 +25862,360 @@ fn reconstructionInvalidOffer(fixture: anytype, frame: std.mem.Allocator, curren
     return false;
 }
 
+const inherited_pair: native.certification.Pair = .{
+    .artifact = @splat(41),
+    .compiler = @splat(42),
+    .code = @splat(43),
+};
+
+fn reconstructionBootHold(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (fixture.scenario != .boot_hold) return false;
+    const owner = fixture.service.certifier.?;
+    const id = current.value.controller_succession orelse {
+        if (owner.hold) return error.UncertifiedControllerBoot;
+        return false;
+    };
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        frame,
+        "controller_succession",
+        id,
+    );
+    if (succession.boot != null or succession.phase != .preparing)
+        return error.UncertifiedControllerBoot;
+    const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
+    if (!owner.hold) {
+        fixture.stage.* = "controller boot suspicion";
+        owner.hold = true;
+        try fixture.namespace.store.begin();
+        defer fixture.namespace.store.rollback();
+        try owner.putExposure(subject, inherited_pair, .{
+            .task = fixture.task,
+            .has_work = 1,
+            .work = id,
+            .pair = .of(inherited_pair),
+            .first = current.value.execution_revision,
+            .last = current.value.execution_revision,
+            .uses = 1,
+            .unchecked = 1,
+            .inherited = 1,
+        });
+        try owner.importFence(inherited_pair, .{});
+        try fixture.namespace.commit("certification.test-boot-fence");
+        try std.testing.expect(try owner.suspected(subject));
+        fixture.stage.* = "controller boot gate";
+        return false;
+    }
+    if (current.value.schedule != .parked or current.value.blocker != .certification_suspect)
+        return false;
+    fixture.stage.* = "held controller boot";
+    try std.testing.expect(fixture.service.residents.active == null);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
 const RequestStages = native.certification.request_stage;
 const StagePublisher = RequestStages.Publisher;
+
+fn expectControllerIsolation(
+    a: std.mem.Allocator,
+    store: anytype,
+    publisher: StagePublisher,
+) !void {
+    const subject = publisher.subject();
+    const original = try RequestStages.bytesFor(a, store, publisher) orelse return error.LostStage;
+    try store.begin();
+    defer store.rollback();
+    try RequestStages.consume(store, subject);
+    try std.testing.expectEqual(null, try RequestStages.bytes(a, store, subject));
+    if (publisher.roleOf() == .boot) {
+        try RequestStages.requireParked(a, store, subject.task);
+    } else {
+        try std.testing.expectError(error.UnsettledOccurrence, RequestStages.requireParked(
+            a,
+            store,
+            subject.task,
+        ));
+    }
+    const restored = try RequestStages.bytesFor(a, store, publisher) orelse return error.LostStage;
+    try std.testing.expectEqualSlices(u8, original, restored);
+}
+
+const StageAliases = struct {
+    const state = native.testing.state;
+    const Stage = native.certification.RequestStage;
+    const Residual = state.ControllerResidual;
+    const Work = native.workspace.Work;
+    const task: [16]u8 = @splat(1);
+    const id: [32]u8 = @splat(0);
+    const untagged = task ++ id;
+    const kind = @backingInt(native.certification.Kind.request_stage);
+    const subject: native.certification.Subject = .{ .task = task, .work = id };
+    const work = StagePublisher.of(subject, .work);
+    const residual = StagePublisher.of(subject, .residual);
+    const key: native.certification.Id = .{ .issuer = 7, .sequence = 11 };
+
+    fn seed(store: anytype, image: state.Reference) !void {
+        var parent = std.mem.zeroes(state.Task);
+        parent.id = task;
+        parent.revision = 1;
+        parent.profile = image;
+        parent.image = image;
+        parent.input = image;
+        parent.checkpoint = image;
+        parent.outcome = image;
+        try store.putTask(parent, null);
+        const program = try native.workspace.custodyId(store.allocator, task, image.digest);
+        try store.createRecord(native.workspace.Program, "workspace_program", program, task, .{
+            .id = program,
+            .task = task,
+            .artifact = image,
+            .description = .{
+                .source = image,
+                .source_kind = .source_records,
+                .construction_contract = .{ .bytes = "alias" },
+                .authoring_identity = @splat(3),
+                .image = image,
+                .input_schema = image,
+                .result_schema = image,
+                .failure_schema = image,
+            },
+        });
+        try store.createRecord(state.ControllerBinding, "controller_binding", id, task, .{
+            .id = id,
+            .task = task,
+            .epoch = 1,
+            .program = image.digest,
+            .image = image,
+            .program_identity = @splat(3),
+            .predecessor = null,
+        });
+    }
+
+    fn expectMarkers(a: std.mem.Allocator, store: anytype, held: [2]bool) !void {
+        for ([_]StagePublisher{ work, residual }, held) |publisher, expected| {
+            const loaded = RequestStages.loadFor(a, store, publisher);
+            if (expected) {
+                try std.testing.expectError(error.PrivateStageUnavailable, loaded);
+            } else try std.testing.expectEqual(null, try loaded);
+        }
+    }
+
+    fn rejectObsoleteStages(store: anytype) !void {
+        try std.testing.expectError(
+            error.CorruptState,
+            store.putCertification(kind, &untagged, &.{}),
+        );
+        try std.testing.expectError(error.CorruptState, store.deleteCertification(kind, &untagged));
+        const invalid = untagged ++ [1]u8{4};
+        try std.testing.expectError(
+            error.CorruptState,
+            store.putCertification(kind, &invalid, &.{}),
+        );
+    }
+
+    fn markers(
+        a: std.mem.Allocator,
+        ns: *native.Namespace,
+        held: [2]bool,
+        work_first: bool,
+    ) !void {
+        const store = &ns.store;
+        const listed = [_]state.ArchiveStage{
+            .{ .child = work.child, .key = key }, .{ .child = residual.child },
+        };
+        try rejectObsoleteStages(store);
+        for (listed, held, 0..) |stage, eligible, index| {
+            if (!eligible) {
+                try std.testing.expectError(
+                    error.InvalidArchive,
+                    RequestStages.importParked(a, store, task, &.{stage}),
+                );
+                continue;
+            }
+            try RequestStages.importParked(a, store, task, &.{stage});
+            try expectMarkers(a, store, .{ index == 0, index == 1 });
+            try RequestStages.consumeFor(store, .{ .task = task, .child = stage.child });
+        }
+        try expectMarkers(a, store, .{ false, false });
+        if (held[0] and held[1]) {
+            const duplicate = state.ArchiveStage{ .child = residual.child, .key = key };
+            try std.testing.expectError(
+                error.InvalidArchive,
+                RequestStages.importParked(a, store, task, &.{ listed[0], duplicate }),
+            );
+        }
+        if (!held[0] and !held[1]) return;
+        const limit: usize = if (held[1]) 2 else 1;
+        const selected = listed[@intFromBool(!held[0])..limit];
+        try RequestStages.importParked(a, store, task, selected);
+        try ns.commit("test.stage-markers");
+        try expectMarkers(a, store, held);
+        const saved = try RequestStages.parkedStages(a, store, task);
+        try std.testing.expectEqualDeep(selected, saved);
+        try store.begin();
+        const first = if (work_first) work else residual;
+        const second = if (work_first) residual else work;
+        try RequestStages.consumeFor(store, first);
+        try expectMarkers(a, store, .{ held[0] and !work_first, held[1] and work_first });
+        try RequestStages.consumeFor(store, second);
+        try expectMarkers(a, store, .{ false, false });
+        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
+            a,
+            store,
+            task,
+            &.{ saved[0], saved[0] },
+        ));
+        if (saved.len == 2) try std.testing.expectError(
+            error.InvalidArchive,
+            RequestStages.importParked(a, store, task, &.{ saved[1], saved[0] }),
+        );
+        try expectMarkers(a, store, .{ false, false });
+        try RequestStages.importParked(a, store, task, saved);
+        try expectMarkers(a, store, held);
+        store.rollback();
+        try expectMarkers(a, store, held);
+    }
+
+    fn payload(
+        a: std.mem.Allocator,
+        ns: *native.Namespace,
+        w: Work,
+        r: Residual,
+        work_first: bool,
+    ) !void {
+        const store = &ns.store;
+        const raw = try contracts.encodeOwned(Stage, a, .{
+            .task = task,
+            .work = id,
+            .revision = 1,
+            .control = @splat(4),
+            .control_revision = 3,
+            .image = w.program,
+            .checkpoint = .{ .bytes = "checkpoint" },
+            .outcome = .{ .bytes = "outcome" },
+            .trace = null,
+            .outer = null,
+            .guest_work = 1,
+            .segment = null,
+            .pair = .of(inherited_pair),
+            .key = key,
+            .record = .{ .bytes = "record" },
+        });
+        const from_work = w.control_revision == 2;
+        try std.testing.expectError(
+            error.CorruptState,
+            store.putCertification(kind, &untagged, raw),
+        );
+        const owner = if (from_work) work else residual;
+        const other = if (from_work) residual else work;
+        const address = untagged ++ [1]u8{if (from_work) 1 else 3};
+        try store.putCertification(kind, &address, raw);
+        try ns.commit("test.stage-payload");
+        try std.testing.expectEqualSlices(u8, raw, (try RequestStages.bytesFor(a, store, owner)).?);
+        try store.begin();
+        if (work_first) {
+            var next = w;
+            next.control_revision += 1;
+            next.schedule = .parked;
+            try store.putTurnRecord(Work, "workspace_work", id, task, next);
+        } else {
+            var next = r;
+            next.control_revision += 1;
+            next.schedule = .parked;
+            try store.putTurnRecord(Residual, "controller_residual", id, task, next);
+        }
+        try std.testing.expectEqualSlices(u8, raw, (try RequestStages.bytesFor(a, store, owner)).?);
+        try std.testing.expectEqual(null, try RequestStages.bytesFor(a, store, other));
+        try RequestStages.consumeSettled(store, other, key);
+        var saved = (try RequestStages.loadFor(a, store, owner)).?;
+        defer saved.deinit();
+        try std.testing.expectEqual(key, saved.value.key.?);
+        try RequestStages.consumeSettled(store, owner, key);
+        try std.testing.expectEqual(null, try RequestStages.bytesFor(a, store, owner));
+        store.rollback();
+        try std.testing.expectEqualSlices(u8, raw, (try store.certification(a, kind, &address)).?);
+    }
+};
+
+fn publisherProbe(
+    mode: enum { markers, payload },
+    work_eligible: bool,
+    residual_eligible: bool,
+    work_first: bool,
+) !void {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var path_buffer: [4096]u8 = undefined;
+    const length = try temp.dir.realPath(std.testing.io, &path_buffer);
+    const path = try std.fmt.allocPrint(scratch, "{s}/state", .{path_buffer[0..length]});
+    var ns = try native.Namespace.open(a, std.testing.io, path);
+    defer support.expectCleanup(ns.close());
+    const store = &ns.store;
+    try store.begin();
+    defer store.rollback();
+    const Cases = StageAliases;
+    const image = try store.putObject("image");
+    try Cases.seed(store, image);
+    const hold_work = mode != .payload and work_eligible;
+    const hold_residual = mode != .payload and residual_eligible;
+    const w = Cases.Work{
+        .id = Cases.id,
+        .task = Cases.task,
+        .program = image.digest,
+        .input = image,
+        .checkpoint = image,
+        .outcome = image,
+        .outcome_kind = .progressed,
+        .execution_revision = 1,
+        .control_revision = if (work_eligible) 2 else 1,
+        .schedule = if (hold_work) .parked else .queued,
+        .blocker = if (hold_work) .certification_incomplete else null,
+        .policy = .{},
+        .event_watermark = 1,
+    };
+    const r = Cases.Residual{
+        .id = Cases.id,
+        .task = Cases.task,
+        .controller = Cases.id,
+        .succession = @splat(5),
+        .initial_checkpoint = image,
+        .checkpoint = image,
+        .outcome = image,
+        .outcome_kind = .progressed,
+        .current_occurrence = null,
+        .execution_revision = 1,
+        .control_revision = if (residual_eligible) 3 else 2,
+        .schedule = if (hold_residual) .parked else .queued,
+        .blocker = if (hold_residual) .certification_suspect else null,
+    };
+    try store.createRecord(Cases.Work, "workspace_work", w.id, w.task, w);
+    try store.createRecord(Cases.Residual, "controller_residual", r.id, r.task, r);
+    if (mode == .payload) return Cases.payload(scratch, &ns, w, r, work_first);
+    try Cases.markers(scratch, &ns, .{ hold_work, hold_residual }, work_first);
+}
+
+test "WORK-C07 markers preserve exactly the listed publishers across an alias" {
+    for ([_]bool{ true, false }) |work_held| {
+        for ([_]bool{ true, false }) |residual_held| {
+            for ([_]bool{ true, false }) |work_first| {
+                try publisherProbe(.markers, work_held, residual_held, work_first);
+            }
+        }
+    }
+}
+
+test "WORK-C07 payload keeps its sole publisher across equal-ID control changes" {
+    try publisherProbe(.payload, false, true, true);
+    try publisherProbe(.payload, true, false, false);
+    try publisherProbe(.payload, true, true, true);
+    try publisherProbe(.payload, false, false, false);
+}
 
 const BootResume = struct {
     var phase: enum { idle, held, resumed } = .idle;
@@ -25610,6 +26268,1078 @@ const BootResume = struct {
     }
 };
 
+fn reconstructionBootResume(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    switch (fixture.scenario) {
+        .boot_resume,
+        .boot_resume_alias,
+        .boot_archive_alias,
+        .boot_marker_release,
+        .boot_marker_release_alias,
+        .boot_release_retry,
+        .boot_diagnostic,
+        .boot_held_cancel,
+        => {},
+        else => return false,
+    }
+    const owner = fixture.service.certifier.?;
+    if (!contracts.eql(BootResume.task, @as(?[16]u8, fixture.task))) BootResume.phase = .idle;
+    switch (BootResume.phase) {
+        .idle => {
+            const id = current.value.controller_succession orelse return false;
+            if (fixture.scenario.bootAlias()) fixture.service.work_identity_probe = id;
+            fixture.stage.* = "controller boot hold";
+            BootResume.task = fixture.task;
+            BootResume.succession = id;
+            BootResume.staged = null;
+            BootResume.compared = null;
+            BootResume.comparisons = 0;
+            BootResume.phase = .held;
+            owner.hold = true;
+            owner.probe.comparing = BootResume.compare;
+            owner.probe.verdict = BootResume.verdict;
+            return false;
+        },
+        .held => return reconstructionBootHeld(fixture, frame, current),
+        .resumed => return reconstructionBootEnded(fixture, frame, current),
+    }
+}
+
+fn reconstructionBootHeld(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (current.value.schedule != .parked or
+        current.value.blocker != .certification_incomplete) return false;
+    fixture.stage.* = "held controller boot stage";
+    try std.testing.expectEqual(BootResume.succession, current.value.controller_succession);
+    const raw = try BootResume.stage(fixture, frame) orelse
+        return error.UnsealedControllerBoot;
+    var saved = try contracts.decodeOwned(native.certification.RequestStage, frame, raw);
+    defer saved.deinit();
+    if (fixture.scenario.bootAlias()) {
+        fixture.service.work_identity_probe = null;
+        const id = BootResume.succession.?;
+        const alias = try fixture.service.workspaceWork(frame, fixture.task, id);
+        try std.testing.expectEqual(current.value.execution_revision, saved.value.revision);
+        try std.testing.expect(alias.value.execution_revision != saved.value.revision);
+    }
+    try std.testing.expectEqual(1, BootResume.comparisons);
+    try std.testing.expectEqual(saved.value.key, BootResume.compared);
+    if (fixture.scenario == .boot_marker_release or
+        fixture.scenario == .boot_marker_release_alias)
+    {
+        try bootMarkerRelease(fixture, frame, current.value.revision);
+        return true;
+    }
+    if (fixture.scenario == .boot_archive_alias) try bootAliasArchive(fixture, frame);
+    BootResume.staged = saved.value.key;
+    BootResume.compared = null;
+    BootResume.comparisons = 0;
+    BootResume.phase = .resumed;
+    BootResume.replays = 0;
+    if (fixture.scenario == .boot_release_retry) {
+        deferred_releases = 1;
+        fixture.service.certifier.?.probe.releasing = deferRelease;
+    }
+    if (fixture.scenario == .boot_held_cancel) {
+        _ = try fixture.service.requestCancel(frame, "boot-cancel", fixture.task, "Cancel it");
+        return false;
+    }
+    if (fixture.scenario == .boot_diagnostic) _ = try fixture.service.message(
+        frame,
+        "instructions-during-held-boot",
+        fixture.task,
+        .{ .bytes = "Revise the task before the held boot resumes." },
+    );
+    const parked = try fixture.service.task(frame, fixture.task);
+    _ = try fixture.service.resumeTask(
+        frame,
+        "resume-held-boot",
+        fixture.task,
+        parked.value.revision,
+    );
+    return false;
+}
+
+fn bootAliasArchive(fixture: anytype, a: std.mem.Allocator) !void {
+    const task = fixture.task;
+    const store = &fixture.namespace.store;
+    const subject: native.certification.Subject = .{ .task = task, .work = BootResume.succession };
+    {
+        try expectControllerIsolation(a, store, .of(subject, .boot));
+        const listed = try RequestStages.parkedStages(a, store, task);
+        try std.testing.expectEqual(1, listed.len);
+        const boot = listed[0].child.?;
+        try std.testing.expectEqual(.boot, boot.role);
+        try std.testing.expectEqual(subject.work.?, boot.work);
+        try store.begin();
+        defer store.rollback();
+        try RequestStages.consumeFor(store, .of(subject, .boot));
+        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
+            a,
+            store,
+            task,
+            &.{.{ .child = .{ .work = boot.work, .role = .work } }},
+        ));
+        try std.testing.expectError(error.InvalidArchive, RequestStages.importParked(
+            a,
+            store,
+            task,
+            &.{ listed[0], listed[0] },
+        ));
+    }
+    const path = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(a, "{s}/held-boot.archive", .{path});
+    _ = try fixture.service.exportCheckpoint(a, task, archive);
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    try importBootAlias(fixture, a, subject, archive);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, fixture.path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    fixture.service_open.* = true;
+    const owner = fixture.service.certifier.?;
+    owner.probe.comparing = BootResume.compare;
+    owner.probe.verdict = BootResume.verdict;
+    try std.testing.expect(owner.holds(task));
+}
+
+fn importBootAlias(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    subject: native.certification.Subject,
+    archive: []const u8,
+) !void {
+    const path = fixture.path_buffer.*[0..fixture.length];
+    var namespace = try native.Namespace.open(
+        fixture.a,
+        fixture.io,
+        try std.fmt.allocPrint(a, "{s}/held-boot-destination", .{path}),
+    );
+    defer support.expectCleanup(namespace.close());
+    var destination = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    defer support.expectCleanup(destination.close(fixture.a));
+    _ = try destination.importCheckpoint(a, "import-held-boot", archive);
+    const publisher = StagePublisher.of(subject, .boot);
+    const raw = try RequestStages.bytesFor(a, &namespace.store, publisher) orelse
+        return error.LostBootStage;
+    try std.testing.expect(RequestStages.isMarker(raw));
+    const retained = try RequestStages.stagedKey(a, &namespace.store, publisher);
+    try std.testing.expectEqual(null, retained);
+    try std.testing.expectEqual(
+        .certification_incomplete,
+        (try RequestStages.markerBlocker(a, &namespace.store, publisher)).?,
+    );
+    try std.testing.expectEqual(null, try RequestStages.bytes(a, &namespace.store, subject));
+    try RequestStages.requireParked(a, &namespace.store, subject.task);
+    try expectControllerIsolation(a, &namespace.store, publisher);
+}
+
+fn reconstructionBootEnded(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const owner = fixture.service.certifier.?;
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        frame,
+        "controller_succession",
+        BootResume.succession.?,
+    );
+    const ended = switch (fixture.scenario) {
+        .boot_resume,
+        .boot_resume_alias,
+        .boot_archive_alias,
+        .boot_release_retry,
+        => succession.boot != null,
+        else => succession.diagnostic != null,
+    };
+    if (!ended) return false;
+    fixture.stage.* = "resumed controller boot";
+    try std.testing.expectEqual(null, try BootResume.stage(fixture, frame));
+    const publisher = StagePublisher.of(.{
+        .task = fixture.task,
+        .work = BootResume.succession.?,
+    }, .boot);
+    try std.testing.expect(!fixture.namespace.store.request_holds.stages.contains(publisher));
+    const retry = fixture.scenario == .boot_release_retry;
+    if (retry or fixture.scenario == .boot_resume or fixture.scenario.bootAlias()) {
+        if (retry) {
+            owner.probe.releasing = null;
+            try std.testing.expectEqual(0, deferred_releases);
+        }
+        try std.testing.expectEqual(@as(usize, if (retry) 2 else 1), BootResume.comparisons);
+        try std.testing.expectEqual(1, BootResume.replays);
+        const compared = BootResume.compared orelse return error.UnsealedControllerBoot;
+        try std.testing.expect(!contracts.eql(BootResume.staged.?, compared));
+    } else {
+        try std.testing.expectEqual(0, BootResume.comparisons);
+        try std.testing.expect(current.value.controller_succession == null);
+        try std.testing.expect(!native.testing.state.Blocker.held(current.value.blocker));
+    }
+    owner.probe.comparing = null;
+    owner.probe.verdict = null;
+    BootResume.phase = .idle;
+    return true;
+}
+
+fn bootRefusedCase(scenario: ReconstructionCase) bool {
+    return switch (scenario) {
+        .boot_refused,
+        .boot_refused_deterministic,
+        .boot_refused_reopen,
+        .boot_refused_stale_message,
+        .boot_resumed_ready,
+        .boot_refused_cancel,
+        .boot_retry_cancel,
+        .boot_refused_lift,
+        => true,
+        else => false,
+    };
+}
+
+fn reconstructionBootRefused(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    if (!bootRefusedCase(fixture.scenario)) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    return checkBootRefusal(fixture, frame, id);
+}
+
+fn checkBootRefusal(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !bool {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    fixture.stage.* = "refused controller boot";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    const deterministic = fixture.scenario == .boot_refused_deterministic;
+    refusals.* = .{
+        .err = if (deterministic) error.InvalidInput else error.Busy,
+        .site = .publish,
+        .times = std.math.maxInt(u32),
+    };
+    if (deterministic) {
+        _ = try bootRefusal(fixture, frame, 1);
+        const failed = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        try std.testing.expectEqual(.failed, failed.phase);
+        try std.testing.expectEqualStrings("InvalidInput", failed.diagnostic.?.code.bytes);
+        try expectDistinctReason(failed.diagnostic.?);
+        try std.testing.expectEqual(null, failed.cut);
+        try std.testing.expect(!fixture.namespace.store.fenced);
+        return true;
+    }
+    for (1..3) |attempt| {
+        const before, const after = try bootRefusal(fixture, frame, @intCast(attempt));
+        const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        try std.testing.expectEqual(attempt, row.cut.?.refusals);
+        try std.testing.expectEqual(.transient, row.cut.?.class.?);
+        try std.testing.expectEqualStrings("Busy", try row.cut.?.@"error".text());
+        var task = try fixture.service.task(frame, fixture.task);
+        defer task.deinit();
+        try std.testing.expectEqual(null, task.value.blocker);
+        const wait = (@as(i96, 100) << @intCast(attempt - 1)) * std.time.ns_per_ms;
+        const until = runnableUntil(fixture.service, fixture.task).?;
+        try std.testing.expect(until.* >= before + wait and until.* <= after + wait);
+        if (fixture.scenario == .boot_retry_cancel) {
+            until.* = std.math.maxInt(i96);
+            try reconstructionBootCancel(fixture, frame, id);
+            try fixture.service.validateWorkspace(frame, fixture.task);
+            return true;
+        }
+        if (attempt == 1 and fixture.scenario == .boot_refused) {
+            try resumeDelayedBoot(fixture, frame);
+            const kept = try reconstructionRecord(Succession, fixture, frame, kind, id);
+            try std.testing.expectEqual(1, kept.cut.?.refusals);
+            try std.testing.expectEqual(1, kept.cut.?.reopens);
+        } else until.* = 0;
+    }
+    _ = try bootRefusal(fixture, frame, 3);
+    try expectBlockedBoot(fixture, frame, "Busy", "transient", "3");
+    try std.testing.expectEqual(null, runnableUntil(fixture.service, fixture.task));
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    if (publicationCheck(.boot)) |inject| try checkBlockedBoot(fixture, frame, id, inject);
+    switch (fixture.scenario) {
+        .boot_refused_reopen => try reconstructionBootReopens(fixture, frame, id),
+        .boot_refused_stale_message => try reconstructionBootStaleMessage(fixture, frame, id),
+        .boot_resumed_ready => try resumeReadyBoot(fixture, frame, id),
+        .boot_refused_cancel => try reconstructionBootCancel(fixture, frame, id),
+        .boot_refused_lift => try reconstructionBootLift(fixture, frame, id),
+        else => {},
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn reconstructionConversionRefused(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    current: anytype,
+) !bool {
+    const memory = fixture.scenario == .conversion_refused_memory;
+    if (!memory and fixture.scenario != .conversion_refused) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.conversion_work != null) return false;
+    try std.testing.expect(succession.converter != null);
+    fixture.stage.* = "refused conversion start";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{
+        .err = if (memory) error.OutOfMemory else error.InvalidInput,
+        .site = .publish,
+        .times = std.math.maxInt(u32),
+    };
+    for (0..4096) |_| {
+        _ = try fixture.service.pump(frame);
+        if (refusals.fired != 0) break;
+    } else return error.UnrefusedConversion;
+    refusals.* = .{};
+    const failed = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.failed, failed.phase);
+    try std.testing.expectEqual(null, failed.conversion_work);
+    const code = if (memory) "OutOfMemory" else "InvalidInput";
+    try std.testing.expectEqualStrings(code, failed.diagnostic.?.code.bytes);
+    try expectDistinctReason(failed.diagnostic.?);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn expectDistinctReason(diagnostic: anytype) !void {
+    try std.testing.expect(diagnostic.observation.bytes.len != 0);
+    try std.testing.expect(!std.mem.eql(u8, diagnostic.code.bytes, diagnostic.observation.bytes));
+}
+
+const ConversionDeferred = struct {
+    const Stage = enum { start, yield };
+    const Resume = enum { advance, pump };
+    const Cut = struct { failure: native.kosmos.Error, count: u8 = 1, lift: bool = false };
+    const Action = enum {
+        single,
+        repeat_paced,
+        reopen,
+        explicit_park,
+        cancel_deferred,
+        stale_message,
+        non_deferred_refusal,
+        delegate_explicit_only,
+        stale_abort_deferred_cancel,
+        stale_after_cancel_deferred,
+    };
+    const Config = struct {
+        stage: Stage,
+        fault: anyerror,
+        action: Action,
+        cut: ?Cut = null,
+        resume_command: ?Resume = null,
+        injected: bool = false,
+        verified: bool = false,
+    };
+
+    var state: ?Config = null;
+    var remaining: u32 = 0;
+    var injected_err: anyerror = error.Busy;
+
+    fn failRelease() anyerror!void {
+        if (remaining == 0) return;
+        remaining -= 1;
+        return injected_err;
+    }
+
+    fn needsYieldingWork(cfg: Config) bool {
+        return cfg.stage == .yield or cfg.action == .cancel_deferred or
+            cfg.action == .non_deferred_refusal or cfg.action == .stale_abort_deferred_cancel or
+            cfg.action == .stale_after_cancel_deferred;
+    }
+
+    fn clearComparisonWait(service: anytype, task: [16]u8, work: [32]u8) ?*i96 {
+        const Subject = @TypeOf(service.runnable.items(.subject)[0]);
+        const subject: Subject = .{ .task = task, .work = work };
+        for (service.runnable.items(.subject), 0..) |item, index| {
+            if (contracts.eql(item, subject))
+                return &service.runnable.items(.comparison_after)[index];
+        }
+        return null;
+    }
+};
+
+const DeferredConversionWork = struct {
+    id: [32]u8,
+    execution_revision: u64,
+    control_revision: u64,
+    schedule: native.testing.state.Schedule,
+    blocker: ?native.testing.state.Blocker,
+};
+
+test "WORK-C07 a deferred conversion remains paced after a refusal lift" {
+    try conversionCut(.start, error.Busy, .single, .{
+        .failure = error.InvalidInput,
+        .lift = true,
+    });
+}
+
+fn checkLiftedConversion(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    const refused = (try service.workspaceWork(frame, task, id)).value;
+    _ = try service.workspaceRealize(frame, "realize-conversion", task, .{
+        .expected = .{
+            .work = try workspaceRef(frame, .work, id),
+            .execution_revision = refused.execution_revision,
+            .control_revision = refused.control_revision,
+        },
+        .realization_revision = refused.realization_revision,
+        .runtime = .{ .packaged = .{} },
+    });
+    const realized = (try service.workspaceWork(frame, task, id)).value;
+    try std.testing.expectEqualDeep(refused.cut, realized.cut);
+    try std.testing.expectEqual(refused.realization_revision + 1, realized.realization_revision);
+    const owner = service.certifier.?;
+    ConversionDeferred.remaining = 1;
+    owner.probe.releasing = ConversionDeferred.failRelease;
+    defer owner.probe.releasing = null;
+    const before = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+    _ = try service.pump(frame);
+    _ = try service.pump(frame);
+    const after = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+    try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    const held = (try service.workspaceWork(frame, task, id)).value;
+    try std.testing.expectEqual(realized.event_watermark + 1, held.event_watermark);
+    const lifted = held.cut orelse return error.MissingLiftedCut;
+    try std.testing.expectEqual(null, lifted.class);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.parked, held.schedule);
+    const wait = ConversionDeferred.clearComparisonWait(service, task, id) orelse
+        return error.MissingLiftedComparisonWait;
+    const delay = 100 * std.time.ns_per_ms;
+    try std.testing.expect(wait.* >= before + delay and wait.* <= after + delay);
+    wait.* = std.math.maxInt(i96);
+    try std.testing.expect(service.shutdownWaiting());
+    try std.testing.expectEqual(.idle, try service.pump(frame));
+    try std.testing.expectEqualDeep(held, (try service.workspaceWork(frame, task, id)).value);
+    try service.validateWorkspace(frame, task);
+    const pending = ConversionDeferred.clearComparisonWait(service, task, id) orelse
+        return error.MissingLiftedComparisonWait;
+    pending.* = 0;
+}
+
+test "WORK-C07 a refused guest cut on a deferred conversion retries only while reopenable" {
+    try conversionCut(.start, error.Busy, .single, .{ .failure = error.Busy });
+    try conversionCut(.yield, error.Busy, .single, .{ .failure = error.Busy, .count = 3 });
+    try conversionCut(.yield, error.Busy, .reopen, .{ .failure = error.InvalidInput });
+    try conversionCut(.start, error.RegistryFull, .single, .{ .failure = error.Busy, .count = 8 });
+}
+
+fn conversionCut(
+    stage: ConversionDeferred.Stage,
+    fault: anyerror,
+    action: ConversionDeferred.Action,
+    cut: ConversionDeferred.Cut,
+) !void {
+    ConversionDeferred.state = .{ .stage = stage, .fault = fault, .action = action, .cut = cut };
+    defer ConversionDeferred.state = null;
+    try reconstructionContinuity(null, .conversion_deferred);
+    try std.testing.expect(ConversionDeferred.state.?.verified);
+}
+
+fn refuseConversionCut(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    work: DeferredConversionWork,
+    cut: ConversionDeferred.Cut,
+) !void {
+    const service = fixture.service;
+    const services = &fixture.namespace.services;
+    const probe = native.evaluator.kosmosRefusals();
+    defer probe.* = .{};
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .work, work.id),
+        .execution_revision = work.execution_revision,
+        .control_revision = work.control_revision,
+    };
+    for (0..cut.count) |index| {
+        probe.* = .{ .err = cut.failure, .site = .capsule, .times = 1 };
+        const before = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        const result = service.workspaceRequestCut(frame, "conversion-cut", fixture.task, .{
+            .expected = expected,
+            .level = .guest_cut,
+        });
+        const after = std.Io.Clock.awake.now(fixture.io).nanoseconds;
+        try std.testing.expectError(cut.failure, result);
+        try std.testing.expectEqual(1, probe.fired);
+        const count = index + 1;
+        const delay = services.delayed(.{ .task = fixture.task, .work = work.id });
+        const paced = cut.failure == error.Busy and count < 8 and count % 3 != 0;
+        try std.testing.expectEqual(paced, delay != null);
+        if (delay) |i| {
+            const wait = (@as(i96, 100) << @intCast(index % 3)) * std.time.ns_per_ms;
+            const until = &services.delays.items[i].until;
+            try std.testing.expect(until.* >= before + wait and until.* <= after + wait);
+            until.* = 0;
+        }
+    }
+    const held = (try service.workspaceWork(frame, fixture.task, work.id)).value;
+    try std.testing.expectEqual(work.execution_revision, held.execution_revision);
+    try std.testing.expectEqual(work.control_revision, held.control_revision);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(cut.count, held.cut.?.refusals);
+    try service.validateWorkspace(frame, fixture.task);
+}
+
+fn pumpUntilConversionDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: ?[32]u8,
+) !DeferredConversionWork {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    for (0..64) |_| {
+        _ = try fixture.service.pump(frame);
+        const op = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        const target = work_id orelse op.conversion_work orelse continue;
+        var work = try fixture.service.workspaceWork(frame, fixture.task, target);
+        defer work.deinit();
+        if (work.value.blocker == .certification_deferred) return .{
+            .id = work.value.id,
+            .execution_revision = work.value.execution_revision,
+            .control_revision = work.value.control_revision,
+            .schedule = work.value.schedule,
+            .blocker = work.value.blocker,
+        };
+    }
+    return error.ConversionNotDeferred;
+}
+
+fn checkConversionDeferredPaced(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    work_id: [32]u8,
+) !void {
+    const before_event = (try fixture.service.task(frame, fixture.task)).value.event_high;
+    _ = try fixture.service.pump(frame);
+    _ = try fixture.service.pump(frame);
+    try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    const after_event = (try fixture.service.task(frame, fixture.task)).value.event_high;
+    try std.testing.expectEqual(before_event, after_event);
+    try std.testing.expect(fixture.service.shutdownWaiting());
+    try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    const wait = ConversionDeferred.clearComparisonWait(
+        fixture.service,
+        fixture.task,
+        work_id,
+    ) orelse return error.MissingComparisonWait;
+    try std.testing.expect(wait.* > 0);
+    wait.* = 0;
+}
+
+fn checkForgedSpontaneousAfterPark(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    seq: u64,
+) !void {
+    var facts = try fixture.service.prepareWorkspaceValidation(fixture.task);
+    defer facts.deinit();
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &fixture.task }, .{ .integer = @intCast(seq) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    const Event = native.testing.state.Event;
+    var ev = (try contracts.decodeOwned(Event, frame, try events.bytes(0))).value;
+    ev.kind = .workspace_progress;
+    ev.workspace_command = null;
+    const encoded = try contracts.encodeOwned(Event, frame, ev);
+    const ref = try store.putObject(encoded);
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+        .{ .blob = &ref.digest }, .{ .blob = &fixture.task }, .{ .integer = @intCast(seq) },
+    });
+    var manifest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(fixture.service.assets.manifest, &manifest, .{});
+    const index = try store.archiveIndex(frame, fixture.task, .{
+        .digest = manifest,
+        .bytes = fixture.service.assets.manifest.len,
+    });
+    const validated = fixture.service.validateWorkspaceRecordsPrepared(
+        frame,
+        fixture.task,
+        index.records.items,
+        &facts,
+    );
+    try std.testing.expectError(error.InvalidArchive, validated);
+}
+
+fn checkConversionExplicitPark(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    deferred: DeferredConversionWork,
+) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "park-deferred-conversion",
+        fixture.task,
+        deferred.id,
+        deferred.execution_revision,
+        deferred.control_revision,
+        .park,
+    );
+    for (0..8) |_| try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    const still = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
+    try std.testing.expectEqual(.preparing, still.phase);
+    try std.testing.expectEqual(null, still.diagnostic);
+    const parked = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try std.testing.expectEqual(.certification_deferred, parked.blocker.?);
+    if (ConversionDeferred.state.?.resume_command) |command|
+        return resumeParkedConversion(fixture, frame, id, parked, command);
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "advance-parked-conversion",
+        fixture.task,
+        parked.id,
+        parked.execution_revision,
+        parked.control_revision,
+        .advance,
+    );
+    const advanced = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try checkForgedSpontaneousAfterPark(fixture, frame, advanced.event_watermark);
+}
+
+test "WORK-C07 a resumed conversion retries through a fresh certification deferral" {
+    try parkedConversion(.advance, .start, error.Busy);
+    try parkedConversion(.pump, .yield, error.RegistryFull);
+}
+
+fn parkedConversion(
+    command: ConversionDeferred.Resume,
+    stage: ConversionDeferred.Stage,
+    fault: anyerror,
+) !void {
+    ConversionDeferred.state = .{
+        .stage = stage,
+        .fault = fault,
+        .action = .explicit_park,
+        .resume_command = command,
+    };
+    defer ConversionDeferred.state = null;
+    try reconstructionContinuity(null, .conversion_deferred);
+    try std.testing.expect(ConversionDeferred.state.?.verified);
+}
+
+fn resumeParkedConversion(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    parked: native.workspace.Work,
+    command: ConversionDeferred.Resume,
+) !void {
+    const service = fixture.service;
+    var expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(frame, .work, parked.id),
+        .execution_revision = parked.execution_revision,
+        .control_revision = parked.control_revision,
+    };
+    _ = try service.workspaceRequestCut(frame, "parked-cut", fixture.task, .{
+        .expected = expected,
+        .level = .guest_cut,
+    });
+    try std.testing.expectEqual(.idle, try service.pump(frame));
+    const cut = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try std.testing.expectEqual(.parked, cut.schedule);
+    try std.testing.expectEqual(parked.execution_revision, cut.execution_revision);
+    expected.control_revision = cut.control_revision;
+
+    const later = ConversionDeferred.state.?.stage == .start;
+    const owner = service.certifier.?;
+    owner.probe.releasing = ConversionDeferred.failRelease;
+    defer owner.probe.releasing = null;
+    ConversionDeferred.remaining = if (later) 0 else 1;
+    _ = switch (command) {
+        .advance => try service.workspaceControl(
+            frame,
+            "resume-conversion",
+            fixture.task,
+            parked.id,
+            expected.execution_revision,
+            expected.control_revision,
+            .advance,
+        ),
+        .pump => try service.workspacePump(frame, "pump-conversion", fixture.task, .{
+            .expected = expected,
+        }),
+    };
+    const resumed = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try checkForgedSpontaneousAfterPark(fixture, frame, resumed.event_watermark);
+    if (later) {
+        try std.testing.expectEqual(.yielded, resumed.outcome_kind);
+        try std.testing.expectEqual(.queued, resumed.schedule);
+        ConversionDeferred.remaining = 1;
+        _ = try pumpUntilConversionDeferred(fixture, frame, id, parked.id);
+    }
+    try std.testing.expectEqual(0, ConversionDeferred.remaining);
+    const held = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.owner_scheduled, held.policy.continuation);
+    try std.testing.expectEqual(null, held.cancellation);
+    try service.validateWorkspace(frame, fixture.task);
+    if (try service.pump(frame) == .idle) return error.ConversionStayedParked;
+    _ = try service.pump(frame);
+    const done = (try service.workspaceWork(frame, fixture.task, parked.id)).value;
+    try std.testing.expectEqual(.completed, done.outcome_kind);
+    try service.validateWorkspace(frame, fixture.task);
+}
+
+fn checkConversionTerminalOutcome(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    expected_phase: @FieldType(native.testing.state.ControllerSuccession, "phase"),
+    expected_code: []const u8,
+) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    for (0..256) |_| {
+        _ = try fixture.service.pump(frame);
+        const op = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (op.diagnostic != null) {
+            try std.testing.expectEqual(expected_phase, op.phase);
+            try std.testing.expectEqualStrings(expected_code, op.diagnostic.?.code.bytes);
+            try fixture.service.validateWorkspace(frame, fixture.task);
+            return;
+        }
+    }
+    return error.SuccessionDidNotFinish;
+}
+
+fn checkConversionNonDeferredRefusal(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: [32]u8,
+) !bool {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 3 };
+    for (0..64) |_| {
+        const Subject = @TypeOf(fixture.service.runnable.items(.subject)[0]);
+        const target: Subject = .{ .task = fixture.task, .work = work_id };
+        for (fixture.service.runnable.items(.subject), 0..) |item, index| {
+            if (contracts.eql(item, target)) fixture.service.runnable.items(.until)[index] = 0;
+        }
+        _ = try fixture.service.pump(frame);
+        var work = try fixture.service.workspaceWork(frame, fixture.task, work_id);
+        defer work.deinit();
+        if (work.value.blocker == .publication_refused) break;
+    } else return error.ConversionNotRefused;
+    refusals.* = .{};
+    try checkConversionTerminalOutcome(fixture, frame, id, .failed, "ControllerConversionBlocked");
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn checkConversionCancelDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work: native.workspace.Work,
+) !bool {
+    const owner = fixture.service.certifier.?;
+    ConversionDeferred.remaining = 1;
+    owner.probe.releasing = ConversionDeferred.failRelease;
+    defer owner.probe.releasing = null;
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "cancel-conversion-deferred",
+        fixture.task,
+        work.id,
+        work.execution_revision,
+        work.control_revision,
+        .{ .cancel = .{ .bytes = "Cancel conversion under deferral" } },
+    );
+    owner.probe.releasing = null;
+    try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, work.id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null);
+    try checkConversionTerminalOutcome(fixture, frame, id, .failed, "ControllerConversionCanceled");
+    try std.testing.expect(!try fixture.service.shutdownIncomplete(frame));
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn checkConversionDelegateExplicit(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    deferred: DeferredConversionWork,
+    park_first: bool,
+) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    var current = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    if (park_first) {
+        _ = try fixture.service.workspaceControl(
+            frame,
+            "park-before-delegate-conversion",
+            fixture.task,
+            current.id,
+            current.execution_revision,
+            current.control_revision,
+            .park,
+        );
+        current = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    }
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "delegate-explicit-conversion",
+        fixture.task,
+        current.id,
+        current.execution_revision,
+        current.control_revision,
+        .{ .delegate = .{ .stop = .terminal, .continuation = .explicit_only } },
+    );
+    for (0..8) |_| try std.testing.expectEqual(.idle, try fixture.service.pump(frame));
+    const still = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
+    try std.testing.expectEqual(.preparing, still.phase);
+    try std.testing.expectEqual(null, still.diagnostic);
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try std.testing.expectEqual(.explicit_only, held.policy.continuation);
+    try std.testing.expectEqual(.parked, held.schedule);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    _ = try fixture.service.workspaceControl(
+        frame,
+        "advance-explicit-conversion",
+        fixture.task,
+        held.id,
+        held.execution_revision,
+        held.control_revision,
+        .advance,
+    );
+    const advanced = (try fixture.service.workspaceWork(frame, fixture.task, deferred.id)).value;
+    try checkForgedSpontaneousAfterPark(fixture, frame, advanced.event_watermark);
+    if (!advanced.terminal()) _ = try fixture.service.workspaceControl(
+        frame,
+        "restore-owner-conversion",
+        fixture.task,
+        advanced.id,
+        advanced.execution_revision,
+        advanced.control_revision,
+        .{ .delegate = .{ .stop = .terminal, .continuation = .owner_scheduled } },
+    );
+}
+
+fn expectConversionCancelledSettled(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    work_id: [32]u8,
+) !void {
+    errdefer if (fixture.service.attempts.first()) |pending|
+        support.expectCleanup(fixture.service.notSent(frame, pending));
+    for (0..256) |_| {
+        const step = try fixture.service.pump(frame);
+        if (step == .work) try fixture.service.notSent(frame, step.work);
+        const work = (try fixture.service.workspaceWork(frame, fixture.task, work_id)).value;
+        if (work.terminal()) {
+            try std.testing.expectEqual(.cancelled, work.outcome_kind);
+            try std.testing.expectEqual(null, work.current_occurrence);
+            try std.testing.expect(!try fixture.service.shutdownIncomplete(frame));
+            try fixture.service.validateWorkspace(frame, fixture.task);
+            return;
+        }
+    }
+    return error.DeferredCancelStranded;
+}
+
+fn checkConversionStaleAbortDeferredCancel(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: [32]u8,
+) !bool {
+    _ = try fixture.service.message(frame, "stale-abort-deferred", fixture.task, .{
+        .bytes = "Abort while cancel defers",
+    });
+    {
+        const owner = fixture.service.certifier.?;
+        ConversionDeferred.remaining = 1;
+        owner.probe.releasing = ConversionDeferred.failRelease;
+        defer owner.probe.releasing = null;
+        try checkConversionTerminalOutcome(fixture, frame, id, .aborted, "StaleInstructions");
+        try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    }
+    const parent = (try fixture.service.task(frame, fixture.task)).value;
+    try std.testing.expectEqual(null, parent.controller_succession);
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, work_id)).value;
+    try std.testing.expect(!held.terminal());
+    try std.testing.expect(held.cancellation != null);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(try fixture.service.shutdownIncomplete(frame));
+    try expectConversionCancelledSettled(fixture, frame, work_id);
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn checkConversionStaleAfterCancelDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work: native.workspace.Work,
+) !bool {
+    {
+        const owner = fixture.service.certifier.?;
+        ConversionDeferred.remaining = 1;
+        owner.probe.releasing = ConversionDeferred.failRelease;
+        defer owner.probe.releasing = null;
+        _ = try fixture.service.workspaceControl(
+            frame,
+            "cancel-before-stale-abort",
+            fixture.task,
+            work.id,
+            work.execution_revision,
+            work.control_revision,
+            .{ .cancel = .{ .bytes = "Cancel before stale abort" } },
+        );
+        try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+    }
+    const held = (try fixture.service.workspaceWork(frame, fixture.task, work.id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null);
+    _ = try fixture.service.message(frame, "stale-after-cancel-deferred", fixture.task, .{
+        .bytes = "Abort after cancel deferred",
+    });
+    try checkConversionTerminalOutcome(fixture, frame, id, .aborted, "StaleInstructions");
+    try expectConversionCancelledSettled(fixture, frame, work.id);
+    ConversionDeferred.state.?.verified = true;
+    return true;
+}
+
+fn reconstructionConversionDeferred(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    current: anytype,
+) !bool {
+    if (fixture.scenario != .conversion_deferred) return false;
+    const cfg = &(ConversionDeferred.state orelse return false);
+    if (cfg.injected) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const op = try reconstructionRecord(Succession, fixture, frame, "controller_succession", id);
+    if (op.phase != .preparing) return false;
+    if (ConversionDeferred.needsYieldingWork(cfg.*)) {
+        const wid = op.conversion_work orelse return false;
+        const work = (try fixture.service.workspaceWork(frame, fixture.task, wid)).value;
+        if (work.terminal()) return false;
+        cfg.injected = true;
+        ConversionDeferred.injected_err = cfg.fault;
+        if (cfg.action == .non_deferred_refusal)
+            return checkConversionNonDeferredRefusal(fixture, frame, id, wid);
+        if (cfg.action == .cancel_deferred)
+            return checkConversionCancelDeferred(fixture, frame, id, work);
+        if (cfg.action == .stale_abort_deferred_cancel)
+            return checkConversionStaleAbortDeferredCancel(fixture, frame, id, wid);
+        if (cfg.action == .stale_after_cancel_deferred)
+            return checkConversionStaleAfterCancelDeferred(fixture, frame, id, work);
+    } else {
+        if (op.conversion_work != null) return false;
+        cfg.injected = true;
+        ConversionDeferred.injected_err = cfg.fault;
+    }
+    return applyConversionDeferral(fixture, frame, id, op.conversion_work, cfg);
+}
+
+fn applyConversionDeferral(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    work_id: ?[32]u8,
+    cfg: *ConversionDeferred.Config,
+) !bool {
+    const deferred = blk: {
+        const owner = fixture.service.certifier.?;
+        ConversionDeferred.remaining = 1;
+        owner.probe.releasing = ConversionDeferred.failRelease;
+        defer owner.probe.releasing = null;
+        const held = try pumpUntilConversionDeferred(fixture, frame, id, work_id);
+        try std.testing.expectEqual(.parked, held.schedule);
+        try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+        try std.testing.expectEqual(@as(u32, 0), ConversionDeferred.remaining);
+        if (cfg.action == .repeat_paced) {
+            ConversionDeferred.remaining = 1;
+            try checkConversionDeferredPaced(fixture, frame, held.id);
+        }
+        break :blk held;
+    };
+    if (cfg.cut) |cut| {
+        try refuseConversionCut(fixture, frame, deferred, cut);
+        if (cut.lift) {
+            try checkLiftedConversion(fixture, frame, deferred.id);
+            cfg.verified = true;
+            return false;
+        }
+    }
+    if (cfg.action == .reopen) {
+        try reconstructionBootRestart(fixture, frame);
+        const task = (try fixture.service.task(frame, fixture.task)).value;
+        _ = try fixture.service.resumeTask(
+            frame,
+            "resume-deferred-conv",
+            fixture.task,
+            task.revision,
+        );
+    } else if (cfg.action == .explicit_park) {
+        try checkConversionExplicitPark(fixture, frame, id, deferred);
+    } else if (cfg.action == .delegate_explicit_only) {
+        try checkConversionDelegateExplicit(fixture, frame, id, deferred, cfg.stage == .yield);
+    } else if (cfg.action == .stale_message) {
+        _ = try fixture.service.message(frame, "stale-during-deferred-conv", fixture.task, .{
+            .bytes = "Revise while conversion deferred",
+        });
+        try checkConversionTerminalOutcome(fixture, frame, id, .aborted, "StaleInstructions");
+        cfg.verified = true;
+        return true;
+    }
+    cfg.verified = true;
+    if (cfg.cut) |cut| if (cut.failure != error.Busy or cut.count == 8) {
+        const code = "ControllerConversionBlocked";
+        try checkConversionTerminalOutcome(fixture, frame, id, .failed, code);
+        try expectConversionCancelledSettled(fixture, frame, deferred.id);
+        return true;
+    };
+    return false;
+}
+
 fn bootRefusal(fixture: anytype, frame: std.mem.Allocator, count: u32) !struct { i96, i96 } {
     const refusals = native.evaluator.kosmosRefusals();
     for (0..4096) |_| {
@@ -25628,6 +27358,41 @@ fn runnableUntil(service: anytype, task: [16]u8) ?*i96 {
         if (contracts.eql(item, subject)) return &service.runnable.items(.until)[index];
     }
     return null;
+}
+
+fn resumeDelayedBoot(fixture: anytype, frame: std.mem.Allocator) !void {
+    const services = &fixture.namespace.services;
+    const index = services.delayed(.{ .task = fixture.task }) orelse return error.MissingDelay;
+    const deadline = std.math.maxInt(i96);
+    services.delays.items[index].until = deadline;
+    try reconstructionBootRestart(fixture, frame);
+    var reopened = try fixture.service.task(frame, fixture.task);
+    defer reopened.deinit();
+    const revision = reopened.value.revision;
+    _ = try fixture.service.resumeTask(frame, "resume-restarted-boot", fixture.task, revision);
+    const until = runnableUntil(fixture.service, fixture.task) orelse return error.MissingRunnable;
+    try std.testing.expectEqual(deadline, until.*);
+    const retained = services.delayed(.{ .task = fixture.task }) orelse return error.MissingDelay;
+    services.delays.items[retained].until = 0;
+    until.* = 0;
+}
+
+fn reconstructionBootRestart(fixture: anytype, frame: std.mem.Allocator) !void {
+    fixture.stage.* = "refused controller boot restart";
+    const profile = fixture.service.profile.*;
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        profile,
+    );
+    fixture.service_open.* = true;
+    try fixture.service.validateWorkspace(frame, fixture.task);
 }
 
 fn expectBlockedBoot(
@@ -25650,6 +27415,38 @@ fn expectBlockedBoot(
     try std.testing.expectEqualStrings(name, native.json.get(shown, "error").?.string);
     try std.testing.expectEqualStrings(class, native.json.get(shown, "class").?.string);
     try std.testing.expectEqualStrings(count, native.json.get(shown, "count").?.string);
+}
+
+fn resumeReadyBoot(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    const service = fixture.service;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const limit = native.testing.turn_verdict.limit;
+    for (1..limit) |count| {
+        var task = try service.task(frame, fixture.task);
+        defer task.deinit();
+        const operation = try std.fmt.allocPrint(frame, "resume-preparing-{d}", .{count});
+        _ = try service.resumeTask(frame, operation, fixture.task, task.value.revision);
+        const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        try std.testing.expectEqual(.preparing, row.phase);
+        try std.testing.expectEqual(count, row.cut.?.reopens);
+    }
+    native.evaluator.kosmosRefusals().* = .{};
+    for (0..4096) |_| {
+        _ = try service.pump(frame);
+        const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (row.phase == .preparing) continue;
+        try std.testing.expectEqual(.ready, row.phase);
+        try std.testing.expect(row.boot != null);
+        try std.testing.expectEqual(limit - 1, row.cut.?.reopens);
+        var task = try service.task(frame, fixture.task);
+        defer task.deinit();
+        _ = try service.resumeTask(frame, "resume-ready", fixture.task, task.value.revision);
+        const ready = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        try std.testing.expect(contracts.eql(row.cut, ready.cut));
+        try std.testing.expect(contracts.eql(row.boot, ready.boot));
+        return;
+    } else return error.UnfinishedControllerBoot;
 }
 
 fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
@@ -25680,6 +27477,44 @@ fn reconstructionBootReopens(fixture: anytype, frame: std.mem.Allocator, id: [32
     return error.UnblockedBoot;
 }
 
+fn reconstructionBootCancel(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "refused controller boot cancel";
+    const Succession = native.testing.state.ControllerSuccession;
+    native.evaluator.kosmosRefusals().* = .{};
+    _ = try fixture.service.requestCancel(frame, "cancel-refused-boot", fixture.task, "operator");
+    try std.testing.expect(!fixture.service.runnableWaits(.{ .task = fixture.task }));
+    const kind = "controller_succession";
+    for (0..4096) |_| {
+        const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+        if (row.phase != .preparing) break;
+        _ = try fixture.service.pump(frame);
+    } else return error.UnabortedBoot;
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.aborted, row.phase);
+    try std.testing.expectEqualStrings("Canceled", row.diagnostic.?.code.bytes);
+    if (row.cut) |cut| try std.testing.expectEqual(0, cut.reopens);
+    var task = try fixture.service.task(frame, fixture.task);
+    defer task.deinit();
+    try std.testing.expect(task.value.blocker != .publication_refused);
+}
+
+fn reconstructionImportedExposure(fixture: anytype, revision: u64) !void {
+    const owner = fixture.service.certifier.?;
+    const subject: native.certification.Subject = .{ .task = fixture.task };
+    try fixture.namespace.store.begin();
+    defer fixture.namespace.store.rollback();
+    try owner.putExposure(subject, inherited_pair, .{
+        .task = fixture.task,
+        .pair = .of(inherited_pair),
+        .first = revision,
+        .last = revision,
+        .uses = 1,
+        .unchecked = 1,
+        .inherited = 1,
+    });
+    try fixture.namespace.commit("certification.test-predecessor-exposure");
+}
+
 fn reconstructionPreparation(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
     if (current.value.controller_succession) |operation_id| {
         const operation_value = try reconstructionRecord(
@@ -25689,6 +27524,8 @@ fn reconstructionPreparation(fixture: anytype, frame: std.mem.Allocator, current
             "controller_succession",
             operation_id,
         );
+        if (fixture.scenario == .residual_request_hold and operation_value.phase == .ready)
+            try reconstructionImportedExposure(fixture, current.value.execution_revision);
         if (try reconstructionParkPreparingChild(fixture, frame, operation_value)) return true;
         if (!fixture.progress.interleaved and operation_value.phase == .preparing) {
             if (fixture.scenario == .instructions) {
@@ -25796,11 +27633,13 @@ fn reconstructionProcessCrash(fixture: anytype, frame: std.mem.Allocator, curren
                     if (seal or commit) {
                         const seal_path = try std.fmt.allocPrint(
                             frame,
-                            "{s}/seal.next",
+                            "{s}/seal.link",
                             .{fixture.path},
                         );
                         if (seal) {
-                            try std.Io.Dir.cwd().createDir(fixture.io, seal_path, .default_dir);
+                            const slot = try std.fmt.allocPrint(frame, "{s}/seal", .{fixture.path});
+                            const dir = std.Io.Dir.cwd();
+                            try dir.hardLink(slot, dir, seal_path, fixture.io, .{});
                         } else try fixture.namespace.store.database.exec(
                             \\CREATE TEMP TABLE controller_parent(id INTEGER PRIMARY KEY);
                             \\CREATE TEMP TABLE controller_child(parent INTEGER REFERENCES controller_parent(id) DEFERRABLE INITIALLY DEFERRED);
@@ -25815,7 +27654,7 @@ fn reconstructionProcessCrash(fixture: anytype, frame: std.mem.Allocator, curren
                                     err,
                                 );
                                 try std.testing.expect(fixture.namespace.store.fenced);
-                                if (seal) try std.Io.Dir.cwd().deleteDir(fixture.io, seal_path);
+                                if (seal) try std.Io.Dir.cwd().deleteFile(fixture.io, seal_path);
                                 try p.stop(p.phase, fixture.task, operation_id);
                                 return error.ExpectedProcessDeath;
                             };
@@ -25830,6 +27669,14 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
     if (current.value.controller_epoch > fixture.progress.epochs) {
         try reconstructionEpochIdentity(fixture, frame, current);
         if (fixture.progress.epochs == 1) {
+            if (fixture.scenario == .residual_retain_adopt) {
+                try adoptRetiringResidual(fixture, frame);
+                return true;
+            }
+            if (fixture.residual_order) |order| {
+                try order.check(fixture, frame);
+                return true;
+            }
             try reconstructionParkHistoricalResidual(fixture, frame);
             try std.testing.expectError(
                 error.StaleOccurrence,
@@ -25838,6 +27685,11 @@ fn reconstructionEpochAdvance(fixture: anytype, frame: std.mem.Allocator, curren
             try reconstructionReplayOperator(fixture, frame);
             if (try reconstructionResidualWorkspace(fixture, frame)) return true;
             if (try reconstructionResidualCustody(fixture, frame)) return true;
+            if (fixture.scenario == .residual_request_hold)
+                return reconstructionResidualHold(fixture, frame);
+            if (fixture.scenario == .residual_request_retry or
+                fixture.scenario == .traced_residual_retry or fixture.scenario.residualAlias())
+                return reconstructionResidualRetry(fixture, frame);
             if (try reconstructionResidualCancellation(fixture, frame)) return true;
             try reconstructionRetiredController(fixture, frame);
             try reconstructionRejectStaleController(fixture, frame);
@@ -25910,7 +27762,12 @@ fn reconstructionPump(
     frame: std.mem.Allocator,
     current: anytype,
 ) !@typeInfo(@TypeOf(fixture.service.pump(frame))).error_union.payload {
-    const step = fixture.service.pump(frame) catch |err| {
+    if (residual_move != null and current.value.controller_epoch == 1) {
+        fixture.stage.* = "select first retired controller before further adoption";
+        try std.testing.expectEqual(null, current.value.controller_succession);
+        try selectPlacementResidual(fixture, frame);
+    }
+    const step = s6cPump(fixture, frame, current.value) catch |err| {
         std.debug.print("reconstruction pump {s} epoch={d} revision={d} outcome={s} calls=" ++
             "{d} cleanup={d}\n", .{
             @errorName(err),
@@ -25923,6 +27780,12 @@ fn reconstructionPump(
         return err;
     };
     try reconstructionOuterResidual(fixture, frame);
+    try s6cResidualCell(fixture, frame);
+    try s6eResidualCell(fixture, frame);
+    try reconstructionRefusedResidual(fixture, frame);
+    try reconstructionFaultedResidual(fixture, frame);
+    try reconstructionRetainedResidual(fixture, frame);
+    try s6bPublishedResidual(fixture, frame);
     return step;
 }
 
@@ -26495,8 +28358,16 @@ test "WORK-C07 a peer cancels a suspended residual retry before the owner takes 
     try ResidualStop.run(.{ .peer_issuer = true });
 }
 
+test "WORK-C07 a peer reads the cut after local cancellation and replay preserves the next turn" {
+    try ResidualStop.run(.{ .peer_reader = true, .replay = true });
+}
+
 test "WORK-C07 a peer cancels and replays across a replacement residual turn" {
     try ResidualStop.run(.{ .peer_issuer = true, .peer_reader = true, .replay = true });
+}
+
+test "WORK-C07 failed discard fences a peer cancellation before publishing the stop" {
+    try ResidualStop.run(.{ .peer_issuer = true, .fail_discard = true });
 }
 
 fn failResidualStop(
@@ -27199,6 +29070,10 @@ fn reconstructionResumeFailedOperator(
     );
 }
 
+test "WORK-C07 an absent successor rejects operator and model adoption locally" {
+    try reconstructionContinuity(null, .missing_successor);
+}
+
 fn reconstructionMissingSuccessor(
     fixture: anytype,
     a: std.mem.Allocator,
@@ -27578,7 +29453,7 @@ fn reconstructionOperatorAdmissionForgery(fixture: anytype, frame: std.mem.Alloc
 fn reconstructionOperatorReopen(fixture: anytype, frame: std.mem.Allocator) !void {
     if (fixture.scenario == .operator) {
         fixture.stage.* = "operator reopen";
-        const reopened_profile = fixture.service.profile;
+        const reopened_profile = fixture.service.profile.*;
         try fixture.service.close(fixture.a);
         fixture.service_open.* = false;
         fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
@@ -27619,9 +29494,67 @@ fn expectHandoffStatus(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !void
     try std.testing.expectEqualDeep(before, (try fixture.service.task(a, task)).value);
 }
 
+fn checkInitialResidual(fixture: anytype, a: std.mem.Allocator, task: anytype, seq: u64) !void {
+    const State = native.testing.state;
+    const store = &fixture.namespace.store;
+    const events = try store.eventsAfter(a, task.id, seq - 1, 1);
+    try std.testing.expectEqual(1, events.len);
+    var event = (try contracts.decodeOwned(State.Event, a, events[0])).value;
+    try std.testing.expectEqual(.controller, event.kind);
+    try std.testing.expectEqual(seq, event.seq);
+    const items = try a.dupe(State.SubjectPublication, event.subject_publications.items);
+    event.subject_publications.items = items;
+    for (items) |*item| {
+        if (item.* != .residual) continue;
+        try std.testing.expectEqual(null, item.residual.cut);
+        const id = item.residual.value.id;
+        const kind = "controller_residual";
+        const Residual = State.ControllerResidual;
+        var row = try reconstructionRecord(Residual, fixture, a, kind, id);
+        try std.testing.expectEqual(null, row.cut);
+        try std.testing.expect(!row.cancellation_applied);
+        try expectHandoffStatus(fixture, a, id);
+        const turns = native.testing.turn_verdict;
+        const executable = task.runtime_identity;
+        const base: State.CutRecord = .{
+            .premises = turns.premises(task, .{ .residual = &row }, executable),
+            .executable = executable,
+        };
+        const cut = turns.refused(base, .{
+            .origin = .{ .kosmos = .{ .err = error.Limit, .reason = "limit" } },
+        }, true);
+        try fixture.service.validateWorkspace(a, task.id);
+        for ([_]State.CutRecord{ cut, turns.reopened(base, null) }) |forged| {
+            try store.begin();
+            defer store.rollback();
+            row.cut = forged;
+            item.residual.cut = forged;
+            try store.putTurnRecord(Residual, kind, id, task.id, row);
+            const changed = try store.putObject(try contracts.encodeOwned(State.Event, a, event));
+            try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{
+                .{ .blob = &changed.digest },
+                .{ .blob = &task.id },
+                .{ .integer = @intCast(seq) },
+            });
+            try std.testing.expectError(
+                error.InvalidArchive,
+                fixture.service.validateWorkspace(a, task.id),
+            );
+        }
+        return fixture.service.validateWorkspace(a, task.id);
+    }
+    return error.MissingInitialResidual;
+}
+
 fn reconstructionEpochIdentity(fixture: anytype, frame: std.mem.Allocator, current: anytype) !void {
     fixture.progress.epochs = @intCast(current.value.controller_epoch);
     try std.testing.expect(fixture.progress.epochs <= 2);
+    if (fixture.scenario == .operator and fixture.process == null) {
+        if (fixture.progress.epochs == 1) try std.testing.expectEqualDeep(
+            try nativeIdentity(fixture.progress.first_handoff.?.successor),
+            current.value.controller_runtime.?.digest,
+        ) else try std.testing.expect(current.value.controller_runtime == null);
+    }
     const binding = try reconstructionRecord(
         native.testing.state.ControllerBinding,
         fixture,
@@ -27636,6 +29569,8 @@ fn reconstructionEpochIdentity(fixture: anytype, frame: std.mem.Allocator, curre
         binding.program,
     );
     try std.testing.expectEqualDeep(fixture.task, current.value.id);
+    if (fixture.scenario == .residual_refused and fixture.progress.epochs == 1)
+        try checkInitialResidual(fixture, frame, current.value, binding.activated_at);
     try std.testing.expectEqualDeep(fixture.initial.*.value.input, current.value.input);
     try std.testing.expectEqualDeep(fixture.initial.*.value.image, current.value.image);
     if (fixture.process) |p| if (fixture.progress.epochs == 1 and std.mem.eql(
@@ -27744,6 +29679,15 @@ fn reconstructionResidualWorkspace(fixture: anytype, frame: std.mem.Allocator) !
         );
         const residual_id = succession.residual.?;
         try reconstructionPumpResidualRead(fixture, frame, residual_id);
+        if (fixture.scenario.missingView()) {
+            const acquired = try fixture.service.workspaceCommand(
+                frame,
+                "acquire-after-cleanup",
+                fixture.task,
+                .{ .context = .{ .select = .{ .values = .{ .items = &.{} } } } },
+            );
+            try std.testing.expectEqualDeep(try emptyView(frame), acquired.selected_view.?);
+        }
         fixture.stage.* = "export residual workspace";
         _ = try fixture.service.exportCheckpoint(
             frame,
@@ -27755,6 +29699,315 @@ fn reconstructionResidualWorkspace(fixture: anytype, frame: std.mem.Allocator) !
         return true;
     }
     return false;
+}
+
+fn reconstructionResidualHold(fixture: anytype, a: std.mem.Allocator) !bool {
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const id = succession.residual.?;
+    const owner = fixture.service.certifier.?;
+    owner.hold = true;
+    const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
+    const carried = try owner.exposure(subject, inherited_pair) orelse
+        return error.MissingPredecessorExposure;
+    try std.testing.expectEqual(@as(u64, 1), carried.inherited);
+    try fixture.namespace.store.begin();
+    errdefer fixture.namespace.store.rollback();
+    try owner.importFence(inherited_pair, .{});
+    try fixture.namespace.commit("certification.test-residual-fence");
+    try std.testing.expect(try owner.suspected(subject));
+    const pace = fixture.service.roots.baseQuantum();
+    defer fixture.service.roots.pace(pace);
+    if (s6b_hold_floor_required) fixture.service.roots.pace(1);
+    var before = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    for (0..128) |_| {
+        for (fixture.service.runnable.items(.subject), 0..) |queued, index| {
+            if (contracts.eql(queued.residual, @as(?[32]u8, id))) {
+                fixture.service.runnable.cursor = index;
+                break;
+            }
+        } else return error.ResidualVanished;
+        const step = try fixture.service.pump(a);
+        if (step == .work and contracts.eql(step.work.subject_residual, @as(?[32]u8, id)))
+            return error.UncertifiedResidualDispatch;
+        if (s6b_hold_floor_required and before.outer_operation == null) {
+            if (try s6bSuspendResidual(fixture, a, id)) {
+                const Residual = native.testing.state.ControllerResidual;
+                before = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+                try std.testing.expect(before.outer_operation != null);
+                fixture.service.roots.pace(pace);
+            }
+        }
+        const held = try reconstructionRecord(
+            native.testing.state.ControllerResidual,
+            fixture,
+            a,
+            "controller_residual",
+            id,
+        );
+        if (held.blocker != .certification_suspect) continue;
+        try std.testing.expectEqual(.parked, held.schedule);
+        try std.testing.expectEqual(before.execution_revision, held.execution_revision);
+        try std.testing.expectEqual(before.checkpoint, held.checkpoint);
+        try std.testing.expectEqual(before.current_occurrence, held.current_occurrence);
+        for (fixture.service.runnable.items(.subject)) |queued|
+            try std.testing.expect(!contracts.eql(queued.residual, @as(?[32]u8, id)));
+        try fixture.service.validateWorkspace(a, fixture.task);
+        try s6bHoldFloor(fixture, a, before, held);
+        try parkHeldResidual(fixture, a, id);
+        return true;
+    }
+    return error.ResidualRequestWasNotHeld;
+}
+
+fn parkHeldResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !void {
+    const Residual = native.testing.state.ControllerResidual;
+    const store = &fixture.namespace.store;
+    const publisher = StagePublisher.of(.{ .task = fixture.task, .work = id }, .residual);
+    const held = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expect(try RequestStages.bytesFor(a, store, publisher) != null);
+    try RequestStages.requireParked(a, store, fixture.task);
+    _ = try fixture.service.workspaceCommand(a, "park-held-residual", fixture.task, .{
+        .work = .{ .park = .{
+            .work = try workspaceRef(a, .residual, id),
+            .execution_revision = held.execution_revision,
+            .control_revision = held.control_revision,
+        } },
+    });
+    const parked = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(held.blocker, parked.blocker);
+    try std.testing.expectEqual(.parked, parked.schedule);
+    try RequestStages.requireParked(a, store, fixture.task);
+    try fixture.service.validateWorkspace(a, fixture.task);
+    _ = try fixture.service.requestCancel(a, "cancel-parked-residual", fixture.task, "Cancel");
+    for (0..64) |_| _ = try fixture.service.pump(a);
+    const again = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(parked.control_revision + 1, again.control_revision);
+    try std.testing.expectEqual(held.blocker, again.blocker);
+    try RequestStages.requireParked(a, store, fixture.task);
+    try fixture.service.validateWorkspace(a, fixture.task);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    _ = try fixture.service.workspaceCommand(a, "advance-held-residual", fixture.task, .{
+        .work = .{ .advance = .{
+            .work = try workspaceRef(a, .residual, id),
+            .execution_revision = again.execution_revision,
+            .control_revision = again.control_revision,
+        } },
+    });
+    for (0..64) |_| {
+        if (refusals.fired != 0) break;
+        _ = try fixture.service.pump(a);
+    } else return error.UnrefusedResidual;
+    const refused = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    try std.testing.expectEqual(null, try RequestStages.bytesFor(a, store, publisher));
+    try RequestStages.requireParked(a, store, fixture.task);
+    try fixture.service.validateWorkspace(a, fixture.task);
+}
+
+const ResidualRetry = struct {
+    var residual: ?[32]u8 = null;
+    var compared: ?native.certification.Id = null;
+    var comparisons: usize = 0;
+
+    fn tracedRevision(fixture: anytype, id: [32]u8) ?u64 {
+        const active = fixture.service.residents.active orelse return null;
+        if (!active.residual_traced or !contracts.eql(active.task, fixture.task) or
+            active.subject != .residual or !contracts.eql(active.subject.residual, id)) return null;
+        return active.execution_revision;
+    }
+
+    fn expectTraced(
+        fixture: anytype,
+        a: std.mem.Allocator,
+        id: [32]u8,
+        traced: ?u64,
+        stage: native.certification.RequestStage,
+    ) !void {
+        if (fixture.scenario != .traced_residual_retry) return;
+        const revision = traced orelse return error.MissingTracedPublication;
+        const Residual = native.testing.state.ControllerResidual;
+        const row = try reconstructionRecord(Residual, fixture, a, "controller_residual", id);
+        try std.testing.expect(row.cancellation_applied);
+        try std.testing.expect(row.outcome_kind == .progressed or row.outcome_kind == .yielded);
+        try std.testing.expectEqual(revision, row.execution_revision);
+        try std.testing.expectEqual(revision, stage.revision);
+        try std.testing.expectEqual(fixture.task, stage.task);
+        try std.testing.expectEqual(id, stage.work);
+        try std.testing.expect(stage.trace != null and stage.key != null);
+    }
+
+    fn compare(
+        _: *native.certification.Owner,
+        subject: native.certification.Subject,
+        candidate: native.certification.Certified,
+    ) anyerror!void {
+        if (!contracts.eql(subject.work, residual)) return;
+        compared = candidate.attempt.?.key;
+        comparisons += 1;
+    }
+};
+
+fn residualSelection(
+    fixture: anytype,
+    subject: native.certification.Subject,
+) !native.certification.Selection {
+    const store = &fixture.namespace.store;
+    const owner = fixture.service.certifier.?;
+    const kind = native.certification.Kind;
+    const choice: native.certification.Selection = .{
+        .has_work = 1,
+        .work = subject.work.?,
+        .key = ResidualRetry.compared.?,
+    };
+    var ledger = try owner.ledger(subject.task);
+    try std.testing.expect(ledger.outstanding.empty());
+    ledger.earned +|= 100;
+    ledger.reserved = 1;
+    ledger.selections += 1;
+    ledger.outstanding = choice.key;
+    try store.begin();
+    defer store.rollback();
+    try store.putCertification(
+        @backingInt(kind.adaptive_selection),
+        &subject.task,
+        std.mem.asBytes(&choice),
+    );
+    try store.putCertification(@backingInt(kind.ledger), &subject.task, std.mem.asBytes(&ledger));
+    try fixture.namespace.commit("test.residual-selection");
+    return choice;
+}
+
+fn startResidualAlias(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    subject: native.certification.Subject,
+    prior: []const u8,
+) !void {
+    const service = fixture.service;
+    const owner = service.certifier.?;
+    const selection = if (fixture.scenario == .residual_selected_alias)
+        try residualSelection(fixture, subject)
+    else
+        null;
+    service.work_identity_probe = subject.work;
+    defer service.work_identity_probe = null;
+    owner.probe.comparing = null;
+    defer owner.probe.comparing = ResidualRetry.compare;
+    const started = try service.workspaceStart(
+        a,
+        "work-alongside-residual",
+        subject.task,
+        fixture.child.value.program,
+        &.{},
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    try std.testing.expectEqual(subject.work, started.receipt.workspace);
+    const store = &fixture.namespace.store;
+    const residual = StagePublisher.of(subject, .residual);
+    const saved = try RequestStages.bytesFor(a, store, residual) orelse
+        return error.LostResidualStage;
+    try std.testing.expectEqualSlices(u8, prior, saved);
+    if (selection) |expected| {
+        try expectControllerIsolation(a, store, residual);
+        try std.testing.expectEqual(expected, (try owner.selection(subject.task)).?);
+    }
+    try std.testing.expect(store.request_holds.stages.contains(residual));
+    const work = (try service.workspaceWork(a, subject.task, subject.work.?)).value;
+    try std.testing.expectEqual(.certification_deferred, work.blocker.?);
+    var staged = try RequestStages.load(a, store, subject) orelse return error.LostWorkStage;
+    defer staged.deinit();
+    try std.testing.expectEqual(work.execution_revision, staged.value.revision);
+    try std.testing.expect(!contracts.eql(ResidualRetry.compared, staged.value.key));
+    try std.testing.expectError(error.UnsettledOccurrence, RequestStages.requireParked(
+        a,
+        store,
+        subject.task,
+    ));
+}
+
+fn reconstructionResidualRetry(fixture: anytype, a: std.mem.Allocator) !bool {
+    const succession = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const id = succession.residual.?;
+    const owner = fixture.service.certifier.?;
+    owner.hold = true;
+    owner.probe.cost = 13;
+    defer owner.probe.cost = null;
+    ResidualRetry.residual = id;
+    ResidualRetry.compared = null;
+    ResidualRetry.comparisons = 0;
+    owner.probe.comparing = ResidualRetry.compare;
+    defer owner.probe.comparing = null;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    defer owner.probe.replay_allocator = null;
+    const subject: native.certification.Subject = .{ .task = fixture.task, .work = id };
+    const publisher = StagePublisher.of(subject, .residual);
+    var staged: ?native.certification.Id = null;
+    var traced: ?u64 = null;
+    for (0..256) |_| {
+        if (ResidualRetry.comparisons >= 2) owner.probe.replay_allocator = null;
+        for (fixture.service.runnable.items(.subject), 0..) |queued, index| {
+            if (contracts.eql(queued.residual, @as(?[32]u8, id))) {
+                fixture.service.runnable.cursor = index;
+                break;
+            }
+        } else return error.ResidualVanished;
+        if (ResidualRetry.tracedRevision(fixture, id)) |revision| traced = revision;
+        const step = try fixture.service.pump(a);
+        const dispatched =
+            step == .work and contracts.eql(step.work.subject_residual, @as(?[32]u8, id));
+        const raw = try RequestStages.bytesFor(a, &fixture.namespace.store, publisher);
+        if (raw) |bytes| {
+            if (dispatched) return error.UncertifiedResidualDispatch;
+            var saved = try contracts.decodeOwned(native.certification.RequestStage, a, bytes);
+            defer saved.deinit();
+            if (staged == null) {
+                try ResidualRetry.expectTraced(fixture, a, id, traced, saved.value);
+                staged = saved.value.key;
+                if (fixture.scenario.residualAlias())
+                    try startResidualAlias(fixture, a, subject, bytes);
+            }
+            try std.testing.expectEqual(staged, saved.value.key);
+            continue;
+        }
+        const original = staged orelse {
+            if (dispatched) return error.UncertifiedResidualDispatch;
+            continue;
+        };
+        try std.testing.expect(ResidualRetry.comparisons >= 3);
+        try std.testing.expectEqual(original, ResidualRetry.compared.?);
+        const stats = try owner.statistics(a);
+        try std.testing.expectEqual(13 * ResidualRetry.comparisons, stats.hold_nanoseconds);
+        try std.testing.expectEqual(@as(u64, 1), stats.holds);
+        try std.testing.expect(!fixture.namespace.store.request_holds.stages.contains(publisher));
+        if (fixture.scenario.residualAlias()) {
+            const remaining = try RequestStages.bytes(a, &fixture.namespace.store, subject);
+            try std.testing.expect(remaining != null);
+            if (fixture.scenario == .residual_selected_alias)
+                try std.testing.expectEqual(null, try owner.selection(subject.task));
+        }
+        return true;
+    }
+    return error.ResidualRequestWasNotRetried;
 }
 
 fn reconstructionResidualCustody(fixture: anytype, frame: std.mem.Allocator) !bool {
@@ -27786,7 +30039,7 @@ fn reconstructionResidualCustody(fixture: anytype, frame: std.mem.Allocator) !bo
             @splat(77),
         );
         for (0..16) |_| try std.testing.expect(try fixture.service.pump(frame) != .work);
-        for (fixture.service.runnable.items) |queued| try std.testing.expect(
+        for (fixture.service.runnable.items(.subject)) |queued| try std.testing.expect(
             !std.meta.eql(queued.residual, residual_id),
         );
         try fixture.service.placementAbortUnsent(frame, subject, @splat(77));
@@ -27821,6 +30074,29 @@ fn reconstructionResidualCustody(fixture: anytype, frame: std.mem.Allocator) !bo
         return true;
     }
     return false;
+}
+
+fn expectOperatorHandoff(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    succession: native.testing.state.ControllerSuccession,
+    stage: enum { parked, cancelled },
+) !void {
+    if (!fixture.operator_unrearmed) return;
+    const pending = try reconstructionRecord(
+        native.testing.occurrence.Occurrence,
+        fixture,
+        frame,
+        "occurrence",
+        succession.handoff,
+    );
+    var expected = succession.operator_admission.?.occurrence;
+    try std.testing.expect(expected.state == .not_sent);
+    expected.state = switch (stage) {
+        .parked => if (fixture.scenario == .operator_unrearmed) .ready else expected.state,
+        .cancelled => .{ .admitted = .{ .cancelled = null } },
+    };
+    try std.testing.expectEqualDeep(expected, pending);
 }
 
 fn reconstructionResidualCancellation(fixture: anytype, frame: std.mem.Allocator) !bool {
@@ -27871,6 +30147,7 @@ fn reconstructionResidualCancellation(fixture: anytype, frame: std.mem.Allocator
         );
         try std.testing.expectEqual(.parked, residual.schedule);
         try std.testing.expect(!residual.cancellation_applied);
+        try expectOperatorHandoff(fixture, frame, succession, .parked);
         _ = try fixture.service.requestCancel(
             frame,
             "cancel-after-explicit-park",
@@ -27878,6 +30155,7 @@ fn reconstructionResidualCancellation(fixture: anytype, frame: std.mem.Allocator
             "Continue retained cleanup",
         );
         try reconstructionDrainCancelledResidual(fixture, frame, residual_id);
+        try expectOperatorHandoff(fixture, frame, succession, .cancelled);
         _ = try fixture.service.exportCheckpoint(
             frame,
             fixture.task,
@@ -30616,6 +32894,11 @@ fn reconstructionProgramsOwner(task_owner: anytype) !void {
     });
 }
 
+test "WORK-C07 controller succession follows custody across a queued move and restart" {
+    try reconstructionContinuity(null, .pending_move);
+    try reconstructionContinuity(null, .refused_move);
+}
+
 fn reconstructionPlacementOwner(programs_owner: anytype) !void {
     const task_owner = programs_owner.task_owner.*;
     const service_owner = task_owner.service_owner.*;
@@ -31110,6 +33393,50 @@ fn liftedAt(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !u
     return found orelse error.MissingLift;
 }
 
+fn fencedLift(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "fenced-lift")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpRefused(service, a, task, id);
+    const record = refused.cut.?;
+    const held = record.pair.?;
+    try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
+    try service.certifier.?.importFence(.{
+        .artifact = held.artifact,
+        .compiler = held.compiler,
+        .code = held.code,
+    }, .{});
+    try service.namespace.commit("workspace.test-fence");
+    const finished = try pumpFinished(service, a, task, id, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    var facts = try service.prepareWorkspaceValidation(task);
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    try std.testing.expectEqual(service.profile.runtime_identity, record.executable);
+    try checkLiftedBlocker(checks, refused);
+    const current = (try service.workspaceWork(a, task, id)).value;
+    var unfenced = record;
+    unfenced.pair = .{ .artifact = @splat(5), .compiler = held.compiler, .code = held.code };
+    const unfenced_result = forgedEarlierCut(checks, refused, unfenced, current);
+    try std.testing.expectError(error.InvalidArchive, unfenced_result);
+}
+
 fn checkLiftedBlocker(checks: anytype, refused: native.workspace.Work) !void {
     const service = checks.service;
     const a = checks.scratch;
@@ -31140,6 +33467,10 @@ fn checkLiftedBlocker(checks: anytype, refused: native.workspace.Work) !void {
     elsewhere.executable = @splat(9);
     const elsewhere_result = forgedEarlierCut(checks, lifted, elsewhere, current);
     try std.testing.expectError(error.InvalidArchive, elsewhere_result);
+}
+
+test "T-B19 a bare lift is admitted only when its pair is fenced or its premises changed" {
+    try withContextOwner(fencedLift);
 }
 
 fn blockedAbandonForged(fixture: anytype) !void {
@@ -31193,8 +33524,125 @@ test "T-N3 an outer-and-cut-cleared cancel on a row the verdict blocks is reject
     try withContextOwner(blockedAbandonForged);
 }
 
+fn adoptRetiringResidual(fixture: anytype, a: std.mem.Allocator) !void {
+    const service = fixture.service;
+    const task = fixture.task;
+    const operation = try reconstructionRecord(
+        native.testing.state.ControllerSuccession,
+        fixture,
+        a,
+        "controller_succession",
+        fixture.progress.first_succession.?,
+    );
+    const id = operation.residual.?;
+    for (0..512) |_| {
+        const parent = (try service.task(a, task)).value;
+        if (parent.controller_interaction) |interaction| {
+            const row = try reconstructionRecord(
+                native.testing.state.ControllerInteraction,
+                fixture,
+                a,
+                "controller_interaction",
+                interaction,
+            );
+            if (row.model != null and contracts.eql(row.model, parent.current_occurrence)) break;
+        }
+        try pumpCancellationSubject(fixture, a, null);
+    } else return error.MissingSuccessorRequest;
+    for (0..256) |_| {
+        try pumpCancellationSubject(fixture, a, id);
+        const active = service.residents.active orelse continue;
+        if (active.subject != .residual or !active.advanced) continue;
+        try std.testing.expectEqual(id, active.subject.residual);
+        try std.testing.expect(active.driver.work.advancing());
+        break;
+    } else return error.NoSuspendedCancellation;
+    var current = try service.task(a, task);
+    defer current.deinit();
+    const command = (try reconstructionResponse(fixture, a, &current)).adopt;
+    const before = current.value;
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .site = .retain, .err = error.OutOfMemory, .times = 2 };
+    const name = "adopt-during-retirement";
+    const result = service.adoptController(a, name, task, before.revision, command);
+    try std.testing.expectEqual(2, faults.fired);
+    faults.* = .{};
+    try std.testing.expectError(error.StaleRevision, result);
+    const after = (try service.task(a, task)).value;
+    var expected = before;
+    expected.revision += 1;
+    expected.event_high += 1;
+    try std.testing.expect(contracts.eql(expected, after));
+    const residual = try reconstructionRecord(
+        native.testing.state.ControllerResidual,
+        fixture,
+        a,
+        "controller_residual",
+        id,
+    );
+    try std.testing.expectEqual(.transient, residual.cut.?.class.?);
+    try std.testing.expect(residual.cut.?.cancel and !residual.cancellation_applied);
+    try service.validateWorkspace(a, task);
+    const admitted = try service.adoptController(a, name, task, after.revision, command);
+    try std.testing.expect(!admitted.replayed);
+    try std.testing.expectEqual(.accepted, admitted.receipt.disposition);
+    try std.testing.expectEqual(after.revision + 1, admitted.receipt.revision);
+    try service.validateWorkspace(a, task);
+}
+
 test "WORK-C09 operator adoption rechecks its revision after a residual retain refusal" {
     try reconstructionContinuity(null, .residual_retain_adopt);
+}
+
+fn reconstructionRetainedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
+    const retained = fixture.scenario == .residual_retain_refused or
+        fixture.scenario == .residual_retain_published;
+    if (!retained or fixture.progress.residual_refused) return;
+    if (fixture.scenario == .residual_retain_published and s6b_refused_residual != null) return;
+    const active = fixture.service.residents.active orelse return;
+    if (active.subject != .residual or active.root_control == null) return;
+    var control =
+        try contracts.decodeOwned(data.invocation.Control, frame, active.root_control.?);
+    defer control.deinit();
+    if (control.value != .cancel) return;
+    const id = active.subject.residual;
+    const service = fixture.service;
+    if (resident_residual) |plan| return releaseResidentResidual(fixture, frame, id, plan);
+    if (fixture.scenario == .residual_retain_published)
+        _ = try service.placementCut(frame, .{ .task = fixture.task });
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.OutOfMemory, .site = .retain, .times = 2 };
+    if (fixture.scenario == .residual_retain_published) {
+        _ = try service.placementCut(frame, .{ .task = fixture.task });
+    } else try service.park(frame);
+    try std.testing.expectEqual(2, refusals.fired);
+    try std.testing.expect(!service.namespace.store.fenced);
+    const Residual = native.testing.state.ControllerResidual;
+    const residual = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    const record = residual.cut.?;
+    try std.testing.expectEqual(.transient, record.class.?);
+    try std.testing.expectEqualStrings("OutOfMemory", try record.@"error".text());
+    try std.testing.expect(record.cancel);
+    try std.testing.expect(!residual.cancellation_applied);
+    try std.testing.expectEqual(null, residual.blocker);
+    refusals.* = .{};
+    try service.validateWorkspace(frame, fixture.task);
+    if (fixture.scenario == .residual_retain_published) {
+        const task = (try service.task(frame, fixture.task)).value;
+        _ = try service.resumeTask(frame, "t-m6-reopen-residual", fixture.task, task.revision);
+        const next = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+        try std.testing.expectEqual(record.reopens + 1, next.cut.?.reopens);
+        const pending = residual.outer_operation orelse return error.NoSuspendedResidual;
+        s6b_refused_residual = .{
+            .id = id,
+            .execution = residual.execution_revision,
+            .capsule = pending.capsule,
+        };
+    }
+    fixture.progress.residual_refused = fixture.scenario == .residual_retain_refused;
+    retained_residual_refused = true;
 }
 
 var retained_residual_refused = false;
@@ -31205,6 +33653,61 @@ var s6b_refused_residual: ?struct {
 } = null;
 var s6b_residual_progressed = false;
 var s6b_residual_published = false;
+
+fn s6bSuspendResidual(fixture: anytype, a: std.mem.Allocator, id: [32]u8) !bool {
+    const active = fixture.service.residents.active orelse return false;
+    if (active.subject != .residual or !contracts.eql(active.subject.residual, id) or
+        active.root_control == null or !active.advanced) return false;
+    _ = try fixture.service.placementCut(a, .{ .task = fixture.task });
+    return true;
+}
+
+fn s6bPublishedResidual(fixture: anytype, frame: std.mem.Allocator) !void {
+    if (fixture.scenario != .residual_retain_published or s6b_residual_published) return;
+    const refused = s6b_refused_residual orelse return;
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    if (!s6b_residual_progressed) _ = try s6bSuspendResidual(fixture, frame, refused.id);
+    const residual = try reconstructionRecord(Residual, fixture, frame, kind, refused.id);
+    if (residual.execution_revision != refused.execution) {
+        try std.testing.expect(s6b_residual_progressed);
+        try std.testing.expectEqual(null, residual.cut);
+        if (publicationCheck(.parked_execution)) |inject| if (inject) {
+            try std.testing.expectError(error.InvalidArchive, fixture.service.validateWorkspace(
+                frame,
+                fixture.task,
+            ));
+            s6b_residual_published = true;
+            fixture.progress.residual_refused = true;
+            return;
+        };
+        try s6bExport(fixture, frame, "published");
+        try fixture.service.close(fixture.a);
+        fixture.service_open.* = false;
+        try fixture.namespace.close();
+        fixture.namespace_open.* = false;
+        try s6bImport(fixture, frame, "progressed");
+        try s6bImport(fixture, frame, "published");
+        s6b_residual_published = true;
+        fixture.progress.residual_refused = true;
+        return;
+    }
+    if (s6b_residual_progressed) return;
+    const pending = residual.outer_operation orelse return;
+    if (contracts.eql(pending.capsule, refused.capsule)) return;
+    const snapshot = residual.cut.?.at.?.capsule orelse return;
+    if (!contracts.eql(snapshot, pending.capsule)) return;
+    try std.testing.expectEqual(0, residual.cut.?.reopens);
+    try s6bExport(fixture, frame, "progressed");
+    if (residual_move) |route| {
+        try moveProgressedResidual(fixture, frame, residual, route);
+        s6b_residual_published = true;
+        fixture.progress.residual_refused = true;
+        return;
+    }
+    try parkProgressedResidual(fixture, frame, residual);
+    s6b_residual_progressed = true;
+}
 
 fn parkProgressedResidual(
     fixture: anytype,
@@ -31263,6 +33766,52 @@ fn parkProgressedResidual(
 var s6b_hold_dropped: ?bool = null;
 var s6b_hold_floor_required = false;
 
+fn s6bHoldFloor(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    before: native.testing.state.ControllerResidual,
+    held: native.testing.state.ControllerResidual,
+) !void {
+    const dropped = before.outer_operation orelse {
+        s6b_hold_dropped = false;
+        return std.testing.expectEqual(before.floor, held.floor);
+    };
+    s6b_hold_dropped = true;
+    const Service = native.tasks.Service(Reconstruction.Types);
+    const Refusals = native.testing.turn_verdict.Operations(Reconstruction.Types, Service);
+    const at = (try Refusals.position(fixture.service, a, dropped.capsule, 0)).at;
+    try std.testing.expectEqual(null, held.outer_operation);
+    try std.testing.expectEqual(@as(?u64, at.revision + 1), held.floor);
+}
+
+fn s6bExport(fixture: anytype, frame: std.mem.Allocator, label: []const u8) !void {
+    const service = fixture.service;
+    try service.validateWorkspace(frame, fixture.task);
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/s6b-{s}.archive", .{ root, label });
+    _ = try service.exportCheckpoint(frame, fixture.task, archive);
+}
+
+fn s6bImport(fixture: anytype, frame: std.mem.Allocator, label: []const u8) !void {
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/s6b-{s}.archive", .{ root, label });
+    const path = try std.fmt.allocPrint(frame, "{s}/s6b-{s}-imported", .{ root, label });
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, path);
+    defer support.expectCleanup(namespace.close());
+    var imported = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        fixture.profile,
+    );
+    defer support.expectCleanup(imported.close(fixture.a));
+    _ = try imported.importCheckpoint(frame, label, archive);
+    try imported.validateWorkspace(frame, fixture.task);
+}
+
 test "T-m6 a held residual request floors above the turn it drops" {
     s6b_hold_dropped = null;
     s6b_hold_floor_required = true;
@@ -31295,6 +33844,200 @@ fn s6eScenario(cell: S6eCell, scenario: ReconstructionCase) !void {
     if (!s6e_reached) return error.CellNotReached;
 }
 
+fn s6eExpectNoPlanCalls(calls: anytype) !void {
+    if (calls.begin_advance + calls.retain_capsule + calls.copy_record == 0) return;
+    std.debug.print("transient plan Kosmos calls: {any}\n", .{calls});
+    return error.PlanCalledKosmos;
+}
+
+fn s6eBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
+    const cell = s6e_cell orelse return false;
+    const is_boot = cell == .plan_boot or cell == .boot_undecodable or cell == .boot_needs_capacity;
+    if (!is_boot or s6e_reached) return false;
+    const id = current.value.controller_succession orelse return false;
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const succession = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    if (succession.phase != .preparing or succession.boot != null) return false;
+    const conversion = succession.conversion_work orelse return false;
+    var work = try fixture.service.workspaceWork(frame, fixture.task, conversion);
+    defer work.deinit();
+    if (!work.value.terminal()) return false;
+    if (cell != .plan_boot) return s6eBootOutcome(fixture, frame, id, cell);
+    fixture.stage.* = "T-N2 boot transient plan";
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    const calls = native.evaluator.kosmosCalls();
+    calls.* = .{};
+    _ = try bootRefusal(fixture, frame, 1);
+    s6e_reached = true;
+    try s6eExpectNoPlanCalls(calls.*);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn s6eBootOutcome(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell: S6eCell) !bool {
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    fixture.stage.* = "boot outcome certification gate";
+    const injected = native.evaluator.outcomes();
+    defer injected.* = .{};
+    injected.* = .{
+        .kind = if (cell == .boot_undecodable) .undecodable else .needs_capacity,
+        .times = 1,
+    };
+    for (0..4096) |_| {
+        _ = try fixture.service.pump(frame);
+        if (injected.fired != 0) break;
+    } else return error.UnrefusedBoot;
+    s6e_reached = true;
+    try std.testing.expectEqual(@as(u32, 1), injected.fired);
+    try std.testing.expectEqual(null, fixture.service.residents.active);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const failed = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    try std.testing.expectEqual(.failed, failed.phase);
+    const code = failed.diagnostic.?.code.bytes;
+    if (cell == .boot_needs_capacity) {
+        try std.testing.expectEqualStrings("Capacity", code);
+    } else {
+        try std.testing.expect(!std.mem.eql(u8, code, "InvalidControllerBoot"));
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    return true;
+}
+
+fn s6eResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    const cell = s6e_cell orelse return;
+    if ((cell != .plan_residual and cell != .fence_residual) or s6e_reached) return;
+    const id = s6cResidualTurn(fixture) orelse return;
+    switch (cell) {
+        .plan_residual => try s6eResidualPlan(fixture, frame, id),
+        .fence_residual => try s6eResidualFence(fixture, frame, id),
+        .plan_boot, .boot_undecodable, .boot_needs_capacity => unreachable,
+    }
+    s6e_reached = true;
+    fixture.progress.residual_refused = true;
+}
+
+fn s6eResidualPlan(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "T-N2 residual transient plan";
+    const service = fixture.service;
+    try service.park(frame);
+    const parked = (try service.task(frame, fixture.task)).value;
+    _ = try service.resumeTask(frame, "s6e-plan-resume", fixture.task, parked.revision);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.Busy, .site = .pump, .times = 1 };
+    const calls = native.evaluator.kosmosCalls();
+    calls.* = .{};
+    try s6cPumpResidual(fixture, frame, id, 1);
+    try s6eExpectNoPlanCalls(calls.*);
+    try std.testing.expect(!service.namespace.store.fenced);
+    const Residual = native.testing.state.ControllerResidual;
+    var row = try reconstructionRecord(Residual, fixture, frame, "controller_residual", id);
+    try std.testing.expectEqual(.transient, row.cut.?.class.?);
+    try service.validateWorkspace(frame, fixture.task);
+    const turns = native.testing.turn_verdict;
+    const Service = native.tasks.Service(Reconstruction.Types);
+    const Replay = turns.Operations(Reconstruction.Types, Service);
+    var parent = try service.task(frame, fixture.task);
+    defer parent.deinit();
+    const turn: turns.Turn = .{ .residual = &row };
+    const first = turns.reopened(row.cut.?, null);
+    const moment =
+        try Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, first, false);
+    try std.testing.expectEqual(turns.Moment.reopen, moment orelse return error.ReopenMissing);
+    var changed = first;
+    changed.cancel = !first.cancel;
+    try std.testing.expectError(
+        error.InvalidArchive,
+        Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, changed, false),
+    );
+    const second = turns.reopened(first, null);
+    try std.testing.expectError(
+        error.InvalidArchive,
+        Replay.cutAdmitted(service, frame, parent.value, turn, row.cut, second, false),
+    );
+}
+
+fn s6eResidualFence(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "T-B1 residual parks its key";
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    try fixture.service.park(frame);
+    const parked = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    const turn = parked.outer_operation orelse return error.TurnNotParked;
+    const attempt = turn.attempt orelse return error.AttemptNotRetained;
+    const pair: native.certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    const before = try fixture.service.certifier.?.pairState(pair);
+    fixture.stage.* = "T-B1 residual refusal at a failed merge";
+    try s6eRefuseResidual(fixture, frame, id, "s6e-held-resume", "controller.residual-held");
+    try std.testing.expect(fixture.namespace.store.fenced);
+    fixture.stage.* = "T-B1 residual restart";
+    try s6eReopen(fixture);
+    const kept = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    const still = (kept.outer_operation orelse return error.TurnLost).attempt orelse
+        return error.AttemptLost;
+    try std.testing.expectEqual(attempt.key, still.key);
+    const unsettled = try fixture.service.certifier.?.pairState(pair);
+    try std.testing.expectEqual(before.refusals, unsettled.refusals);
+    try std.testing.expectEqual(before.ordinal, unsettled.ordinal);
+    fixture.stage.* = "T-B1 residual refusal after restart";
+    try s6eRefuseResidual(fixture, frame, id, "s6e-restart-resume", null);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const settled = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    try std.testing.expectEqual(.publication_refused, settled.blocker.?);
+    if (settled.outer_operation) |left| try std.testing.expectEqual(null, left.attempt);
+    const after = try fixture.service.certifier.?.pairState(pair);
+    try std.testing.expectEqual(before.refusals + 1, after.refusals);
+    try std.testing.expectEqual(before.ordinal + 1, after.ordinal);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+}
+
+fn s6eRefuseResidual(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    operation: []const u8,
+    transition: ?[]const u8,
+) !void {
+    const service = fixture.service;
+    const current = (try service.task(frame, fixture.task)).value;
+    _ = try service.resumeTask(frame, operation, fixture.task, current.revision);
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    work_fault = .{ .transition = transition orelse "" };
+    defer work_fault = .{};
+    service.namespace.store.observe_transition = failWorkTransition;
+    defer service.namespace.store.observe_transition = null;
+    const Subject = @TypeOf(service.runnable.items(.subject)[0]);
+    const subject: Subject = .{ .task = fixture.task, .residual = id };
+    for (0..4096) |_| {
+        if (refusals.fired != 0) break;
+        const subjects = service.runnable.items(.subject);
+        for (subjects, service.runnable.items(.until), 0..) |item, *until, at| {
+            if (!contracts.eql(item, subject)) continue;
+            service.runnable.cursor = at;
+            until.* = 0;
+        }
+        _ = service.pump(frame) catch |err| {
+            if (work_fault.fired == 0) return err;
+            break;
+        };
+    } else return error.FaultNotReached;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(@intFromBool(transition != null), work_fault.fired);
+}
+
 fn s6eReopen(fixture: anytype) !void {
     try reopenReconstruction(fixture, fixture.service.profile.*);
 }
@@ -31320,6 +34063,10 @@ fn reopenReconstruction(fixture: anytype, profile: native.tasks.Profile) !void {
 
 test "T-N2 a residual's transient plan makes no Kosmos call" {
     try s6eScenario(.plan_residual, .residual_refused);
+}
+
+test "T-N2 a controller boot's transient plan makes no Kosmos call" {
+    try s6eScenario(.plan_boot, .boot_refused);
 }
 
 test "T-B1 a residual fenced at its failed merge records no refusal while its row parks the key" {
@@ -31458,6 +34205,213 @@ fn refusedTurnCancelKept(fixture: anytype) !void {
     try std.testing.expectError(error.InvalidArchive, forgedKeptCancel(service, a, refused, ended));
 }
 
+fn reconstructionBootLift(fixture: anytype, frame: std.mem.Allocator, id: [32]u8) !void {
+    fixture.stage.* = "controller boot lift";
+    native.evaluator.kosmosRefusals().* = .{};
+    const Succession = native.testing.state.ControllerSuccession;
+    const kind = "controller_succession";
+    const held = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    const refused = held.cut.?;
+    try std.testing.expectEqual(.transient, refused.class.?);
+    const store = &fixture.namespace.store;
+    {
+        var bare = held;
+        bare.cut = .{ .premises = refused.premises, .executable = refused.executable };
+        try store.begin();
+        defer store.rollback();
+        try store.putRecord(Succession, kind, id, fixture.task, bare);
+        try std.testing.expectError(
+            error.InvalidArchive,
+            fixture.service.validateWorkspace(frame, fixture.task),
+        );
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    var moved = fixture.service.profile.*;
+    moved.runtime_identity = @splat(43);
+    const moved_path = try reconstructionMoveBinary(fixture, frame, moved);
+    const row = try reconstructionRecord(Succession, fixture, frame, kind, id);
+    const lifted = row.cut.?;
+    try std.testing.expectEqual(null, lifted.class);
+    try std.testing.expectEqual(moved.runtime_identity, lifted.executable);
+    try std.testing.expect(!contracts.eql(lifted.premises, refused.premises));
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    try expectInvalidSuccessionLifts(fixture, frame, row, refused);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/t-m6.par", .{root});
+    _ = try fixture.service.exportCheckpoint(frame, fixture.task, archive);
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    try successionLiftImported(fixture, frame, moved, archive);
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, moved_path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        moved,
+    );
+    fixture.service_open.* = true;
+}
+
+fn reconstructionMoveBinary(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    moved: native.tasks.Profile,
+) ![]const u8 {
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const archive = try std.fmt.allocPrint(frame, "{s}/t-m6-source.par", .{root});
+    _ = try fixture.service.exportCheckpoint(frame, fixture.task, archive);
+    try fixture.service.close(fixture.a);
+    fixture.service_open.* = false;
+    try fixture.namespace.close();
+    fixture.namespace_open.* = false;
+    const path = try std.fmt.allocPrint(fixture.scratch, "{s}/t-m6-moved", .{root});
+    fixture.namespace.* = try native.Namespace.open(fixture.a, fixture.io, path);
+    fixture.namespace_open.* = true;
+    fixture.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        moved,
+    );
+    fixture.service_open.* = true;
+    _ = try fixture.service.importCheckpoint(frame, "t-m6-move", archive);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    var imported = try fixture.service.task(frame, fixture.task);
+    defer imported.deinit();
+    try std.testing.expectError(
+        error.CustodyNotLocal,
+        fixture.service.resumeTask(frame, "t-m6-resume", fixture.task, imported.value.revision),
+    );
+    const Service = native.tasks.Service(Reconstruction.Types);
+    const Refusals = native.testing.turn_verdict.Operations(Reconstruction.Types, Service);
+    try Refusals.gateResume(fixture.service, frame, &imported.value);
+    return path;
+}
+
+fn successionLiftImported(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    profile: native.tasks.Profile,
+    archive: []const u8,
+) !void {
+    const root = fixture.path_buffer.*[0..fixture.length];
+    const moved_path = try std.fmt.allocPrint(frame, "{s}/t-m6-imported", .{root});
+    var namespace = try native.Namespace.open(fixture.a, fixture.io, moved_path);
+    defer support.expectCleanup(namespace.close());
+    var moved = profile;
+    moved.runtime_identity = @splat(44);
+    var imported = try native.tasks.Service(Reconstruction.Types).init(
+        fixture.a,
+        fixture.io,
+        &namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        moved,
+    );
+    defer support.expectCleanup(imported.close(fixture.a));
+    _ = try imported.importCheckpoint(frame, "t-m6-import", archive);
+    try imported.validateWorkspace(frame, fixture.task);
+}
+
+fn expectInvalidSuccessionLifts(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    row: native.testing.state.ControllerSuccession,
+    refused: native.testing.state.CutRecord,
+) !void {
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    var facts = try service.prepareWorkspaceValidation(fixture.task);
+    defer facts.deinit();
+    var task = try service.task(frame, fixture.task);
+    defer task.deinit();
+    const Cut = native.testing.state.CutRecord;
+    const unchanged: Cut = .{ .premises = refused.premises, .executable = refused.executable };
+    const forged: Cut = .{ .premises = @splat(9), .executable = row.cut.?.executable };
+    var copy = row;
+    var elsewhere = row.cut.?;
+    elsewhere.executable = @splat(45);
+    elsewhere.premises = native.testing.turn_verdict.premises(
+        task.value,
+        .{ .succession = &copy },
+        elsewhere.executable,
+    );
+    for ([_]Cut{ unchanged, forged, elsewhere }) |cut| {
+        try store.begin();
+        defer store.rollback();
+        try forgeSuccessionLift(store, frame, fixture.task, row, cut);
+        const index = try store.archiveIndex(frame, fixture.task, .{
+            .digest = native.testing.digest(service.assets.manifest),
+            .bytes = service.assets.manifest.len,
+        });
+        try std.testing.expectError(
+            error.InvalidArchive,
+            service.validateWorkspaceRecordsPrepared(
+                frame,
+                fixture.task,
+                index.records.items,
+                &facts,
+            ),
+        );
+    }
+}
+
+fn forgeSuccessionLift(
+    store: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    row: native.testing.state.ControllerSuccession,
+    cut: native.testing.state.CutRecord,
+) !void {
+    const State = native.testing.state;
+    var events = try store.database.prepare(
+        "SELECT e.seq, o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? ORDER BY e.seq DESC",
+        &.{.{ .blob = &task }},
+    );
+    defer events.deinit();
+    while (try events.step() == .row) {
+        var event = (try contracts.decodeOwned(State.Event, a, try events.bytes(1))).value;
+        if (event.kind != .cut or event.workspace_command == null) continue;
+        const items = event.subject_publications.items;
+        if (items.len != 1 or items[0] != .succession or
+            !contracts.eql(items[0].succession.id, row.id)) continue;
+        var forged = row;
+        forged.cut = cut;
+        const Succession = State.ControllerSuccession;
+        const snapshot = try store.putObject(try contracts.encodeOwned(Succession, a, forged));
+        const publications = try a.dupe(State.SubjectPublication, items);
+        publications[0].succession.observation = snapshot;
+        event.subject_publications.items = publications;
+        const rewritten = try store.putObject(try contracts.encodeOwned(State.Event, a, event));
+        try store.database.run(
+            "UPDATE events SET body=? WHERE task=? AND seq=?",
+            &.{
+                .{ .blob = &rewritten.digest },
+                .{ .blob = &task },
+                .{ .integer = @intCast(event.seq) },
+            },
+        );
+        return store.putRecord(Succession, "controller_succession", row.id, task, forged);
+    }
+    return error.MissingLift;
+}
+
+test "T-m6 a succession lift is admitted only under L14" {
+    try reconstructionContinuity(null, .boot_refused_lift);
+}
+
 test "workspace commands validation refuses a refused turn's cut kept under a pending cancel" {
     try withContextOwner(refusedTurnCancelKept);
 }
@@ -31565,6 +34519,14 @@ fn s6cBootCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bo
     return true;
 }
 
+fn s6cResidualTurn(fixture: anytype) ?[32]u8 {
+    if (fixture.progress.residual_refused) return null;
+    const active = fixture.service.residents.active orelse return null;
+    if (active.subject != .residual) return null;
+    if (active.root_control == null) return null;
+    return active.subject.residual;
+}
+
 fn s6cPumpResidual(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, fires: u32) !void {
     const service = fixture.service;
     const refusals = native.evaluator.kosmosRefusals();
@@ -31581,6 +34543,119 @@ fn s6cPumpResidual(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, fires
         _ = try service.pump(frame);
     }
     return error.FaultNotReached;
+}
+
+fn s6cResidualReach(fixture: anytype, frame: std.mem.Allocator, id: [32]u8, cell: S6cCell) !void {
+    const service = fixture.service;
+    switch (cell.site) {
+        .retain, .copy, .runtime => {
+            cell.inject();
+            try service.park(frame);
+        },
+        .adopt => {
+            try service.park(frame);
+            const parked = (try service.task(frame, fixture.task)).value;
+            _ = try service.resumeTask(frame, "s6c-residual-resume", fixture.task, parked.revision);
+            cell.inject();
+            try s6cPumpResidual(fixture, frame, id, cell.fires());
+        },
+        .advance, .pump, .publish => {
+            cell.inject();
+            try s6cPumpResidual(fixture, frame, id, cell.fires());
+        },
+        .snapshot, .observe, .capsule, .take, .executing_pair => return error.FaultNotReached,
+    }
+}
+
+fn s6cResidualCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    try s6cResidualFenceCell(fixture, frame);
+    const cell = if (s6c_cell) |*held| held else return;
+    if (cell.reached) return;
+    if (cell.subject != .residual or cell.site == .advance) return;
+    const id = s6cResidualTurn(fixture) orelse return;
+    fixture.stage.* = "s6c refused controller residual";
+    try s6cResidualReach(fixture, frame, id, cell.*);
+    try s6cResidualSettled(fixture, frame, id, cell);
+}
+
+fn s6cPump(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    task: native.testing.state.Task,
+) !native.tasks.Step {
+    const service = fixture.service;
+    const cell = if (s6c_cell) |*value| value else return service.pump(frame);
+    if (cell.reached or cell.site != .advance or fixture.progress.residual_refused)
+        return service.pump(frame);
+    if (cell.subject == .root and task.controller == null) return service.pump(frame);
+    const target = for (service.runnable.items(.subject), 0..) |subject, at| {
+        if (cell.subject == .residual and subject.residual == null) continue;
+        if (cell.subject == .root and (subject.work != null or subject.residual != null)) continue;
+        if (!contracts.eql(subject.task, task.id)) continue;
+        service.runnable.cursor = at;
+        service.runnable.items(.until)[at] = 0;
+        break subject;
+    } else return service.pump(frame);
+    cell.inject();
+    defer native.evaluator.kosmosRefusals().* = .{};
+    const step = try service.pump(frame);
+    if (native.evaluator.kosmosRefusals().fired != 0) {
+        if (target.residual) |id| {
+            fixture.stage.* = "s6c refused controller residual advance";
+            try s6cResidualSettled(fixture, frame, id, cell);
+        } else try s6cRootSettled(fixture, frame, cell);
+    }
+    return step;
+}
+
+fn s6cRootSettled(fixture: anytype, frame: std.mem.Allocator, cell: *S6cCell) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    cell.reached = true;
+    fixture.stage.* = "s6c refused controller root advance";
+    try std.testing.expectEqual(cell.fires(), refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const Root = native.testing.state.RootOperation;
+    const identity = native.testing.state.controllerExecutionIdentity(fixture.task);
+    const row = try reconstructionRecord(Root, fixture, frame, "root_operation", identity);
+    try s6cExpectRecord(row.cut, cell.*);
+    refusals.* = .{};
+    const parked = (try fixture.service.task(frame, fixture.task)).value;
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, parked.blocker.?);
+    } else {
+        try std.testing.expectEqual(null, parked.blocker);
+        if (parked.schedule == .parked)
+            _ = try fixture.service.resumeTask(frame, "s6c-served", fixture.task, parked.revision);
+    }
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
+}
+
+fn s6cResidualSettled(
+    fixture: anytype,
+    frame: std.mem.Allocator,
+    id: [32]u8,
+    cell: *S6cCell,
+) !void {
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    cell.reached = true;
+    try std.testing.expectEqual(cell.fires(), refusals.fired);
+    try std.testing.expect(!fixture.namespace.store.fenced);
+    const Residual = native.testing.state.ControllerResidual;
+    const kind = "controller_residual";
+    try s6cExpectRecord((try reconstructionRecord(Residual, fixture, frame, kind, id)).cut, cell.*);
+    refusals.* = .{};
+    const parked = (try fixture.service.task(frame, fixture.task)).value;
+    if (parked.schedule == .parked and cell.expect() != .deterministic)
+        _ = try fixture.service.resumeTask(frame, "s6c-served", fixture.task, parked.revision);
+    const served = try reconstructionRecord(Residual, fixture, frame, kind, id);
+    if (cell.expect() == .deterministic)
+        try std.testing.expectEqual(.publication_refused, served.blocker.?)
+    else
+        try std.testing.expectEqual(null, served.blocker);
+    try fixture.service.validateWorkspace(frame, fixture.task);
+    fixture.progress.residual_refused = true;
 }
 
 fn s6cScenario(cell: S6cCell) !void {
@@ -31881,6 +34956,19 @@ fn s6cFenceStep(fixture: anytype, frame: std.mem.Allocator, subject: anytype) !v
     s6c_scenario_fence.?.reached = true;
     try s6cExpectFence(service, frame, cell.failure, cell.settles());
     if (cell.failure == .teardown) try service.roots.reaper().drain();
+}
+
+fn s6cResidualFenceCell(fixture: anytype, frame: std.mem.Allocator) !void {
+    const cell = s6c_scenario_fence orelse return;
+    if (cell.subject != .residual or cell.reached or fixture.progress.residual_refused) return;
+    const active = fixture.service.residents.active orelse return;
+    if (active.subject != .residual or active.root_control == null) return;
+    fixture.stage.* = "s6c fenced controller residual";
+    defer s6cClearFence();
+    const Subject = @TypeOf(fixture.service.runnable.items(.subject)[0]);
+    const subject: Subject = .{ .task = active.task, .residual = active.subject.residual };
+    try s6cFenceStep(fixture, frame, subject);
+    fixture.progress.residual_refused = true;
 }
 
 fn s6cBootFenceCell(fixture: anytype, frame: std.mem.Allocator, current: anytype) !bool {
@@ -32613,6 +35701,10 @@ test "workspace commands peer observer on a sibling preserves the source turn" {
     try heldTurnCase(.{ .change = .peer_sibling, .cached = true });
 }
 
+test "workspace commands flush the first turn after a realization lifts a refusal" {
+    try heldTurnCase(.{ .change = .lift });
+}
+
 fn controllerPublicationRefusedExport(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -32793,6 +35885,11 @@ fn verifyCancelAbandonAfterReopen(
 
 test "workspace commands validation admits cancel abandonment after reopen" {
     try withContextOwner(cancelAbandonAfterReopen);
+}
+
+test "WORK-C07 controller boot gates undecodable and capacity outcomes before request validation" {
+    try s6eScenario(.boot_undecodable, .boot_refused);
+    try s6eScenario(.boot_needs_capacity, .boot_refused);
 }
 
 fn spinRequest(b: *source.Builder) !source.Module {
@@ -33553,6 +36650,13 @@ fn checkParkedReply(
     fixture.progress.residual_refused = true;
 }
 
+fn checkBlockedBoot(fixture: anytype, a: std.mem.Allocator, id: [32]u8, inject: bool) !void {
+    const Succession = native.testing.state.ControllerSuccession;
+    const row = try reconstructionRecord(Succession, fixture, a, "controller_succession", id);
+    try std.testing.expectEqual(.preparing, row.phase);
+    try checkBlockedPublication(fixture.service, a, row, inject, .retry);
+}
+
 fn abandonBlockedWork(row: *native.workspace.Work) !void {
     try std.testing.expect(row.cut.?.cancel and row.cancellation != null);
     try std.testing.expect(row.outer_operation == null and row.guard == null);
@@ -33686,6 +36790,10 @@ test "WORK-C07 blocked residual cannot publish another refusal" {
     try blockedPublicationCase(.residual, true);
 }
 
+test "WORK-C07 blocked boot cannot publish another refusal" {
+    try blockedPublicationCase(.boot, true);
+}
+
 test "workspace commands blocked work cannot publish another refusal" {
     try blockedPublicationCase(.work, true);
 }
@@ -33803,6 +36911,11 @@ fn bootMarkerRelease(fixture: anytype, a: std.mem.Allocator, revision: u64) !voi
         error.PrivateStageUnavailable,
         RequestStages.loadFor(a, store, boot),
     );
+}
+
+test "WORK-C07 a resumed boot marker still admits incompatible cancellation" {
+    try reconstructionContinuity(null, .boot_marker_release);
+    try reconstructionContinuity(null, .boot_marker_release_alias);
 }
 
 const BoundedPumpRetry = struct {
@@ -35634,6 +38747,10 @@ fn reconstructionBootStaleMessage(fixture: anytype, frame: std.mem.Allocator, id
     try std.testing.expectEqual(null, awake.blocker);
 }
 
+test "T-m6 E6 F12 task.message unblocks task.resume on stale refused preparing boot" {
+    try reconstructionContinuity(null, .boot_refused_stale_message);
+}
+
 fn checkDeterministicDelegationIdentity(fixture: anytype) !void {
     const service = fixture.service;
     const ns_id = fixture.namespace.identity;
@@ -35670,6 +38787,10 @@ fn checkDeterministicDelegationIdentity(fixture: anytype) !void {
     try std.testing.expect(contracts.eql(first, second));
     try std.testing.expect(!contracts.eql(first, delegation));
     _ = service;
+}
+
+test "WORK-C07 E7 F5 delegation identity is deterministic and domain-separated" {
+    try withContextOwner(checkDeterministicDelegationIdentity);
 }
 
 fn checkWorkspaceEvidenceTamper(fixture: anytype) !void {
@@ -35716,6 +38837,10 @@ fn checkWorkspaceEvidenceTamper(fixture: anytype) !void {
         try fixture.namespace.commit("test.e7-f13-restore-attempt");
     }
     try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E7 F13 workspaceEvidence rejects mismatched attempt occurrence" {
+    try withContextOwner(checkWorkspaceEvidenceTamper);
 }
 
 fn checkResidualCancelLift(fixture: anytype) !void {
@@ -36053,6 +39178,68 @@ test "WORK-C07 E9 F9 residual advance clears decided hold and local stage" {
     try withContextOwner(checkResidualAdvanceClearsDecidedHoldAndStage);
 }
 
+fn checkRequestCutPreservesCancelAndLimit(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f10-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var child = source.Builder.init(a);
+    defer child.deinit();
+    const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
+    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e9-f10-work");
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "e9-f10-cancel-1",
+        task,
+        started.id,
+        started.execution_revision,
+        started.control_revision,
+        .{ .cancel = .{ .bytes = "stop" } },
+    );
+    const after_transient = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(@as(u32, 1), after_transient.cut.?.refusals);
+    try std.testing.expect(after_transient.cut.?.cancel);
+    try awaitWorkRetry(service, after_transient);
+    faults.* = .{ .err = error.Capacity, .site = .capsule, .times = 1 };
+    const cut_reply = try service.workspaceCommand(a, "e9-f10-cut", task, .{
+        .work = .{ .request_cut = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, started.id),
+                .execution_revision = after_transient.execution_revision,
+                .control_revision = after_transient.control_revision,
+            },
+            .level = .guest_cut,
+        } },
+    });
+    try std.testing.expectEqual(.rejected, cut_reply.disposition);
+    const blocked = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    try std.testing.expect(blocked.cut.?.cancel);
+    faults.* = .{};
+    try std.testing.expectError(
+        error.PublicationRefused,
+        service.workspaceControl(
+            a,
+            "e9-f10-cancel-2",
+            task,
+            started.id,
+            blocked.execution_revision,
+            blocked.control_revision,
+            .{ .cancel = .{ .bytes = "stop" } },
+        ),
+    );
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E9 F10 blocking request_cut over cancel preserves cancel and refuses reset" {
+    try withContextOwner(checkRequestCutPreservesCancelAndLimit);
+}
+
 fn checkActiveComparingRootBlocksResidualWake(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -36118,6 +39305,324 @@ fn checkActiveComparingRootBlocksResidualWake(fixture: anytype) !void {
 
 test "WORK-C09 E9 F7 active root under comparing hold does not wake waiting residual" {
     try withContextOwner(checkActiveComparingRootBlocksResidualWake);
+}
+
+fn checkInvalidControlDoesNotCommitLift(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f13-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var child = source.Builder.init(a);
+    defer child.deinit();
+    const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
+    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e9-f13-work");
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.InvalidInput, .site = .publish, .times = 1 };
+    _ = try service.workspaceControl(
+        a,
+        "e9-f13-adv",
+        task,
+        started.id,
+        started.execution_revision,
+        started.control_revision,
+        .advance,
+    );
+    faults.* = .{};
+    const blocked = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    const pair = blocked.cut.?.pair orelse return error.MissingCutPair;
+    try fixture.namespace.store.begin();
+    errdefer fixture.namespace.store.rollback();
+    try service.certifier.?.importFence(.{
+        .artifact = pair.artifact,
+        .compiler = pair.compiler,
+        .code = pair.code,
+    }, .{ .issuer = 9, .sequence = 13, .step = 1, .field = 1 });
+    try fixture.namespace.commit("test.e9-f13-fence");
+    const before_rev = (try service.task(a, task)).value.revision;
+    try std.testing.expectError(
+        error.InvalidUtf8,
+        service.workspaceControl(
+            a,
+            "e9-f13-bad-reason",
+            task,
+            started.id,
+            blocked.execution_revision,
+            blocked.control_revision,
+            .{ .cancel = .{ .bytes = &[_]u8{0xff} } },
+        ),
+    );
+    try std.testing.expectEqual(before_rev, (try service.task(a, task)).value.revision);
+    const still = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, still.blocker.?);
+}
+
+test "WORK-C07 E9 F13 invalid work control rejects before committing refusal lift" {
+    try withContextOwner(checkInvalidControlDoesNotCommitLift);
+}
+
+fn checkNonTerminalParentCancelRetriesPausedWork(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f11-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    var child = source.Builder.init(a);
+    defer child.deinit();
+    const program = try support.buildSourceModule(service, a, task, "gcd", try gcd(&child));
+    const started = try gcdWork(service, a, .{ .task = task, .program = program }, "e9-f11-work");
+    const faults = native.evaluator.kosmosRefusals();
+    defer faults.* = .{};
+    faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+    try controlWork(
+        service,
+        a,
+        task,
+        started.id,
+        .{ .cancel = .{ .bytes = "stop" } },
+        "e9-f11-cancel-1",
+    );
+    for (1..3) |attempt| {
+        const cur = (try service.workspaceWork(a, task, started.id)).value;
+        try awaitWorkRetry(service, cur);
+        faults.* = .{ .err = error.Busy, .site = .publish, .times = 1 };
+        const op = try std.fmt.allocPrint(a, "e9-f11-adv-{d}", .{attempt + 1});
+        try controlWork(service, a, task, started.id, .advance, op);
+    }
+    faults.* = .{};
+    const blocked = (try service.workspaceWork(a, task, started.id)).value;
+    try std.testing.expectEqual(.publication_refused, blocked.blocker.?);
+    _ = try service.requestCancel(a, "e9-f11-parent-cancel-1", task, "stop");
+    const parent1 = (try service.task(a, task)).value;
+    try std.testing.expect(!parent1.terminal());
+    const Verdicts = native.testing.turn_verdict.Operations(ContextTypes, @TypeOf(service.*));
+    var work_copy = blocked;
+    try std.testing.expectEqual(
+        .blocked,
+        try Verdicts.cancelReadiness(service, a, parent1, &work_copy),
+    );
+    _ = try service.requestCancel(a, "e9-f11-parent-cancel-2", task, "retry");
+    const parent2 = (try service.task(a, task)).value;
+    try std.testing.expect(!parent2.terminal());
+    work_copy = blocked;
+    try std.testing.expectEqual(
+        .ready,
+        try Verdicts.cancelReadiness(service, a, parent2, &work_copy),
+    );
+}
+
+test "WORK-C07 E9 F11 fresh task.cancel unblocks 3rd cancel pause on non-terminal parent" {
+    try withContextOwner(checkNonTerminalParentCancelRetriesPausedWork);
+}
+
+test "WORK-C07 stopping a paused observer preserves the parent cancellation retry" {
+    try withContextOwner(retryStoppedObserver);
+}
+
+fn retryStoppedObserver(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "parent", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const work = try startPendingPort(fixture, task, true);
+    const live = try observeCleanup(service, a, work, false);
+    const paused = try e17F10PauseWorkOnCancel(service, a, task, live.id);
+    try std.testing.expect(paused.cut.?.cancel and paused.cut.?.refusals == 3);
+    try awaitWorkRetry(service, paused);
+    for (0..64) |_| {
+        if ((try service.task(a, task)).value.terminal()) break;
+        try std.testing.expect(try service.pump(a) != .work);
+    } else return error.ParentDidNotFinish;
+    try std.testing.expect(!paused.observer.?.stopped);
+    try std.testing.expectEqualDeep(paused, (try service.workspaceWork(a, task, live.id)).value);
+    _ = try service.requestCancel(a, "retry-paused", task, "retry");
+    try pumpIdle(service, a);
+    const after = (try service.workspaceWork(a, task, live.id)).value;
+    try std.testing.expect(after.observer.?.stopped);
+    try std.testing.expect(after.execution_revision > paused.execution_revision);
+    try std.testing.expect(after.cut == null and after.blocker == null);
+    try service.validateWorkspace(a, task);
+}
+
+fn checkRetainedReplyNotResetByRequestCut(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const task = (try service.submit(a, "e9-f10b-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const work_id: [32]u8 = @splat(0x9a);
+    const occ_id: [32]u8 = @splat(0x9b);
+    const ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject("e9-f10b-body");
+        try fixture.namespace.commit("test.e9-f10b-ref");
+        break :blk stored;
+    };
+    const exp: contracts.workspace.Expected = .{
+        .work = .{ .kind = .work, .id = .{ .bytes = "w" } },
+        .execution_revision = 2,
+        .control_revision = 1,
+    };
+    const cut_cmd = try contracts.encodeOwned(
+        native.workspace.PublicationCommand,
+        a,
+        .{ .request_cut = .{ .expected = exp, .level = .guest_cut } },
+    );
+    const cmd_ref = blk: {
+        try store.begin();
+        defer store.rollback();
+        const stored = try store.putObject(cut_cmd);
+        try fixture.namespace.commit("test.e9-f10b-cmd");
+        break :blk stored;
+    };
+    const occ: native.testing.occurrence.Occurrence = .{
+        .id = occ_id,
+        .task = task,
+        .work = work_id,
+        .request = @splat(1),
+        .request_object = ref,
+        .state = .{ .settled_reply = .{
+            .attempt = @splat(2),
+            .reply = ref.digest,
+        } },
+    };
+    var work: native.workspace.Work = .{
+        .id = work_id,
+        .task = task,
+        .program = @splat(4),
+        .input = ref,
+        .checkpoint = ref,
+        .outcome = ref,
+        .outcome_kind = .requested,
+        .current_occurrence = occ_id,
+        .cancellation = .{ .bytes = "stop" },
+        .execution_revision = 2,
+        .control_revision = 1,
+        .schedule = .queued,
+        .policy = .{},
+        .event_watermark = 1,
+    };
+    try appendResponseCutEvent(fixture, a, task, &work, occ, null, null);
+    work.cut = .{ .premises = @splat(5), .class = .transient, .refusals = 1 };
+    try appendResponseCutEvent(fixture, a, task, &work, occ, null, null);
+    work.cut = .{ .premises = @splat(5), .class = .transient, .refusals = 2 };
+    try appendResponseCutEvent(fixture, a, task, &work, occ, cmd_ref, null);
+    const kind = try native.testing.turn_verdict.responseRefusal(store, a, work, .settled_reply);
+    try std.testing.expectEqual(.retained, kind);
+}
+
+fn appendResponseCutEvent(
+    fixture: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work: *native.workspace.Work,
+    occ: native.testing.occurrence.Occurrence,
+    command: ?native.testing.state.Reference,
+    blocker: ?native.testing.state.Blocker,
+) !void {
+    const store = &fixture.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    var parent = (try store.decodedTask(a, task)).value;
+    parent.revision += 1;
+    parent.event_high += 1;
+    work.blocker = blocker;
+    work.event_watermark = parent.event_high;
+    const obs_bytes = try contracts.encodeOwned(native.workspace.WorkObservation, a, .{
+        .work = work.*,
+        .occurrence = occ,
+    });
+    const obs_ref = try store.putObject(obs_bytes);
+    const pub_item: native.testing.state.WorkPublication = .{
+        .work = work.id,
+        .execution_revision = work.execution_revision,
+        .control_revision = work.control_revision,
+        .observation = obs_ref.digest,
+        .control = native.workspace.ControlObservation.from(.{
+            .work = work.*,
+            .occurrence = occ,
+        }),
+    };
+    const ev_data = try std.fmt.allocPrint(
+        a,
+        "{{\"workspace_id\":\"{s}\"}}",
+        .{std.fmt.bytesToHex(work.id, .lower)},
+    );
+    try store.putEvent(.{
+        .kind = .workspace_progress,
+        .task = task,
+        .seq = parent.event_high,
+        .revision = parent.revision,
+        .data = .{ .bytes = ev_data },
+        .workspace_command = command,
+        .workspace_publications = .{ .items = &.{pub_item} },
+    });
+    try store.putTask(parent, parent.revision - 1);
+    try fixture.namespace.commit("test.e9-f10b-ev");
+}
+
+test "WORK-C07 E9 F10b responseRefusal stays retained when request_cut follows reply refusal" {
+    try withContextOwner(checkRetainedReplyNotResetByRequestCut);
+}
+
+fn checkHasConsumableRealizationSkipsBlockedIssuer(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "e9-f14-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const subject: native.workspace.Subject = .{ .task = task };
+    try service.runnable.ensureUnusedCapacity(service.allocator, 1);
+    const index = service.runnable.find(subject, 0) orelse blk: {
+        try service.runnable.append(service.allocator, .{ .subject = subject });
+        break :blk service.runnable.len - 1;
+    };
+    const job = try a.create(native.testing.realization.Job);
+    job.* = .{
+        .probe = service.realizations.probe,
+        .owner = service.realizations,
+        .io = service.io,
+        .order = .{
+            .kind = .controller,
+            .operation = "",
+            .owner_issued = false,
+            .task = task,
+            .request = @splat(0),
+            .command = "",
+        },
+        .ticket = @splat(0x9e),
+        .key = @splat(0x9f),
+        .issuer = subject,
+        .target = subject,
+        .input = undefined,
+    };
+    job.phase.store(.finished, .release);
+    service.realizations.jobs[0] = job;
+    defer {
+        service.realizations.jobs[0] = null;
+        a.destroy(job);
+    }
+    service.runnable.rows.items(.until)[index] = std.math.maxInt(i64);
+    try std.testing.expect(!service.hasConsumableRealization());
+    service.runnable.rows.items(.until)[index] = 0;
+    service.runnable.rows.items(.policy_denied)[index] = true;
+    try std.testing.expect(!service.hasConsumableRealization());
+    service.runnable.rows.items(.policy_denied)[index] = false;
+    try std.testing.expect(service.hasConsumableRealization());
+}
+
+test "WORK-C07 E9 F14 hasConsumableRealization skips paced issuer to prevent idleWait spin" {
+    try withContextOwner(checkHasConsumableRealizationSkipsBlockedIssuer);
 }
 
 const E16WorkOmitted = struct {
@@ -37409,6 +40914,16 @@ const E18Policy = struct {
     }
 };
 
+fn e18UnpaceWork(service: anytype, task: [16]u8, id: [32]u8) void {
+    const subject: native.workspace.Subject = .{ .task = task, .work = id };
+    const services = &service.namespace.services;
+    if (services.delayed(subject)) |index| _ = services.delays.swapRemove(index);
+    if (service.runnable.find(subject, 0)) |index| {
+        service.runnable.rows.items(.until)[index] = 0;
+        service.runnable.rows.items(.pair)[index] = null;
+    }
+}
+
 fn e18DummyDrop(pair: native.certification.Pair, seq: u64) native.evaluator.Omission {
     return .{
         .pair = pair,
@@ -37434,6 +40949,28 @@ fn e18BuildSpin(
             .source = .{ .json_text = .{ .bytes = encoded } },
             .source_kind = .source_records,
             .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    return nativeIdentity(built.program.?);
+}
+
+fn e18BuildDisposal(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    op: []const u8,
+) ![32]u8 {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const encoded = try native.source_records.encode(
+        a,
+        try @import("workspace_sources.zig").requestingDisposal(&b),
+    );
+    const built = try service.workspaceCommand(a, op, task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .observation }} },
         } },
     });
     return nativeIdentity(built.program.?);
@@ -37536,6 +41073,355 @@ test "WORK-C07 E18 F03 F06 guarded deferred clean recapture clears stale pending
             }
         }.run);
     }
+}
+
+const E18ReleaseDefer = struct {
+    var owner: ?*native.certification.Owner = null;
+    var fired = false;
+
+    fn deferOnce() anyerror!void {
+        const current = owner orelse return;
+        current.probe.releasing = null;
+        fired = true;
+        return error.OutOfMemory;
+    }
+};
+
+fn E18PublishOomAlloc(comptime Service: type) type {
+    return struct {
+        backing: std.mem.Allocator,
+        service: *Service,
+        fail_times: u32,
+        fired: u32 = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocate,
+                .free = release,
+                .resize = std.mem.Allocator.noResize,
+                .remap = std.mem.Allocator.noRemap,
+            } };
+        }
+
+        fn allocate(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const open = if (self.service.residents.active) |active|
+                active.driver == .work and active.driver.work.attemptOpen()
+            else
+                false;
+            if (self.fired < self.fail_times and (self.fired > 0 or open)) {
+                self.fired += 1;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret);
+        }
+
+        fn release(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ret);
+        }
+    };
+}
+
+fn e18F04CancelTransientDrop(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    prog: [32]u8,
+    pair: native.certification.Pair,
+) !void {
+    const owner = service.certifier.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const started = try service.workspaceStart(a, "e18-f04-w3", task, prog, &.{}, .{});
+    const id = started.receipt.workspace.?;
+    const pub_work = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    const old_drop = e18DummyDrop(pair, 103);
+    try owner.persistPendingDrop(pub_work, old_drop);
+    try Lifecycle.endActive(service, .discard);
+    var oom: E18PublishOomAlloc(@TypeOf(service.*)) = .{
+        .backing = a,
+        .service = service,
+        .fail_times = 2,
+    };
+    try controlWork(
+        service,
+        oom.allocator(),
+        task,
+        id,
+        .{ .cancel = .{ .bytes = "stop" } },
+        "e18-f04-c3",
+    );
+    try std.testing.expectEqual(@as(u32, 2), oom.fired);
+    const refused = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(refused.cancellation != null and !refused.cancellation_applied);
+    try std.testing.expectEqual(.transient, refused.cut.?.class.?);
+    const kept = (try owner.pendingDrop(pub_work)) orelse return error.MissingDroppedReport;
+    try std.testing.expect(!contracts.eql(old_drop.dropped.?.key, kept.dropped.?.key));
+    try std.testing.expect(kept.dropped.?.bytes > 0);
+    e18UnpaceWork(service, task, id);
+    try controlWork(service, a, task, id, .advance, "e18-f04-a3");
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    const omitted = try e16WorkOmitted(service, a, task, id);
+    try std.testing.expectEqual(@as(usize, 1), omitted.rows);
+    try std.testing.expect(contracts.eql(kept.dropped.?.key, omitted.key.?));
+    try std.testing.expectEqual(.publication, omitted.outcome.?);
+}
+
+fn e18F04CancelRetryDrop(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    prog: [32]u8,
+    pair: native.certification.Pair,
+) !void {
+    const owner = service.certifier.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const started = try service.workspaceStart(a, "e18-f04-w4", task, prog, &.{}, .{});
+    const id = started.receipt.workspace.?;
+    const pub_work = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    const old_drop = e18DummyDrop(pair, 104);
+    try owner.persistPendingDrop(pub_work, old_drop);
+    try Lifecycle.endActive(service, .discard);
+    var oom: E18PublishOomAlloc(@TypeOf(service.*)) = .{
+        .backing = a,
+        .service = service,
+        .fail_times = 1,
+    };
+    E18ReleaseDefer.owner = owner;
+    E18ReleaseDefer.fired = false;
+    owner.probe.releasing = E18ReleaseDefer.deferOnce;
+    defer {
+        owner.probe.releasing = null;
+        E18ReleaseDefer.owner = null;
+    }
+    try controlWork(
+        service,
+        oom.allocator(),
+        task,
+        id,
+        .{ .cancel = .{ .bytes = "stop" } },
+        "e18-f04-c4",
+    );
+    try std.testing.expectEqual(@as(u32, 1), oom.fired);
+    try std.testing.expect(E18ReleaseDefer.fired);
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expect(held.cancellation != null and !held.cancellation_applied);
+    const kept = (try owner.pendingDrop(pub_work)) orelse return error.MissingDroppedReport;
+    try std.testing.expect(!contracts.eql(old_drop.dropped.?.key, kept.dropped.?.key));
+    try std.testing.expect(kept.dropped.?.bytes > 0);
+    try controlWork(service, a, task, id, .advance, "e18-f04-a4");
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    const omitted = try e16WorkOmitted(service, a, task, id);
+    try std.testing.expectEqual(@as(usize, 1), omitted.rows);
+    try std.testing.expect(contracts.eql(kept.dropped.?.key, omitted.key.?));
+}
+
+fn e18F04CancelPendingDrop(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, false);
+    defer pol.deinit(service);
+    const owner = service.certifier.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const task = (try service.submit(a, "e18-f04-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const disp_prog = try e18BuildDisposal(service, a, task, "e18-f04-disp");
+    const started1 = try service.workspaceStart(a, "e18-f04-w1", task, disp_prog, &.{}, .{});
+    const w1 = started1.receipt.workspace.?;
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    const pub1 = StagePublisher.of(.{ .task = task, .work = w1 }, .work);
+    try owner.persistPendingDrop(pub1, e18DummyDrop(pair, 101));
+    try Lifecycle.endActive(service, .discard);
+    try controlWork(service, a, task, w1, .{ .cancel = .{ .bytes = "stop" } }, "e18-f04-c1");
+    try std.testing.expect((try service.workspaceWork(a, task, w1)).value.cancellation_applied);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub1));
+    try std.testing.expectEqual(@as(usize, 0), (try e16WorkOmitted(service, a, task, w1)).rows);
+    const spin_prog = try e18BuildSpin(service, a, task, "e18-f04-spin");
+    const w2 = (try service.workspaceStart(
+        a,
+        "e18-f04-w2",
+        task,
+        spin_prog,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    )).receipt.workspace.?;
+    const w2_row = (try service.workspaceWork(a, task, w2)).value;
+    const obs_id = try blockReplySource(fixture, w2_row, w2_row.input_value.?.digest);
+    const pub2 = StagePublisher.of(.{ .task = task, .work = w2 }, .work);
+    try owner.persistPendingDrop(pub2, e18DummyDrop(pair, 102));
+    try controlWork(service, a, task, w2, .{ .cancel = .{ .bytes = "stop" } }, "e18-f04-c2");
+    const after2 = (try service.workspaceWork(a, task, w2)).value;
+    try std.testing.expectEqual(.observation_blocked, after2.blocker.?);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub2));
+    const obs = (try service.workspaceWork(a, task, obs_id)).value;
+    _ = try service.workspaceStopObserving(a, "e18-f04-stop-obs", task, .{
+        .work = try workspaceRef(a, .work, obs_id),
+        .execution_revision = obs.execution_revision,
+        .control_revision = obs.control_revision,
+    });
+    try controlWork(service, a, task, w2, .advance, "e18-f04-a2");
+    try std.testing.expectEqual(@as(usize, 0), (try e16WorkOmitted(service, a, task, w2)).rows);
+    try e18F04CancelTransientDrop(service, a, task, disp_prog, pair);
+    try e18F04CancelRetryDrop(service, a, task, disp_prog, pair);
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E18 F04 F14 work.cancel invalidates ordinary drop and keeps cancel turn drop" {
+    try withContextOwner(e18F04CancelPendingDrop);
+}
+
+fn e18F05RealizeController(service: anytype, a: std.mem.Allocator, task: [16]u8) !void {
+    const owner = service.certifier.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const parent = (try service.task(a, task)).value;
+    const root_pub: StagePublisher = .{ .task = task };
+    const pair: native.certification.Pair = .{
+        .artifact = @splat(0x31),
+        .compiler = @splat(0x32),
+        .code = @splat(0x33),
+    };
+    try owner.persistPendingDrop(root_pub, e18DummyDrop(pair, 201));
+    try std.testing.expect((try owner.pendingDrop(root_pub)) != null);
+    try Lifecycle.endActive(service, .discard);
+    _ = try service.workspaceRealizeController(a, "e18-f05-realize-ctrl", task, .{
+        .expected = .{ .cut = .{
+            .epoch = parent.controller_epoch,
+            .execution_revision = parent.execution_revision,
+            .realization_revision = parent.realization_revision,
+        } },
+        .runtime = .{ .packaged = .{} },
+    });
+    const after = (try service.task(a, task)).value;
+    try std.testing.expectEqual(parent.realization_revision + 1, after.realization_revision);
+    try std.testing.expectEqual(null, try owner.pendingDrop(root_pub));
+    try service.validateWorkspace(a, task);
+}
+
+fn e18F05RealizeMultiService(
+    fixture: anytype,
+    task: [16]u8,
+    prog: [32]u8,
+    runtime_ref: contracts.workspace.Ref,
+    pair: native.certification.Pair,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const owner = service.certifier.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const w2 = (try service.workspaceStart(
+        a,
+        "e18-f05-w2",
+        task,
+        prog,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    )).receipt.workspace.?;
+    _ = try service.workspaceStart(
+        a,
+        "e18-f05-w3",
+        task,
+        prog,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    );
+    try std.testing.expect(service.residents.owner(.{ .task = task, .work = w2 }) != null);
+    var peer = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        service.profile.*,
+    );
+    defer support.expectCleanup(peer.close(fixture.a));
+    const pub2 = StagePublisher.of(.{ .task = task, .work = w2 }, .work);
+    try peer.certifier.?.persistPendingDrop(pub2, e18DummyDrop(pair, 203));
+    try std.testing.expect((try peer.certifier.?.pendingDrop(pub2)) != null);
+    const before = (try service.workspaceWork(a, task, w2)).value;
+    _ = try service.workspaceRealize(a, "e18-f05-realize-w2", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, w2),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .realization_revision = before.realization_revision,
+        .runtime = .{ .selected = runtime_ref },
+    });
+    const after = (try service.workspaceWork(a, task, w2)).value;
+    try std.testing.expectEqual(before.realization_revision + 1, after.realization_revision);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub2));
+    try std.testing.expectEqual(null, try peer.certifier.?.pendingDrop(pub2));
+    const drop_kind = @backingInt(native.certification.Kind.pending_drop);
+    try std.testing.expectEqual(
+        @as(usize, 0),
+        (try fixture.namespace.store.certifications(a, drop_kind)).len,
+    );
+    try Lifecycle.discardSubject(service, .{ .task = task, .work = w2 });
+    try pumpQuantum(service, a, task, w2, "e18-f05-run-r2", 1048576);
+    try std.testing.expectEqual(@as(usize, 0), (try e16WorkOmitted(service, a, task, w2)).rows);
+    try service.validateWorkspace(a, task);
+}
+
+fn e18F05RealizePendingDrop(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, false);
+    defer pol.deinit(service);
+    const owner = service.certifier.?;
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    const task = (try service.submit(a, "e18-f05-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    try e18F05RealizeController(service, a, task);
+    const prog = try e18BuildSpin(service, a, task, "e18-f05-prog");
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        prog,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const runtime_ref = try workspaceRef(a, .runtime, binding.digest);
+    const w1 = (try service.workspaceStart(
+        a,
+        "e18-f05-w1",
+        task,
+        prog,
+        try contracts.encodeOwned(u64, a, 1),
+        .{},
+    )).receipt.workspace.?;
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    const pub1 = StagePublisher.of(.{ .task = task, .work = w1 }, .work);
+    try owner.persistPendingDrop(pub1, e18DummyDrop(pair, 202));
+    try std.testing.expect((try owner.pendingDrop(pub1)) != null);
+    try Lifecycle.endActive(service, .discard);
+    const before1 = (try service.workspaceWork(a, task, w1)).value;
+    _ = try service.workspaceRealize(a, "e18-f05-realize-w1", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, w1),
+            .execution_revision = before1.execution_revision,
+            .control_revision = before1.control_revision,
+        },
+        .realization_revision = before1.realization_revision,
+        .runtime = .{ .selected = runtime_ref },
+    });
+    const after1 = (try service.workspaceWork(a, task, w1)).value;
+    try std.testing.expectEqual(before1.realization_revision + 1, after1.realization_revision);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub1));
+    try service.validateWorkspace(a, task);
+    try e18F05RealizeMultiService(fixture, task, prog, runtime_ref, pair);
+}
+
+test "WORK-C07 E18 F05 F07 F13 F18 work.realize and realize_controller succeed with pending_drop" {
+    try withContextOwner(e18F05RealizePendingDrop);
 }
 
 fn e18GraduatePair(service: anytype, pair: native.certification.Pair) !void {
@@ -38119,4 +42005,83 @@ fn e18F12GuardBlockerClears(fixture: anytype) !void {
 
 test "WORK-C07 E18 F12 guard certification blocker clears on retain diverge and unguard" {
     try withContextOwner(e18F12GuardBlockerClears);
+}
+
+fn checkCancellationDrop(fixture: anytype, permanent: bool, rollback: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const policy = try E18Policy.enable(service, false);
+    defer policy.deinit(service);
+    const task = (try service.submit(a, "drop-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const prog = try e18BuildDisposal(service, a, task, "drop-disposal");
+    const started = try service.workspaceStart(a, "drop-work", task, prog, &.{}, .{});
+    const id = started.receipt.workspace.?;
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    const publisher = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    const drop = e18DummyDrop(pair, 109);
+    try service.certifier.?.persistPendingDrop(publisher, drop);
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const refusals = native.evaluator.kosmosRefusals();
+    defer refusals.* = .{};
+    refusals.* = .{
+        .err = if (permanent) error.InvalidInput else error.Busy,
+        .site = .publish,
+        .times = 1,
+    };
+    work_fault = .{ .transition = if (rollback) "workspace.publish" else "" };
+    defer work_fault = .{};
+    service.namespace.store.observe_transition = failWorkTransition;
+    const result = controlWork(service, a, task, id, .{ .cancel = .{
+        .bytes = "stop",
+    } }, "drop-cancel");
+    service.namespace.store.observe_transition = null;
+    if (rollback) {
+        try std.testing.expectError(error.InjectedFault, result);
+    } else try result;
+    try std.testing.expectEqual(1, refusals.fired);
+    try std.testing.expectEqual(@intFromBool(rollback), work_fault.fired);
+    try reopenSharing(fixture);
+    const after = (try service.workspaceWork(a, task, id)).value;
+    const pending = try service.certifier.?.pendingDrop(publisher);
+    if (rollback) {
+        try std.testing.expect(contracts.eql(before, after));
+        try std.testing.expect(contracts.eql(drop, pending orelse return error.LostPendingDrop));
+    } else {
+        try std.testing.expect(after.cancellation != null);
+        const class = after.cut.?.class.?;
+        const expected: @TypeOf(class) = if (permanent) .deterministic else .transient;
+        try std.testing.expectEqual(expected, class);
+        try std.testing.expectEqual(null, pending);
+        const kind = @backingInt(native.certification.Kind.overflow);
+        var missing: usize = 0;
+        for (try service.namespace.store.certifications(a, kind)) |raw| {
+            const row = std.mem.bytesToValue(native.certification.Overflow, raw);
+            if (row.has_work == 0 or !contracts.eql(row.work, id) or
+                !contracts.eql(row.task, task)) continue;
+            try std.testing.expectEqual(.refusal, row.outcome);
+            try std.testing.expectEqual(0, row.bytes);
+            try std.testing.expectEqualDeep(native.certification.Key{}, row.key);
+            missing += 1;
+        }
+        try std.testing.expectEqual(@intFromBool(permanent), missing);
+    }
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 cancellation retires the previous drop exactly with its refusal" {
+    inline for (.{ true, false }) |permanent| {
+        inline for (.{ true, false }) |rollback| {
+            try withContextOwner(struct {
+                fn run(fixture: anytype) !void {
+                    try checkCancellationDrop(fixture, permanent, rollback);
+                }
+            }.run);
+        }
+    }
 }
