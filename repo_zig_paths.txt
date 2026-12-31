@@ -236,6 +236,7 @@ test/protean/model_unsupported_codec.zig
 test/protean/native_adaptive_tests.zig
 test/protean/native_attempt_views.zig
 test/protean/native_certification.zig
+test/protean/native_certification_transfer.zig
 test/protean/native_notification.zig
 test/protean/native_owner_tests.zig
 test/protean/native_recovery_crash.zig

@@ -16,11 +16,10 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const authorizeWorkspace = Access.authorizeWorkspace;
+        const authorizeWorkspaceOccurrence = Access.authorizeWorkspaceOccurrence;
         const interpretProjection = Worker.interpretProjection;
         const occurrenceImage = Root.occurrenceImage;
         const projectionBindingAt = Worker.projectionBindingAt;
-        const record = Records.record;
         const requireArchiveRecord = Occurrences.requireArchiveRecord;
         const retainedSemanticObservation = Builds.retainedSemanticObservation;
         const store = Lifecycle.store;
@@ -32,6 +31,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspacePrepareSemanticBuild = Builds.workspacePrepareSemanticBuild;
         const workspaceSemanticReply = Builds.workspaceSemanticReply;
         const Occurrences = @import("archive_occurrences.zig").Operations(Types, Self);
+        const Obligation = @import("controller_obligation.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Root = @import("root_execution.zig").Operations(Types, Self);
@@ -84,21 +84,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const temporary = arena.allocator();
-            var attempt =
-                try record(self, state.Attempt, temporary, "attempt", row.id, value.id);
+            var attempt = try Records.read(self, temporary, .attempt, row.id, value.id);
             defer attempt.deinit();
             if (!std.meta.eql(attempt.value.id, row.id) or
                 !std.meta.eql(attempt.value.task, value.id)) return error.InvalidArchive;
             try validatePreparationAttempt(self, temporary, value, attempt.value);
             try requireArchiveRecord(records, .occurrence, attempt.value.occurrence);
-            var saved = try record(
-                self,
-                occurrence.Occurrence,
-                temporary,
-                "occurrence",
-                attempt.value.occurrence,
-                value.id,
-            );
+            var saved =
+                try Records.read(self, temporary, .occurrence, attempt.value.occurrence, value.id);
             defer saved.deinit();
             const encoded =
                 try store(self).object(temporary, attempt.value.request, null);
@@ -154,17 +147,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 fn workspaceBuild(validation: *@This()) !void {
                     try validation.requireWorkspaceBuild();
-                    const authorized_bytes = try authorizeWorkspace(
+                    var authorized = try authorizeWorkspaceOccurrence(
                         validation.service,
                         validation.a,
                         validation.value,
+                        validation.saved,
                         validation.entry,
                         validation.request.binding.payload,
-                    );
-                    var authorized = try contracts.decodeOwned(
-                        workspace.Authorized,
-                        validation.a,
-                        authorized_bytes,
                     );
                     defer authorized.deinit();
                     if (!workspaceCompiles(authorized.value.command))
@@ -197,6 +186,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             validation.a,
                             validation.value,
                             authorized.value,
+                            .preserve,
                         )
                     else
                         try workspacePrepareSemanticBuild(
@@ -205,6 +195,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             validation.value,
                             authorized.value.command.program,
                             if (job.value == .derive) job.value.derive.basis else null,
+                            .preserve,
                         );
                     if (!same(
                         frozen,
@@ -216,6 +207,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) return error.InvalidArchive;
                 }
                 fn leaf(validation: *@This()) !void {
+                    if (validation.attempt.operation == .frozen_capture and
+                        (validation.entry.declaration.capture == null or
+                            validation.entry.declaration.capture.?.operation() != .frozen_capture))
+                        return error.InvalidArchive;
                     if (validation.attempt.controller_read != null or
                         validation.entry.declaration.kind != .leaf or
                         !same(&validation.request.request_identity, &validation.saved.request) or
@@ -291,7 +286,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             attempt: state.Attempt,
         ) !void {
-            const required = attempt.operation == .environment and attempt.prepared != null;
+            const required = attempt.operation != .workspace_build and attempt.prepared != null;
             if (required != (attempt.preparation_cut != null)) return error.InvalidArchive;
             const cut = attempt.preparation_cut orelse return;
             const sequence = std.math.add(u64, cut, 1) catch return error.InvalidArchive;
@@ -343,7 +338,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const bytes = try store(self).object(a, reference, null);
                 const attempt = try contracts.decodeOwned(state.Attempt, a, bytes);
                 if (!std.meta.eql(attempt.value.task, parent.id) or
-                    attempt.value.operation != .environment or attempt.value.prepared == null or
+                    attempt.value.operation == .workspace_build or attempt.value.prepared == null or
                     attempt.value.preparation_cut != sequence - 1 or
                     !std.meta.eql(reference, try preparationReference(a, attempt.value)))
                     return error.InvalidArchive;
@@ -391,25 +386,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             defer arena.deinit();
             const temporary = arena.allocator();
-            var raw =
-                try record(self, state.Capture, temporary, "capture", row.id, value.id);
+            var raw = try Records.read(self, temporary, .capture, row.id, value.id);
             defer raw.deinit();
             const capture_value = raw.value;
             if (!same(&capture_value.attempt, &row.id) or
-                (capture_value.disposition == .complete) != (capture_value.response != null))
+                capture_value.disposition.hasResponse() != (capture_value.response != null))
                 return error.CorruptState;
             try requireArchiveRecord(records, .attempt, row.id);
-            var attempt =
-                try record(self, state.Attempt, temporary, "attempt", row.id, value.id);
+            var attempt = try Records.read(self, temporary, .attempt, row.id, value.id);
             defer attempt.deinit();
-            var saved = try record(
-                self,
-                occurrence.Occurrence,
-                temporary,
-                "occurrence",
-                capture_value.occurrence,
-                value.id,
-            );
+            var saved =
+                try Records.read(self, temporary, .occurrence, capture_value.occurrence, value.id);
             defer saved.deinit();
             var validation: CaptureProjectionValidation = .{
                 .service = self,
@@ -465,29 +452,104 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         );
                         if (validation.capture.projection != null) return null;
                     }
+                    if (validation.capture.disposition == .operator_disposed) {
+                        try validation.operatorDisposition();
+                        return validation.project(null);
+                    }
                     const projection = validation.capture.projection orelse {
-                        const original_attempt = switch (validation.saved.state) {
-                            .captured => |pending| if (validation.capture.disposition ==
-                                .complete) pending.id else return error.CorruptState,
-                            .unknown => |pending| if (validation.capture.disposition ==
-                                .unknown) pending.id else return error.CorruptState,
-                            else => return error.CorruptState,
-                        };
+                        const captured = occurrence.uninterpretedCapture(validation.saved.state);
+                        const original_attempt = if (captured) |attempt|
+                            if (validation.capture.disposition ==
+                                .complete) attempt else return error.CorruptState
+                        else if (validation.capture.disposition == .unknown)
+                            occurrence.unknownAttempt(validation.saved.state) orelse
+                                return error.CorruptState
+                        else
+                            return error.CorruptState;
                         if (!same(&original_attempt, &validation.row.id)) return error.CorruptState;
+                        if (validation.saved.state == .refused or
+                            (validation.saved.state == .admitted and
+                                validation.saved.state.admitted == .disposed))
+                        {
+                            if (validation.attempt.operation == .workspace_build)
+                                return validation.refusedBuild();
+                            return validation.project(null);
+                        }
                         return null;
                     };
                     return validation.project(projection);
                 }
-                fn project(validation: *@This(), projection: anytype) !?u64 {
-                    if (validation.capture.disposition != .complete) return error.CorruptState;
-                    const acquired = switch (validation.saved.state) {
-                        .settled_reply => |reply| reply,
-                        .admitted => |admitted| if (admitted ==
-                            .reply) admitted.reply else return error.CorruptState,
-                        else => return error.UnsettledOccurrence,
-                    };
-                    if (!same(&acquired.attempt, &validation.row.id) or
-                        !same(&acquired.reply, &projection.reply.digest)) return error.CorruptState;
+                fn refusedBuild(validation: *@This()) !?u64 {
+                    const output = validation.capture.response orelse return error.CorruptState;
+                    const bytes = try store(validation.service).object(validation.a, output, null);
+                    if (try build_job.decodable(validation.a, bytes)) return error.InvalidArchive;
+                    return null;
+                }
+                fn operatorDisposition(validation: *@This()) !void {
+                    const cleanup = validation.saved.residual orelse return error.InvalidArchive;
+                    const settled = occurrence.settled(validation.saved.state) orelse
+                        return error.InvalidArchive;
+                    if (validation.capture.projection != null or
+                        !contracts.eql(settled.attempt, validation.capture.attempt))
+                        return error.InvalidArchive;
+                    if (validation.attempt.inference) {
+                        const proof = try Obligation.lookup(
+                            validation.service,
+                            validation.a,
+                            validation.value,
+                            validation.saved,
+                        ) orelse return error.InvalidArchive;
+                        if (proof != .model)
+                            return error.InvalidArchive;
+                    }
+                    var query = try store(validation.service).database.prepare(
+                        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                            "WHERE e.task=?",
+                        &.{.{ .blob = &validation.value.id }},
+                    );
+                    defer query.deinit();
+                    while (try query.step() == .row) {
+                        var arena = std.heap.ArenaAllocator.init(validation.service.allocator);
+                        defer arena.deinit();
+                        const a = arena.allocator();
+                        const event = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                        const command = event.value.workspace_command orelse continue;
+                        const action = try contracts.decodeOwned(
+                            workspace.PublicationCommand,
+                            a,
+                            try store(validation.service).object(a, command, null),
+                        );
+                        if (action.value != .residual or action.value.residual.command != .dispose)
+                            continue;
+                        const disposition = action.value.residual.command.dispose;
+                        if (!contracts.eql(disposition.occurrence, validation.saved.id) or
+                            !contracts.eql(disposition.attempt, settled.attempt)) continue;
+                        if (event.value.subject_publications.items.len != 1)
+                            return error.InvalidArchive;
+                        const item = event.value.subject_publications.items[0].residualOf() orelse
+                            return error.InvalidArchive;
+                        const pending = item.occurrence orelse return error.InvalidArchive;
+                        if (!contracts.eql(item.value.id, cleanup) or
+                            pending.state != .settled_reply or
+                            !contracts.eql(pending.state.settled_reply, settled))
+                            return error.InvalidArchive;
+                        return;
+                    }
+                    return error.InvalidArchive;
+                }
+
+                fn project(
+                    validation: *@This(),
+                    projection: @FieldType(state.Capture, "projection"),
+                ) !?u64 {
+                    if (projection) |expected| {
+                        if (validation.capture.disposition != .complete) return error.CorruptState;
+                        const acquired = occurrence.settled(validation.saved.state) orelse
+                            return error.UnsettledOccurrence;
+                        if (!same(&acquired.attempt, &validation.row.id) or
+                            !same(&acquired.reply, &expected.reply.digest))
+                            return error.CorruptState;
+                    }
                     const encoded = try store(validation.service).object(
                         validation.a,
                         validation.attempt.request,
@@ -525,7 +587,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     var interpretation_arena =
                         std.heap.ArenaAllocator.init(validation.service.allocator);
                     defer interpretation_arena.deinit();
-                    const result = try interpretProjection(
+                    const result = switch (try interpretProjection(
+                        .archive,
                         validation.service,
                         interpretation_arena.allocator(),
                         validation.value,
@@ -534,8 +597,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try entry.payload(validation.a, request.value.binding.payload),
                         rendered,
                         response,
+                    )) {
+                        .accepted => |value| value,
+                        .refused => return if (projection == null) null else error.InvalidArchive,
+                    };
+                    return validation.verifyProjection(
+                        projection orelse return error.InvalidArchive,
+                        entry,
+                        adapter,
+                        result,
                     );
-                    return validation.verifyProjection(projection, entry, adapter, result);
                 }
 
                 fn verifyProjection(
@@ -589,6 +660,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.InvalidArchive;
             const prepared = try store(self).object(a, raw.request, null);
             const response = try store(self).object(a, raw.response.?, null);
+            if (raw.projection == null and !try build_job.decodable(a, response)) return;
             try validateCompilerOutput(self, parent.id, prepared, response);
             const projection = raw.projection orelse return;
             if (projection.objects.items.len != 0 or projection.output_tokens != null)
@@ -601,7 +673,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (!std.meta.eql(acquired.attempt, attempt.id) or
                 !std.meta.eql(acquired.reply, projection.reply.digest)) return error.InvalidArchive;
-            var output = try contracts.decodeOwned(build_job.Output, a, response);
+            var output = try build_job.decodeOutput(a, response);
             defer output.deinit();
             const bound_bytes = try store(self).object(a, projection.reply, null);
             var bound = try data.invocation.decode(data.invocation.Result, a, bound_bytes);
@@ -618,6 +690,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     frozen_input.value,
                     output.value,
                     raw.response.?,
+                    reply.value.evidence,
                     bound.value.value,
                 );
                 return;
@@ -630,8 +703,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 output.value,
                 reply.value,
             );
-            const replayed = try workspaceBuildReply(self, a, program, output.value);
-            const payload = try contracts.encodeOwned(wc.Reply, a, replayed);
+            const replayed = try workspaceBuildReply(self, a, program, output.value, output.reason);
+            const payload = try replayed.encodeOwned(a);
             const result = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
                 .value = payload,
@@ -645,12 +718,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: build_job.Input,
             output: build_job.Output,
             response: state.Reference,
+            evidence: ?wc.Ref,
             expected: []const u8,
         ) !void {
-            const observed =
-                try retainedSemanticObservation(self, a, task_id, input, output, response);
+            const selector = if (evidence) |ref| selected: {
+                if (ref.kind != .runtime) break :selected null;
+                break :selected try wp.identity(ref, .runtime);
+            } else null;
+            const observed = try retainedSemanticObservation(
+                self,
+                a,
+                task_id,
+                input,
+                output,
+                response,
+                selector,
+            );
             const expected_reply = try workspaceSemanticReply(self, a, task_id, observed);
-            const encoded = try contracts.encodeOwned(wc.Reply, a, expected_reply);
+            const encoded = try expected_reply.encodeOwned(a);
             defer a.free(encoded);
             if (!same(encoded, expected)) return error.InvalidArchive;
         }
