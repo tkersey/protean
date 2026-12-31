@@ -11,11 +11,13 @@ const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const construction = @import("../program_construction.zig");
 const archive_api = @import("../archive.zig");
+const build_job = @import("../workspace_build.zig");
 const task_types = @import("types.zig");
 const CompilerFact = task_types.CompilerFact;
 const SemanticReadSubject = task_types.SemanticReadSubject;
 const SemanticRendering = task_types.SemanticRendering;
 const operation = task_types.operation;
+const releaseRuntime = task_types.releaseRuntime;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -54,14 +56,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn semanticRenderingKey(
             a: std.mem.Allocator,
-            runtime: *const kosmos.RuntimeArtifact,
+            runtime: state.Reference,
             selection: SemanticRendering,
         ) !state.Digest {
-            const runtime_bytes = try runtime.encode(a);
-            defer a.free(runtime_bytes);
             const Key = struct { runtime: state.Reference, selection: SemanticRendering };
             const bytes = try contracts.encodeOwned(Key, a, .{
-                .runtime = compilerReference(runtime_bytes),
+                .runtime = runtime,
                 .selection = selection,
             });
             defer a.free(bytes);
@@ -70,30 +70,87 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn renderSemanticSource(
             self: *Self,
             a: std.mem.Allocator,
-            runtime: *const kosmos.RuntimeArtifact,
+            runtime: []const u8,
             guest: state.Reference,
             section: wc.SemanticSection,
             page: wc.Page,
         ) !json.Value {
-            const key = try semanticRenderingKey(a, runtime, .{ .source = .{
-                .guest = guest,
-                .section = section,
-                .page = page,
-            } });
-            if (self.compiler_facts) |facts| if (facts.sources.get(key)) |bytes| {
+            const reference = compilerReference(runtime);
+            const pinned = if (self.compiler_facts == null) null else try semanticRenderingKey(
+                a,
+                reference,
+                .{ .page = .{ .guest = guest, .section = section, .page = page } },
+            );
+            if (self.compiler_facts) |facts| if (facts.sources.get(pinned.?)) |bytes| {
                 return std.json.parseFromSliceLeaky(json.Value, a, bytes, .{
                     .allocate = .alloc_always,
                     .parse_numbers = false,
                 });
             };
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const result = try construction.semanticSource(a, runtime, guest, section, page);
+            const result = try semanticPage(self, a, runtime, reference, guest, section, page);
             if (self.compiler_facts) |facts| {
                 const bytes = try json.canonical(facts.allocator, result);
                 errdefer facts.allocator.free(bytes);
-                try facts.sources.put(facts.allocator, key, bytes);
+                try facts.sources.put(facts.allocator, pinned.?, bytes);
             }
             return result;
+        }
+        fn semanticPage(
+            self: *Self,
+            a: std.mem.Allocator,
+            runtime: []const u8,
+            reference: state.Reference,
+            guest: state.Reference,
+            section: wc.SemanticSection,
+            page: wc.Page,
+        ) !json.Value {
+            const key = try semanticRenderingKey(a, reference, .{ .source = .{
+                .guest = if (section == .summary) guest else null,
+                .section = section,
+            } });
+            const outcome = sectionOutcome(self, key, .{ .render = .{
+                .runtime = runtime,
+                .guest = guest,
+                .section = section,
+                .checks = self.workChecks(),
+            } }) catch |err| switch (err) {
+                error.OutOfMemory => return construction.semanticSource(
+                    a,
+                    runtime,
+                    guest,
+                    section,
+                    page,
+                    self.roots.checks(),
+                ),
+                else => return err,
+            };
+            defer outcome.deinit();
+            return switch (outcome.value) {
+                .bytes => |text| wp.page(a, text, page),
+                .refused => |refusal| refusal.raise(),
+                .failed => construction.semanticSource(
+                    a,
+                    runtime,
+                    guest,
+                    section,
+                    page,
+                    self.roots.checks(),
+                ),
+            };
+        }
+        fn sectionOutcome(
+            self: *Self,
+            key: state.Digest,
+            request: @import("../preparation.zig").Request,
+        ) !@import("../preparation.zig").Prepared {
+            if (self.preparations.lookup(key)) |outcome| return .{ .value = outcome };
+            if (!self.preparations.deferring()) return self.preparations.prepare(key, request);
+            self.preparations.request(key, request) catch |err| switch (err) {
+                error.PreparationCapacity => return self.preparations.prepare(key, request),
+                else => return err,
+            };
+            return error.PreparationPending;
         }
         pub fn renderConsumer(
             self: *Self,
@@ -136,11 +193,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn renderSemanticValue(
             self: *Self,
             a: std.mem.Allocator,
-            runtime: *const kosmos.RuntimeArtifact,
+            runtime: []const u8,
             module: wc.SemanticModule,
             references: bool,
         ) !construction.SemanticValue {
-            const key = try semanticRenderingKey(a, runtime, .{ .value = .{
+            const key = try semanticRenderingKey(a, compilerReference(runtime), .{ .value = .{
                 .module = module,
                 .references = references,
             } });
@@ -150,7 +207,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return .{ .schema = schema, .value = try a.dupe(u8, value.value) };
             };
             if (store(self).transaction) return error.CompilerPreparationRequired;
-            const result = try construction.semanticModuleValue(a, runtime, module, references);
+            const checks = self.roots.checks();
+            const result =
+                try construction.semanticModuleValue(a, runtime, module, references, checks);
             errdefer {
                 a.free(result.schema);
                 a.free(result.value);
@@ -190,44 +249,52 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     manifest,
                     source,
-                    parent,
-                    selected,
+                    parent.id,
+                    try wp.identity(selected, .runtime),
+                    null,
                 ),
                 .work => try semanticWorkSubject(a, manifest, source, parent, basis),
                 .controller => try semanticControllerSubject(a, manifest, source, parent, basis),
             };
-            var admitted = if (subject.runtime) |ref|
-                try kosmos.RuntimeArtifact.init(a, try source.object(a, ref, null), ref.digest)
+            const runtime = if (subject.runtime) |ref|
+                try source.object(a, ref, null)
             else
-                try self.program.retainRuntime();
-            defer admitted.deinit();
+                try packagedRuntime(self, a);
+            defer a.free(runtime);
             _ = try renderSemanticSource(
                 self,
                 a,
-                &admitted,
+                runtime,
                 subject.guest,
                 selection.section,
                 page,
             );
         }
+        pub fn packagedRuntime(self: *Self, a: std.mem.Allocator) ![]u8 {
+            const host = self.recordingHost();
+            const runtime = try self.roots.retainRuntime();
+            defer releaseRuntime(host, runtime);
+            return host.encodeRuntime(runtime, a);
+        }
         fn semanticRuntimeSubject(
             a: std.mem.Allocator,
             manifest: state.Archive,
             source: anytype,
-            parent: state.Task,
-            selected: anytype,
+            task: state.TaskId,
+            selector: state.Digest,
+            expected: ?state.Reference,
         ) !SemanticReadSubject {
-            var runtime: ?state.Reference = null;
-            var guest: state.Reference = undefined;
-
-            const key = try workspace.custodyId(a, parent.id, try wp.identity(selected, .runtime));
-            const ref = archive_api.record(manifest, .workspace_runtime, key) orelse
+            const ref = archive_api.record(manifest, .workspace_runtime, selector) orelse
                 return error.InvalidArchive;
             var saved =
                 try contracts.decodeOwned(workspace.Runtime, a, try source.object(a, ref, null));
             defer saved.deinit();
-            runtime = saved.value.artifact;
-            const program_key = try workspace.custodyId(a, parent.id, saved.value.program);
+            const selected = try workspace.runtimeSelection(a, saved.value);
+            if (!contracts.eql(selected.digest, selector) or
+                !contracts.eql(saved.value.task, task) or
+                (expected != null and !contracts.eql(selected, expected.?)))
+                return error.InvalidArchive;
+            const program_key = try workspace.custodyId(a, task, saved.value.program);
             const program_ref = archive_api.record(manifest, .workspace_program, program_key) orelse
                 return error.InvalidArchive;
             var program = try contracts.decodeOwned(
@@ -236,9 +303,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try source.object(a, program_ref, null),
             );
             defer program.deinit();
-            guest = program.value.description.image;
-
-            return .{ .runtime = runtime, .guest = guest };
+            if (!contracts.eql(program.value.task, task) or
+                !contracts.eql(program.value.id, program_key) or
+                !contracts.eql(program.value.artifact.digest, saved.value.program))
+                return error.InvalidArchive;
+            const guest = program.value.description.image;
+            const image = try source.object(a, guest, null);
+            defer a.free(image);
+            const admitted = try data.program_image.Admitted.decode(a, image);
+            defer admitted.deinit();
+            try workspace.validateRuntimeBinding(a, saved.value, admitted.identity());
+            return .{ .runtime = saved.value.artifact, .guest = guest };
+        }
+        fn semanticBoundSubject(
+            a: std.mem.Allocator,
+            manifest: state.Archive,
+            source: anytype,
+            task: state.TaskId,
+            selection: ?state.Reference,
+            guest: state.Reference,
+        ) !SemanticReadSubject {
+            const ref = selection orelse return .{ .runtime = null, .guest = guest };
+            const subject = try semanticRuntimeSubject(a, manifest, source, task, ref.digest, ref);
+            if (!contracts.eql(subject.guest, guest)) return error.InvalidArchive;
+            return subject;
         }
         fn semanticWorkSubject(
             a: std.mem.Allocator,
@@ -247,22 +335,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             basis: workspace.ReadObservation,
         ) !SemanticReadSubject {
-            var runtime: ?state.Reference = null;
-            var guest: state.Reference = undefined;
-
             if (basis != .works or basis.works.works.items.len == 0)
                 return error.InvalidArchive;
             const observed = basis.works.works.items[0] orelse return error.InvalidArchive;
-            runtime = observed.work.runtime;
             const key = try workspace.custodyId(a, parent.id, observed.work.program);
             const ref = archive_api.record(manifest, .workspace_program, key) orelse
                 return error.InvalidArchive;
             var program =
                 try contracts.decodeOwned(workspace.Program, a, try source.object(a, ref, null));
             defer program.deinit();
-            guest = program.value.description.image;
-
-            return .{ .runtime = runtime, .guest = guest };
+            return semanticBoundSubject(
+                a,
+                manifest,
+                source,
+                parent.id,
+                observed.work.runtime,
+                program.value.description.image,
+            );
         }
         fn semanticControllerSubject(
             a: std.mem.Allocator,
@@ -271,12 +360,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             basis: workspace.ReadObservation,
         ) !SemanticReadSubject {
-            var runtime: ?state.Reference = null;
-            var guest: state.Reference = undefined;
-
             if (basis != .controller) return error.InvalidArchive;
-            runtime = basis.controller.runtime;
-            guest = parent.image;
+            var guest = parent.image;
             if (basis.controller.binding) |id| {
                 const ref = archive_api.record(manifest, .controller_binding, id) orelse
                     return error.InvalidArchive;
@@ -289,7 +374,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guest = binding.value.image;
             }
 
-            return .{ .runtime = runtime, .guest = guest };
+            return semanticBoundSubject(
+                a,
+                manifest,
+                source,
+                parent.id,
+                basis.controller.runtime,
+                guest,
+            );
         }
         fn prepareSemanticRenderings(self: *Self, manifest: state.Archive, source: anytype) !void {
             for (manifest.records.items) |row| {
@@ -322,16 +414,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try contracts.decodeOwned(workspace.Value, a, bytes);
             defer saved.deinit();
             const origin = saved.value.derivation.semantic_source orelse return;
-            var admitted = try kosmos.RuntimeArtifact.init(
-                a,
-                try source.object(a, origin.runtime, null),
-                origin.runtime.digest,
-            );
-            defer admitted.deinit();
+            const runtime = try source.object(a, origin.runtime, null);
+            defer a.free(runtime);
             const rendered = try renderSemanticValue(
                 self,
                 a,
-                &admitted,
+                runtime,
                 origin.selection.module,
                 origin.selection.references,
             );
@@ -349,15 +437,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var saved = try contracts.decodeOwned(workspace.ReplyObservation, a, bytes);
             defer saved.deinit();
             if (saved.value.evidence != .read) return;
-            var request = try data.invocation.decode(
-                data.invocation.Request,
-                a,
-                try source.object(a, saved.value.request, null),
-            );
-            defer request.deinit();
-            const entry =
-                try self.handlers.resolve(request.value, request.value.binding.program_identity);
-            const authorize = entry.declaration.workspace orelse return error.InvalidArchive;
             var parent =
                 try contracts.decodeOwned(state.Task, a, try source.object(a, manifest.task, null));
             defer parent.deinit();
@@ -372,16 +451,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return selected.object(allocator, ref, limit);
                 }
             }.object;
-            const authorized_bytes = try authorize(.{
-                .allocator = a,
-                .task = parent.value.id,
-                .tenant = parent.value.tenant.bytes,
-                .profile = self.profile.bytes,
-                .application = self.application.image_identity,
-                .resources = parent.value.resources.items,
-                .objects = .validating(source, read),
-            }, request.value.binding.payload);
-            var authorized = try contracts.decodeOwned(workspace.Authorized, a, authorized_bytes);
+            const Access = @import("workspace_access.zig").Operations(Types, Self);
+            var authorized = try Access.authorizeArchivedRead(
+                self,
+                a,
+                parent.value,
+                &manifest,
+                .validating(source, read),
+                saved.value,
+            );
             defer authorized.deinit();
             const command = authorized.value.command;
             if (command != .program or command.program != .inspect) return;
@@ -517,11 +595,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 );
                 defer attempt.deinit();
                 if (attempt.value.operation != .workspace_build) continue;
+                const response = try source.object(a, output, null);
+                if (captured.value.projection == null and !try build_job.decodable(a, response))
+                    continue;
                 try validateCompilerOutput(
                     self,
                     attempt.value.task,
                     try source.object(a, captured.value.request, null),
-                    try source.object(a, output, null),
+                    response,
                 );
             }
         }
@@ -542,11 +623,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .workspace_program => {
                         var saved = try contracts.decodeOwned(workspace.Program, a, bytes);
                         defer saved.deinit();
-                        if (comptime @TypeOf(source) == *storage.Store) {
-                            if (self.checked_workspace_programs.get(
-                                saved.value.artifact.digest,
-                            ) == store(self).integrity_epoch) continue;
-                        }
                         try validateProgramCompiler(self, a, saved.value, source);
                     },
                     .workspace_candidate => {
@@ -557,27 +633,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .workspace_runtime => {
                         var saved = try contracts.decodeOwned(workspace.Runtime, a, bytes);
                         defer saved.deinit();
-                        if (comptime @TypeOf(source) == *storage.Store) {
-                            if (self.checked_workspace_runtimes.get(
-                                try runtimeCompilerFact(
+                        const local = @TypeOf(source) == *storage.Store;
+                        if (comptime local) {
+                            const selection = try Programs.selectionCompilerFact(
+                                a,
+                                saved.value.artifact,
+                                saved.value.validation,
+                            );
+                            const stamp = self.checked_workspace_runtimes.get(selection);
+                            if (store(self).acceptsValidation(stamp)) {
+                                try retainCompilerFact(self, try runtimeCompilerFact(
                                     a,
                                     saved.value.artifact,
                                     saved.value.validation,
-                                ),
-                            ) == store(self).integrity_epoch) continue;
+                                ));
+                                continue;
+                            }
                         }
                         const code = try source.object(a, saved.value.artifact, null);
-                        var admitted =
-                            try kosmos.RuntimeArtifact.init(a, code, saved.value.artifact.digest);
-                        defer admitted.deinit();
+                        const host = try build_job.inspectionHost(a, self.roots.checks());
+                        defer build_job.destroyHost(host);
+                        const digest = saved.value.artifact.digest;
+                        const admitted = try host.admitRuntime(a, code, digest);
+                        defer releaseRuntime(host, admitted);
+                        const declared = try host.runtimeManifest(admitted, a);
+                        defer a.free(declared.text);
                         try validateRuntimeCompiler(
                             self,
                             a,
                             saved.value.artifact,
                             saved.value.validation,
-                            &admitted,
+                            host,
+                            admitted,
+                            declared.lineage != null,
                             source,
                         );
+                        const checker = kosmos.Compiler.checker_identity;
+                        if (!local and declared.guest == null and declared.lineage == null)
+                            try requireSemanticPolicy(self, digest, checker);
                     },
                     else => unreachable,
                 }
