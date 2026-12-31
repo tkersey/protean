@@ -1667,6 +1667,2276 @@ pub const Owner = struct {
     verifier: Verifier,
     stale_holds: u64 = 0,
     selection_failures: u64 = 0,
+
+    pub fn init(
+        a: std.mem.Allocator,
+        namespace: *Namespace,
+        host: *kosmos.Host,
+        io: std.Io,
+        hold: bool,
+    ) !Owner {
+        var self: Owner = .{
+            .allocator = a,
+            .namespace = namespace,
+            .host = host,
+            .io = io,
+            .hold = hold,
+            .session = undefined,
+            .verifier = .init(io),
+        };
+        try io.randomSecure(&self.session);
+        try io.randomSecure(&self.epoch);
+        try self.importPolicies();
+        _ = try self.runnableJobs();
+        try namespace.fences.acquire(namespace, host);
+        return self;
+    }
+
+    pub fn deinit(self: *Owner) !void {
+        defer self.releaseResources();
+        if (self.namespace.store.fenced) {
+            self.namespace.refusals.clear();
+            return;
+        }
+        if (self.arrivals.id != 0) {
+            self.namespace.barrier() catch |err| {
+                self.namespace.store.fence();
+                self.namespace.refusals.clear();
+                return err;
+            };
+            self.namespace.refusals.detach(self);
+        }
+    }
+
+    pub fn abandon(self: *Owner) void {
+        self.deinit() catch |err| {
+            std.log.err("certification settlement failed during cleanup: {s}", .{@errorName(err)});
+        };
+    }
+
+    fn releaseResources(self: *Owner) void {
+        self.discardVerifications();
+        for (&self.programs) |*slot| if (slot.*) |held| {
+            if (held.owned) self.host.releasePrepared(held.prepared) catch |err| {
+                std.log.err("certification program release failed: {s}", .{@errorName(err)});
+            };
+            slot.* = null;
+        };
+        self.namespace.fences.release(self.host);
+    }
+
+    pub fn certifier(self: *Owner) evaluator.Certifier {
+        return self.certifierFor(.work);
+    }
+
+    pub fn certifierFor(self: *Owner, comptime role: request_stage.Role) evaluator.Certifier {
+        const Selector = struct {
+            fn select(
+                context: *anyopaque,
+                subject: Subject,
+                pair: Pair,
+                source: Source,
+            ) anyerror!evaluator.CaptureSelection {
+                const owner: *Owner = @ptrCast(@alignCast(context));
+                errdefer owner.selection_failures +%= 1;
+                return owner.selectAttempt(.of(subject, role), pair, source);
+            }
+        };
+        return .{
+            .context = self,
+            .select = Selector.select,
+            .hold = holdFor,
+            .surrender = surrender,
+            .release = releaseCustody,
+        };
+    }
+
+    fn holdFor(context: *anyopaque, subject: Subject) anyerror!bool {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        return self.currentHold(subject.task);
+    }
+
+    pub fn settleIn(
+        self: *Owner,
+        subject: Subject,
+        revision: u64,
+        settlement: evaluator.Refusal,
+        image: state.Digest,
+    ) !void {
+        try self.settleFor(.of(subject, .work), revision, settlement, image);
+    }
+
+    pub fn settleFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        settlement: evaluator.Refusal,
+        image: state.Digest,
+    ) !void {
+        try self.settleTurn(publisher, revision, settlement, image, .release);
+    }
+
+    fn dropScope(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        settling: bool,
+    ) !?DropScope {
+        return readDropScope(self.allocator, &self.namespace.store, publisher, settling);
+    }
+
+    fn readDropScope(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        publisher: request_stage.Publisher,
+        settling: bool,
+    ) !?DropScope {
+        var root = store.decodedTask(a, publisher.task) catch |err|
+            return if (err == error.UnknownTask) .{} else err;
+        defer root.deinit();
+        const task = root.value;
+        const child = publisher.child orelse return DropScope.forTask(task, settling);
+        const item = child.work;
+        return switch (child.role) {
+            .work => blk: {
+                const Work = @import("workspace_state.zig").Work;
+                var held = try parkRecord(Work, "workspace_work", store, a, item, task.id) orelse
+                    break :blk .{};
+                defer held.deinit();
+                break :blk DropScope.forWork(held.value, settling);
+            },
+            .residual => blk: {
+                const Res = state.ControllerResidual;
+                var held = try parkRecord(
+                    Res,
+                    "controller_residual",
+                    store,
+                    a,
+                    item,
+                    task.id,
+                ) orelse break :blk .{};
+                defer held.deinit();
+                break :blk DropScope.forResidual(held.value, settling);
+            },
+            .boot => bootDropScope(a, store, task, item, settling),
+        };
+    }
+
+    fn bootDropScope(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        task: state.Task,
+        item: state.Digest,
+        settling: bool,
+    ) !?DropScope {
+        const Succ = state.ControllerSuccession;
+        var held = try parkRecord(
+            Succ,
+            "controller_succession",
+            store,
+            a,
+            item,
+            task.id,
+        ) orelse return .{};
+        defer held.deinit();
+        return DropScope.forBoot(task, held.value, settling);
+    }
+
+    pub fn archiveDrops(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        task: state.TaskId,
+    ) ![]state.ArchiveDrop {
+        var drops: std.ArrayList(state.ArchiveDrop) = .empty;
+        errdefer drops.deinit(a);
+        var query = try store.database.prepare(
+            "SELECT id,body FROM certification WHERE kind=? AND substr(id,1,16)=? ORDER BY id",
+            &.{ .{ .integer = @backingInt(Kind.pending_drop) }, .{ .blob = &task } },
+        );
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const publisher = try request_stage.publisherOf(try query.bytes(0));
+            const row = try PendingDrop.decodeRow(try query.bytes(1));
+            const scope = try readDropScope(store.allocator, store, publisher, false) orelse
+                continue;
+            if (!scope.scoped or !row.matches(scope, null)) continue;
+            try drops.append(a, .{
+                .child = publisher.child,
+                .scope = scope,
+                .report = try row.omission(),
+            });
+        }
+        return drops.toOwnedSlice(a);
+    }
+
+    pub fn restoreDrop(self: *Owner, task: state.TaskId, drop: state.ArchiveDrop) !void {
+        const publisher: request_stage.Publisher = .{ .task = task, .child = drop.child };
+        const scope = try self.dropScope(publisher, false) orelse return error.InvalidArchive;
+        if (!scope.scoped or !contracts.eql(scope, drop.scope)) return error.InvalidArchive;
+        try self.stagePendingDropScoped(publisher, drop.report, scope);
+    }
+
+    pub fn stagePendingDropScoped(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+        scope: ?DropScope,
+    ) !void {
+        const held = scope orelse return;
+        const row = PendingDrop.encode(omitted, held) orelse return;
+        const addr = PublisherAddress.of(publisher);
+        try self.put(.pending_drop, addr.slice(), row);
+    }
+
+    pub fn stagePendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+    ) !void {
+        try self.stagePendingDropScoped(publisher, omitted, try self.dropScope(publisher, false));
+    }
+
+    pub fn persistPendingDropScoped(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+        scope: ?DropScope,
+    ) !void {
+        const held = scope orelse return;
+        const row = PendingDrop.encode(omitted, held) orelse return;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const addr = PublisherAddress.of(publisher);
+        try self.put(.pending_drop, addr.slice(), row);
+        try self.namespace.commit("certification.pending-drop");
+    }
+
+    pub fn persistPendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        omitted: evaluator.Omission,
+    ) !void {
+        if (omitted.dropped == null) return;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        const scope = try self.dropScope(publisher, false) orelse return;
+        const row = PendingDrop.encode(omitted, scope) orelse return;
+        const addr = PublisherAddress.of(publisher);
+        try self.put(.pending_drop, addr.slice(), row);
+        try self.namespace.commit("certification.pending-drop");
+    }
+
+    pub fn pendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+    ) !?evaluator.Omission {
+        const addr = PublisherAddress.of(publisher);
+        const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse
+            return null;
+        defer self.allocator.free(raw);
+        const row = try PendingDrop.decodeRow(raw);
+        const cur = try self.dropScope(publisher, false) orelse return null;
+        if (!row.matches(cur, null)) return null;
+        return try row.omission();
+    }
+
+    fn pendingDropSettling(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        outcome: Outcome,
+    ) !?evaluator.Omission {
+        const addr = PublisherAddress.of(publisher);
+        const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse
+            return null;
+        defer self.allocator.free(raw);
+        const row = try PendingDrop.decodeRow(raw);
+        const cur = try self.dropScope(publisher, true) orelse return null;
+        const settling_revision: ?u64 = if (outcome == .publication and
+            (publisher.child == null or publisher.roleOf() != .boot)) revision else null;
+        if (!row.matches(cur, settling_revision)) return null;
+        return try row.omission();
+    }
+
+    pub fn clearPendingDrop(self: *Owner, publisher: request_stage.Publisher) !void {
+        const addr = PublisherAddress.of(publisher);
+        try self.namespace.store.deleteCertification(
+            @backingInt(Kind.pending_drop),
+            addr.slice(),
+        );
+    }
+
+    pub fn persistClearPendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+    ) !void {
+        const addr = PublisherAddress.of(publisher);
+        const raw = try self.body(.pending_drop, addr.slice(), self.allocator) orelse return;
+        self.allocator.free(raw);
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.clearPendingDrop(publisher);
+        try self.namespace.commit("certification.pending-drop-clear");
+    }
+
+    pub fn syncPendingDrop(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        live_dropped: ?evaluator.Omission,
+        recaptured: bool,
+    ) !void {
+        if (live_dropped) |dropped| return self.persistPendingDrop(publisher, dropped);
+        if (recaptured) return self.persistClearPendingDrop(publisher);
+    }
+
+    pub fn restoreOmission(
+        saved_drop: ?evaluator.Omission,
+        resume_omission: ?evaluator.Omission,
+        pending_drop: ?evaluator.Omission,
+    ) ?evaluator.Omission {
+        if (saved_drop) |dropped| return dropped;
+        if (pending_drop) |saved| {
+            if (resume_omission) |base| {
+                var merged = base;
+                merged.dropped = saved.dropped;
+                return merged;
+            }
+            var drop = saved;
+            drop.reason = .unpaired_drop;
+            return drop;
+        }
+        return resume_omission;
+    }
+
+    pub const GuardDivergenceCheck = enum { agreement, mismatch, deferred, incomplete };
+
+    pub fn checkGuardDivergence(
+        self: *Owner,
+        subject: Subject,
+        attempt: evaluator.Attempt,
+        source: evaluator.Source,
+    ) !GuardDivergenceCheck {
+        const replayed = self.foreground(
+            attempt.pair.artifact,
+            source,
+            attempt.record,
+        ) catch |err| return if (deferrable(err)) .deferred else err;
+        const compared = switch (replayed) {
+            .replayed => |result| result,
+            .unreplayable => return .incomplete,
+            .deferred => return .deferred,
+        };
+        const verdict = compared.verdict orelse return .incomplete;
+        if (!matchesAttempt(verdict, attempt.key, attempt.pair)) return .incomplete;
+        return switch (ruling(verdict)) {
+            .agreement => .agreement,
+            .mismatch => mismatch: {
+                try self.reject(attempt.key, attempt.pair, verdict);
+                break :mismatch .mismatch;
+            },
+            .unpaired => unpaired: {
+                try self.persistUnpaired(subject, attempt.key, attempt.pair, verdict);
+                break :unpaired .incomplete;
+            },
+            .incomplete => .incomplete,
+        };
+    }
+
+    pub fn settleTurn(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        settlement: evaluator.Refusal,
+        image: state.Digest,
+        local: request_stage.LocalStage,
+    ) !void {
+        std.debug.assert(self.namespace.store.transaction);
+        const pair = switch (settlement) {
+            inline else => |value| value.pair,
+        };
+        const arrival: Arrival = switch (settlement) {
+            .missing => |omitted| .{ .missing = .{
+                .reason = omitted.reason,
+                .dropped = omitted.dropped,
+            } },
+            .captured => |attempt| .{ .capture = Capture.of(attempt) },
+        };
+        const settled = try self.record(
+            publisher,
+            revision,
+            pair,
+            .unobserved,
+            arrival,
+            image,
+            .refusal,
+            null,
+        );
+        if (settled) |key|
+            try request_stage.settleKey(&self.namespace.store, publisher, key, local);
+    }
+
+    pub fn registerSettlement(
+        self: *Owner,
+        settlement: evaluator.Refusal,
+        source: Source,
+    ) !?ReservedOrigin {
+        if (settlement != .captured) return null;
+        const artifact = settlement.captured.pair.artifact;
+        if (try self.register(artifact, source)) return null;
+        return self.reserveOrigin(artifact, source);
+    }
+
+    pub fn keyIssuer(self: *const Owner) u64 {
+        return AttemptKeys.issuer(self.namespace);
+    }
+
+    pub fn fenced(self: *Owner, pair: Pair) !bool {
+        return Certification.fenced(self.host, pair);
+    }
+
+    fn importPolicies(self: *Owner) !void {
+        const store = &self.namespace.store;
+        const rows = try store.certifications(self.allocator, @backingInt(Kind.policy));
+        defer free(self.allocator, rows);
+        for (rows) |row| try self.rememberHold((try decode(Policy, row)).task);
+    }
+
+    fn rememberHold(self: *Owner, task: state.TaskId) !void {
+        try self.namespace.stageHold(task);
+    }
+
+    pub fn holds(self: *const Owner, task: state.TaskId) bool {
+        return self.hold or self.namespace.hasHold(task);
+    }
+
+    pub fn adoptHold(self: *Owner, task: state.TaskId) !void {
+        try self.put(.policy, &task, Policy{ .task = task });
+        try self.rememberHold(task);
+    }
+
+    pub fn admit(self: *Owner, task: state.TaskId) !void {
+        if (self.hold) try self.adoptHold(task);
+    }
+
+    pub fn pairState(self: *Owner, pair: Pair) !PairState {
+        const code: Code = .of(pair);
+        const bytes = try self.namespace.store.certification(
+            self.allocator,
+            @backingInt(Kind.pair),
+            std.mem.asBytes(&code),
+        ) orelse return .{ .pair = code };
+        defer self.allocator.free(bytes);
+        return PairState.fromRow(bytes);
+    }
+
+    pub fn exportState(self: *Owner) !ExportState {
+        const raw = try self.body(.export_state, ExportState.id, self.allocator) orelse return .{};
+        defer self.allocator.free(raw);
+        const value = try decode(ExportState, raw);
+        if (value.pending < value.committed or value.pending - value.committed > 1)
+            return error.CorruptState;
+        return value;
+    }
+
+    fn countPublication(self: *Owner, artifact: state.Digest) !void {
+        const raw = try self.body(.artifact_usage, &artifact, self.allocator);
+        defer if (raw) |bytes| self.allocator.free(bytes);
+        var usage: ArtifactUsage = if (raw) |bytes| try decode(ArtifactUsage, bytes) else .{
+            .artifact = artifact,
+        };
+        if (!contracts.eql(usage.artifact, artifact)) return error.CorruptState;
+        const interval = (try self.exportState()).pending;
+        if (usage.interval != interval) usage.since = 0;
+        usage.interval = interval;
+        if (usage.sessions == 0 or !contracts.eql(usage.last_session, self.session)) {
+            const db = self.namespace.store.database;
+            try db.exec(
+                "CREATE TEMP TABLE IF NOT EXISTS promotion_sessions(" ++
+                    "session BLOB, artifact BLOB, PRIMARY KEY(session,artifact)) WITHOUT ROWID",
+            );
+            try db.run("INSERT OR IGNORE INTO temp.promotion_sessions VALUES(?,?)", &.{
+                .{ .blob = &self.session }, .{ .blob = &artifact },
+            });
+            usage.sessions = try std.math.add(u64, usage.sessions, try db.changes());
+            usage.last_session = self.session;
+        }
+        usage.publications = try std.math.add(u64, usage.publications, 1);
+        usage.since = try std.math.add(u64, usage.since, 1);
+        try self.put(.artifact_usage, &artifact, usage);
+    }
+
+    fn put(self: *Owner, comptime kind: Kind, id: []const u8, value: anytype) !void {
+        try self.namespace.store.putCertification(@backingInt(kind), id, std.mem.asBytes(&value));
+    }
+
+    fn quiescent(self: *Owner) bool {
+        const store = &self.namespace.store;
+        return !store.transaction and !store.projecting and !store.fenced;
+    }
+
+    pub fn lease(self: *Owner) !Key {
+        return AttemptKeys.take(self.namespace);
+    }
+
+    pub fn now(self: *Owner) u64 {
+        if (self.frozen) |instant| return instant;
+        return instantOf(std.Io.Clock.awake.now(self.io).nanoseconds);
+    }
+
+    fn cpu(self: *Owner) u64 {
+        return instantOf(std.Io.Clock.cpu_thread.now(self.io).nanoseconds);
+    }
+
+    pub fn register(self: *Owner, artifact: state.Digest, source: Source) !bool {
+        if (self.program(artifact, source.image.digest) != null) return true;
+        const slot = (try self.vacantProgram()) orelse return false;
+        self.install(slot, .{
+            .artifact = artifact,
+            .image = source.image,
+            .prepared = try self.host.derive(source.prepared, .core),
+            .owned = true,
+        });
+        return true;
+    }
+
+    pub fn registerResident(self: *Owner, source: Source) !void {
+        const described = try Certification.describePrepared(self.host, source.prepared);
+        if (self.program(described.artifact, source.image.digest) != null) return;
+        const slot = (try self.vacantProgram()) orelse return error.Capacity;
+        self.install(slot, .{
+            .artifact = described.artifact,
+            .image = source.image,
+            .prepared = source.prepared,
+            .owned = false,
+        });
+    }
+
+    fn cached(self: *Owner, artifact: state.Digest, image: state.Digest) ?*const Program {
+        for (&self.programs) |*slot| if (slot.*) |*known| {
+            if (contracts.eql(known.artifact, artifact) and
+                contracts.eql(known.image.digest, image)) return known;
+        };
+        return null;
+    }
+
+    fn program(self: *Owner, artifact: state.Digest, image: state.Digest) ?kosmos.Prepared {
+        const known = self.cached(artifact, image) orelse return null;
+        return known.prepared;
+    }
+
+    fn install(self: *Owner, slot: usize, held: Program) void {
+        std.debug.assert(self.programs[slot] == null);
+        self.programs[slot] = held;
+    }
+
+    fn vacantProgram(self: *Owner) !?usize {
+        for (self.programs, 0..) |slot, index| if (slot == null) return index;
+        const rows = try self.namespace.store.certifications(
+            self.allocator,
+            @backingInt(Kind.job),
+        );
+        defer free(self.allocator, rows);
+        slots: for (&self.programs, 0..) |*slot, index| {
+            const held = slot.*.?;
+            if (!held.owned) continue;
+            for (rows) |row| {
+                const job = try decode(Job, row);
+                if (job.phase == .residual or job.obligation == .adaptive) continue;
+                if (contracts.eql(job.pair.artifact, held.artifact) and
+                    contracts.eql(job.image, held.image.digest)) continue :slots;
+            }
+            try self.host.releasePrepared(held.prepared);
+            slot.* = null;
+            return index;
+        }
+        return null;
+    }
+
+    fn recordOrigin(self: *Owner, artifact: state.Digest, image: state.Digest) !void {
+        const known = self.cached(artifact, image) orelse return;
+        try self.bindOrigin(artifact, .{ .prepared = known.prepared, .image = known.image });
+    }
+
+    pub fn bindOrigin(self: *Owner, artifact: state.Digest, source: Source) !void {
+        const held = try self.reserveOrigin(artifact, source) orelse return;
+        defer held.deinit();
+        try held.bind(self);
+    }
+
+    fn reserveOrigin(self: *Owner, artifact: state.Digest, source: Source) !?ReservedOrigin {
+        const id = Origin.id(artifact, source.image.digest);
+        const store = &self.namespace.store;
+        if (try store.certification(self.allocator, @backingInt(Kind.origin), &id)) |bytes| {
+            self.allocator.free(bytes);
+            return null;
+        }
+        return .{
+            .allocator = self.allocator,
+            .artifact = artifact,
+            .image = source.image,
+            .runtime = if (store.objectReference(artifact, null)) |ref|
+                .{ .stored = ref }
+            else |err| switch (err) {
+                error.MissingArtifact => .{ .encoded = try self.encodeRuntime(source.prepared) },
+                else => return err,
+            },
+        };
+    }
+
+    fn encodeRuntime(self: *Owner, prepared: kosmos.Prepared) ![]u8 {
+        const runtime = try self.host.retainRuntime(prepared);
+        defer self.host.releaseRuntime(runtime) catch |err| {
+            std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
+        };
+        return self.host.encodeRuntime(runtime, self.allocator);
+    }
+
+    pub const Stored = struct { runtime: []u8, image: []u8 };
+
+    pub fn storedOrigin(
+        self: *Owner,
+        a: std.mem.Allocator,
+        artifact: state.Digest,
+        image: state.Digest,
+    ) !?Stored {
+        const id = Origin.id(artifact, image);
+        const encoded = try self.body(.origin, &id, a) orelse return null;
+        defer a.free(encoded);
+        const origin = try decode(Origin, encoded);
+        if (!contracts.eql(origin.runtime, artifact) or !contracts.eql(origin.image, image))
+            return null;
+        const store = &self.namespace.store;
+        const image_ref: state.Reference = .{ .digest = image, .bytes = origin.image_bytes };
+        const code_ref: state.Reference = .{ .digest = artifact, .bytes = origin.runtime_bytes };
+        const image_bytes = store.object(a, image_ref, null) catch |err|
+            return if (err == error.MissingArtifact) null else err;
+        if (!contracts.eql(@import("protean_content").digest(image_bytes), image)) {
+            a.free(image_bytes);
+            return null;
+        }
+        const runtime_bytes = store.object(a, code_ref, null) catch |err| {
+            a.free(image_bytes);
+            return if (err == error.MissingArtifact) null else err;
+        };
+        return .{ .runtime = runtime_bytes, .image = image_bytes };
+    }
+
+    const Resolved = union(enum) { prepared: kosmos.Prepared, unavailable, lost };
+
+    fn unresolved(err: anyerror) anyerror!Resolved {
+        if (retryable(err)) return .unavailable;
+        if (kosmos.Scope.code(err) == error.Busy) return err;
+        return .lost;
+    }
+
+    fn resolve(self: *Owner, job: Job) !Resolved {
+        const artifact = job.pair.artifact;
+        if (self.program(artifact, job.image)) |prepared| return .{ .prepared = prepared };
+        const stored = try self.storedOrigin(self.allocator, artifact, job.image) orelse
+            return .lost;
+        defer self.allocator.free(stored.image);
+        defer self.allocator.free(stored.runtime);
+        const slot = (try self.vacantProgram()) orelse return .unavailable;
+        const runtime = self.host.admitRuntime(self.allocator, stored.runtime, artifact) catch |err|
+            return unresolved(err);
+        defer self.host.releaseRuntime(runtime) catch |err| {
+            std.log.err("certification runtime release failed: {s}", .{@errorName(err)});
+        };
+        const approval = self.host.approval(runtime, self.allocator) catch |err|
+            return unresolved(err);
+        const policy = approval.policy();
+        const prepared =
+            self.host.prepareWithRuntime(self.allocator, stored.image, runtime, policy) catch |err|
+                return unresolved(err);
+        self.install(slot, .{
+            .artifact = artifact,
+            .image = .{ .digest = job.image, .bytes = stored.image.len },
+            .prepared = prepared,
+            .owned = true,
+        });
+        return .{ .prepared = prepared };
+    }
+
+    pub fn retain(self: *Owner, attempt: Attempt) !state.OpenAttempt {
+        return .{
+            .key = attempt.key,
+            .artifact = attempt.pair.artifact,
+            .compiler = attempt.pair.compiler,
+            .code = attempt.pair.code,
+            .record = try self.namespace.store.putObject(attempt.record),
+        };
+    }
+
+    pub fn reopen(self: *Owner, a: std.mem.Allocator, saved: state.OpenAttempt) !Attempt {
+        if (try self.fencedAttempt(saved)) return error.AttemptFenced;
+        const key = saved.key;
+        const pair = retainedPair(saved);
+        const bytes = try self.namespace.store.object(a, saved.record, null);
+        errdefer a.free(bytes);
+        if (!evaluator.matchAttemptRecord(bytes, key, pair)) return error.InvalidArchive;
+        return .{ .key = key, .pair = pair, .record = bytes };
+    }
+
+    pub fn fencedAttempt(self: *Owner, saved: state.OpenAttempt) !bool {
+        return self.fenced(retainedPair(saved));
+    }
+
+    pub fn retireAttempt(self: *Owner, subject: Subject, key: Key) !void {
+        std.debug.assert(self.namespace.store.transaction);
+        try self.namespace.refusals.flush(self.namespace);
+        try self.decide(subject, key);
+    }
+
+    pub fn retireDisplaced(
+        self: *Owner,
+        subject: Subject,
+        prior: []const ?state.OpenAttempt,
+        next: []const ?state.OpenAttempt,
+    ) !void {
+        for (prior) |held| {
+            const attempt = held orelse continue;
+            const kept = for (next) |candidate| {
+                const value = candidate orelse continue;
+                if (contracts.eql(value.key, attempt.key)) break true;
+            } else false;
+            if (!kept) try self.retireAttempt(subject, attempt.key);
+        }
+    }
+
+    fn decide(self: *Owner, subject: Subject, key: Key) !void {
+        if (self.namespace.custody.get(key)) |resident| {
+            if (try self.custodyLive(subject, resident, key)) return;
+        }
+        const chosen = (try self.selection(subject.task)) orelse return;
+        if (!chosen.forSubject(subject) or !contracts.eql(chosen.key, key)) return;
+        if (try self.parked(subject, chosen.key)) return;
+        _ = try self.takeSelection(.of(subject, .work), key, .attempt, .surrender);
+    }
+
+    fn retainedPair(saved: state.OpenAttempt) Pair {
+        return .{ .artifact = saved.artifact, .compiler = saved.compiler, .code = saved.code };
+    }
+
+    fn selectAttempt(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        pair: Pair,
+        source: Source,
+    ) anyerror!evaluator.CaptureSelection {
+        if (try self.fenced(pair)) return .skipped;
+        const value = try self.pairState(pair);
+        const registered = try self.register(pair.artifact, source);
+        if (value.needsPublication() and registered) return self.selectMandatory();
+        const held = try self.currentHold(publisher.task);
+        if (!registered and !held and value.probationary())
+            return .{ .omitted = .no_program_slot };
+        if (held and value.probationary()) return self.selectMandatory();
+        if (try self.adaptiveFor(publisher, pair, value.estimate, self.now())) |key|
+            return .{ .selected = key };
+        if (held) return self.selectMandatory();
+        if (value.probationary()) return .{ .contingent = try self.lease() };
+        return .skipped;
+    }
+
+    fn selectMandatory(self: *Owner) !evaluator.CaptureSelection {
+        return .{ .selected = try self.lease() };
+    }
+
+    fn releaseCustody(context: *anyopaque, key: Key) void {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        _ = self.namespace.custody.remove(key);
+    }
+
+    fn parkRecord(
+        comptime T: type,
+        comptime kind: []const u8,
+        store: *@import("store.zig").Store,
+        a: std.mem.Allocator,
+        id: state.Digest,
+        task: state.TaskId,
+    ) !?@import("protean_contracts").Decoded(T) {
+        const bytes = try store.recordBytes(a, kind, id, task) orelse return null;
+        defer a.free(bytes);
+        return try contracts.decodeOwned(T, a, bytes);
+    }
+
+    fn surrender(context: *anyopaque, subject: Subject, key: Key) !void {
+        const self: *Owner = @ptrCast(@alignCast(context));
+        const custody = &self.namespace.custody;
+        if (!custody.contains(key)) return;
+        const arrivals = &self.namespace.refusals;
+        try arrivals.reserve(self.namespace.allocator);
+        _ = custody.remove(key);
+        arrivals.append(.{ .owner = self, .subject = subject, .key = key });
+        evaluator.observeKey(key, .surrender);
+    }
+
+    pub fn gate(
+        self: *Owner,
+        subject: Subject,
+        used: ?Certified,
+        source: Source,
+        requested: bool,
+        head: ?request_stage.Head,
+    ) !Gate {
+        return self.gateFor(.of(subject, .work), used, source, requested, head);
+    }
+
+    pub fn gateFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        used: ?Certified,
+        source: Source,
+        requested: bool,
+        head: ?request_stage.Head,
+    ) !Gate {
+        const pending = self.foregroundOutcome(publisher, used, source, requested, head);
+        const outcome = pending catch |err| {
+            if (deferrable(err)) return .deferred;
+            return err;
+        };
+        const done = switch (outcome) {
+            .decided => |decided| return decided,
+            .compared => |done| done,
+        };
+        const held = done.held;
+        const verdict = done.verdict orelse return .incomplete;
+        if (!matchesAttempt(verdict, held.key, held.pair)) return .incomplete;
+        return switch (ruling(verdict)) {
+            .agreement => .{ .release = held },
+            .incomplete => .incomplete,
+            .unpaired => unpaired: {
+                try self.keepUnpaired(held, verdict);
+                break :unpaired .incomplete;
+            },
+            .mismatch => mismatch: {
+                try self.reject(held.key, held.pair, verdict);
+                break :mismatch .mismatch;
+            },
+        };
+    }
+
+    fn keepUnpaired(self: *Owner, held: Held, verdict: Verdict) !void {
+        try self.persistUnpaired(held.subject, held.key, held.pair, verdict);
+    }
+
+    fn persistUnpaired(
+        self: *Owner,
+        subject: Subject,
+        key: Id,
+        pair: Pair,
+        verdict: Verdict,
+    ) !void {
+        if (!self.quiescent()) return error.InvalidState;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.namespace.refusals.flush(self.namespace);
+        try self.unpair(subject, key, pair, verdict);
+        try self.namespace.commit("certification.unpaired");
+    }
+
+    fn unpair(self: *Owner, subject: Subject, key: Id, pair: Pair, verdict: Verdict) !void {
+        const witness = witnessOf(verdict);
+        try self.put(.unpaired, &Unpaired.id(subject.task, key), Unpaired{
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .pair = .of(pair),
+            .witness = witness,
+        });
+    }
+
+    pub fn unpaired(self: *Owner, task: state.TaskId, key: Id) !?Unpaired {
+        const id = Unpaired.id(task, key);
+        const bytes = try self.body(.unpaired, &id, self.allocator) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decode(Unpaired, bytes);
+    }
+
+    const Foreground = union(enum) {
+        decided: Gate,
+        compared: struct { held: Held, verdict: ?Verdict },
+    };
+
+    pub fn settledHoldMismatch(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        saved: request_stage.Stage,
+    ) bool {
+        const key = saved.key orelse return false;
+        const requests = &self.namespace.store.request_holds;
+        if (requests.changes.get(publisher)) |change| if (change == null) return false;
+        const held = requests.stages.get(publisher) orelse return false;
+        if (!contracts.eql(held.key, key)) return false;
+        const verdict = held.verdict orelse return false;
+        return ruling(verdict) == .mismatch and
+            matchesAttempt(verdict, key, saved.pair.toPair());
+    }
+
+    fn stagedMismatch(self: *Owner, publisher: request_stage.Publisher) !bool {
+        const store = &self.namespace.store;
+        if (publisher.child == null and !try store.root_stages.contains(store, publisher.task))
+            return false;
+        const raw = try request_stage.bytesFor(self.allocator, store, publisher) orelse
+            return false;
+        defer self.allocator.free(raw);
+        if (request_stage.isMarker(raw))
+            return (try request_stage.markerBlockerOf(raw)) == .certification_mismatch;
+        var decoded = try contracts.decodeBorrowed(RequestStage, self.allocator, raw);
+        defer decoded.deinit();
+        return try self.fenced(decoded.value.pair.toPair()) or
+            self.settledHoldMismatch(publisher, decoded.value);
+    }
+
+    fn foregroundOutcome(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        used: ?Certified,
+        source: Source,
+        requested: bool,
+        head: ?request_stage.Head,
+    ) !Foreground {
+        const subject = publisher.subject();
+        const holding = requested and try self.currentHold(subject.task);
+        if (holding and try self.suspected(subject)) return .{ .decided = .suspect };
+        const certified = used orelse return .{ .decided = try self.baseGate(publisher, holding) };
+        if (try self.fenced(certified.pair)) return .{ .decided = .fenced };
+        if (!holding) return .{ .decided = .{ .release = null } };
+        _ = self.namespace.sealedHead() catch return .{ .decided = if (try self.stagedMismatch(
+            publisher,
+        )) .mismatch else .incomplete };
+        const stage = try self.matchingStage(publisher, certified, source.image.digest, head) orelse
+            return .{ .decided = if (try self.stagedMismatch(publisher))
+                .mismatch
+            else
+                .incomplete };
+        defer self.allocator.free(stage.bytes);
+        if (builtin.is_test) if (self.probe.comparing) |probe| try probe(self, subject, certified);
+        const attempt = stage.attempt;
+        const pending: HoldRun = .{
+            .publisher = publisher,
+            .key = attempt.key,
+            .pair = attempt.pair,
+            .record = @import("protean_content").digest(attempt.record),
+            .binding = stage.binding,
+        };
+        const store = &self.namespace.store;
+        const held = try store.request_holds.reserve(store.allocator, pending);
+        if (held.verdict == null and subject.work == null) {
+            if (self.verifying(subject.task)) return .{ .decided = .deferred };
+            if (self.verifier.asynchronous() and try self.issueHold(pending, source, attempt, held))
+                return .{ .decided = .deferred };
+        }
+        if (held.verdict == null) {
+            const started = self.now();
+            held.waiting = false;
+            held.started = true;
+            const replayed = try self.foreground(attempt.pair.artifact, source, attempt.record);
+            held.wall +|= self.now() -| started;
+            const compared: Compared = switch (replayed) {
+                .replayed => |result| result,
+                .unreplayable => |cost| .{ .verdict = null, .cost = cost },
+                .deferred => |failure| {
+                    held.cost +|= failure.cost;
+                    return failure.err;
+                },
+            };
+            held.cost +|= compared.cost;
+            held.verdict = compared.verdict orelse
+                .{ .incomplete = .{ .key = attempt.key.raw(), .reason = .capture } };
+        }
+        return .{ .compared = .{
+            .held = .{
+                .subject = subject,
+                .key = attempt.key,
+                .pair = attempt.pair,
+                .record = pending.record,
+                .cost = held.cost,
+                .wall = held.wall,
+                .stage = stage.binding,
+            },
+            .verdict = held.verdict,
+        } };
+    }
+
+    fn issueHold(
+        self: *Owner,
+        pending: HoldRun,
+        source: Source,
+        attempt: Attempt,
+        held: *RequestHolds.Progress,
+    ) !bool {
+        const started = self.cpu();
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const artifact = attempt.pair.artifact;
+        const image = source.image.digest;
+        held.waiting = !self.verifier.vacant();
+        if (held.waiting) return true;
+        const stored = try self.storedOrigin(scratch.allocator(), artifact, image) orelse
+            return false;
+        const launched = try self.verifier.start(.{
+            .setup = 0,
+            .issued = std.Io.Clock.awake.now(self.io),
+            .run = .{ .hold = pending },
+        }, self.wholeInput(
+            attempt.key,
+            artifact,
+            stored,
+            attempt.record,
+            held.run,
+        )) orelse {
+            held.waiting = !self.verifier.vacant();
+            return true;
+        };
+        held.started = true;
+        held.run.live = true;
+        launched.ticket.setup = self.cpu() -| started;
+        return true;
+    }
+
+    fn wholeInput(
+        self: *Owner,
+        key: Key,
+        artifact: state.Digest,
+        stored: Stored,
+        captured: []const u8,
+        grant: Replays.Run,
+    ) verification.Input {
+        return .{
+            .replay = .{
+                .key = key,
+                .artifact = artifact,
+                .authorized = @splat(0),
+                .runtime = stored.runtime,
+                .image = stored.image,
+                .record = captured,
+                .cursor = &.{},
+                .fuel = std.math.maxInt(u64),
+                .burn = if (builtin.is_test) self.probe.burn else 0,
+                .measure = replay_seam.measuring(self.observer),
+            },
+            .cpu_us = grant.cpu_us,
+            .stalls = grant.stalls,
+        };
+    }
+
+    pub fn verifying(self: *const Owner, task: state.TaskId) bool {
+        const requests = &self.namespace.store.request_holds;
+        const held = requests.stages.getPtr(.{ .task = task }) orelse return false;
+        return held.run.live or
+            (held.waiting and self.verifier.asynchronous() and !self.verifier.vacant());
+    }
+
+    fn backgroundVacant(self: *const Owner) bool {
+        var background: usize = 0;
+        for (self.verifier.active()) |slot| if (slot) |job| {
+            background += @intFromBool(job.ticket.run != .hold);
+        };
+        return background == 0 and self.verifier.vacant();
+    }
+
+    pub fn serveVerifications(self: *Owner) !bool {
+        const turn = try self.collectVerifications();
+        return turn.progressed or turn.yield_adaptive;
+    }
+
+    pub fn collectVerifications(self: *Owner) !VerificationTurn {
+        var turn: VerificationTurn = .{};
+        if (!self.quiescent()) return turn;
+        while (self.verifier.completed()) |index| {
+            const job = self.verifier.active()[index].?;
+            if (job.ticket.run == .hold) {
+                const pending = job.ticket.run.hold;
+                try self.rejectMismatch(pending.key, pending.pair, job.result.finished.output);
+            }
+            try self.settleRun(job.ticket, job.result);
+            if (job.ticket.run == .adaptive and
+                SliceProgress.of(job.result.finished.output) == .yielded)
+            {
+                turn.yield_adaptive = true;
+            } else turn.progressed = true;
+            self.verifier.release(index);
+        }
+        return turn;
+    }
+
+    pub fn drainVerifications(self: *Owner) !void {
+        self.verifier.join();
+        if (self.namespace.store.fenced) return self.discardVerifications();
+        if (!self.quiescent()) return error.Busy;
+        _ = try self.serveVerifications();
+    }
+
+    pub fn discardVerifications(self: *Owner) void {
+        self.verifier.halt();
+        for (self.verifier.active()) |slot| if (slot) |job| switch (job.ticket.run) {
+            .adaptive => self.namespace.replay_active.vacate(),
+            .probation => |run| self.namespace.replays.release(run.key),
+            .hold => |pending| {
+                const requests = &self.namespace.store.request_holds;
+                if (requests.lookup(pending)) |held|
+                    held.run.live = false;
+            },
+        };
+        self.verifier.discard();
+    }
+
+    fn runCost(self: *Owner, setup: u64, result: verification.Result) u64 {
+        if (builtin.is_test) if (self.probe.cost) |cost| return cost;
+        return setup +| result.thread_cpu +| (result.finished.child_cpu orelse 0);
+    }
+
+    fn settleRun(self: *Owner, ticket: Ticket, result: verification.Result) !void {
+        const finished = result.finished;
+        switch (ticket.run) {
+            .probation => |job| {
+                try self.settleProbation(job, self.runCost(ticket.setup, result), finished);
+            },
+            .adaptive => |run| {
+                try self.settleSlice(run, ticket.setup +| result.thread_cpu, finished);
+            },
+            .hold => |pending| try self.settleHold(
+                pending,
+                self.runCost(ticket.setup, result),
+                instantOf(ticket.issued.durationTo(result.completed_at).nanoseconds),
+                finished,
+            ),
+        }
+    }
+
+    fn settleHold(
+        self: *Owner,
+        pending: HoldRun,
+        cost: u64,
+        elapsed: u64,
+        finished: runner.Finished,
+    ) !void {
+        const requests = &self.namespace.store.request_holds;
+        const held = requests.lookup(pending) orelse {
+            try self.forwardSlice(finished.measured);
+            self.stale_holds += 1;
+            return;
+        };
+        try self.forwardSlice(finished.measured);
+        held.cost +|= cost;
+        held.wall +|= elapsed;
+        const next = held.run.decide(pending.key, pending.pair, finished.output);
+        if (next == .decided) held.verdict = next.decided;
+    }
+
+    fn baseGate(self: *Owner, publisher: request_stage.Publisher, holding: bool) !Gate {
+        const store = &self.namespace.store;
+        if (!holding) return .{ .release = null };
+        if (publisher.child == null and !try store.root_stages.contains(store, publisher.task))
+            return .{ .release = null };
+        const raw = try request_stage.bytesFor(self.allocator, store, publisher) orelse
+            return .{ .release = null };
+        defer self.allocator.free(raw);
+        if (request_stage.isMarker(raw)) {
+            if (try request_stage.markerBlockerOf(raw)) |blocker| {
+                return switch (blocker) {
+                    .certification_mismatch => .mismatch,
+                    .certification_suspect => .suspect,
+                    else => .incomplete,
+                };
+            }
+            return .incomplete;
+        }
+        var decoded = try contracts.decodeBorrowed(RequestStage, self.allocator, raw);
+        defer decoded.deinit();
+        if (try self.fenced(decoded.value.pair.toPair()) or
+            self.settledHoldMismatch(publisher, decoded.value)) return .mismatch;
+        return .incomplete;
+    }
+
+    const StagedAttempt = struct { bytes: []u8, attempt: Attempt, binding: StageBinding };
+
+    fn matchingStage(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        candidate: Certified,
+        image: state.Digest,
+        expected: ?request_stage.Head,
+    ) !?StagedAttempt {
+        const subject = publisher.subject();
+        const head = expected orelse return null;
+        const attempt = candidate.evidence() orelse return null;
+        const a = self.allocator;
+        var owned = try request_stage.bytesFor(a, &self.namespace.store, publisher);
+        defer if (owned) |bytes| a.free(bytes);
+        const raw = owned orelse return null;
+        if (request_stage.isMarker(raw)) return null;
+        var decoded = try contracts.decodeBorrowed(RequestStage, a, raw);
+        defer decoded.deinit();
+        const saved = decoded.value;
+        if (!contracts.eql(saved.task, subject.task) or
+            !contracts.eql(saved.work, subject.work orelse @as(state.Digest, @splat(0))) or
+            saved.revision != head.revision or !contracts.eql(saved.control, head.control) or
+            saved.stale(head.control_revision) or !contracts.eql(saved.image, image) or
+            !contracts.eql(saved.key, @as(?Id, attempt.key)) or
+            !contracts.eql(saved.pair, Code.of(candidate.pair)) or
+            !contracts.eql(candidate.pair, attempt.pair) or
+            !std.mem.eql(u8, saved.record.bytes, attempt.record)) return null;
+        const current = try request_stage.currentRevision(
+            a,
+            &self.namespace.store,
+            publisher,
+            head.revision,
+        ) orelse return null;
+        owned = null;
+        return .{
+            .bytes = raw,
+            .attempt = saved.certified(null).attempt.?,
+            .binding = .{
+                .digest = @import("protean_content").digest(raw),
+                .revision = current,
+                .role = publisher.roleOf(),
+            },
+        };
+    }
+
+    fn foreground(
+        self: *Owner,
+        artifact: state.Digest,
+        source: Source,
+        captured: []const u8,
+    ) !ReplayComparison {
+        if (try self.register(artifact, source))
+            return self.compare(self.program(artifact, source.image.digest).?, captured);
+        const transient = try self.host.derive(source.prepared, .core);
+        defer self.host.releasePrepared(transient) catch |err| {
+            std.log.err("certification program release failed: {s}", .{@errorName(err)});
+        };
+        return self.compare(transient, captured);
+    }
+
+    pub fn checkRelease(
+        self: *Owner,
+        subject: Subject,
+        used: ?Certified,
+        requested: bool,
+        compared: ?Held,
+        image: state.Digest,
+        head: ?request_stage.Head,
+    ) !Gate {
+        return self.checkReleaseFor(.of(subject, .work), used, requested, compared, image, head);
+    }
+
+    pub fn checkReleaseFor(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        used: ?Certified,
+        requested: bool,
+        compared: ?Held,
+        image: state.Digest,
+        head: ?request_stage.Head,
+    ) !Gate {
+        const subject = publisher.subject();
+        if (builtin.is_test) if (self.probe.releasing) |inject| try inject();
+        const holding = requested and try self.currentHold(subject.task);
+        if (holding and try self.suspected(subject)) return .suspect;
+        const candidate = used orelse return self.baseGate(publisher, holding);
+        if (try self.fenced(candidate.pair)) return .fenced;
+        if (compared) |held| {
+            if (!held.authorizes(subject, candidate)) return .incomplete;
+            const stage = try self.matchingStage(publisher, candidate, image, head) orelse
+                return .incomplete;
+            defer self.allocator.free(stage.bytes);
+            if (!contracts.eql(held.stage, stage.binding)) return .incomplete;
+        } else if (holding) return .incomplete;
+        return .{ .release = compared };
+    }
+
+    pub fn currentHold(self: *Owner, task: state.TaskId) !bool {
+        if (self.hold) return true;
+        const stored = try self.namespace.store.certification(
+            self.allocator,
+            @backingInt(Kind.policy),
+            &task,
+        ) orelse return false;
+        defer self.allocator.free(stored);
+        if (!contracts.eql((try decode(Policy, stored)).task, task)) return error.CorruptState;
+        try self.rememberHold(task);
+        return true;
+    }
+
+    fn compare(self: *Owner, prepared: kosmos.Prepared, captured: []const u8) !ReplayComparison {
+        var bytes = captured;
+        var tampered: ?[]u8 = null;
+        defer if (tampered) |copy| self.allocator.free(copy);
+        if (builtin.is_test) if (self.probe.tamper) |change| {
+            const copy = try self.allocator.dupe(u8, captured);
+            tampered = copy;
+            change(copy);
+            bytes = copy;
+        };
+        const started = self.cpu();
+        const allocator = if (builtin.is_test) self.probe.replay_allocator else null;
+        const measure = if (replay_seam.measuring(self.observer)) self.allocator else null;
+        const replayed = Certification.replay(
+            self.host,
+            prepared,
+            allocator orelse self.allocator,
+            bytes,
+            std.math.maxInt(u64),
+            measure,
+        ) catch |err| {
+            const cost = self.measured(started);
+            if (deferrable(err)) return .{ .deferred = .{ .err = err, .cost = cost } };
+            return .{ .unreplayable = cost };
+        };
+        const cost = self.measured(started);
+        if (replayed.measurement) |measurement| {
+            var owned = measurement;
+            defer owned.release(self.allocator);
+            replay_seam.observe(self.observer, .{
+                .binding = owned.binding,
+                .from = 0,
+                .next = owned.next,
+                .end = owned.end,
+                .records = owned.measured(),
+            });
+        }
+        var verdict = replayed.verdict;
+        if (builtin.is_test) if (self.probe.verdict) |change| {
+            if (verdict) |known| verdict = change(known);
+        };
+        return .{ .replayed = .{ .verdict = verdict, .cost = cost } };
+    }
+
+    fn measured(self: *Owner, started: u64) u64 {
+        if (builtin.is_test) if (self.probe.cost) |cost| return cost;
+        return self.cpu() -| started;
+    }
+
+    fn validateMismatch(key: Key, pair: Pair, verdict: Verdict) !void {
+        if (ruling(verdict) != .mismatch or !matchesAttempt(verdict, key, pair))
+            return error.InvalidState;
+    }
+
+    pub fn fenceGuardMismatch(self: *Owner, pair: Pair) !void {
+        if (!self.quiescent()) return error.InvalidState;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.namespace.refusals.flush(self.namespace);
+        var value = try self.pairState(pair);
+        try self.fenceAndCover(&value, .{});
+        try self.namespace.commit("certification.fence");
+    }
+
+    fn reject(self: *Owner, key: Key, pair: Pair, verdict: Verdict) !void {
+        try validateMismatch(key, pair, verdict);
+        if (!self.quiescent()) return error.InvalidState;
+        const store = &self.namespace.store;
+        try store.begin();
+        defer store.rollback();
+        try self.namespace.refusals.flush(self.namespace);
+        var value = try self.pairState(pair);
+        try self.suspect(&value, verdict);
+        try self.namespace.commit("certification.fence");
+    }
+
+    pub fn settle(
+        self: *Owner,
+        subject: Subject,
+        revision: u64,
+        used: ?Certified,
+        source: Source,
+        held: ?Held,
+    ) !void {
+        try self.settlePublication(.of(subject, .work), revision, used, source, held);
+    }
+
+    pub fn settlePublication(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        used: ?Certified,
+        source: Source,
+        held: ?Held,
+    ) !void {
+        try self.namespace.refusals.flush(self.namespace);
+        const certified = used orelse {
+            _ = try self.takeSelection(publisher, null, .publication, .surrender);
+            try self.clearPendingDrop(publisher);
+            var counters = try self.report();
+            counters.base_publications +|= 1;
+            return self.put(.report, Report.id, counters);
+        };
+        if (certified.evidence() != null and !try self.register(certified.pair.artifact, source))
+            try self.bindOrigin(certified.pair.artifact, source);
+        _ = try self.record(
+            publisher,
+            revision,
+            certified.pair,
+            .of(certified.executor),
+            if (certified.evidence()) |attempt|
+                .{ .capture = Capture.of(attempt) }
+            else
+                .{ .missing = .{ .reason = certified.missing, .dropped = certified.dropped } },
+            source.image.digest,
+            .publication,
+            held,
+        );
+    }
+
+    fn resolveArrival(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        outcome: Outcome,
+        arrival: Arrival,
+    ) !Arrival {
+        var resolved = arrival;
+        if (resolved == .missing and resolved.missing.dropped == null) {
+            if (try self.pendingDropSettling(publisher, revision, outcome)) |saved|
+                resolved.missing.dropped = saved.dropped;
+        }
+        try self.clearPendingDrop(publisher);
+        return resolved;
+    }
+
+    fn persistObservation(self: *Owner, task: state.TaskId, pair: Pair) !void {
+        if (!self.namespace.accounts.tasks.contains(task)) return;
+        const held = try self.refreshAccount(task, self.now()) orelse return;
+        if (held.ledger.eligible != 0) try self.putLedger(held.ledger);
+        if (held.streams.getPtr(Code.of(pair))) |stream_value| {
+            try self.putStream(stream_value.row);
+            stream_value.persisted = self.namespace.store.validationStamp();
+        }
+    }
+
+    fn record(
+        self: *Owner,
+        publisher: request_stage.Publisher,
+        revision: u64,
+        pair: Pair,
+        executor: Executor,
+        arrival: Arrival,
+        image: state.Digest,
+        outcome: Outcome,
+        held: ?Held,
+    ) !?Key {
+        const resolved = try self.resolveArrival(publisher, revision, outcome, arrival);
+        const subject = publisher.subject();
+        try self.persistObservation(subject.task, pair);
+        var value = try self.pairState(pair);
+        try value.observe(executor);
+        const probationary = switch (outcome) {
+            .publication => value.needsPublication(),
+            .refusal => value.probationary(),
+        };
+        const capture = if (resolved == .capture) resolved.capture else null;
+        if (capture) |attempt| try self.markSettled(attempt.key);
+        const adaptive_capture = if (capture) |attempt|
+            !probationary and held == null and attempt.record == .retained
+        else
+            false;
+        const selected = try self.takeSelection(
+            publisher,
+            resolved.key(),
+            if (outcome == .publication) .publication else .attempt,
+            if (adaptive_capture) .queue else .surrender,
+        );
+        var queued = false;
+        const first32 = value.advance(outcome);
+        if (outcome == .publication) try self.countPublication(pair.artifact);
+        if (held) |compared| {
+            value.holds += 1;
+            value.hold_nanoseconds +|= compared.cost;
+            value.hold_wall_nanoseconds +|= compared.wall;
+            value.agreements += 1;
+            if (probationary) value.compared(outcome, @intFromBool(first32));
+        } else if (capture) |attempt| {
+            queued = try self.oblige(
+                &value,
+                subject,
+                revision,
+                attempt,
+                image,
+                outcome,
+                probationary,
+                if (adaptive_capture) selected else null,
+            );
+        } else if (probationary or resolved.missing.dropped != null) {
+            const obligation: Obligation = if (probationary) .probation else .adaptive;
+            try self.omitMissing(&value, subject, revision, outcome, obligation, resolved.missing);
+        } else value.unchecked += 1;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value);
+        if (outcome == .publication) {
+            const key: ?Id = if (queued) capture.?.key else null;
+            try self.expose(subject, revision, pair, held != null, key);
+        }
+        return resolved.key();
+    }
+
+    fn markSettled(self: *Owner, key: Key) !void {
+        try self.namespace.settleCustody(key);
+    }
+
+    fn omitMissing(
+        self: *Owner,
+        value: *PairState,
+        subject: Subject,
+        revision: u64,
+        outcome: Outcome,
+        obligation: Obligation,
+        missing: Missing,
+    ) !void {
+        const reason: @FieldType(Overflow, "boundary") = switch (missing.reason) {
+            .no_program_slot => .no_program_slot,
+            .key_lease_unavailable => .key_lease_unavailable,
+            .evidence_unavailable, .unpaired_drop => .evidence_unavailable,
+        };
+        const dropped: ?Capture = if (missing.dropped) |lost| .{
+            .key = lost.key,
+            .pair = value.pair.toPair(),
+            .bytes = lost.bytes,
+            .record = .omitted,
+        } else null;
+        const estimate = value.estimate;
+        try self.omit(value, subject, revision, outcome, obligation, dropped, estimate, reason);
+    }
+
+    fn oblige(
+        self: *Owner,
+        value: *PairState,
+        subject: Subject,
+        revision: u64,
+        attempt: Capture,
+        image: state.Digest,
+        outcome: Outcome,
+        probationary: bool,
+        selected: ?u64,
+    ) !bool {
+        const obligation: Obligation = if (probationary) .probation else .adaptive;
+        const estimate = selected orelse value.estimate;
+        const full = probationary and outcome == .refusal and refusalFull(value.*);
+        if (full) {
+            const boundary: @FieldType(Overflow, "boundary") = .probation_refusal_envelope;
+            try self.omit(
+                value,
+                subject,
+                revision,
+                outcome,
+                obligation,
+                attempt,
+                estimate,
+                boundary,
+            );
+            return false;
+        }
+        const job: Job = .{
+            .key = attempt.key,
+            .pair = .of(attempt.pair),
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .image = image,
+            .ordinal = value.ordinal,
+            .revision = revision,
+            .obligation = obligation,
+            .outcome = outcome,
+            .estimate = estimate,
+            .bytes = attempt.bytes,
+            .queued_at = self.wall(),
+        };
+        if (!probationary and selected == null) {
+            value.unchecked += 1;
+            return false;
+        }
+        return self.queue(value, job, attempt);
+    }
+
+    fn refusalFull(value: PairState) bool {
+        return value.pending_refusals >= refusal_envelope;
+    }
+
+    fn omit(
+        self: *Owner,
+        value: *PairState,
+        subject: Subject,
+        revision: u64,
+        outcome: Outcome,
+        obligation: Obligation,
+        capture: ?Capture,
+        estimate: u64,
+        boundary: @FieldType(Overflow, "boundary"),
+    ) !void {
+        const overflow: Overflow = .{
+            .key = if (capture) |attempt| attempt.key else .{},
+            .pair = value.pair,
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .revision = revision,
+            .ordinal = value.ordinal,
+            .bytes = if (capture) |attempt| attempt.bytes else 0,
+            .estimate = estimate,
+            .obligation = obligation,
+            .outcome = outcome,
+            .boundary = boundary,
+        };
+        try self.put(.overflow, &Overflow.id(value.pair, value.ordinal), overflow);
+        value.overflow += 1;
+        if (obligation == .probation) switch (outcome) {
+            .publication => value.omitted_publications += 1,
+            .refusal => value.omitted_refusals += 1,
+        };
+    }
+
+    fn hasArrival(self: *Owner, job: Job) !bool {
+        if (job.obligation != .adaptive) return false;
+        const raw = try self.body(.adaptive_arrival, &job.task, self.allocator) orelse return false;
+        defer self.allocator.free(raw);
+        if (!contracts.eql(try decode(Id, raw), job.key)) return error.CorruptState;
+        return true;
+    }
+
+    fn creditArrival(self: *Owner, job: Job) !void {
+        try self.transferService(job, .arrive);
+        if (self.namespace.accounts.tasks.getPtr(job.task)) |account_value|
+            account_value.reload_service = job.pair;
+        try self.namespace.store.deleteCertification(@backingInt(Kind.adaptive_arrival), &job.task);
+    }
+
+    fn queue(self: *Owner, value: *PairState, job: Job, attempt: Capture) !bool {
+        const captured = switch (attempt.record) {
+            .retained => |bytes| bytes,
+            .omitted => return error.CorruptState,
+        };
+        const arrival = try self.hasArrival(job);
+        const store = &self.namespace.store;
+        const id = std.mem.asBytes(&job.key);
+        store.putSizedCertification(@backingInt(Kind.evidence), id, captured) catch |err| {
+            if (err != error.RowTooLarge) return err;
+            if (!store.database.inTransaction()) return error.StorageUnavailable;
+            var prior = try store.database.prepare(
+                "SELECT 1 FROM certification WHERE kind=? AND id=?",
+                &.{ .{ .integer = @backingInt(Kind.job) }, .{ .blob = id } },
+            );
+            defer prior.deinit();
+            if (try prior.step() == .row) return error.Constraint;
+            if (job.obligation == .adaptive) try self.forfeit(job.task, job.key);
+            try self.omit(
+                value,
+                job.subject(),
+                job.revision,
+                job.outcome,
+                job.obligation,
+                attempt,
+                job.estimate,
+                .evidence_unavailable,
+            );
+            return false;
+        };
+        if (arrival) try self.creditArrival(job);
+        try self.recordOrigin(job.pair.artifact, job.image);
+        try self.enqueue(value, job);
+        return true;
+    }
+
+    fn report(self: *Owner) !Report {
+        const bytes = try self.body(.report, Report.id, self.allocator) orelse return .{};
+        defer self.allocator.free(bytes);
+        return decode(Report, bytes);
+    }
+
+    fn wall(self: *Owner) u64 {
+        return instantOf(std.Io.Clock.real.now(self.io).nanoseconds);
+    }
+
+    fn exposurePrefix(subject: Subject) [16 + 1 + 32]u8 {
+        return subject.task ++
+            [1]u8{@intFromBool(subject.work != null)} ++
+            (subject.work orelse @as(state.Digest, @splat(0)));
+    }
+
+    fn exposureId(subject: Subject, pair: Pair) [16 + 1 + 32 + @sizeOf(Code)]u8 {
+        const code: Code = .of(pair);
+        return exposurePrefix(subject) ++ std.mem.asBytes(&code).*;
+    }
+
+    fn exposureMatches(value: Exposure, subject: Subject) bool {
+        if (!contracts.eql(value.task, subject.task)) return false;
+        const work_id = if (value.has_work != 0) @as(?state.Digest, value.work) else null;
+        return contracts.eql(work_id, subject.work);
+    }
+
+    pub fn decodeExposure(id: []const u8, raw: []const u8) !Exposure {
+        const value = try decode(Exposure, raw);
+        if (value.has_work > 1 or value.suspect > 1 or
+            (value.has_work == 0 and
+                (value.shared != 0 or !std.mem.allEqual(u8, &value.work, 0))) or
+            value.shared > value.unchecked or value.inherited > value.unchecked or
+            value.unchecked > value.uses) return error.CorruptState;
+        const expected = exposureId(value.subject(), value.pair.toPair());
+        if (!std.mem.eql(u8, id, &expected)) return error.CorruptState;
+        return value;
+    }
+
+    pub fn exposure(self: *Owner, subject: Subject, pair: Pair) !?Exposure {
+        const id = exposureId(subject, pair);
+        const bytes = try self.body(.exposure, &id, self.allocator) orelse return null;
+        defer self.allocator.free(bytes);
+        return try decodeExposure(&id, bytes);
+    }
+
+    fn readWindow(store: *@import("store.zig").Store, id: []const u8) !?ExposureWindow {
+        const kind = @backingInt(Kind.exposure_window);
+        const raw = try store.certification(store.allocator, kind, id) orelse return null;
+        defer store.allocator.free(raw);
+        return try decode(ExposureWindow, raw);
+    }
+
+    fn exposureWindow(self: *Owner, subject: Subject, pair: Pair) !?ExposureWindow {
+        return readWindow(&self.namespace.store, &exposureId(subject, pair));
+    }
+
+    pub const Projection = struct {
+        fixed: Unchecked,
+        shared: u64,
+        replay: ?ExposureWindow.Entry = null,
+    };
+
+    pub fn project(
+        store: *@import("store.zig").Store,
+        value: Exposure,
+        selected: ?Job,
+    ) !Projection {
+        const pair = value.pair.toPair();
+        const id = exposureId(value.subject(), pair);
+        var result = Projection{ .fixed = value.range(), .shared = value.shared };
+        var window = try readWindow(store, &id) orelse return result;
+        if (!contracts.eql(window.range(), result.fixed) or value.shared > window.fixed.count)
+            return error.CorruptState;
+        if (selected) |job| {
+            if (contracts.eql(value.pair, job.pair) and try window.release(job)) {
+                result.replay = .{ .key = job.key, .revision = job.revision };
+                result.fixed = window.range();
+            }
+        }
+        if (value.has_work == 0 or !window.active()) return result;
+        const root = exposureId(.{ .task = value.task }, pair);
+        const other = try readWindow(store, &root) orelse return result;
+        for (window.pending) |entry| {
+            if (entry.key.empty()) continue;
+            if (try other.contains(entry.key, entry.revision)) result.shared +|= 1;
+        }
+        return result;
+    }
+
+    fn storeWindowedExposure(
+        self: *Owner,
+        value: *Exposure,
+        window: ExposureWindow,
+    ) !void {
+        const subject = value.subject();
+        const pair = value.pair.toPair();
+        value.update(window.range());
+        const id = exposureId(subject, pair);
+        if (window.active()) {
+            try self.put(.exposure_window, &id, window);
+        } else try self.namespace.store.deleteCertification(@backingInt(Kind.exposure_window), &id);
+        try self.putExposure(subject, pair, value.*);
+    }
+
+    fn expose(
+        self: *Owner,
+        subject: Subject,
+        revision: u64,
+        pair: Pair,
+        checked: bool,
+        key: ?Id,
+    ) !void {
+        var value = (try self.exposure(subject, pair)) orelse Exposure{
+            .task = subject.task,
+            .has_work = @intFromBool(subject.work != null),
+            .work = subject.work orelse @splat(0),
+            .pair = .of(pair),
+        };
+        value.uses +|= 1;
+        if (checked) return self.putExposure(subject, pair, value);
+        var window = (try self.exposureWindow(subject, pair)) orelse ExposureWindow{
+            .fixed = value.range(),
+        };
+        if (key) |selected| {
+            try window.track(selected, revision);
+        } else window.fixed.add(revision);
+        try self.storeWindowedExposure(&value, window);
+        if (value.suspect == 0 and
+            (try self.fenced(pair) or (try self.pairState(pair)).fenced != 0 or
+                self.namespace.fences.written.count() != 0 or
+                self.namespace.fences.pending.count() != 0))
+        {
+            var buffer: [1]Exposure = undefined;
+            var fresh = std.ArrayList(Exposure).initBuffer(&buffer);
+            fresh.appendAssumeCapacity(value);
+            try self.coverStored(&fresh);
+        }
+    }
+
+    pub fn storedExposures(
+        a: std.mem.Allocator,
+        store: *@import("store.zig").Store,
+        task: ?state.TaskId,
+    ) !std.ArrayList(Exposure) {
+        var query = try store.database.prepare(
+            "SELECT id,body FROM certification WHERE kind=? ORDER BY id",
+            &.{.{ .integer = @backingInt(Kind.exposure) }},
+        );
+        defer query.deinit();
+        var list: std.ArrayList(Exposure) = .empty;
+        errdefer list.deinit(a);
+        while (try query.step() == .row) {
+            const value = try decodeExposure(try query.bytes(0), try query.bytes(1));
+            if (task) |only| if (!contracts.eql(only, value.task)) continue;
+            try list.append(a, value);
+        }
+        return list;
+    }
+
+    fn taskExposures(self: *Owner, task: state.TaskId, requested: ?*const Job) ![]Exposure {
+        const pending: ?Code = if (requested) |job| job.pair else null;
+        const last = task ++ @as([1 + 32 + @sizeOf(Code)]u8, @splat(0xff));
+        const index: Kind = if (pending == null) .exposure else .exposure_window;
+        var query = try self.namespace.store.database.prepare(
+            "SELECT e.body,w.id FROM certification w LEFT JOIN certification e " ++
+                "ON e.id=w.id AND e.kind=? WHERE w.kind=? AND w.id BETWEEN ? AND ?",
+            &.{
+                .{ .integer = @backingInt(Kind.exposure) },
+                .{ .integer = @backingInt(index) },
+                .{ .blob = &task },
+                .{ .blob = &last },
+            },
+        );
+        defer query.deinit();
+        var list: std.ArrayList(Exposure) = .empty;
+        errdefer list.deinit(self.allocator);
+        while (try query.step() == .row) {
+            const id = try query.bytes(1);
+            if (pending) |code| if (!std.mem.endsWith(u8, id, std.mem.asBytes(&code))) continue;
+            if (query.isNull(0)) return error.CorruptState;
+            const value = try decodeExposure(id, try query.bytes(0));
+            if (!contracts.eql(value.task, task)) return error.CorruptState;
+            try list.append(self.allocator, value);
+        }
+        return list.toOwnedSlice(self.allocator);
+    }
+
+    pub fn activateController(
+        self: *Owner,
+        task: state.TaskId,
+        residual: state.Digest,
+        boot: state.Digest,
+    ) !void {
+        const rows = try self.taskExposures(task, null);
+        defer self.allocator.free(rows);
+        const root: Subject = .{ .task = task };
+        const predecessor: Subject = .{ .task = task, .work = residual };
+        const successor: Subject = .{ .task = task, .work = boot };
+        const reciprocal = contracts.eql(residual, boot);
+        for (rows) |value| {
+            if (!value.contributes() or !exposureMatches(value, root)) continue;
+            try self.copyExposure(root, predecessor, value, reciprocal);
+        }
+        for (rows) |value| {
+            if (!value.contributes() or !exposureMatches(value, successor)) continue;
+            try self.copyExposure(successor, root, value, reciprocal);
+        }
+    }
+
+    fn inheritCounts(value: *Exposure, source: Exposure, fixed: u64, common: u64) u64 {
+        const added = if (fixed == std.math.maxInt(u64)) fixed else fixed - common;
+        value.uses +|= source.uses;
+        value.inherited +|= added;
+        if (source.suspect != 0 and value.suspect == 0) {
+            value.suspect = source.suspect;
+            value.witness = source.witness;
+        }
+        return added;
+    }
+
+    fn copyExposure(
+        self: *Owner,
+        from: Subject,
+        to: Subject,
+        source: Exposure,
+        reciprocal: bool,
+    ) !void {
+        const pair = source.pair.toPair();
+        const target = try self.exposure(to, pair);
+        const joined = reciprocal and target != null and target.?.contributes();
+        if (joined and from.work == null) return;
+        const carried = (try self.exposureWindow(from, pair)) orelse ExposureWindow{
+            .fixed = source.range(),
+        };
+        var value = target orelse Exposure{
+            .task = to.task,
+            .has_work = @intFromBool(to.work != null),
+            .work = to.work orelse @splat(0),
+            .pair = source.pair,
+        };
+        var window = (try self.exposureWindow(to, pair)) orelse ExposureWindow{
+            .fixed = value.range(),
+        };
+        const common = if (from.work == null) value.shared else source.shared;
+        const before = window.fixed.count;
+        if (common > before or common > carried.fixed.count) return error.CorruptState;
+        var added = carried.fixed;
+        added.count = inheritCounts(&value, source, added.count, common);
+        window.fixed.include(added);
+        for (carried.pending) |entry| {
+            if (!entry.key.empty()) try window.track(entry.key, entry.revision);
+        }
+        if (to.work != null) value.shared = carried.fixed.count;
+        try self.storeWindowedExposure(&value, window);
+        if (from.work != null) {
+            var child = source;
+            if (joined) {
+                _ = inheritCounts(&child, target.?, before, common);
+                child.shared = window.fixed.count;
+                try self.storeWindowedExposure(&child, window);
+            } else if (child.shared != carried.fixed.count) {
+                child.shared = carried.fixed.count;
+                try self.putExposure(from, pair, child);
+            }
+        }
+    }
+
+    pub fn putExposure(self: *Owner, subject: Subject, pair: Pair, value: Exposure) !void {
+        const id = exposureId(subject, pair);
+        try self.put(.exposure, &id, value);
+        if (value.suspect != 0) try self.put(.suspect, &id, value);
+    }
+
+    pub fn inheritExposure(
+        self: *Owner,
+        subject: Subject,
+        pair: Pair,
+        value: *Exposure,
+        carried: Unchecked,
+        adopted: ?Job,
+    ) !void {
+        var window = (try self.exposureWindow(subject, pair)) orelse ExposureWindow{
+            .fixed = value.range(),
+        };
+        window.fixed.include(carried);
+        if (adopted) |job|
+            try window.track(job.key, job.revision);
+        value.inherited +|= carried.count;
+        try self.storeWindowedExposure(value, window);
+    }
+
+    pub fn releaseExposure(self: *Owner, job: Job, agreed: bool) !void {
+        if (job.outcome != .publication) return;
+        const rows = try self.taskExposures(job.task, &job);
+        defer self.allocator.free(rows);
+        const pair = job.pair.toPair();
+        const root: Subject = .{ .task = job.task };
+        const shared = if (!agreed) blk: {
+            const window = try self.exposureWindow(root, pair) orelse break :blk false;
+            break :blk try window.contains(job.key, job.revision);
+        } else false;
+        for (rows) |*value| {
+            const subject = value.subject();
+            var window = (try self.exposureWindow(subject, pair)) orelse return error.CorruptState;
+            if (!try window.release(job)) continue;
+            if (!agreed) {
+                window.fixed.add(job.revision);
+                if (shared and subject.work != null) value.shared +|= 1;
+            }
+            try self.storeWindowedExposure(value, window);
+        }
+    }
+
+    fn fenceAndCover(self: *Owner, value: *PairState, witness: Witness) !void {
+        try self.fenceRow(value, if (value.fenced != 0) value.witness else witness);
+        try self.coverUncovered();
+    }
+
+    fn coverUncovered(self: *Owner) !void {
+        var candidates = try self.uncovered(self.allocator);
+        defer candidates.deinit(self.allocator);
+        try self.coverStored(&candidates);
+    }
+
+    fn suspect(self: *Owner, value: *PairState, verdict: Verdict) !void {
+        const witness: Witness = switch (verdict) {
+            .mismatch => witnessOf(verdict),
+            else => value.witness,
+        };
+        try self.fenceAndCover(value, witness);
+    }
+
+    fn fenceRow(self: *Owner, value: *PairState, witness: Witness) !void {
+        if (value.fenced == 0)
+            try self.namespace.fences.write(self.namespace.allocator, value.pair.toPair());
+        value.fenced = 1;
+        value.witness = witness;
+        try self.put(.pair, std.mem.asBytes(&value.pair), value.*);
+    }
+
+    fn uncovered(self: *Owner, a: std.mem.Allocator) !std.ArrayList(Exposure) {
+        var list = try storedExposures(a, &self.namespace.store, null);
+        var kept: usize = 0;
+        for (list.items) |value| {
+            if (value.unchecked == 0 or value.suspect != 0) continue;
+            list.items[kept] = value;
+            kept += 1;
+        }
+        list.shrinkRetainingCapacity(kept);
+        return list;
+    }
+
+    fn markCovered(
+        self: *Owner,
+        candidates: *std.ArrayList(Exposure),
+        decider: FenceView,
+        witness: Witness,
+    ) !void {
+        var index: usize = 0;
+        while (index < candidates.items.len) {
+            var exposed = candidates.items[index];
+            const pair = exposed.pair.toPair();
+            if (!try decider.fenced(pair)) {
+                index += 1;
+                continue;
+            }
+            exposed.suspect = 1;
+            exposed.witness = witness;
+            const subject: Subject = .{
+                .task = exposed.task,
+                .work = if (exposed.has_work != 0) exposed.work else null,
+            };
+            try self.putExposure(subject, pair, exposed);
+            _ = candidates.swapRemove(index);
+        }
+    }
+
+    pub const Notice = struct { pair: Pair, witness: Witness };
+
+    pub fn importFence(self: *Owner, pair: Pair, witness: Witness) !void {
+        try self.admitFences(&.{.{ .pair = pair, .witness = witness }});
+    }
+
+    pub fn admitFences(self: *Owner, notice: []const Notice) !void {
+        if (!self.namespace.store.transaction) return error.InvalidState;
+        for (notice) |carried| {
+            var value = try self.pairState(carried.pair);
+            if (value.fenced == 0) try self.fenceRow(&value, carried.witness);
+        }
+        try self.coverUncovered();
+    }
+
+    fn coverStored(self: *Owner, candidates: *std.ArrayList(Exposure)) !void {
+        if (candidates.items.len == 0) return;
+        const staged = try FenceView.init(self);
+        defer staged.deinit();
+        const fenced_pairs = try self.fences(self.allocator);
+        defer self.allocator.free(fenced_pairs);
+        for (fenced_pairs) |value| {
+            try staged.add(value.pair.toPair());
+            try self.markCovered(candidates, staged, value.witness);
+            if (candidates.items.len == 0) return;
+        }
+    }
+
+    pub const Turn = enum { idle, due };
+
+    pub fn jobs(self: *Owner, a: std.mem.Allocator) ![]Job {
+        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.job));
+        defer free(a, rows);
+        const list = try a.alloc(Job, rows.len);
+        errdefer a.free(list);
+        for (rows, list) |row, *value| value.* = try decode(Job, row);
+        return list;
+    }
+
+    pub fn evidence(self: *Owner, a: std.mem.Allocator, key: Id) !?[]u8 {
+        const id = std.mem.asBytes(&key);
+        return self.namespace.store.certification(a, @backingInt(Kind.evidence), id);
+    }
+
+    pub fn pairs(self: *Owner, a: std.mem.Allocator) ![]PairState {
+        const rows = try self.namespace.store.certifications(a, @backingInt(Kind.pair));
+        defer free(a, rows);
+        const list = try a.alloc(PairState, rows.len);
+        errdefer a.free(list);
+        for (rows, list) |row, *value|
+            value.* = try PairState.fromRow(row);
+        return list;
+    }
+
+    pub fn fences(self: *Owner, a: std.mem.Allocator) ![]PairState {
+        const all = try self.pairs(a);
+        defer a.free(all);
+        var list: std.ArrayList(PairState) = .empty;
+        errdefer list.deinit(a);
+        for (all) |value| if (value.fenced != 0) try list.append(a, value);
+        return list.toOwnedSlice(a);
+    }
+
+    pub fn suspects(self: *Owner, a: std.mem.Allocator) ![]Exposure {
+        var list: std.ArrayList(Exposure) = .empty;
+        errdefer list.deinit(a);
+        _ = try self.suspectRows(a, &list, std.math.maxInt(usize));
+        return list.toOwnedSlice(a);
+    }
+
+    fn suspectRows(
+        self: *Owner,
+        a: std.mem.Allocator,
+        samples: ?*std.ArrayList(Exposure),
+        limit: usize,
+    ) !u64 {
+        const store = &self.namespace.store;
+        var query = try store.database.prepare(
+            "SELECT id,body FROM certification WHERE kind=? ORDER BY id",
+            &.{.{ .integer = @backingInt(Kind.suspect) }},
+        );
+        defer query.deinit();
+        var total: u64 = 0;
+        while (try query.step() == .row) {
+            const value = try decodeExposure(try query.bytes(0), try query.bytes(1));
+            if (value.suspect == 0) return error.CorruptState;
+            total += 1;
+            if (samples) |list| if (list.items.len < limit) try list.append(a, value);
+        }
+        return total;
+    }
+
+    pub fn suspected(self: *Owner, subject: Subject) !bool {
+        if (builtin.is_test) if (self.probe.suspect_read_failure) |err| return err;
+        const prefix = exposurePrefix(subject);
+        const first = prefix ++ @as([@sizeOf(Code)]u8, @splat(0));
+        const last = prefix ++ @as([@sizeOf(Code)]u8, @splat(0xff));
+        var query = try self.namespace.store.database.prepare(
+            "SELECT id,body FROM certification WHERE kind=? AND id BETWEEN ? AND ? LIMIT 1",
+            &.{
+                .{ .integer = @backingInt(Kind.suspect) },
+                .{ .blob = &first },
+                .{ .blob = &last },
+            },
+        );
+        defer query.deinit();
+        if (try query.step() != .row) return false;
+        const value = try decodeExposure(try query.bytes(0), try query.bytes(1));
+        if (value.suspect == 0) return error.CorruptState;
+        return true;
+    }
+
+    pub const Samples = struct {
+        fences: std.ArrayList(PairState) = .empty,
+        suspects: std.ArrayList(Exposure) = .empty,
+    };
+
+    pub fn statistics(self: *Owner, a: std.mem.Allocator) !Statistics {
+        return self.summary(a, null);
+    }
+
+    pub fn summary(self: *Owner, a: std.mem.Allocator, samples: ?*Samples) !Statistics {
+        var result: Statistics = .{};
+        if (samples) |out| {
+            out.fences.clearRetainingCapacity();
+            out.suspects.clearRetainingCapacity();
+        }
+        const store = &self.namespace.store;
+        var all = try store.certificationRows(@backingInt(Kind.pair));
+        defer all.deinit();
+        var publications: u128 = 0;
+        while (try all.step() == .row) {
+            const value = try PairState.fromRow(try all.bytes(0));
+            result.pairs += 1;
+            publications += value.publications;
+            inline for (.{
+                "refusals",           "mandatory", "selected",
+                "overflow",           "unchecked", "agreements",
+                "incomplete",         "holds",     "hold_nanoseconds",
+                "replay_nanoseconds", "fenced",
+            }) |name| @field(result, name) +|= @field(value, name);
+            coverage(&result, value);
+            if (samples) |out| if (value.fenced != 0 and out.fences.items.len < report_limit)
+                try out.fences.append(a, value);
+        }
+        var queued = try store.certificationRows(@backingInt(Kind.job));
+        defer queued.deinit();
+        const instant = self.wall();
+        var oldest: u64 = instant;
+        while (try queued.step() == .row) {
+            const job = try decode(Job, try queued.bytes(0));
+            switch (job.phase) {
+                .pending => result.pending += 1,
+                .running => {
+                    const active_run = switch (job.obligation) {
+                        .probation => self.namespace.replays.live(job.key),
+                        .adaptive => self.namespace.replay_active.holds(job.key),
+                    };
+                    if (active_run) result.pending += 1 else result.interrupted += 1;
+                },
+                .residual => result.residual += 1,
+            }
+            if (job.obligation == .probation) result.lost +|= job.lost;
+            result.evidence_retained_bytes +|= job.bytes;
+            if (job.phase != .residual and job.queued_at != 0) oldest = @min(oldest, job.queued_at);
+        }
+        result.oldest_pending_age_nanoseconds = instant -| oldest;
+        const reported = try self.report();
+        result.lost +|= reported.probation_lost;
+        const retained = result.evidence_retained_bytes;
+        result.evidence_high_water_bytes = @max(reported.evidence_high_water, retained);
+        result.base_publications = reported.base_publications;
+        result.publications = reportedCounter(publications);
+        const total = publications + result.base_publications;
+        result.t_share_permille = scaledRatio(publications, total, 1000);
+        try self.rights(&result);
+        const list = if (samples) |out| &out.suspects else null;
+        result.suspects = try self.suspectRows(a, list, report_limit);
+        return result;
+    }
+
+    fn coverage(result: *Statistics, value: PairState) void {
+        result.first32_publications +|= @min(value.publications, probation);
+        result.first32_publications_compared +|= value.first32_publications_compared;
+        result.first32_refusals +|= value.first32_refusals;
+        result.first32_refusals_compared +|= value.first32_refusals_compared;
+        result.probation_publications +|= value.compared_publications +|
+            value.omitted_publications +| value.pending_publications;
+        result.probation_publications_omitted +|= value.omitted_publications;
+        result.probation_publications_compared +|= value.compared_publications;
+        result.probation_refusals +|= value.compared_refusals +|
+            value.omitted_refusals +| value.pending_refusals;
+        result.probation_refusals_omitted +|= value.omitted_refusals;
+        result.probation_refusals_compared +|= value.compared_refusals;
+        result.hold_wall_nanoseconds +|= value.hold_wall_nanoseconds;
+    }
+
+    fn rights(self: *Owner, result: *Statistics) !void {
+        var ledgers = try self.namespace.store.certificationRows(@backingInt(Kind.ledger));
+        defer ledgers.deinit();
+        var earned: u128 = 0;
+        var spent: u128 = 0;
+        while (try ledgers.step() == .row) {
+            const value = try decode(Ledger, try ledgers.bytes(0));
+            earned += value.earned;
+            spent += @as(u128, value.spent) + value.overrun;
+            result.lost +|= value.lost;
+            result.adaptive_opportunities +|= value.opportunities;
+            result.adaptive_selections +|= value.selections;
+            result.unreconciled_reserved_nanoseconds +|= value.reserved;
+            result.overrun_nanoseconds +|= value.overrun;
+        }
+        result.adaptive_earned_nanoseconds = reportedCounter(earned);
+        result.adaptive_spent_nanoseconds = reportedCounter(spent);
+        result.adaptive_rate_permille = scaledRatio(spent, earned, sampling_permille);
+        result.unreconciled_selections = try self.count(.adaptive_selection);
+        result.escrowed_rights = try self.count(.adaptive_transfer);
+    }
 };
 
 fn reportedCounter(total: u128) u64 {
