@@ -17,7 +17,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const observationBlockedAt = Observers.observationBlockedAt;
         const publicationSchedule = Access.publicationSchedule;
         const store = Lifecycle.store;
-        const trialControlReady = Execution.trialControlReady;
+        const queuedTrial = Execution.queuedTrial;
         const validateGuardProgress = Guards.validateGuardProgress;
         const validateGuardSelection = Guards.validateGuardSelection;
         const validateObserverPreparationProgress = Observers.validateObserverPreparationProgress;
@@ -353,6 +353,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return error.InvalidArchive;
                 }
 
+                fn queueTrial(ctx: *@This(), old: state.WorkPublication) !bool {
+                    const queued = queuedTrial(old.control, old.outer_operation != null) orelse
+                        return false;
+                    if (ctx.execution_changed or ctx.item.outer_operation != null or
+                        ctx.item.control_revision -| old.control_revision != 1)
+                        return error.InvalidArchive;
+                    ctx.expected = queued;
+                    return true;
+                }
+
                 fn commandPump(
                     ctx: *@This(),
                     selection: @FieldType(workspace.PublicationCommand, "pump"),
@@ -367,6 +377,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         selection.base_quantum == 0 or
                         selection.base_quantum > 1048576)
                         return error.InvalidArchive;
+                    if (try ctx.queueTrial(before)) return;
                     if (ctx.execution_changed) {
                         ctx.expected.schedule = publicationSchedule(ctx.expected);
                     } else if (ctx.guarded_progress) {
@@ -374,14 +385,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         ctx.expected.schedule =
                             guardSchedule(ctx.item.guard.?, ctx.expected.policy);
-                    } else if (before.outer_operation == null and
-                        trialControlReady(before.control))
-                    {
-                        if (ctx.item.outer_operation != null or ctx.actual.delivery != .ready)
-                            return error.InvalidArchive;
-                        ctx.expected.delivery = .ready;
-                        ctx.expected.schedule = .queued;
-                        ctx.expected.blocker = null;
                     } else {
                         if (ctx.item.outer_operation == null or
                             ctx.actual.delivery != before.control.delivery)
@@ -507,21 +510,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     before: state.WorkPublication,
                     advanced: bool,
                 ) !void {
+                    if (try ctx.queueTrial(before)) return;
                     if (!advanced and ctx.guarded_progress) {
                         if (ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
                         ctx.expected.schedule =
                             guardSchedule(ctx.item.guard.?, ctx.expected.policy);
-                    } else if (!advanced and before.outer_operation == null and
-                        trialControlReady(before.control))
-                    {
-                        if (ctx.item.control_revision -| before.control_revision != 1 or
-                            ctx.item.outer_operation != null or ctx.actual.delivery != .ready)
-                            return error.InvalidArchive;
-                        ctx.expected.delivery = .ready;
-                        ctx.expected.schedule = .queued;
-                        ctx.expected.blocker = null;
                     } else if (advanced) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;

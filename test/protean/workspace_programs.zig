@@ -12437,6 +12437,8 @@ test "delegated model interpretation preserves transient allocation failure" {
 
 const Reconstruction = @import("workspace_sources.zig").Reconstruction;
 const ReconstructionModel = struct {
+    threadlocal var failures: usize = 0;
+
     fn invoke(_: native.Context, _: Reconstruction.Proposal) !Reconstruction.Response {
         return .{ .next = {} };
     }
@@ -12525,6 +12527,10 @@ const ReconstructionModel = struct {
         const expected = try prepare(ctx, payload);
         defer ctx.allocator.free(expected);
         if (!std.mem.eql(u8, prepared, expected)) return error.InvalidProjection;
+        if (ctx.trial != null and failures != 0) {
+            failures -= 1;
+            return error.OutOfMemory;
+        }
         return .{ .reply = try ctx.allocator.dupe(u8, response) };
     }
     fn declaration() native.Declaration {
@@ -13251,6 +13257,16 @@ fn startCapturedCleanupTrial(service: anytype, a: std.mem.Allocator, task: [16]u
         built.observation_json.bytes,
     });
     try std.testing.expectEqual(.observed, built.disposition);
+    return startLiveTrial(service, a, task, built.program.?, .owner_scheduled);
+}
+
+fn startLiveTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    program: contracts.workspace.Ref,
+    continuation: @FieldType(contracts.workspace.Policy, "continuation"),
+) ![32]u8 {
     const input = try reconstructionValue(
         Reconstruction.Types.ControllerInput,
         service,
@@ -13261,9 +13277,9 @@ fn startCapturedCleanupTrial(service: anytype, a: std.mem.Allocator, task: [16]u
     );
     const started = try service.workspaceCommand(a, "captured-cleanup-start", task, .{
         .work = .{ .start = .{
-            .program = built.program.?,
+            .program = program,
             .input = .{ .reference = input },
-            .policy = .{ .continuation = .owner_scheduled, .stop = .terminal },
+            .policy = .{ .continuation = continuation, .stop = .terminal },
             .trial = .{ .synthetic = .{ .responses = .{ .items = &.{} }, .live_inference = true } },
         } },
     });
@@ -13275,6 +13291,111 @@ fn startCapturedCleanupTrial(service: anytype, a: std.mem.Allocator, task: [16]u
         a,
         observed.value.object.get("work").?,
     ));
+}
+
+fn captureExplicitTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !struct { attempt: [32]u8, occurrence: [32]u8 } {
+    for (0..128) |step| {
+        var work = try service.workspaceWork(a, task, id);
+        defer work.deinit();
+        if (work.value.schedule == .parked) {
+            _ = try service.workspaceControl(
+                a,
+                try std.fmt.allocPrint(a, "trial-dispatch-{d}", .{step}),
+                task,
+                id,
+                work.value.execution_revision,
+                work.value.control_revision,
+                .advance,
+            );
+            continue;
+        }
+        const next = try service.pump(a);
+        if (next != .work) continue;
+        try std.testing.expectEqualDeep(id, next.work.subject_work.?);
+        try std.testing.expect(next.work.entry.declaration.inference);
+        try service.acquire(a, next.work, try contracts.encodeOwned(
+            Reconstruction.Response,
+            a,
+            .{ .next = {} },
+        ));
+        return .{ .attempt = next.work.attempt, .occurrence = next.work.occurrence };
+    }
+    return error.TrialDidNotDispatch;
+}
+
+fn retryExplicitTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    program: contracts.workspace.Ref,
+) !void {
+    try service.park(a);
+    errdefer if (service.work) |work| support.expectCleanup(service.notSent(a, work));
+    const id = try startLiveTrial(service, a, task, program, .explicit_only);
+    const call = try captureExplicitTrial(service, a, task, id);
+    const oid = call.occurrence;
+    const fixture = .{ .namespace = service.namespace, .task = task };
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const pending = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
+    try std.testing.expectEqualDeep(call.attempt, pending.state.captured.id);
+    var captured = try service.workspaceWork(a, task, id);
+    defer captured.deinit();
+    const revision = captured.value.execution_revision;
+    ReconstructionModel.failures = 2;
+    defer ReconstructionModel.failures = 0;
+    for (0..3) |step| {
+        for (0..16) |_| {
+            try std.testing.expect(try service.pump(a) != .work);
+            var current = try service.workspaceWork(a, task, id);
+            defer current.deinit();
+            if (current.value.schedule == .parked) break;
+        } else return error.TrialDidNotPark;
+        var parked = try service.workspaceWork(a, task, id);
+        defer parked.deinit();
+        try std.testing.expectEqualDeep(oid, parked.value.current_occurrence.?);
+        try std.testing.expectEqual(revision, parked.value.execution_revision);
+        try std.testing.expectEqual(.explicit_only, parked.value.policy.continuation);
+        const saved = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
+        if (step == 2) {
+            try std.testing.expectEqual(.settled_reply, std.meta.activeTag(saved.state));
+            try std.testing.expectEqualDeep(call.attempt, saved.state.settled_reply.attempt);
+            try std.testing.expect(parked.value.blocker == null);
+            break;
+        }
+        try std.testing.expectEqualDeep(pending, saved);
+        try std.testing.expectEqual(.unavailable_environment, parked.value.blocker.?);
+        const expected: contracts.workspace.Expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = parked.value.execution_revision,
+            .control_revision = parked.value.control_revision,
+        };
+        const command: contracts.workspace.Command = .{
+            .work = if (step == 0) .{ .advance = expected } else .{ .pump = .{
+                .expected = expected,
+                .base_quantum = 1,
+            } },
+        };
+        const key = if (step == 0) "trial-retry-advance" else "trial-retry-pump";
+        const retried = try service.workspaceCommand(a, key, task, command);
+        try std.testing.expectEqual(.observed, retried.disposition);
+        var queued = try service.workspaceWork(a, task, id);
+        defer queued.deinit();
+        try std.testing.expectEqual(.queued, queued.value.schedule);
+        try std.testing.expectEqual(revision, queued.value.execution_revision);
+        try std.testing.expectEqual(expected.control_revision + 1, queued.value.control_revision);
+        const active = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
+        try std.testing.expectEqualDeep(pending, active);
+        try service.validateWorkspace(a, task);
+    }
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    try std.testing.expectEqual(1, parent.value.inference_attempts);
+    try service.validateWorkspace(a, task);
 }
 
 fn parkCapturedCleanupTrial(
@@ -14280,7 +14401,12 @@ pub const ReconstructionCase = enum {
     operator_failure,
     operator_failure_plain,
     operator_cancel,
+    trial_retry,
 };
+
+test "WORK-C03 explicit trial retries captured inference" {
+    try reconstructionContinuity(null, .trial_retry);
+}
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
     try reconstructionContinuity(null, .round_trip);
@@ -19953,6 +20079,12 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
         0,
         a_ref,
         service_owner.source_owner.*.original_source.*,
+    );
+    if (service_owner.scenario.* == .trial_retry) return retryExplicitTrial(
+        &service_owner.service.*,
+        service_owner.scratch.*,
+        task,
+        a_ref,
     );
     try reconstructionProgramsOwner(.{
         .task = &task,

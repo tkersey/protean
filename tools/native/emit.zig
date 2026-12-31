@@ -184,8 +184,10 @@ fn emitProgram(
         .objective = compilation.objective,
     } });
     defer compiled.deinit();
-    const image = try compiled.encode(a);
-    return .{ .image = image };
+    const image = compiled.image();
+    const output = try a.alloc(u8, try horos.data.program_image.encodedLength(image));
+    errdefer a.free(output);
+    return .{ .image = try horos.data.program_image.encode(compiler, image, output) };
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -218,7 +220,7 @@ pub fn write(comptime definition: type, comptime types: type, init: std.process.
     const a = arena.allocator();
     const emitted = try emitProgram(definition, init.gpa, a, compilation);
     const image = emitted.image;
-    var compiled = try horos.data.program_image.decode(a, image);
+    var compiled = try horos.data.program_image.decode(init.gpa, image);
     defer compiled.deinit();
     const capabilities = try capabilityMetadata(definition.capabilities, a, compiled.program);
     const resources = try resourceMetadata(definition, a);

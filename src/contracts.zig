@@ -122,6 +122,7 @@ fn Equality(comptime T: type) type {
         }
 
         fn variant(a: T, b: T) bool {
+            @setEvalBranchQuota(comptime fieldQuota(@typeInfo(T).@"union".field_types.len));
             if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
             return switch (a) {
                 inline else => |value, tag| Equality(@TypeOf(value)).compare(

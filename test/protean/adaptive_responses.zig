@@ -458,7 +458,7 @@ fn Fixture(comptime P: type) type {
                 .directory = temporary.dir,
                 .ns = if (namespace) |*ns| ns else null,
             };
-            try state.initialize();
+            try state.initialize(.api_key_json);
             try state.checkInitial();
             state.retained_objects = objects.items.items.len;
             for (0..128) |turn| {
@@ -505,7 +505,8 @@ fn Fixture(comptime P: type) type {
                 "108da51cb912abf586ce48db30046f02098fd25570116208e3dec0d0dc8973d2",
                 "7a37c855db4eb9979457a5d36201cea9edfd4d54260d6a758bf0a264f7058ff7",
             };
-            fn initialize(self: *Scaling) !void {
+            fn initialize(self: *Scaling, route: contracts.ResponsesRoute) !void {
+                const stream = route == .chatgpt_plan_sse;
                 self.catalog = try self.objects.add(
                     self.a,
                     try contracts.encodeOwned(
@@ -518,21 +519,24 @@ fn Fixture(comptime P: type) type {
                     .id = .{ .bytes = "analysis" },
                     .model = .{ .bytes = "fixture-model-a" },
                     .reasoning_mode = .standard,
-                    .reasoning_context = .current_turn,
+                    .reasoning_context = if (stream) .auto else .current_turn,
                     .efforts = .{ .items = &.{ .medium, .high } },
-                    .effort_update = true,
-                    .explicit_cache = true,
+                    .effort_update = !stream,
+                    .explicit_cache = !stream,
                     .additional_tools = true,
-                    .cache_diagnostics = true,
+                    .cache_diagnostics = !stream,
                     .opaque_family = .{ .bytes = "fixture-a" },
-                    .max_output_tokens = 4096,
+                    .max_output_tokens = if (stream) null else 4096,
                     .request_bytes = 4 * 1024 * 1024,
                     .response_bytes = 4096,
                     .timeout_ms = 1000,
                 };
                 const policy: P.AdaptivePolicy = .{
                     .schema = .{ .bytes = P.adaptive_policy_identity },
-                    .endpoint = .{ .bytes = "https://example.test/v1/responses" },
+                    .endpoint = .{ .bytes = if (stream)
+                        native.responses.route.endpoint
+                    else
+                        "https://example.test/v1/responses" },
                     .audience = .{ .bytes = "fixture" },
                     .profiles = .{ .items = &.{inference} },
                     .catalog = self.catalog,
@@ -540,6 +544,13 @@ fn Fixture(comptime P: type) type {
                     .permitted_tools = .{ true, true },
                 };
                 var frozen = native.json.object();
+                if (stream) {
+                    const wire = try native.values.toJson(contracts.ResponsesContract, self.a, .{
+                        .route = route,
+                        .binding = @as([32]u8, @splat(1)),
+                    });
+                    try native.json.put(self.a, &frozen, "responses", wire);
+                }
                 try native.json.put(
                     self.a,
                     &frozen,
@@ -561,6 +572,8 @@ fn Fixture(comptime P: type) type {
                 };
                 try initial.initialRequest(self.catalog, inference);
                 self.request = initial.request;
+                self.request.invocation.response_policy.stream = stream;
+                self.request.invocation.parameters.max_output_tokens = inference.max_output_tokens;
             }
             fn checkInitial(self: *Scaling) !void {
                 try std.testing.expectEqualStrings(
@@ -609,7 +622,8 @@ fn Fixture(comptime P: type) type {
                     try self.state.a.dupe(u8, self.prepared),
                 );
                 self.call_id = try std.fmt.allocPrint(self.state.a, "probe-{d}", .{self.turn});
-                const body = try std.fmt.allocPrint(
+                const stream = self.state.request.invocation.response_policy.stream;
+                const body = if (stream) try self.streamingBody() else try std.fmt.allocPrint(
                     self.ctx.allocator,
                     "{{\"status\":\"completed\",\"error\":null,\"output\":[{{\"type\":\"r" ++
                         "easoning\",\"summary\":[],\"encrypted_content\":\"opaque\"}},{{\"typ" ++
@@ -625,9 +639,22 @@ fn Fixture(comptime P: type) type {
                         .identity_encoding = true,
                         .request_id = null,
                         .body = .{ .bytes = body },
+                        .format = if (stream) .sse else .json,
+                        .media_type = if (stream) .{ .bytes = "text/event-stream" } else null,
                     },
                 );
                 _ = try self.state.objects.add(self.state.a, try self.state.a.dupe(u8, self.raw));
+            }
+            fn streamingBody(self: *ScalingTurn) ![]const u8 {
+                return std.fmt.allocPrint(self.ctx.allocator,
+                    \\data: {{"type":"response.output_item.done","output_index":0,"item":{{"type":"reasoning","summary":[],"encrypted_content":"opaque"}}}}
+                    \\
+                    \\data: {{"type":"response.output_item.done","output_index":1,"item":{{"type":"function_call","status":"completed","call_id":"{s}","name":"finish","arguments":"{{\"value\":1}}"}}}}
+                    \\
+                    \\data: {{"type":"response.completed","response":{{"id":"resp_1","status":"completed","error":null,"output":[{{"type":"reasoning"}},{{"type":"function_call"}}]}}}}
+                    \\
+                    \\
+                , .{self.call_id});
             }
             fn project(self: *ScalingTurn) !void {
                 const before_interpret = self.state.objects.reads;
@@ -2693,6 +2720,11 @@ const TransientFailure = struct {
 };
 
 test "adaptive interpretation retries transient allocation failures" {
+    try checkInterpretationRetry(.chatgpt_plan_sse);
+    try checkInterpretationRetry(.api_key_json);
+}
+
+fn checkInterpretationRetry(route: contracts.ResponsesRoute) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2705,7 +2737,7 @@ test "adaptive interpretation retries transient allocation failures" {
         .path = "",
         .directory = std.Io.Dir.cwd(),
     };
-    try fixture.initialize();
+    try fixture.initialize(route);
     var turn: F.ScalingTurn = .{ .state = &fixture, .turn = 0, .ctx = fixture.ctx };
     try turn.prepareCapture();
     var count: TransientFailure = .{ .backing = a };
@@ -2728,7 +2760,7 @@ test "adaptive interpretation retries transient allocation failures" {
         if (observed) |projection| {
             try std.testing.expectEqualDeep(expected, projection);
         } else |err| {
-            if (err != error.OutOfMemory and err != error.WriteFailed) return err;
+            try std.testing.expectEqual(error.OutOfMemory, err);
             const retry = try F.Adapter.interpret(ctx, turn.encoded, turn.prepared, turn.raw);
             try std.testing.expectEqualDeep(expected, retry);
         }
@@ -2748,7 +2780,7 @@ test "retained captures preserve frozen response limits and failure precedence" 
         .path = "",
         .directory = std.Io.Dir.cwd(),
     };
-    try fixture.initialize();
+    try fixture.initialize(.api_key_json);
     const body = try a.alloc(u8, 4097);
     @memset(body, ' ');
     const complete = "{\"status\":\"completed\",\"error\":null,\"output\":[]}";

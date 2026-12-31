@@ -732,6 +732,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     current.value.request_object,
                     pending.request_object,
                 )) return error.InvalidArchive;
+                if (pending.state == .captured and !occurrence.retainsCapture(
+                    current.value.state,
+                    pending.state.captured.id,
+                )) return error.InvalidArchive;
                 // A settled observation must name the same acquired evidence;
                 // later admission may change only its enclosing state tag.
                 const acquired: ?occurrence.Acquired = switch (pending.state) {

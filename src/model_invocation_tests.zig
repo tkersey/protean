@@ -146,6 +146,20 @@ test "question answer equality follows the active tag and borrowed text" {
     try std.testing.expect(!contracts.eql(left, .{ null, .{ .invalid = .malformed } }));
 }
 
+test "contract equality compares wide answer variants" {
+    const Answer = comptime blk: {
+        const types: [1024]type = @splat(u8);
+        const Row = @Tuple(&types);
+        const names = @typeInfo(Row).@"struct".field_names;
+        @setEvalBranchQuota(2 * types.len);
+        break :blk @Union(.auto, std.meta.FieldEnum(Row), names, &types, &@splat(.{}));
+    };
+    const last: Answer = .{ .@"1023" = 7 };
+    try std.testing.expect(contracts.eql(last, last));
+    try std.testing.expect(!contracts.eql(last, .{ .@"1023" = 8 }));
+    try std.testing.expect(!contracts.eql(last, .{ .@"0" = 7 }));
+}
+
 test "model effect is ordinary and a typed question requires no executable tool" {
     const Question = invocation.Question(i64, "answer", "Answer the integer question.", limits);
     var builder = horos.source.Builder.init(std.testing.allocator);

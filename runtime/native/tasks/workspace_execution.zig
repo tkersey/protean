@@ -1003,11 +1003,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .pump = command },
             );
         }
-        pub fn trialControlReady(value: workspace.ControlObservation) bool {
-            return value.trial and
-                !value.port and
-                (value.cancellation == null or value.cancellation_applied) and
-                (value.delivery == .ready or value.delivery == .not_sent);
+        pub fn queuedTrial(
+            before: workspace.ControlObservation,
+            has_outer: bool,
+        ) ?workspace.ControlObservation {
+            if (!before.trial or before.port or has_outer) return null;
+            if (before.cancellation != null and !before.cancellation_applied) return null;
+            var after = before;
+            switch (before.delivery orelse return null) {
+                .ready, .not_sent => after.delivery = .ready,
+                .captured => if (before.schedule != .parked) return null,
+                else => return null,
+            }
+            after.schedule = .queued;
+            after.blocker = null;
+            return after;
         }
         pub fn queueControllerTrial(
             self: *Self,
@@ -1023,20 +1033,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
             defer pending.deinit();
-            if (!trialControlReady(workspace.ControlObservation.from(.{
+            const before = workspace.ControlObservation.from(.{
                 .work = initial,
                 .occurrence = pending.value,
-            }))) return null;
+            });
+            const after = queuedTrial(before, initial.outer_operation != null) orelse return null;
             try requireCustody(self, a, parent.id, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             var value = initial;
             value.control_revision = try std.math.add(u64, value.control_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            value.schedule = .queued;
-            value.blocker = null;
+            value.schedule = after.schedule;
+            value.blocker = after.blocker;
             try store(self).begin();
             defer store(self).rollback();
-            if (pending.value.state == .not_sent) try store(self).putRecord(
+            if (before.delivery != after.delivery) try store(self).putRecord(
                 occurrence.Occurrence,
                 "occurrence",
                 id,
