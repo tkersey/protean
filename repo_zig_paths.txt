@@ -163,6 +163,8 @@ src/workspace_contracts.zig
 test/authoring_tests.zig
 test/consumers/adaptive/build.zig
 test/consumers/adaptive/entry.zig
+test/consumers/adaptive/ordinary.zig
+test/consumers/adaptive/ordinary_types.zig
 test/consumers/adaptive/package_surface.zig
 test/protean/adaptive_controls.zig
 test/protean/adaptive_recovery.zig

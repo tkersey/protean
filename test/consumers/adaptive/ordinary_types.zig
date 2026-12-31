@@ -1,0 +1,12 @@
+pub const application_id = "ordinary";
+pub const application_version = "1";
+pub const input_schema_id = "ordinary.input.v1";
+pub const output_schema_id = "ordinary.output.v1";
+pub const failure_schema_id = "ordinary.failure.v1";
+pub const answer_schema_id = "ordinary.answer.v1";
+pub const message_schema_id = "ordinary.message.v1";
+pub const Input = u32;
+pub const Output = u32;
+pub const Failure = void;
+pub const Answer = void;
+pub const Message = void;

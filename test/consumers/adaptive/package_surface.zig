@@ -20,3 +20,17 @@ comptime {
 }
 
 test "exported package retains only supported adaptive entry points" {}
+
+pub const contracts = protean.contracts;
+pub const system = protean.system;
+pub const Context = protean.Context;
+
+pub fn compileObserved(
+    allocator: @import("std").mem.Allocator,
+    comptime System: type,
+    options: protean.CompileOptions,
+) !@import("horos").source.Compiled {
+    if (options.horos_options.contract != .semantic) return error.LostContract;
+    if (options.horos_options.objective != .size) return error.LostObjective;
+    return protean.compileObserved(allocator, System, options);
+}
