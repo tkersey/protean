@@ -5579,15 +5579,6 @@ fn stageBoundaryFixture(fixture: *FairSchedulingFixture) !u64 {
     return generation + 1;
 }
 
-fn stageAfterEagerCut(fixture: *FairSchedulingFixture, previous: u64) !bool {
-    const sealed = try fixture.namespace.sealedHead();
-    if (sealed.head.generation == previous) return false;
-    try std.testing.expectEqual(previous + 1, sealed.head.generation);
-    // Eager cuts seal immediately. A separate pending write must still block observers.
-    _ = try stageBoundaryFixture(fixture);
-    return true;
-}
-
 test "public session seals outward reads before notification cursors and keeps views private" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
@@ -5667,9 +5658,8 @@ test "public session seals an expired subscription before reporting its range" {
     const id = reply.object.get("subscription_id").?.string;
     namespace.event_history_generation = namespace.store.head.generation;
     for (0..16) |_| {
-        const previous = namespace.store.head.generation;
         try std.testing.expectEqual(.progressed, try session.advance(a));
-        if (try stageAfterEagerCut(&fixture, previous)) break;
+        if (namespace.store.batch != null) break;
     } else return error.NoStagedEvent;
     const staged = (try service.task(a, task)).value;
     try std.testing.expect(staged.event_high > before);
@@ -5718,7 +5708,7 @@ test "public session rounds a positive sub-millisecond idle wait up to a millise
     try std.testing.expectEqual(std.math.maxInt(c_int), wait(.fromSeconds(1 << 40)));
 }
 
-test "public session keeps advancing after a peer seals a pending write between cuts" {
+test "public session keeps advancing after a peer opens on a staged quantum" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssetsWith(GeneratedQuantaApplication);
@@ -5730,9 +5720,8 @@ test "public session keeps advancing after a peer seals a pending write between 
     defer expectCleanup(session.deinit());
     const task = (try fixture.service.submit(a, "peer-quantum", 896)).receipt.task;
     for (0..16) |_| {
-        const previous = namespace.store.head.generation;
         try std.testing.expectEqual(.progressed, try session.advance(a));
-        if (try stageAfterEagerCut(&fixture, previous)) break;
+        if (namespace.store.batch != null) break;
     } else return error.NoStagedEvent;
     const generation = namespace.store.head.generation;
     var staged = try fixture.service.task(a, task);
@@ -5769,7 +5758,7 @@ test "public session keeps advancing after a peer seals a pending write between 
     return error.MissingSuccessor;
 }
 
-test "public session seals each pure quantum cut, dispatch and capture" {
+test "public session batches pure quantum cuts up to the dispatch boundary" {
     var fixture: FairSchedulingFixture = .{};
     defer fixture.deinit();
     try fixture.initAssetsWith(GeneratedQuantaApplication);
@@ -5787,23 +5776,20 @@ test "public session seals each pure quantum cut, dispatch and capture" {
         defer saved.deinit();
         if (saved.value.outcome_kind == .progressed) {
             if (first == null) first = saved.value.execution_revision;
-            const sealed = try fixture.namespace.sealedHead();
-            const expected = base + saved.value.execution_revision;
-            try std.testing.expectEqual(expected, sealed.head.generation);
+            try std.testing.expectEqual(base, fixture.namespace.store.head.generation);
         }
     } else return error.DispatchNotReached;
     try session.idleWait(.fromMilliseconds(5000));
     try std.testing.expect(session.slots[0].worker.?.finished());
     const store = &fixture.namespace.store;
+    try std.testing.expectEqual(base + 1, store.sealed_generation.?);
     var saved = try fixture.service.task(fixture.frame, admitted.receipt.task);
     defer saved.deinit();
     try std.testing.expect(saved.value.execution_revision > (first orelse return error.MissingCut));
-    const dispatch = base + saved.value.execution_revision + 1;
-    try std.testing.expectEqual(dispatch, store.sealed_generation.?);
     try std.testing.expectEqual(.completed, try session.collect(fixture.frame, false));
-    try std.testing.expectEqual(dispatch + 1, store.sealed_generation.?);
+    try std.testing.expect(store.sealed_generation == null);
     try session.idleWait(.fromMilliseconds(0));
-    try std.testing.expectEqual(dispatch + 1, store.sealed_generation.?);
+    try std.testing.expectEqual(base + 2, store.sealed_generation.?);
 }
 
 test "public session owns worker lifetime across retryable publication failure" {
@@ -6534,9 +6520,8 @@ test "public session holds an authorized send until staged work seals" {
     const task = try SendHandoff.start(&fixture, &session, &probe);
     _ = try fixture.service.submit(fixture.frame, "independent-question", 2);
     for (0..16) |_| {
-        const previous = fixture.namespace.store.head.generation;
         try std.testing.expect(try fixture.service.pump(fixture.frame) == .progressed);
-        if (try stageAfterEagerCut(&fixture, previous)) break;
+        if (fixture.namespace.store.batch != null) break;
     } else return error.PeerDidNotStage;
     try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
     const worker = session.slots[0].worker.?;
@@ -6567,9 +6552,8 @@ fn progressWithSend(waiting: bool) !void {
     const peer = (try fixture.service.submit(a, "pure-peer", input)).receipt.task;
     const store = &fixture.namespace.store;
     for (0..16) |_| {
-        const previous = store.head.generation;
         try std.testing.expectEqual(.progressed, try session.tick(a));
-        if (try stageAfterEagerCut(&fixture, previous)) break;
+        if (store.batch != null) break;
     } else return error.PeerDidNotStage;
     const base = store.head.generation;
     var before = try fixture.service.task(a, peer);
@@ -6592,7 +6576,8 @@ fn progressWithSend(waiting: bool) !void {
         after.value.execution_revision,
     );
     if (!waiting) {
-        try std.testing.expectEqual(base + 1, (try fixture.namespace.sealedHead()).head.generation);
+        try std.testing.expectEqual(base, store.head.generation);
+        try std.testing.expectError(error.Unsealed, fixture.namespace.sealedHead());
         try session.barrier();
         probe.proceed.set(fixture.io);
     }
@@ -11484,7 +11469,12 @@ const ReceiptLookupHarness = struct {
                 expected_error,
                 h.service.acquire(h.frame, work.selected.?, work.acquired.?),
             ),
-            .settlement => try std.testing.expectError(expected_error, h.service.pump(h.frame)),
+            .settlement => if (fault == .write) {
+                try std.testing.expectError(expected_error, h.service.pump(h.frame));
+            } else {
+                try std.testing.expectEqual(.progressed, try h.service.pump(h.frame));
+                try std.testing.expectError(expected_error, h.namespace.barrier());
+            },
         }
         try std.testing.expect(h.service.attempts.idle());
     }

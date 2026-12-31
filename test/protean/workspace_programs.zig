@@ -8733,15 +8733,13 @@ fn workerValidationReuse(fixture: anytype) !void {
     const derived = prepared.derived;
     const captured = try captureSemanticSuccess(service, fixture.a, task, true);
     const store = &fixture.namespace.store;
-    const sealed = try fixture.namespace.sealedHead();
-    try std.testing.expectEqual(store.contentStamp(), store.validationStamp());
+    try std.testing.expect(store.batch != null);
+    try std.testing.expect(store.validationStamp() != store.contentStamp());
     try fixture.namespace.barrier();
-    try std.testing.expectEqual(sealed, try fixture.namespace.sealedHead());
     try store.begin();
     {
         defer store.rollback();
         _ = try store.putObject("unrelated rolled-back write");
-        try std.testing.expect(store.validationStamp() != store.contentStamp());
     }
     const runtime = try acquireValidatedRuntime(service, a, captured);
     try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);

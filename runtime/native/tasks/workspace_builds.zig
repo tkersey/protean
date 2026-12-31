@@ -120,7 +120,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 _ = try db.change(pending.binding(initial.id), .{
                     .authorization = initial.event_high,
                 });
-                try self.namespace.commit("workspace.authorization");
+                try self.namespace.stage("workspace.authorization");
             }
             if (workspaceCompiles(command.value.command))
                 return dispatchWorkspaceBuild(self, a, initial, pending, entry, command.value);
