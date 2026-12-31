@@ -1,6 +1,7 @@
 //! Independent execution witnesses for the source-record transport. Algorithms
 //! are authored records; no build-time result or native callback is supplied.
 const support = @import("workspace_test_support.zig");
+const History = @import("lifecycle_history.zig");
 const std = @import("std");
 const horos = @import("horos");
 const data = @import("horos_data");
@@ -127,21 +128,17 @@ test "BUILD-S02 pure slices execute captured raw computation through native cons
     var built = try native.program_construction.build(a, text, null, &diagnostic);
     defer built.deinit();
     try std.testing.expectEqual(.complete, diagnostic.phase);
-    var prepared = try kosmos.Prepared.init(a, built.image);
-    defer prepared.deinit();
+    var program = try kosmos_invocation.Program.init(a, built.image);
+    defer program.deinit();
     const input = try contracts.encodeOwned(void, a, {});
     defer a.free(input);
-    var session = try kosmos.Session.start(a, &prepared, input);
+    var session = try kosmos_invocation.Execution.start(&program, a, input);
     defer session.deinit();
-    while (true) switch (try session.run(8)) { // tiger: event-loop
+    while (true) switch (try session.run(8)) { // tiger: event-loop -- run to completion
         .progressed => {},
-        .yielded => try session.resumeYield(),
+        .yielded => session.resumeYield(),
         .completed => |value| {
-            var result = try contracts.decodeOwned(
-                struct { u64, u64 },
-                a,
-                try session.bytes(&value),
-            );
+            var result = try contracts.decodeOwned(struct { u64, u64 }, a, value);
             defer result.deinit();
             try std.testing.expectEqual(@as(u64, 11), result.value[0]);
             try std.testing.expectEqual(@as(u64, 29), result.value[1]);
@@ -215,7 +212,7 @@ test "BUILD-S03 exposures preserve raw constructor captures and reject wrapper r
 }
 
 fn expectExposedRawPair(a: std.mem.Allocator, image: []const u8) !void {
-    var suspended = try kosmos.invocation.invoke(
+    var suspended = try kosmos_invocation.invoke(
         a,
         .{ .image = image, .instance = .{ .initial_args = &.{} } },
     );
@@ -237,7 +234,7 @@ fn expectExposedRawPair(a: std.mem.Allocator, image: []const u8) !void {
         .{ .request_identity = request.value.request_identity, .value = &.{} },
     );
     defer a.free(reply);
-    var completed = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var completed = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = suspended.record.requested.state.?,
     }, .control = .{ .reply = reply } });
     defer completed.deinit();
@@ -454,6 +451,15 @@ fn generatedConsumer(
     return error.ConsumerConstructionLimit;
 }
 
+fn recordSteps(
+    a: std.mem.Allocator,
+    steps: []const source.relation.Step,
+) ![]source.relation.RecordStep {
+    const records = try a.alloc(source.relation.RecordStep, steps.len);
+    for (steps, records) |step, *record| record.* = try source.relation.encodeRecordStep(a, step);
+    return records;
+}
+
 fn consumerBuild(text: []const u8, derived: bool) contracts.workspace.Command {
     return .{ .program = .{ .build = .{
         .source = .{ .json_text = .{ .bytes = text } },
@@ -521,6 +527,7 @@ fn runConsumerProgram(
         const operation = try std.fmt.allocPrint(a, "{s}-{any}", .{ label, first });
         defer a.free(operation);
         const observation = native.testing.digest_observation;
+        if (observed != null) service.namespace.store.object_cache.clear();
         observation.watch(if (observed) |image| &.{image} else &.{});
         defer observation.watch(&.{});
         const started = try service.workspaceStart(a, operation, task, try nativeIdentity(
@@ -834,15 +841,15 @@ fn exerciseConsumerPrograms(
     );
     try std.testing.expectEqual(.observed, original.disposition);
     try inspectConsumerProgram(a, service, task, original.program.?, module, "consumer-inspect");
-    var generated = try generatedConsumer(a, module, try consumerSite(a, module));
+    var generated = try source.consumer.compose(a, module, try consumerSite(a, module), .{});
     defer generated.deinit();
-    try std.testing.expectEqual(@as(usize, 2), generated.value.steps.len);
+    try std.testing.expectEqual(@as(usize, 2), generated.steps.len);
     const document: native.source_records.DerivationDocument = .{
         .version = 1,
         .predecessor = try source.relation.identity(module),
         .original = module,
-        .candidate = generated.value.selected,
-        .steps = generated.value.steps,
+        .candidate = generated.module,
+        .steps = try recordSteps(generated.arena.allocator(), generated.steps),
     };
     const text = try native.source_records.encodeRecord(@TypeOf(document), a, document);
     defer a.free(text);
@@ -850,7 +857,7 @@ fn exerciseConsumerPrograms(
     try failConsumerPublication(a, service, task, command);
     const built = try service.workspaceCommand(a, "consumer-derived", task, command);
     try std.testing.expectEqual(.observed, built.disposition);
-    try std.testing.expect(!std.meta.eql(original.program, built.program));
+    try std.testing.expect(!contracts.eql(original.program, built.program));
     try inspectConsumerProgram(
         a,
         service,
@@ -950,20 +957,20 @@ test "BUILD-CONSUMER generated finite composition publishes a new program and re
 
 fn execute(
     a: std.mem.Allocator,
-    prepared: *kosmos.Prepared,
+    program: *const kosmos_invocation.Program,
     input: []const u8,
     expected: u64,
 ) !u64 {
-    var session = try kosmos.Session.start(a, prepared, input);
+    var session = try kosmos_invocation.Execution.start(program, a, input);
     defer session.deinit();
     var quanta: u64 = 0;
-    while (true) { // tiger: event-loop
+    while (true) { // tiger: event-loop -- run to completion
         quanta += 1;
         switch (try session.run(8)) {
             .progressed => {},
-            .yielded => try session.resumeYield(),
+            .yielded => session.resumeYield(),
             .completed => |value| {
-                var result = try contracts.decodeOwned(u64, a, try session.bytes(&value));
+                var result = try contracts.decodeOwned(u64, a, value);
                 defer result.deinit();
                 try std.testing.expectEqual(expected, result.value);
                 return quanta;
@@ -979,7 +986,7 @@ test "BUILD-01 concrete native execution reuses novel GCD source on independent 
     defer builder.deinit();
     var built = try compile(a, &builder, try gcd(&builder));
     defer built.deinit();
-    var prepared = try kosmos.Prepared.init(a, built.image);
+    var prepared = try kosmos_invocation.Program.init(a, built.image);
     defer prepared.deinit();
     for ([_]struct { x: u64, y: u64, expected: u64 }{
         .{ .x = 1071, .y = 462, .expected = 21 },
@@ -999,7 +1006,7 @@ test "BUILD-02 concrete native execution traverses recursive structured input ov
     defer builder.deinit();
     var built = try compile(a, &builder, try listLength(&builder));
     defer built.deinit();
-    var prepared = try kosmos.Prepared.init(a, built.image);
+    var prepared = try kosmos_invocation.Program.init(a, built.image);
     defer prepared.deinit();
     for ([_]usize{ 0, 3, 32 }) |length| {
         const input = try a.alloc(u8, length * 9 + 1);
@@ -3504,28 +3511,105 @@ fn retainedWorkDisposalProgress(
     });
 }
 
+fn startPendingPort(fixture: anytype, task: [16]u8, comptime cleanup: bool) !native.workspace.Work {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const name = if (cleanup) "natural-port" else "ordinary-port";
+    var builder = source.Builder.init(a);
+    defer builder.deinit();
+    const program = if (cleanup)
+        try @import("workspace_sources.zig").requestingDisposal(&builder)
+    else
+        try inputPort(&builder, false);
+    const encoded = try native.source_records.encode(a, program);
+    const built = try service.workspaceCommand(a, name ++ "-build", task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{
+                .effect = 0,
+                .class = if (cleanup) .observation else .input,
+            }} },
+        } },
+    });
+    try std.testing.expectEqual(.observed, built.disposition);
+    const id = try nativeIdentity(built.program.?);
+    const started = try service.workspaceStart(a, name ++ "-start", task, id, &.{}, .{});
+    const work = started.receipt.workspace.?;
+    if (cleanup) try controlWork(service, a, task, work, .advance, "finish-body");
+    const pending = (try service.workspaceWork(a, task, work)).value;
+    try std.testing.expect(pending.current_port != null and pending.cancellation == null);
+    return pending;
+}
+
+fn cancelPendingPorts(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const task = (try service.submit(a, "port-parent", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const cancel: native.workspace.Command = .{ .cancel = .{ .bytes = "stop" } };
+    const ordinary = try startPendingPort(fixture, task, false);
+    try controlWork(service, a, task, ordinary.id, cancel, "cancel-ordinary");
+    const retired = try trialOccurrence(service, a, task, ordinary.current_occurrence.?);
+    try std.testing.expect(retired.state == .admitted and retired.state.admitted == .cancelled);
+    const cleanup = try startPendingPort(fixture, task, true);
+    try controlWork(service, a, task, cleanup.id, cancel, "cancel-natural");
+    _ = try service.requestCancel(a, "stop-parent", task, "stop");
+    const held = (try service.workspaceWork(a, task, cleanup.id)).value;
+    try std.testing.expect(held.cancellation != null and !held.cancellation_applied);
+    try std.testing.expectEqualDeep(cleanup.checkpoint, held.checkpoint);
+    try std.testing.expectEqualDeep(cleanup.current_occurrence, held.current_occurrence);
+    try std.testing.expectEqualDeep(cleanup.current_port, held.current_port);
+    const view = try service.workspaceCommand(a, "inspect-natural", task, .{
+        .work = .{ .inspect = .{ .work = try workspaceRef(a, .work, held.id) } },
+    });
+    var reported = try native.json.parse(a, view.observation_json.bytes, .{});
+    defer reported.deinit();
+    try std.testing.expect(reported.value.object.get("port_accepts_command").?.bool);
+    try retainedWorkDisposalReply(fixture, a, held);
+    const original = cleanup.current_occurrence.?;
+    const settled = try trialOccurrence(service, a, task, original);
+    try std.testing.expect(settled.state == .settled_reply);
+    for (0..32) |_| {
+        const current = (try service.workspaceWork(a, task, cleanup.id)).value;
+        if (current.terminal()) {
+            try std.testing.expectEqual(.cancelled, current.outcome_kind);
+            const consumed = try trialOccurrence(service, a, task, original);
+            try std.testing.expect(consumed.state == .admitted);
+            try std.testing.expect(consumed.state.admitted == .reply);
+            try std.testing.expectEqualDeep(
+                settled.state.settled_reply,
+                consumed.state.admitted.reply,
+            );
+            return service.validateWorkspace(a, task);
+        }
+        try std.testing.expect(try service.pump(a) != .work);
+    }
+    return error.UnfinishedPortCleanup;
+}
+
 fn retainedWorkDisposalReply(
     fixture: anytype,
     scratch: std.mem.Allocator,
-    subject: anytype,
-    current: anytype,
-    ref: anytype,
+    current: native.workspace.Work,
 ) !void {
     var port = try contracts.decodeOwned(
         native.workspace.Port,
         scratch,
-        try fixture.namespace.*.store.object(scratch, ref, null),
+        try fixture.namespace.*.store.object(scratch, current.current_port.?, null),
     );
     defer port.deinit();
     _ = try fixture.service.*.workspaceInteract(
         scratch,
         "disposal-answer",
-        subject.parent.receipt.task,
+        current.task,
         .{
             .expected = .{
-                .work = try workspaceRef(scratch, .work, subject.disposal_id),
-                .execution_revision = current.*.value.execution_revision,
-                .control_revision = current.*.value.control_revision,
+                .work = try workspaceRef(scratch, .work, current.id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
             },
             .port = try workspaceRef(scratch, .port, port.value.id),
             .generation = port.value.generation,
@@ -3566,7 +3650,8 @@ fn retainedWorkStorageFence(fixture: anytype, scratch: std.mem.Allocator, subjec
             .advance,
         ),
     );
-    try std.testing.expect(fixture.namespace.*.store.fenced and fixture.service.*.active != null);
+    try std.testing.expect(fixture.namespace.*.store.fenced and
+        fixture.service.*.residents.active != null);
     try std.testing.expectError(error.StorageUnavailable, fixture.service.*.pump(scratch));
     try fixture.namespace.*.store.database.exec("PRAGMA query_only=OFF;");
 }
@@ -3680,6 +3765,12 @@ const ContextApplication = struct {
     fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
         var command = try contracts.decodeOwned(ContextTypes.Input, ctx.allocator, bytes);
         defer command.deinit();
+        if (command.value == .program and command.value.program == .build) {
+            const root = ctx.root_workspace_request orelse return error.Unauthorized;
+            const submitted = try ctx.object(root.input, std.math.maxInt(usize));
+            defer ctx.allocator.free(submitted);
+            try std.testing.expectEqualSlices(u8, bytes, submitted);
+        }
         // This fixture's compiled application accepts the command as its root
         // input. The production adapter authenticates a captured model action.
         return contracts.encodeOwned(native.workspace.Authorized, ctx.allocator, .{
@@ -3841,7 +3932,7 @@ fn expectDeriveCaptureOwnerBound(
     try std.testing.expect(input.value == .derive and input.value.derive.basis == .controller);
     const response = try store.object(a, captured.value.response.?, null);
     defer a.free(response);
-    var output = try contracts.decodeOwned(native.testing.workspace_build.Output, a, response);
+    var output = try native.testing.workspace_build.decodeOutput(a, response);
     defer output.deinit();
     try std.testing.expect(output.value == .rejected);
     const attempt_bytes = (try store.recordBytes(a, "attempt", attempt, task)).?;
@@ -3993,21 +4084,9 @@ fn startDeriveDispatchWork(
     work_id: [32]u8,
 ) !void {
     {
-        const WorkIdentity = struct {
-            var assigned = false;
-            fn random(_: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
-                if (!assigned and buffer.len == 32) {
-                    @memset(buffer, 73);
-                    assigned = true;
-                } else try std.testing.io.randomSecure(buffer);
-            }
-        };
-        WorkIdentity.assigned = false;
-        const original = service.io;
-        defer service.io = original;
-        var vtable = original.vtable.*;
-        vtable.randomSecure = WorkIdentity.random;
-        service.io.vtable = &vtable;
+        const original = service.work_identity_probe;
+        defer service.work_identity_probe = original;
+        service.work_identity_probe = work_id;
         const started = try service.workspaceStart(
             a,
             "work-derive-source-start",
@@ -4118,7 +4197,7 @@ fn observeDeriveDispatch(
         );
         const worker = try native.testing.Worker.init(allocator, service.io);
         defer support.expectCleanup(worker.deinit(allocator));
-        try worker.start(step.work, service.profile.authority, null);
+        try worker.start(step.work, service, null);
         try advanceDeriveDispatchSource(service, a, task, work_id, worker, step);
         const captured = (try contracts.decodeOwned(
             native.testing.state.Capture,
@@ -4288,14 +4367,29 @@ fn captureSemanticSuccess(
     task: native.testing.state.TaskId,
     validation: bool,
 ) !native.testing.state.Capture {
+    return captureSemanticKept(service, a, task, validation, null);
+}
+
+const KeptInput = struct { allocator: std.mem.Allocator, bytes: *[]const u8 };
+
+fn captureSemanticKept(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    validation: bool,
+    kept: ?KeptInput,
+) !native.testing.state.Capture {
     for (0..64) |_| {
-        const step = try service.pump(a);
+        var turn = std.heap.ArenaAllocator.init(a);
+        defer turn.deinit();
+        const step = try service.pump(turn.allocator());
         if (step != .work) continue;
         try std.testing.expectEqual(.workspace_build, step.work.operation);
         try std.testing.expectEqualDeep(task, step.work.task);
         const worker = try native.testing.Worker.init(a, service.io);
         defer support.expectCleanup(worker.deinit(a));
-        try worker.start(step.work, service.profile.authority, null);
+        if (kept) |input| input.bytes.* = try input.allocator.dupe(u8, step.work.prepared.?);
+        try worker.start(step.work, service, null);
         while (!worker.finished()) try service.io.sleep(.fromMilliseconds(1), .awake);
         try worker.join();
         try service.completeWork(a, step.work, worker.result.?);
@@ -4309,7 +4403,7 @@ fn captureSemanticSuccess(
         try std.testing.expectEqual(.complete, captured.value.disposition);
         const response = try store.object(a, captured.value.response.?, null);
         defer a.free(response);
-        var output = try contracts.decodeOwned(native.testing.workspace_build.Output, a, response);
+        var output = try native.testing.workspace_build.decodeOutput(a, response);
         defer output.deinit();
         if (output.value == .rejected)
             std.debug.print("semantic capture rejected: {s}\n", .{
@@ -4333,6 +4427,8 @@ fn expectSemanticCaptureSettled(
     a: std.mem.Allocator,
     captured: native.testing.state.Capture,
     cancellation: bool,
+    code: [32]u8,
+    approved: ?native.tasks.SemanticPolicy,
 ) !contracts.Decoded(contracts.workspace.Reply) {
     const store = &service.namespace.store;
     var acquired = false;
@@ -4351,10 +4447,13 @@ fn expectSemanticCaptureSettled(
         defer pending.deinit();
         if (pending.value.state == .settled_reply) {
             try std.testing.expect(!consumed);
+            try std.testing.expectEqualDeep(code, service.runtime_cache.latest().?.identity);
+            try std.testing.expectEqual(@as(u64, 1), service.execution_runtime_admissions);
             if (!acquired and !cancellation) try expectSemanticActivationDenied(
                 service,
                 a,
                 captured,
+                approved,
             );
             acquired = true;
             try std.testing.expectEqualDeep(
@@ -4392,10 +4491,63 @@ fn expectSemanticCaptureSettled(
     return contracts.decodeOwned(contracts.workspace.Reply, a, result.value.value);
 }
 
+fn coldSemanticCode(
+    service: anytype,
+    a: std.mem.Allocator,
+    captured: native.testing.state.Capture,
+    approved: ?native.tasks.SemanticPolicy,
+) ![32]u8 {
+    try std.testing.expect(service.runtime_cache.count == 0);
+    const store = &service.namespace.store;
+    const request = try store.object(a, captured.request, null);
+    defer a.free(request);
+    var input = try contracts.decodeOwned(native.testing.workspace_build.Input, a, request);
+    defer input.deinit();
+    if (input.value == .validate) {
+        const reference = input.value.validate.candidate_ref;
+        var retained = try service.workspaceCandidate(a, captured.task, reference.digest);
+        retained.deinit();
+        const previous = service.profile.semantic_construction;
+        service.profile.semantic_construction = approved;
+        defer service.profile.semantic_construction = previous;
+        try inspectWithoutExecutionSlot(service, a, captured.task, reference);
+        try std.testing.expectEqual(@as(u64, 0), service.execution_runtime_admissions);
+        try std.testing.expect(service.runtime_cache.count == 0);
+        return native.testing.digest(input.value.validate.candidate.bytes);
+    }
+    const response = try store.object(a, captured.response.?, null);
+    defer a.free(response);
+    var output = try native.testing.workspace_build.decodeOutput(a, response);
+    defer output.deinit();
+    return native.testing.digest(output.value.derived.artifact.bytes);
+}
+
+fn inspectWithoutExecutionSlot(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    reference: native.testing.state.Reference,
+) !void {
+    const host = service.roots.host();
+    const occupied = (try kosmos.Diagnostics.census(host)).runtime;
+    var slots: [native.evaluator.host_capacities.runtime]kosmos.RuntimeArtifact = undefined;
+    var initialized: usize = 0;
+    defer for (slots[0..initialized]) |slot| support.expectCleanup(host.releaseRuntime(slot));
+    for (slots[0 .. slots.len - occupied]) |*slot| {
+        slot.* = try service.roots.retainRuntime();
+        initialized += 1;
+    }
+    try std.testing.expectError(error.RegistryFull, service.roots.retainRuntime());
+    var candidate = try service.workspaceCandidate(a, task, reference.digest);
+    defer candidate.deinit();
+    try std.testing.expectEqualDeep(reference, candidate.value.artifact);
+}
+
 fn expectSemanticActivationDenied(
     service: anytype,
     a: std.mem.Allocator,
     captured: native.testing.state.Capture,
+    approved: ?native.tasks.SemanticPolicy,
 ) !void {
     var phase: []const u8 = "decode capture";
     errdefer std.debug.print("semantic activation failed at {s}\n", .{phase});
@@ -4407,11 +4559,12 @@ fn expectSemanticActivationDenied(
     try std.testing.expect(input.value == .validate);
     const selected = input.value.validate;
     phase = "fresh validation";
-    const denied = try service.workspaceCommand(a, "revoked-validate", captured.task, .{
+    const validate: contracts.workspace.Command = .{
         .program = .{ .validate = .{
             .candidate = try workspaceRef(a, .candidate, selected.candidate_ref.digest),
         } },
-    });
+    };
+    const denied = try service.workspaceCommand(a, "revoked-validate", captured.task, validate);
     const validation_denied = std.mem.indexOf(
         u8,
         denied.observation_json.bytes,
@@ -4421,9 +4574,7 @@ fn expectSemanticActivationDenied(
         std.debug.print("revoked validation: {s}\n", .{denied.observation_json.bytes});
     try std.testing.expectEqual(.rejected, denied.disposition);
     try std.testing.expect(validation_denied);
-    phase = "runtime input";
-    var candidate = try service.workspaceCandidate(a, captured.task, selected.candidate_ref.digest);
-    defer candidate.deinit();
+    const runtime = try validatedSelection(service, a, captured.task, selected);
     var program = try service.workspaceProgram(a, captured.task, selected.program);
     defer program.deinit();
     const input_json = try native.json.canonical(
@@ -4444,11 +4595,7 @@ fn expectSemanticActivationDenied(
                 .json_text = .{ .bytes = input_json },
             } },
             .policy = .{},
-            .runtime = .{ .selected = try workspaceRef(
-                a,
-                .runtime,
-                candidate.value.description.code.digest,
-            ) },
+            .runtime = .{ .selected = runtime },
         } },
     });
     const runtime_denied = std.mem.indexOf(
@@ -4460,6 +4607,60 @@ fn expectSemanticActivationDenied(
         std.debug.print("revoked runtime start: {s}\n", .{start.observation_json.bytes});
     try std.testing.expectEqual(.rejected, start.disposition);
     try std.testing.expect(runtime_denied);
+    const previous = service.profile.semantic_construction;
+    service.profile.semantic_construction = approved;
+    defer service.profile.semantic_construction = previous;
+    try expectRecoveredRuntimeValidation(service, a, captured.task, runtime);
+    try expectWarmSemanticCommand(service, a, captured.task, "warm-validate", validate, runtime);
+}
+
+fn expectRecoveredRuntimeValidation(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    runtime: contracts.workspace.Ref,
+) !void {
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    const inspected = try service.workspaceCommand(a, "inspect-recovered-runtime", task, .{
+        .program = .{ .inspect = .{ .target = .{ .program = runtime }, .page = .{} } },
+    });
+    try std.testing.expectEqual(.observed, inspected.disposition);
+    try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
+}
+
+fn expectWarmSemanticCommand(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    operation_id: []const u8,
+    command: contracts.workspace.Command,
+    expected: contracts.workspace.Ref,
+) !void {
+    const retained = service.runtime_cache.latest().?.artifact;
+    const admissions = service.execution_runtime_admissions;
+    const reply = try service.workspaceCommand(a, operation_id, task, command);
+    errdefer std.debug.print("{s}: {s}\n", .{ operation_id, reply.observation_json.bytes });
+    try std.testing.expectEqual(.observed, reply.disposition);
+    try std.testing.expectEqualDeep(expected, reply.evidence.?);
+    try std.testing.expectEqual(retained, service.runtime_cache.latest().?.artifact);
+    try std.testing.expectEqual(admissions, service.execution_runtime_admissions);
+}
+
+fn validatedSelection(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    selected: native.testing.workspace_build.ValidateInput,
+) !contracts.workspace.Ref {
+    var retained = try service.workspaceCandidate(a, task, selected.candidate_ref.digest);
+    retained.deinit();
+    const code = selected.candidate.bytes;
+    const binding = native.workspace.runtimeBinding(
+        task,
+        .{ .digest = native.testing.digest(code), .bytes = code.len },
+        service.runtime_cache.latest().?.guest.?,
+    );
+    return workspaceRef(a, .runtime, native.testing.digest(&binding));
 }
 
 fn expectSemanticFactsRetained(
@@ -4504,64 +4705,114 @@ fn expectSemanticFactsRetained(
     }
 }
 test "CTX-01 snapshot materialization retains omitted source for a broader evidence pivot" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    const protean = @import("protean");
-    var compiled = try protean.compile(
-        a,
-        protean.system(.{
-            .InitialArgs = ContextTypes.Input,
-            .Result = ContextTypes.Output,
-            .Failure = void,
-            .application = ContextApplication,
-        }),
-    );
-    defer compiled.deinit();
-    const image = try compiled.encode(a);
-    defer a.free(image);
-    const admitted = try data.program_image.Admitted.decode(a, image);
-    defer admitted.deinit();
-    var application: native.discovery.Application = .{
-        .arena = .init(a),
-        .metadata = .null,
-        .manifest = .null,
-        .manifest_id = "context-unit",
-        .image = .of(image),
-        .image_identity = admitted.identity(),
+    try withContextOwner(snapshotContextRun);
+}
+
+test "workspace commands reuse worker runtime validation across realization, start and rollback" {
+    try withContextOwner(workerValidationReuse);
+}
+
+fn planBuilds(service: anytype) u64 {
+    return kosmos.Diagnostics.checkStatistics(service.workChecks()).plans.builds;
+}
+
+fn heldWorkerPlan(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile.*;
+    service.profile.semantic_construction = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
     };
-    defer application.deinit();
-    const manifest = try support.fixtureManifest(a, image, admitted.identity(), "context-unit");
-    defer a.free(manifest);
-    application.manifest = (try native.json.parse(
-        application.arena.allocator(),
-        manifest,
-        .{},
-    )).value;
-    const assets: native.discovery.Assets = .{
-        .image = image,
-        .application = "context-unit",
-        .manifest = manifest,
-    };
-    var handlers = try native.Registry.init(a, &.{.{
-        .identity = "workspace-context",
-        .resource_role = "workspace",
-        .kind = .workspace,
-        .workspace = ContextApplication.authorize,
-        .payload_schema = ContextApplication.payloadSchema,
-        .resume_schema = ContextApplication.resultSchema,
-    }});
-    defer handlers.deinit();
-    try snapshotContextEvidence(.{
-        .a = a,
-        .io = io,
-        .application = &application,
-        .assets = assets,
-        .handlers = &handlers,
-    });
+    defer service.profile.* = profile;
+    const prepared = try prepareWorkerValidation(fixture);
+    const builds = planBuilds(service);
+    const captured = try heldValidation(service, a, prepared.task, builds);
+    try std.testing.expectEqual(builds + 1, planBuilds(service));
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    const start = try realizeSelected(service, a, prepared.task, prepared.derived.program, runtime);
+    const started = try service.workspaceCommand(a, "start-held", prepared.task, start);
+    try std.testing.expectEqual(.observed, started.disposition);
+    try std.testing.expectEqual(builds + 1, planBuilds(service));
+    const active = service.residents.active orelse return error.MissingResident;
+    try std.testing.expectEqual(.compiled, (try active.driver.work.description()).executor);
+}
+
+fn heldValidation(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: native.testing.state.TaskId,
+    builds: u64,
+) !native.testing.state.Capture {
+    for (0..64) |_| {
+        var turn = std.heap.ArenaAllocator.init(a);
+        defer turn.deinit();
+        const step = try service.pump(turn.allocator());
+        if (step != .work) continue;
+        var hold: native.testing.jobs.Hold = .{ .point = .building };
+        const worker = try native.testing.Worker.init(a, service.io);
+        defer support.expectCleanup(worker.deinit(a));
+        worker.plan_probe.hold = &hold;
+        try worker.start(step.work, service, null);
+        const observed = observeWorkerPlan(service, a, worker, &hold, builds);
+        hold.release();
+        worker.completion().waitUncancelable(service.io);
+        try worker.join();
+        defer support.expectCleanup(worker.release());
+        try service.completeWork(a, step.work, worker.result.?);
+        try observed;
+        const store = &service.namespace.store;
+        const bytes = (try store.recordBytes(a, "capture", step.work.attempt, task)).?;
+        defer a.free(bytes);
+        var captured = try contracts.decodeOwned(native.testing.state.Capture, a, bytes);
+        defer captured.deinit();
+        return captured.value;
+    }
+    return error.MissingSemanticCapture;
+}
+
+fn observeWorkerPlan(
+    service: anytype,
+    a: std.mem.Allocator,
+    worker: *native.testing.Worker,
+    hold: *native.testing.jobs.Hold,
+    builds: u64,
+) !void {
+    try hold.reached(300);
+    try peerProceeds(service, a);
+    try std.testing.expect(!worker.finished());
+    try std.testing.expectEqual(builds, planBuilds(service));
+}
+
+fn peerProceeds(service: anytype, a: std.mem.Allocator) !void {
+    const peer = try service.submit(a, "peer", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } });
+    for (0..64) |_| {
+        var current = try service.task(a, peer.receipt.task);
+        defer current.deinit();
+        if (current.value.terminal()) return;
+        var turn = std.heap.ArenaAllocator.init(a);
+        defer turn.deinit();
+        const step = try service.pump(turn.allocator());
+        if (step == .work) return error.PeerNeedsWorker;
+    }
+    return error.PeerDidNotProceed;
 }
 
 const Validated = struct { task: [16]u8, program: [32]u8, runtime: contracts.workspace.Ref };
 const SwitchCommand = @FieldType(contracts.workspace.Work, "realize");
+
+fn validatedRuntime(fixture: anytype) !Validated {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const prepared = try prepareWorkerValidation(fixture);
+    const captured = try captureSemanticSuccess(service, fixture.a, prepared.task, true);
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    return .{ .task = prepared.task, .program = prepared.derived.program, .runtime = runtime };
+}
 
 fn gcdWork(
     service: anytype,
@@ -4581,6 +4832,21 @@ fn gcdWork(
     return work.value;
 }
 
+fn compiledPair(
+    service: anytype,
+    a: std.mem.Allocator,
+    validated: Validated,
+    work: native.workspace.Work,
+) !kosmos.Diagnostics.Certification.Pair {
+    const start = try selectedStart(a, validated.program, work, validated.runtime);
+    const started = try service.workspaceCommand(a, "probe-start", validated.task, start);
+    try std.testing.expectEqual(.observed, started.disposition);
+    const active = service.residents.active orelse return error.MissingResident;
+    const described = try active.driver.work.description();
+    try std.testing.expectEqual(.compiled, described.executor);
+    return described.pair orelse error.MissingPair;
+}
+
 fn switchCommand(
     a: std.mem.Allocator,
     work: native.workspace.Work,
@@ -4597,6 +4863,49 @@ fn switchCommand(
     };
 }
 
+fn deferredSwitch(
+    service: anytype,
+    a: std.mem.Allocator,
+    issuer: native.workspace.Subject,
+    command: SwitchCommand,
+) !native.tasks.Admission {
+    service.preparations.current = issuer;
+    defer service.preparations.current = null;
+    return service.workspaceRealize(a, "approve-fenced", issuer.task, command);
+}
+
+fn settleSwitch(
+    service: anytype,
+    a: std.mem.Allocator,
+    issuer: native.workspace.Subject,
+    command: SwitchCommand,
+) !native.tasks.Admission {
+    for (0..300_000) |_| {
+        _ = service.serveRealizations(a);
+        if (!service.realizations.blocks(issuer)) {
+            return deferredSwitch(service, a, issuer, command) catch |err| switch (err) {
+                error.PreparationPending => continue,
+                else => return err,
+            };
+        }
+        try service.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.RealizationDidNotFinish;
+}
+
+fn switchedTurn(service: anytype, a: std.mem.Allocator, validated: Validated, id: [32]u8) !void {
+    const current = try service.workspaceWork(a, validated.task, id);
+    _ = try service.workspaceControl(
+        a,
+        "switched-turn",
+        validated.task,
+        id,
+        current.value.execution_revision,
+        current.value.control_revision,
+        .advance,
+    );
+}
+
 fn validatedPolicy(service: anytype, authored: ?[32]u8) !void {
     const root = try support.packagedRoot(service.roots);
     const roots = try service.allocator.alloc([32]u8, if (authored == null) 1 else 2);
@@ -4608,6 +4917,620 @@ fn validatedPolicy(service: anytype, authored: ?[32]u8) !void {
     };
 }
 
+fn heldFencedSwitch(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile.* = profile;
+    }
+    var stage: []const u8 = "validate";
+    errdefer std.debug.print("held fenced switch: {s}\n", .{stage});
+    const validated = try validatedRuntime(fixture);
+    stage = "start";
+    const work = try gcdWork(service, a, validated, "base-fenced");
+    stage = "probe";
+    const pair = try compiledPair(service, a, validated, work);
+    stage = "defer";
+    const command = try switchCommand(a, work, validated.runtime);
+    const issuer: native.workspace.Subject = .{ .task = validated.task };
+    var hold: native.testing.jobs.Hold = .{ .point = .started };
+    service.realizations.probe.hold = &hold;
+    defer {
+        service.realizations.probe.hold = null;
+        hold.drain();
+    }
+    errdefer service.realizations.stop();
+    defer hold.release();
+    try std.testing.expectError(
+        error.PreparationPending,
+        deferredSwitch(service, a, issuer, command),
+    );
+    try hold.reached(300);
+    stage = "fence";
+    try service.namespace.store.begin();
+    errdefer service.namespace.store.rollback();
+    try service.certifier.?.importFence(pair, .{});
+    try service.namespace.commit("workspace.test-fence");
+    hold.release();
+    stage = "settle";
+    const admitted = try settleSwitch(service, a, issuer, command);
+    try std.testing.expect(!admitted.replayed);
+    try std.testing.expectEqual(@as(u64, 1), service.realizations.stale);
+    stage = "turn";
+    try switchedTurn(service, a, validated, work.id);
+    const active = service.residents.active orelse return error.MissingResident;
+    try std.testing.expectEqual(.base, (try active.driver.work.description()).executor);
+}
+
+fn captures(value: native.certification.PairState) u64 {
+    return value.mandatory + value.selected + value.unchecked;
+}
+
+fn packagedReturnAfterRevocation(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const work = try gcdWork(service, a, validated, "base-return");
+    const approve = try switchCommand(a, work, validated.runtime);
+    _ = try service.workspaceRealize(a, "approve-derived", validated.task, approve);
+    const start = try selectedStart(a, validated.program, work, validated.runtime);
+    const started = try service.workspaceCommand(a, "selected-start", validated.task, start);
+    try std.testing.expect(started.disposition != .rejected);
+    const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expect(derived.runtime != null);
+    try service.park(a);
+    service.profile.semantic_construction = null;
+    try std.testing.expect(
+        (try service.workspaceRealize(a, "approve-derived", validated.task, approve)).replayed,
+    );
+    const restarted = try service.workspaceCommand(a, "selected-start", validated.task, start);
+    try std.testing.expectEqual(started.disposition, restarted.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, restarted.observation_json.bytes, "\"replayed\":true") != null,
+    );
+    try expectRevokedUse(service, a, validated.task, derived, start);
+    var command = try switchCommand(a, derived, validated.runtime);
+    command.runtime = .{ .packaged = .{} };
+    _ = try service.workspaceRealize(a, "return-packaged", validated.task, command);
+    const returned = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expectEqual(null, returned.runtime);
+    try std.testing.expect(returned.realization_revision > derived.realization_revision);
+}
+
+fn cancelledAfterRevocation(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const work = try gcdWork(service, a, validated, "base-cancel");
+    const held = try gcdWork(service, a, validated, "base-held");
+    _ = try service.workspaceRealize(
+        a,
+        "approve-cancel",
+        validated.task,
+        try switchCommand(a, work, validated.runtime),
+    );
+    _ = try service.workspaceRealize(
+        a,
+        "approve-held",
+        validated.task,
+        try switchCommand(a, held, validated.runtime),
+    );
+    const derived = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expect(derived.runtime != null);
+    try parkAtOuterOperation(service, a, validated.task, held.id);
+    const start = try authoredStart(service, a, validated, derived, authored);
+    try service.park(a);
+    service.profile.semantic_construction = null;
+    service.checked_workspace_runtimes.clearRetainingCapacity();
+    try inspectAuthored(service, a, validated.task, start, "revoked-inspect-authored");
+    const denied = try service.workspaceCommand(a, "revoked-authored", validated.task, start);
+    try std.testing.expectEqual(.rejected, denied.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, denied.observation_json.bytes, "SemanticPolicyDenied") != null,
+    );
+    try cancelRevoked(service, a, validated.task, work.id);
+    try cancelRevoked(service, a, validated.task, held.id);
+}
+
+fn authoredRoot(service: anytype, a: std.mem.Allocator) ![]u8 {
+    return cleanupRuntime(service, a, .usual);
+}
+
+const CleanupRuntime = enum {
+    usual,
+    single_step,
+    stop_after_reply,
+    ignore_cancel,
+    decline_cancel,
+
+    fn refuses(self: CleanupRuntime) bool {
+        return self == .ignore_cancel or self == .decline_cancel;
+    }
+
+    fn choose(tape: *History.Tape) !CleanupRuntime {
+        const modes = [_]CleanupRuntime{
+            .single_step, .stop_after_reply, .ignore_cancel, .decline_cancel,
+        };
+        return modes[try tape.choose(modes.len)];
+    }
+};
+
+fn cleanupRuntime(service: anytype, a: std.mem.Allocator, mode: CleanupRuntime) ![]u8 {
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const exported =
+        try kosmos.Compiler.exportSource(a, packaged, native.testing.digest(packaged), .{});
+    const lowering = exported.source.lowering;
+    var helpers: [4]u64 = undefined;
+    for (lowering.helpers, &helpers) |helper, *entry| entry.* = helper.source.module.entry;
+    var module = lowering.generic.module;
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    if (mode != .usual) {
+        const tables = .{ "schemas", "values", "terms", "constants" };
+        inline for (tables) |field|
+            try @field(b, field).appendSlice(b.allocator(), @field(module, field));
+        const dispatch = module.functions[lowering.generic_roles[1].function].body.?;
+        const changed = module.terms[dispatch].match_sum.cases[0].body;
+        const control = module.terms[module.terms[changed].bind.value].match_sum;
+        const controlled = module.terms[changed].bind.next;
+        const advanced = module.terms[controlled].bind.next;
+        const call = &b.terms.items[module.terms[advanced].bind.value].call;
+        if (mode.refuses()) {
+            const idle = control.cases[0].body;
+            b.terms.items[control.cases[3].body] = if (mode == .ignore_cancel)
+                module.terms[idle]
+            else
+                .{ .yield_then = idle };
+        } else {
+            const args = try a.dupe(Id, call.arguments);
+            const quantum = args[2];
+            const integer = try b.scalar(u64);
+            const boolean = try b.scalar(bool);
+            const one = try b.constant(u64, 1);
+            if (mode == .single_step) {
+                const keep = try b.primitive(boolean, .less, &.{ quantum, one }, 0);
+                args[2] = try b.primitive(integer, .select, &.{ keep, quantum, one }, 0);
+            } else {
+                const tag = try b.primitive(integer, .variant_tag, &.{control.value}, 0);
+                const stop = try b.primitive(boolean, .equal, &.{ tag, one }, 0);
+                const zero = try b.constant(u64, 0);
+                args[2] = try b.primitive(integer, .select, &.{ stop, zero, quantum }, 0);
+            }
+            call.arguments = args;
+        }
+        inline for (tables) |field| @field(module, field) = @field(b, field).items;
+    }
+    return kosmos.Compiler.compileRoot(a, .{
+        .module = module,
+        .roles = lowering.generic_roles,
+        .entries = lowering.generic_entries,
+        .helpers = helpers,
+    }, .{});
+}
+
+fn authoredStart(
+    service: anytype,
+    a: std.mem.Allocator,
+    subject: anytype,
+    input: native.workspace.Work,
+    authored: []const u8,
+) !contracts.workspace.Command {
+    const identity = native.testing.digest(authored);
+    const task = subject.task;
+    const binding =
+        try service.workspaceInstallRoot(a, task, subject.program, authored, identity);
+    const runtime = try workspaceRef(a, .runtime, binding.digest);
+    const start = try selectedStart(a, subject.program, input, runtime);
+    try inspectAuthored(service, a, task, start, "inspect-authored");
+    return start;
+}
+
+fn inspectAuthored(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    start: contracts.workspace.Command,
+    id: []const u8,
+) !void {
+    const runtime = start.work.start.runtime.selected;
+    const inspected = try service.workspaceCommand(a, id, task, .{
+        .program = .{ .inspect = .{ .target = .{ .program = runtime }, .page = .{} } },
+    });
+    try std.testing.expectEqual(.observed, inspected.disposition);
+}
+
+fn cancelRevoked(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !void {
+    for (0..9) |step| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.terminal()) return;
+        _ = try service.workspaceControl(
+            a,
+            try std.fmt.allocPrint(a, "cancel-{x}-{d}", .{ id[0..4], step }),
+            task,
+            id,
+            current.execution_revision,
+            current.control_revision,
+            if (step == 0) .{ .cancel = .{ .bytes = "policy revoked" } } else .advance,
+        );
+    }
+    return error.CancellationDidNotSettle;
+}
+
+fn parkAtOuterOperation(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !void {
+    const before = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspacePump(a, "held-bounded", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .base_quantum = 1,
+    });
+    const parked = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expect(parked.outer_operation != null);
+}
+
+fn selectedStart(
+    a: std.mem.Allocator,
+    program: [32]u8,
+    work: native.workspace.Work,
+    runtime: contracts.workspace.Ref,
+) !contracts.workspace.Command {
+    return .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, program),
+        .input = .{ .reference = try workspaceRef(a, .value, work.input_value.?.digest) },
+        .runtime = .{ .selected = runtime },
+        .policy = .{},
+    } } };
+}
+
+fn expectRevokedUse(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    derived: native.workspace.Work,
+    start: contracts.workspace.Command,
+) !void {
+    const id = try std.fmt.allocPrint(a, "revoked-start-{x}", .{derived.id[0..4]});
+    const denied = try service.workspaceCommand(a, id, task, start);
+    try std.testing.expectEqual(.rejected, denied.disposition);
+    try std.testing.expect(
+        std.mem.indexOf(u8, denied.observation_json.bytes, "SemanticPolicyDenied") != null,
+    );
+    try std.testing.expectError(
+        error.SemanticPolicyDenied,
+        service.workspacePump(a, "revoked-pump", task, .{ .expected = .{
+            .work = try workspaceRef(a, .work, derived.id),
+            .execution_revision = derived.execution_revision,
+            .control_revision = derived.control_revision,
+        } }),
+    );
+}
+
+fn startedWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    start: contracts.workspace.Command,
+    id: []const u8,
+) ![32]u8 {
+    const started = try service.workspaceCommand(a, id, task, start);
+    try std.testing.expectEqual(.observed, started.disposition);
+    const observed = (try native.json.parse(a, started.observation_json.bytes, .{})).value;
+    const work = native.json.get(observed, "work") orelse return error.MissingWork;
+    return nativeIdentity(try native.values.fromJson(contracts.workspace.Ref, a, work));
+}
+
+const Finished = struct { work: native.workspace.Work, pumps: usize };
+
+fn pumpFinished(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    base_quantum: u64,
+) !Finished {
+    for (0..1 << 14) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.terminal()) return .{ .work = current, .pumps = pumps };
+        const operation = try std.fmt.allocPrint(a, "pump-{x}-{d}", .{ id[0..4], pumps });
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = base_quantum,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn expectSameRun(expected: native.workspace.Work, actual: native.workspace.Work) !void {
+    try std.testing.expectEqual(.completed, actual.outcome_kind);
+    try std.testing.expectEqualDeep(expected.outcome, actual.outcome);
+    try std.testing.expectEqualDeep(expected.checkpoint, actual.checkpoint);
+    try std.testing.expectEqual(expected.execution_revision, actual.execution_revision);
+    try std.testing.expectEqual(expected.guest_work, actual.guest_work);
+}
+
+fn validateCutHistory(checks: anytype, task: [16]u8) !void {
+    const service = checks.service;
+    const prior = service.compiler_facts;
+    service.compiler_facts = checks.facts;
+    defer service.compiler_facts = prior;
+    try service.validateWorkspace(checks.scratch, task);
+}
+
+fn forgeLastWork(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
+    const store = &service.namespace.store;
+    const item = try publicationAt(service, a, work);
+    var snapshot = (try contracts.decodeOwned(
+        native.workspace.WorkObservation,
+        a,
+        try store.acquiredObject(a, item.observation, null),
+    )).value;
+    snapshot.work = work;
+    const rewritten = try store.putObject(
+        try contracts.encodeOwned(native.workspace.WorkObservation, a, snapshot),
+    );
+    try replaceObservationReceipts(store, a, work.task, item.observation, rewritten);
+    try replaceWorkPublicationEvent(
+        store,
+        a,
+        work.task,
+        work.id,
+        work.event_watermark,
+        rewritten,
+        &work,
+    );
+    try store.putTurnRecord(native.workspace.Work, "workspace_work", work.id, work.task, work);
+}
+
+fn pumpQuantum(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    operation: []const u8,
+    quantum: u64,
+) !void {
+    const work = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspacePump(a, operation, task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .base_quantum = quantum,
+    });
+}
+
+test "workspace commands admit a refused work after its own runtime switch" {
+    try withContextOwner(refusedRuntimeSwitch);
+}
+
+fn refusedRuntimeSwitch(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    try validatedPolicy(service, native.testing.digest(authored));
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const id = (try gcdWork(service, a, validated, "switched-refused")).id;
+    const refusals = native.evaluator.refusals();
+    defer refusals.* = .{};
+    refusals.* = .{ .cause = .producer, .times = 1 };
+    const refused = try pumpWholeRefused(service, a, task, id);
+    try std.testing.expectEqual(.deterministic, refused.cut.?.class.?);
+    try std.testing.expectEqual(null, refused.outer_operation);
+    const switched = try switchCommand(a, refused, validated.runtime);
+    _ = try service.workspaceRealize(a, "switched-runtime", task, switched);
+    try std.testing.expect((try service.workspaceWork(a, task, id)).value.runtime != null);
+    const finished = try pumpFinished(service, a, task, id, 1048576);
+    try std.testing.expectEqual(.completed, finished.work.outcome_kind);
+    try std.testing.expectEqual(1, refusals.fired);
+    try service.validateWorkspace(a, task);
+}
+
+fn pumpWholeRefused(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    for (0..1 << 10) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.blocker == .publication_refused) return current;
+        try std.testing.expect(!current.terminal());
+        const operation = try std.fmt.allocPrint(a, "whole-refused-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 1048576,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+test "workspace commands reject a compiled prior for an authored pending turn" {
+    try withContextOwner(authoredPendingTurn);
+}
+
+fn authoredPendingTurn(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    const authored = try authoredRoot(service, a);
+    const identity = native.testing.digest(authored);
+    try validatedPolicy(service, identity);
+    defer {
+        service.allocator.free(service.profile.semantic_construction.?.roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const validated = try validatedRuntime(fixture);
+    const task = validated.task;
+    const input = try gcdWork(service, a, validated, "pair-input");
+    const start = try authoredStart(service, a, validated, input, authored);
+    const plain = try startedWork(service, a, task, start, "pair-plain");
+    const guard = try startedWork(service, a, task, start, "pair-guard");
+    try guardCandidate(service, a, task, guard, start.work.start.runtime.selected, "pair-bind");
+    try e18PumpCandidateSegment(service, a, task, guard, "pair");
+    try pumpQuantum(service, a, task, guard, "pair-reference", 1);
+    try pumpQuantum(service, a, task, plain, "pair-ordinary", 1);
+    var facts: @TypeOf(service.*).CompilerFacts = .{ .allocator = service.allocator };
+    defer facts.deinit();
+    const checks = .{ .service = service, .scratch = a, .facts = &facts };
+    try validateCutHistory(checks, task);
+    for ([_][32]u8{ guard, plain }, 0..) |id, i| {
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(i == 0, work.guard != null);
+        try checkAuthoredPrior(checks, work, identity);
+    }
+    try service.park(a);
+    const finished = try pumpFinished(service, a, task, plain, 1048576);
+    const agreed = try pumpGuarded(service, a, task, guard);
+    try expectSameRun(finished.work, agreed);
+    try std.testing.expect(agreed.guard.?.agreed_segments != 0);
+    try service.validateWorkspace(a, task);
+}
+
+fn checkAuthoredPrior(checks: anytype, work: native.workspace.Work, identity: [32]u8) !void {
+    var modified = work;
+    const turn = if (modified.guard) |*g| &g.reference_operation.? else &modified.outer_operation.?;
+    try std.testing.expectEqual(null, native.testing.turn_verdict.pendingPair(turn.*));
+    const pair: native.certification.Pair = .{
+        .artifact = identity,
+        .compiler = @splat(71),
+        .code = @splat(82),
+    };
+    var drop = e18DummyDrop(pair, 27);
+    drop.reason = .unpaired_drop;
+    turn.omission = drop;
+    try validateAuthoredPrior(checks, modified);
+    turn.omission = null;
+    turn.pair = native.testing.turn_verdict.pairOf(pair);
+    try std.testing.expectError(error.InvalidArchive, validateAuthoredPrior(checks, modified));
+    turn.pair = null;
+    turn.omission = .{ .pair = pair, .reason = .evidence_unavailable };
+    try std.testing.expectError(error.InvalidArchive, validateAuthoredPrior(checks, modified));
+}
+
+fn validateAuthoredPrior(checks: anytype, work: native.workspace.Work) !void {
+    const service = checks.service;
+    const a = checks.scratch;
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try forgeLastWork(service, a, work);
+    if (work.guard != null) {
+        var publication = try publicationAt(service, a, work);
+        publication.guard = work.guard;
+        try replacePublicationAt(service, a, work, publication);
+    }
+    try validateCutHistory(checks, work.task);
+}
+
+fn guardCandidate(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    candidate: contracts.workspace.Ref,
+    operation: []const u8,
+) !void {
+    const work = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceGuard(a, operation, task, .{ .guard = .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .realization_revision = work.realization_revision,
+        .candidate = candidate,
+    } });
+}
+
+fn pumpGuarded(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+) !native.workspace.Work {
+    for (0..1 << 10) |pumps| {
+        const current = (try service.workspaceWork(a, task, id)).value;
+        if (current.guard.?.failure) |failure| {
+            const reason = if (current.guard.?.reason) |text| text.bytes else "";
+            std.debug.print("guard refused: {s} {s}\n", .{ failure.bytes, reason });
+            return error.GuardRefused;
+        }
+        if (current.terminal()) return current;
+        const operation = try std.fmt.allocPrint(a, "guarded-{d}", .{pumps});
+        _ = try service.workspacePump(a, operation, task, .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, id),
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            },
+            .base_quantum = 1048576,
+        });
+    }
+    return error.UnfinishedWork;
+}
+
+fn controlWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    command: native.workspace.Command,
+    name: []const u8,
+) !void {
+    const current = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceControl(
+        a,
+        name,
+        task,
+        id,
+        current.execution_revision,
+        current.control_revision,
+        command,
+    );
+}
+
 test "workspace commands keep digests, refusals, captures and store bytes without sharing" {
     var runs: [2]SharingRun = undefined;
     for (&runs, [_]bool{ true, false }) |*run, shared| {
@@ -4617,6 +5540,53 @@ test "workspace commands keep digests, refusals, captures and store bytes withou
         run.* = SharingLaw.run;
     }
     try std.testing.expectEqualDeep(runs[0], runs[1]);
+}
+
+test "workspace commands share one check ledger across execution, inspection and source export" {
+    try withContextOwner(sharedCheckLedger);
+}
+
+fn sharedCheckLedger(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const host = service.recordingHost();
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const exported =
+        try kosmos.Compiler.exportSource(a, packaged, native.testing.digest(packaged), .{});
+    const ancestor = try service.roots.retainRuntime();
+    defer support.expectCleanup(host.releaseRuntime(ancestor));
+    const proposal: @FieldType(native.program_construction.CandidateDocument, "proposal") = .{
+        .selected = exported.source.lowering.selected.module,
+        .steps = &.{},
+    };
+    const derived = try host.deriveRecord(ancestor, a, fixture.assets.image, proposal, .{});
+    const identity = native.testing.digest(derived);
+    const candidate = try host.admitRuntime(a, derived, identity);
+    defer support.expectCleanup(host.releaseRuntime(candidate));
+    try host.validateRuntimeAgainst(candidate, ancestor, a, .{});
+    const checks = service.roots.checks();
+    const validated = kosmos.Diagnostics.checkStatistics(checks);
+    const inspector = try native.testing.workspace_build.inspectionHost(a, checks);
+    defer native.testing.workspace_build.destroyHost(inspector);
+    const copy = try inspector.admitRuntime(a, derived, identity);
+    defer support.expectCleanup(inspector.releaseRuntime(copy));
+    try inspector.validateRuntime(copy, a, .{});
+    const inspected = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expectEqual(validated.hits + 1, inspected.hits);
+    try std.testing.expectEqual(validated.misses, inspected.misses);
+    const guest: native.testing.state.Reference = .{ .digest = identity, .bytes = 0 };
+    const text = try native.program_construction.semanticText(a, derived, guest, .generic, checks);
+    try std.testing.expect(text.len != 0);
+    const exporting = kosmos.Diagnostics.checkStatistics(checks);
+    try std.testing.expectEqual(inspected.misses, exporting.misses);
+    try std.testing.expectEqual(inspected.exports.?.misses, exporting.exports.?.misses);
+    try std.testing.expectEqual(inspected.lineages.?.misses, exporting.lineages.?.misses);
+    const before = inspected.exports.?.hits + inspected.lineages.?.hits;
+    try std.testing.expect(exporting.exports.?.hits + exporting.lineages.?.hits > before);
+}
+
+fn withContextOwner(comptime exercise: anytype) !void {
+    return withContextOwnerIo(exercise, std.testing.io);
 }
 
 fn withContextOwnerIo(comptime exercise: anytype, io: std.Io) !void {
@@ -4808,6 +5778,34 @@ fn snapshotContextOwner(fixture: anytype) !void {
     });
 }
 
+fn workerValidationReuse(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const root = try support.packagedRoot(service.roots);
+    const profile = service.profile.*;
+    service.profile.semantic_construction = .{
+        .roots = &.{root},
+        .checkers = &.{kosmos.Compiler.checker_identity},
+    };
+    defer service.profile.* = profile;
+    const prepared = try prepareWorkerValidation(fixture);
+    const task = prepared.task;
+    const derived = prepared.derived;
+    const captured = try captureSemanticSuccess(service, fixture.a, task, true);
+    const store = &fixture.namespace.store;
+    try std.testing.expect(store.batch != null);
+    try std.testing.expect(store.validationStamp() != store.contentStamp());
+    try fixture.namespace.barrier();
+    try store.begin();
+    {
+        defer store.rollback();
+        _ = try store.putObject("unrelated rolled-back write");
+    }
+    const runtime = try acquireValidatedRuntime(service, a, captured);
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    try expectRuntimeSelectionReuse(fixture, task, derived.program, runtime);
+}
+
 const ValidationCandidate = struct { candidate: contracts.workspace.Ref, program: [32]u8 };
 
 const WorkerValidation = struct {
@@ -4847,6 +5845,11 @@ fn prepareWorkerValidation(fixture: anytype) !WorkerValidation {
     const derived = try deriveValidationCandidate(service, a, task, document, proposal);
     try std.testing.expectEqualDeep(seeded.candidate, derived.candidate);
     return .{ .task = task, .derived = derived, .document = document, .proposal = proposal };
+}
+
+fn expectNoNewMiss(before: anytype, after: anytype) !void {
+    try std.testing.expectEqual(before.lineages.?.misses, after.lineages.?.misses);
+    try std.testing.expectEqual(before.exports.?.misses, after.exports.?.misses);
 }
 
 const FixedIo = struct {
@@ -4987,6 +5990,48 @@ fn reopenSharing(fixture: anytype) !void {
     fixture.service_open.* = true;
 }
 
+fn expectWrongAncestorRefused(
+    a: std.mem.Allocator,
+    warm: *kosmos.Checks,
+    prepared: []const u8,
+    grandchild: []const u8,
+) !void {
+    var input = try contracts.decodeOwned(native.testing.workspace_build.Input, a, prepared);
+    defer input.deinit();
+    const child = input.value.validate.candidate.bytes;
+    const root = input.value.validate.ancestor.bytes;
+    const cold = try kosmos.Checks.create(
+        native.evaluator.check_capacities,
+    );
+    defer cold.release();
+    for ([_]*kosmos.Checks{ warm, cold }) |checks| {
+        try expectAgainst(a, checks, grandchild, root, true);
+        try expectAgainst(a, checks, child, grandchild, true);
+        try expectAgainst(a, checks, root, child, true);
+        try expectAgainst(a, checks, grandchild, child, false);
+    }
+}
+
+fn expectAgainst(
+    a: std.mem.Allocator,
+    checks: *kosmos.Checks,
+    offered: []const u8,
+    parent: []const u8,
+    refused: bool,
+) !void {
+    const build = native.testing.workspace_build;
+    const host = try build.inspectionHost(a, checks);
+    defer build.destroyHost(host);
+    const candidate = try host.admitRuntime(a, offered, native.testing.digest(offered));
+    defer support.expectCleanup(host.releaseRuntime(candidate));
+    const ancestor = try host.admitRuntime(a, parent, native.testing.digest(parent));
+    defer support.expectCleanup(host.releaseRuntime(ancestor));
+    const checked = host.validateRuntimeAgainst(candidate, ancestor, a, .{});
+    if (!refused) return checked;
+    try std.testing.expectError(error.InvalidInput, checked);
+    try std.testing.expectEqualStrings("InvalidAncestor", kosmos.Diagnostics.refusal());
+}
+
 pub fn deriveValidationCandidate(
     service: anytype,
     a: std.mem.Allocator,
@@ -5042,6 +6087,73 @@ fn acquireValidatedRuntime(
         return .{ .kind = ref.kind, .id = .{ .bytes = try a.dupe(u8, ref.id.bytes) } };
     }
     return error.MissingValidatedRuntime;
+}
+
+fn realizeSelected(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    program: [32]u8,
+    runtime: contracts.workspace.Ref,
+) !contracts.workspace.Command {
+    const input = try contracts.encodeOwned(struct { u64, u64 }, a, .{ 1071, 462 });
+    const started = try service.workspaceStart(a, "base", task, program, input, .{});
+    var work = try service.workspaceWork(a, task, started.receipt.workspace.?);
+    defer work.deinit();
+    _ = try service.workspaceRealize(a, "approve", task, .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, work.value.id),
+            .execution_revision = work.value.execution_revision,
+            .control_revision = work.value.control_revision,
+        },
+        .realization_revision = work.value.realization_revision,
+        .runtime = .{ .selected = runtime },
+    });
+    return .{ .work = .{ .start = .{
+        .program = try workspaceRef(a, .program, program),
+        .input = .{ .reference = try workspaceRef(a, .value, work.value.input_value.?.digest) },
+        .runtime = .{ .selected = runtime },
+        .policy = .{},
+    } } };
+}
+
+fn expectRuntimeSelectionReuse(
+    fixture: anytype,
+    task: [16]u8,
+    program: [32]u8,
+    runtime: contracts.workspace.Ref,
+) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const store = &fixture.namespace.store;
+    const start = try realizeSelected(service, a, task, program, runtime);
+    const warm = try service.workspaceCommand(a, "start-warm", task, start);
+    try std.testing.expectEqual(.observed, warm.disposition);
+    try std.testing.expectEqual(@as(u64, 0), service.runtime_compiler_validations);
+    store.invalidateIntegrity();
+    for ([_][]const u8{ "start-invalidated", "start-invalidated-again" }) |id| {
+        const reply = try service.workspaceCommand(a, id, task, start);
+        try std.testing.expectEqual(.observed, reply.disposition);
+        try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
+    }
+    const approved = service.profile.*;
+    try service.close(fixture.a);
+    fixture.service_open.* = false;
+    service.* = try native.tasks.Service(ContextTypes).init(
+        fixture.a,
+        fixture.io,
+        fixture.namespace,
+        fixture.assets,
+        fixture.application,
+        fixture.handlers.*,
+        approved,
+    );
+    fixture.service_open.* = true;
+    for ([_][]const u8{ "start-reopened", "start-reopened-again" }) |id| {
+        const reply = try service.workspaceCommand(a, id, task, start);
+        try std.testing.expectEqual(.observed, reply.disposition);
+        try std.testing.expectEqual(@as(u64, 1), service.runtime_compiler_validations);
+    }
 }
 
 fn snapshotContextRun(fixture: anytype) !void {
@@ -5517,9 +6629,7 @@ fn snapshotContextMutationRejection(
     forged_occurrence.state.settled_reply.reply = (try fixture.namespace.*.store.putObject(
         bound,
     )).digest;
-    try fixture.namespace.*.store.putRecord(
-        native.testing.occurrence.Occurrence,
-        "occurrence",
+    try fixture.namespace.*.store.testPutOccurrence(
         settled.id,
         settled.task,
         forged_occurrence,
@@ -5538,10 +6648,15 @@ fn snapshotContextMutationRejection(
 }
 
 fn snapshotContextReadRuntime(fixture: anytype) !void {
-    var read_runtime = try fixture.service.*.program.retainRuntime();
-    defer read_runtime.deinit();
-    var read_source = try kosmos.RuntimeCompiler.exportSource(fixture.a, &read_runtime);
-    defer read_source.deinit();
+    var read_arena = std.heap.ArenaAllocator.init(fixture.a);
+    defer read_arena.deinit();
+    const read_bytes = try support.packagedRuntime(fixture.service.*.roots, read_arena.allocator());
+    const read_source = (try kosmos.Compiler.exportSource(
+        read_arena.allocator(),
+        read_bytes,
+        native.evaluator.referenceOf(read_bytes).digest,
+        .{},
+    )).source.lowering;
     const read_controller: contracts.workspace.SemanticTarget = .{ .controller = .{
         .cut = .{ .epoch = 0, .execution_revision = 1 },
     } };
@@ -5555,7 +6670,7 @@ fn snapshotContextReadRuntime(fixture: anytype) !void {
         } } },
         .{ .program = .{ .inspect = .{
             .target = .{ .semantic_source = .{ .subject = read_controller, .section = .{ .slice = .{
-                .function = read_source.value.generic_pure_entries[0].function,
+                .function = read_source.generic_pure_entries[0].function,
             } } } },
             .page = .{ .maximum = 128 },
         } } },
@@ -5807,9 +6922,7 @@ fn snapshotContextReadForgery(
     forged_reply.state.settled_reply.reply = (try fixture.namespace.*.store.putObject(
         bound,
     )).digest;
-    try fixture.namespace.*.store.putRecord(
-        native.testing.occurrence.Occurrence,
-        "occurrence",
+    try fixture.namespace.*.store.testPutOccurrence(
         original.id,
         original.task,
         forged_reply,
@@ -5968,7 +7081,7 @@ fn snapshotContextBuildCapture(fixture: anytype, step: anytype, compilation_seen
     compilation_seen.* = true;
     const worker = try native.testing.Worker.init(fixture.a, fixture.io);
     defer support.expectCleanup(worker.deinit(fixture.a));
-    try worker.start(step.work, fixture.profile.authority, null);
+    try worker.start(step.work, fixture.service, null);
     // Control admission remains available while source compilation owns
     // the worker, and does not invalidate the in-flight attempt.
     var compiling = try fixture.service.*.task(
@@ -6075,13 +7188,12 @@ fn snapshotContextDerive(fixture: anytype) !void {
         document,
         &diagnostic,
     );
-    var packaged_runtime = try fixture.service.*.program.retainRuntime();
-    defer packaged_runtime.deinit();
-    const roots = [_][32]u8{kosmos.RuntimeCompiler.approvedRootIdentity(&packaged_runtime)};
+    const root = try support.packagedRoot(fixture.service.*.roots);
+    const roots = [_][32]u8{root};
     const previous_policy = fixture.service.*.profile.semantic_construction;
     defer fixture.service.*.profile.semantic_construction = previous_policy;
     fixture.service.*.profile.semantic_construction = .{ .roots = &roots, .checkers = &.{
-        kosmos.RuntimeCompiler.checker_identity,
+        kosmos.Compiler.checker_identity,
     } };
     const derive_parent = try fixture.service.*.submit(
         fixture.scratch,
@@ -6139,7 +7251,7 @@ fn snapshotContextDeriveProgress(fixture: anytype) !void {
             derivation_seen = true;
             const worker = try native.testing.Worker.init(fixture.a, fixture.io);
             defer support.expectCleanup(worker.deinit(fixture.a));
-            try worker.start(step.work, fixture.profile.authority, null);
+            try worker.start(step.work, fixture.service, null);
             while (!worker.finished()) try fixture.io.sleep(.fromMilliseconds(1), .awake);
             try worker.join();
             try fixture.service.*.completeWork(fixture.scratch, step.work, worker.result.?);
@@ -6153,7 +7265,7 @@ fn snapshotContextDeriveProgress(fixture: anytype) !void {
                     fixture.path_buffer.*[0..fixture.length],
                 }),
             );
-            const active_profile = fixture.service.*.profile;
+            const active_profile = fixture.service.*.profile.*;
             try fixture.service.*.close(fixture.a);
             fixture.service.* = try native.tasks.Service(ContextTypes).init(
                 fixture.a,
@@ -6196,7 +7308,7 @@ fn snapshotContextDeriveSuccess(fixture: anytype) !void {
         native.program_construction.CandidateDocument,
         fixture.scratch,
         .{ .version = 1, .proposal = .{
-            .selected = fixture.read_source.*.value.selected.module,
+            .selected = fixture.read_source.*.selected.module,
             .steps = &.{},
         } },
     );
@@ -6290,6 +7402,14 @@ fn snapshotContextRetainedCapture(fixture: anytype, validation: anytype) !void {
             fixture.candidate_ref.*.?.id.bytes,
             prepared.evidence.?.id.bytes,
         );
+        try expectWarmSemanticCommand(
+            &fixture.service.*,
+            fixture.scratch,
+            task_id,
+            "warm-derive",
+            preparation,
+            prepared.evidence.?,
+        );
     }
     try snapshotContextRetainedAcquisition(fixture, validation, label, &phase, task_id);
 }
@@ -6325,11 +7445,11 @@ fn snapshotContextRetainedAcquisition(
         null,
     );
     try std.testing.expectEqualStrings(fixture.profile.bytes, frozen_profile);
-    var revoked = fixture.service.*.profile;
+    var revoked = fixture.service.*.profile.*;
     revoked.semantic_construction = if (validation)
         .{ .roots = &fixture.roots, .checkers = &.{} }
     else
-        .{ .roots = &.{}, .checkers = &.{kosmos.RuntimeCompiler.checker_identity} };
+        .{ .roots = &.{}, .checkers = &.{kosmos.Compiler.checker_identity} };
     phase.* = "reopen captured";
     try fixture.service.*.close(fixture.a);
     fixture.service.* = try native.tasks.Service(ContextTypes).init(
@@ -6352,6 +7472,12 @@ fn snapshotContextRetainedAcquisition(
         &attempt,
         frozen_profile,
         &revoked,
+        try coldSemanticCode(
+            &fixture.service.*,
+            fixture.scratch,
+            captured,
+            fixture.approved_policy,
+        ),
     );
 }
 fn snapshotContextRetainedResumption(
@@ -6365,6 +7491,7 @@ fn snapshotContextRetainedResumption(
     attempt: anytype,
     frozen_profile: anytype,
     revoked: anytype,
+    code: [32]u8,
 ) !void {
     try std.testing.expectEqualStrings(frozen_profile, fixture.service.*.profile.bytes);
     try std.testing.expectEqualSlices(
@@ -6418,6 +7545,7 @@ fn snapshotContextRetainedResumption(
         task_id,
         captured,
         revoked,
+        code,
     );
 }
 fn snapshotContextRetainedSettlement(
@@ -6428,6 +7556,7 @@ fn snapshotContextRetainedSettlement(
     task_id: anytype,
     captured: anytype,
     revoked: anytype,
+    code: [32]u8,
 ) !void {
     phase.* = "settle";
     var settled = expectSemanticCaptureSettled(
@@ -6435,6 +7564,8 @@ fn snapshotContextRetainedSettlement(
         fixture.scratch,
         captured,
         !validation,
+        code,
+        fixture.approved_policy,
     ) catch |err| {
         std.debug.print("semantic settlement: {s}\n", .{@errorName(err)});
         return err;
@@ -6491,8 +7622,17 @@ const WaitTypes = struct {
     pub const Failure = void;
     pub const Message = @FieldType(contracts.workspace.Work, "wait");
 };
+const RepeatedWait = struct {
+    pub fn emit(c: @import("protean").Context) !source.Module {
+        return WaitApplication.build(c, true);
+    }
+};
+
 const WaitApplication = struct {
     pub fn emit(c: @import("protean").Context) !source.Module {
+        return build(c, false);
+    }
+    fn build(c: @import("protean").Context, repeat: bool) !source.Module {
         const interop = horos.authoring.interop;
         const b = c.builder;
         const unit = try b.scalar(void);
@@ -6518,6 +7658,7 @@ const WaitApplication = struct {
         const entry = try b.declare(&.{unit}, output, &.{ inbox, workspace }, &.{});
         return emitWaitBody(
             b,
+            repeat,
             unit,
             output,
             command,
@@ -8305,6 +9446,10 @@ fn ViewReplay(comptime selection: enum { before, after }) type {
             try std.testing.expectEqual(.observed, expanded.disposition);
         }
     };
+}
+
+test "workspace commands keep starting realizations after peer deliveries" {
+    try delegatedAnswerFixture(PeerDelivery(.repeat));
 }
 
 fn PeerDelivery(comptime check: enum { repeat, validate, denied }) type {
@@ -13873,6 +15018,16 @@ fn capturedCleanupController(b: *source.Builder) !source.Module {
     return b.module(entry, unit);
 }
 
+fn trialOccurrence(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    occurrence: [32]u8,
+) !native.testing.occurrence.Occurrence {
+    const bytes = (try service.namespace.store.recordBytes(a, "occurrence", occurrence, task)).?;
+    return (try contracts.decodeOwned(native.testing.occurrence.Occurrence, a, bytes)).value;
+}
+
 fn reconstructionPostterminalCleanup(owner: anytype) !void {
     const service = owner.service;
     const a = owner.scratch.*;
@@ -16613,7 +17768,7 @@ fn runHandlerExposure(
     image: []const u8,
     shape: HandlerExposureShape,
 ) !void {
-    var suspended = try kosmos.invocation.invoke(
+    var suspended = try kosmos_invocation.invoke(
         a,
         .{ .image = image, .instance = .{ .initial_args = &.{} } },
     );
@@ -16635,7 +17790,7 @@ fn runHandlerExposure(
         .value = value,
     });
     defer a.free(reply);
-    var completed = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    var completed = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = suspended.record.requested.state.?,
     }, .control = .{ .reply = reply } });
     defer completed.deinit();
@@ -16667,7 +17822,7 @@ fn completeSecondExposure(
         .value = value,
     });
     defer a.free(next_reply);
-    const next = try kosmos.invocation.invoke(a, .{ .image = image, .instance = .{
+    const next = try kosmos_invocation.invoke(a, .{ .image = image, .instance = .{
         .state = completed.record.requested.state.?,
     }, .control = .{ .reply = next_reply } });
     completed.deinit();
@@ -20879,4 +22034,114 @@ fn reconstructionOuterResidual(fixture: anytype, frame: std.mem.Allocator) !void
 }
 test "OWN-02 sibling control reaches the peer while a model call holds its move and task archive" {
     try delegatedAnswerFixture(@import("workspace_placement_attempts.zig"));
+}
+
+fn reapedRealization(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    const validated = try validatedRuntime(fixture);
+    const work = try gcdWork(service, a, validated, "reaped-input");
+    const approve = try switchCommand(a, work, validated.runtime);
+    const teardown = native.evaluator.teardownFaults();
+    defer teardown.* = .{};
+    teardown.* = .{ .err = error.Busy, .times = 2 };
+    _ = try service.workspaceRealize(a, "reaped-switch", validated.task, approve);
+    try std.testing.expectEqual(2, teardown.fired);
+    const switched = (try service.workspaceWork(a, validated.task, work.id)).value;
+    try std.testing.expect(switched.runtime != null);
+    const reaper = service.roots.reaper();
+    try std.testing.expect(!reaper.empty());
+    try reaper.drain();
+    try std.testing.expect(reaper.empty());
+}
+
+test "T-B13 a realization whose discard fails twice still decides and leaves no host behind" {
+    try withContextOwner(reapedRealization);
+}
+
+fn publicationAt(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+) !native.testing.state.WorkPublication {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    const event_value =
+        (try contracts.decodeOwned(native.testing.state.Event, a, try events.bytes(0))).value;
+    for (event_value.workspace_publications.items) |item| {
+        if (contracts.eql(item.work, work.id)) return item;
+    }
+    return error.MissingPublication;
+}
+
+fn replacePublicationAt(
+    service: anytype,
+    a: std.mem.Allocator,
+    work: native.workspace.Work,
+    replacement: native.testing.state.WorkPublication,
+) !void {
+    const store = &service.namespace.store;
+    var events = try store.database.prepare(
+        "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
+            "RE e.task=? AND e.seq=?",
+        &.{ .{ .blob = &work.task }, .{ .integer = @intCast(work.event_watermark) } },
+    );
+    defer events.deinit();
+    try std.testing.expect(try events.step() == .row);
+    var event_value =
+        (try contracts.decodeOwned(native.testing.state.Event, a, try events.bytes(0))).value;
+    const publications = try a.dupe(
+        native.testing.state.WorkPublication,
+        event_value.workspace_publications.items,
+    );
+    for (publications) |*item| {
+        if (contracts.eql(item.work, work.id)) item.* = replacement;
+    }
+    event_value.workspace_publications.items = publications;
+    const event_ref = try store.putObject(
+        try contracts.encodeOwned(native.testing.state.Event, a, event_value),
+    );
+    try store.database.run("UPDATE events SET body=? WHERE task=? AND seq=?", &.{ .{
+        .blob = &event_ref.digest,
+    }, .{ .blob = &work.task }, .{ .integer = @intCast(event_value.seq) } });
+}
+
+fn e18DummyDrop(pair: native.certification.Pair, seq: u64) native.evaluator.Omission {
+    return .{
+        .pair = pair,
+        .reason = .evidence_unavailable,
+        .dropped = .{
+            .key = .{ .issuer = 1, .sequence = seq, .origin = @splat(0x18) },
+            .bytes = 128,
+        },
+    };
+}
+
+fn e18PumpCandidateSegment(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    tag: []const u8,
+) !void {
+    for (0..16) |step| {
+        const cur = (try service.workspaceWork(a, task, id)).value;
+        if (cur.guard.?.candidate_segment != null) return;
+        const op = try std.fmt.allocPrint(a, "{s}-c-{d}", .{ tag, step });
+        try pumpQuantum(service, a, task, id, op, 1048576);
+    }
+    return error.UnfinishedWork;
 }
