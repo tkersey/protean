@@ -71,7 +71,8 @@ value produced by computation, or explicitly delegate a permitted snapshot read
 or a selected model/profile/effort. A model answer remains a judgment. It cannot
 turn a hypothesis into authenticated evidence or expand the task's authority.
 Unknown delivery remains unknown; cancellation does not prove an external effect
-was undone. Capture and reply interpretation are separate durable stages.
+was undone. Capture and reply interpretation can share one transaction. A crash
+before it is sealed can leave delivery unknown even after a reply arrived.
 
 Use `work.wait` only when you choose to wait for selected observations. New user
 input interrupts the wait through the ordinary inbox. `park` retains state;

@@ -136,7 +136,7 @@ pub const Session = struct {
         if (params != .object or params.object.count() != fields)
             return error.InvalidParams;
         if (!completed_only and self.started) return error.InitialCutRequired;
-        if (worker.future != null or service.work != null) return error.WorkerOutstanding;
+        if (worker.future != null or !service.attempts.idle()) return error.WorkerOutstanding;
         const task = try native.client.identifier(16, try field(params, "task_id"));
         const descriptor = try Json.text(try field(params, "descriptor"));
         if (!std.meta.eql(expected, native.testing.digest(descriptor))) return error.ChangedPlan;
@@ -598,9 +598,9 @@ fn capturedInitialContext(service: *Service, a: Allocator, task: [16]u8, view: [
         .settled_reply => |v| v.attempt,
         .admitted => |v| switch (v) {
             .reply => |reply| reply.attempt,
-            .cancelled => return .failed,
+            .cancelled, .disposed, .cancelled_unknown => return .failed,
         },
-        .awaiting => return .failed,
+        .awaiting, .refused => return .failed,
     };
     const bytes = (try store.recordBytes(a, "attempt", id, task)) orelse
         return error.InvalidBootstrapReceipt;
@@ -626,6 +626,7 @@ fn captureOutcome(
     switch (capture.value.disposition) {
         .unknown => return .unknown,
         .definitely_not_sent => return .not_sent,
+        .operator_disposed => return .failed,
         .complete => {},
     }
     const prepared = request orelse return error.InvalidBootstrapReceipt;
@@ -897,7 +898,7 @@ fn stepSetup(
         try service.notSent(a, work);
         return error.FixtureCut;
     }
-    worker.start(work, service.profile.authority, service.profile.environment) catch |err| {
+    worker.start(work, service, null) catch |err| {
         try service.notSent(a, work);
         return err;
     };
@@ -928,7 +929,7 @@ pub fn publishJoined(
     else
         service.completeWork(a, worker.work, result);
     saved catch |err| {
-        if (service.work == null) try worker.release();
+        if (service.attempts.idle()) try worker.release();
         return err;
     };
     try worker.release();

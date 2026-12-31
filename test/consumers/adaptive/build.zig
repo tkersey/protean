@@ -5,11 +5,6 @@ const protean_build = @import("protean");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const kosmos = b.option(
-        std.Build.LazyPath,
-        "kosmos-source",
-        "Authenticated Kosmos source",
-    ) orelse @panic("provide -Dkosmos-source");
     const sqlite = b.option(
         std.Build.LazyPath,
         "sqlite-source",
@@ -18,7 +13,6 @@ pub fn build(b: *std.Build) void {
     const dependency = b.dependency("protean", .{
         .target = target,
         .optimize = optimize,
-        .@"kosmos-source" = kosmos,
         .@"sqlite-source" = sqlite,
     });
     const surface = b.addTest(.{
@@ -37,7 +31,7 @@ pub fn build(b: *std.Build) void {
     const surface_run = b.addRunArtifact(surface);
     surface_run.has_side_effects = true;
     b.getInstallStep().dependOn(&surface_run.step);
-    _ = protean_build.addNativeSystem(b, dependency, .{
+    const product = protean_build.addNativeSystem(b, dependency, .{
         .name = "protean",
         .entry = b.path("entry.zig"),
         .application = .{ .source = .{
@@ -46,4 +40,6 @@ pub fn build(b: *std.Build) void {
         } },
         .environment = dependency.path("examples/adaptive/environment.zig"),
     });
+    if (optimize != .debug and product.executable.root_module.strip != true)
+        @panic("downstream release product must be stripped");
 }

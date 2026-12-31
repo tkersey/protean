@@ -3,7 +3,6 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
-const storage = @import("../store.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
@@ -13,6 +12,12 @@ const Ownership = task_types.Ownership;
 const Step = task_types.Step;
 const Work = task_types.Work;
 
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
+
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
         const compatible = Controller.compatible;
@@ -20,7 +25,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const effectSchedule = Root.effectSchedule;
         const hasLocalCustody = Lifecycle.hasLocalCustody;
         const persistOccurrence = Root.persistOccurrence;
-        const record = Records.record;
         const residualProgressEvent = Residuals.residualProgressEvent;
         const store = Lifecycle.store;
         const subjectPublicationEvent = Records.subjectPublicationEvent;
@@ -39,11 +43,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             selection: @FieldType(wc.Work, "wait"),
+            residual: bool,
         ) !bool {
-            var ready = parent.messages.items.len != 0 or parent.cancellation != null;
+            const selected = try selectedWorkReady(self, a, parent.id, selection);
+            if (residual) return selected;
+            return selected or parent.messages.items.len != 0 or parent.cancellation != null;
+        }
+        fn selectedWorkReady(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            selection: @FieldType(wc.Work, "wait"),
+        ) !bool {
+            var ready = false;
             for (selection.works.items) |ref| {
-                var work =
-                    try self.workspaceWork(a, parent.id, try wp.identity(ref, .work));
+                const id = try wp.identity(ref, .work);
+                var work = try Programs.retainedWorkspaceWork(self, a, task_id, id);
                 defer work.deinit();
                 ready = ready or
                     work.value.event_watermark > selection.after or
@@ -51,58 +66,93 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return ready;
         }
+        pub const Wakeup = struct {
+            queue: *task_types.RunnableQueue,
+            subject: workspace.Subject,
+            occurrence_id: state.Digest,
+            suspended: bool = false,
+        };
+        fn ownsWait(self: *Self, parent: state.Task, ownership: Ownership) bool {
+            compatible(self, parent) catch return false;
+            if (ownership == .acquire) return true;
+            for (self.owned.items) |id| if (contracts.eql(id, parent.id)) return true;
+            return false;
+        }
+        fn prepareWakeups(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            subject: workspace.Subject,
+            id: state.Digest,
+            owned: bool,
+            wake: *std.ArrayList(Wakeup),
+        ) !bool {
+            const start = wake.items.len;
+            var next = self.namespace.services.first;
+            while (next) |pool| : (next = pool.next) {
+                const queue = &pool.runnable;
+                if (queue == self.runnable) {
+                    if (!owned) continue;
+                } else if (!queue.awaits(subject, id)) continue;
+                if (start == wake.items.len and
+                    !try workspaceWaitReadyAt(self, a, parent, id)) return false;
+                try wake.append(a, .{ .queue = queue, .subject = subject, .occurrence_id = id });
+            }
+            return start != wake.items.len;
+        }
         pub fn workspaceWaitWakeups(
             self: *Self,
             a: std.mem.Allocator,
             parent: *state.Task,
             ownership: Ownership,
-            wake: *std.ArrayList(workspace.Subject),
+            wake: *std.ArrayList(Wakeup),
         ) !void {
             if (!try hasLocalCustody(self, a, parent.id, null)) return;
-            var owned = ownership == .acquire;
-            for (self.owned.items) |id| owned = owned or std.meta.eql(id, parent.id);
-            if (!owned) return;
-            // Custody can retain cancellation while this launch cannot execute
-            // the task. Journal writes must not turn that ownership into a wake.
-            compatible(self, parent.*) catch |err| switch (err) {
-                error.IncompatibleProfile => return,
-            };
-            if (!parent.terminal()) if (parent.current_occurrence) |id| {
-                if (try workspaceWaitReadyAt(self, a, parent.*, id))
-                    try wake.append(a, .{ .task = parent.id });
-            };
+            const owned = ownsWait(self, parent.*, ownership);
+            if (!owned and ownership != .restore and
+                self.namespace.services.first == self.residents and
+                self.residents.next == null) return;
+            if (!parent.terminal() and parent.blocker == null) {
+                if (parent.current_occurrence) |id| _ = try prepareWakeups(
+                    self,
+                    a,
+                    parent.*,
+                    .{ .task = parent.id },
+                    id,
+                    owned,
+                    wake,
+                );
+            }
             const ids = try controllerResidualIds(self, a, parent.id);
             defer a.free(ids);
             for (ids) |id| {
-                var residual = try record(
-                    self,
-                    state.ControllerResidual,
-                    a,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                );
+                var residual = try Records.read(self, a, .controller_residual, id, parent.id);
                 defer residual.deinit();
                 if (residual.value.schedule != .parked or
                     residual.value.blocker != .waiting_workspace or
                     !residual.value.cancellation_applied)
                     continue;
                 const current = residual.value.current_occurrence orelse continue;
-                if (!try workspaceWaitReadyAt(self, a, parent.*, current)) continue;
+                const subject: workspace.Subject = .{ .task = parent.id, .residual = id };
+                if (!try prepareWakeups(self, a, parent.*, subject, current, owned, wake)) {
+                    if (ownership != .restore) continue;
+                    const ready = !owned and
+                        try workspaceWaitReadyAt(self, a, parent.*, current);
+                    if (ready or !self.runnable.awaits(subject, current)) try wake.append(a, .{
+                        .queue = self.runnable,
+                        .subject = subject,
+                        .occurrence_id = current,
+                        .suspended = !ready,
+                    });
+                    if (!ready) continue;
+                }
                 residual.value.schedule = .queued;
                 residual.value.blocker = null;
-                try store(self).putRecord(
-                    state.ControllerResidual,
-                    "controller_residual",
-                    id,
-                    parent.id,
-                    residual.value,
-                );
+                try Controller.putResidual(self, residual.value);
                 try residualProgressEvent(self, a, parent, residual.value);
-                try wake.append(a, .{ .task = parent.id, .residual = id });
             }
         }
-        fn workspaceWaitReadyAt(
+        pub fn workspaceWaitReadyAt(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
@@ -117,11 +167,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(bytes);
             var waiting = try contracts.decodeOwned(workspace.Wait, a, bytes);
             defer waiting.deinit();
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
+            var pending = try Records.read(self, a, .occurrence, id, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready) return false;
-            return workspaceWaitReady(self, a, parent, waiting.value.selection);
+            return workspaceWaitReady(
+                self,
+                a,
+                parent,
+                waiting.value.selection,
+                pending.value.residual != null,
+            );
         }
         pub fn settleWorkspaceReply(
             self: *Self,
@@ -131,7 +186,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             observation: wc.Reply,
             evidence: workspace.ReplyEvidence,
         ) !Step {
-            const reply = try contracts.encodeOwned(wc.Reply, a, observation);
+            const reply = try observation.encodeOwned(a);
             defer a.free(reply);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = pending.request,
@@ -149,43 +204,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .dispatching => |dispatching| dispatching.id,
                 else => return error.UnsettledOccurrence,
             };
-            const binding: occurrence.Binding = .{
-                .id = pending.id,
-                .task = initial.id,
-                .work = pending.work,
-                .residual = pending.residual,
-                .request = pending.request,
-            };
-            const acquired =
-                try occurrence.acquired(pending, binding, attempt, storage.digest(bound));
             parent.revision = try std.math.add(u64, parent.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
-            try storeWorkspaceReply(self, initial, pending, attempt, evidence, acquired, bound);
-            try publishWorkspaceRead(self, a, &parent, fresh.value, pending, evidence);
-            try effectSchedule(self, a, &parent, pending, .queued, null);
-            try persistOccurrence(
-                self,
-                a,
-                parent,
-                fresh.value.revision,
-                "workspace.reply",
-                pending,
-                true,
-            );
-            return .progressed;
-        }
-        fn storeWorkspaceReply(
-            self: *Self,
-            initial: state.Task,
-            pending: occurrence.Occurrence,
-            attempt: @FieldType(state.Attempt, "id"),
-            evidence: workspace.ReplyEvidence,
-            acquired: occurrence.Occurrence,
-            bound: []const u8,
-        ) !void {
-            _ = try store(self).putObject(bound);
-            try store(self).createRecord(
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            const saved = try db.putObject(bound);
+            try db.createRecord(
                 workspace.ReplyObservation,
                 "workspace_reply",
                 pending.id,
@@ -198,13 +222,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .evidence = evidence,
                 },
             );
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                initial.id,
+            const acquired = try db.settle(Publish, pending.binding(initial.id), .immediate, .{
+                .attempt = attempt,
+                .reply = saved.digest,
+                .cut = pending.workspace_cut,
+            });
+            try publishWorkspaceRead(self, a, &parent, fresh.value, acquired, evidence);
+            try effectSchedule(self, a, &parent, acquired, .queued, null);
+            try persistOccurrence(
+                self,
+                a,
+                parent,
+                fresh.value.revision,
+                .{ .durable = "workspace.reply" },
                 acquired,
+                true,
             );
+            return .progressed;
         }
         fn publishWorkspaceRead(
             self: *Self,
@@ -214,7 +248,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             evidence: workspace.ReplyEvidence,
         ) !void {
-            if (evidence == .read and evidence.read != .immutable) {
+            const rejection = evidence.authorizationRejected() and pending.workspace_cut != null;
+            if (rejection or (evidence == .read and evidence.read.watermark() != null)) {
                 var event_data = json.object();
                 try json.put(
                     a,
@@ -222,12 +257,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     "occurrence_id",
                     json.string(try a.dupe(u8, &std.fmt.bytesToHex(pending.id, .lower))),
                 );
-                const cut: ?state.ControllerReadCut =
+                var cut: ?state.ControllerReadCut = null;
+                if (rejection) {
+                    if (pending.workspace_cut.? != fresh.event_high) return error.StaleOccurrence;
+                } else {
                     if (evidence.read == .controller or evidence.read == .consumer)
-                        .from(fresh)
-                    else
-                        null;
-                try validateControllerReadCut(evidence.read, cut);
+                        cut = .from(fresh);
+                    try validateControllerReadCut(evidence.read, cut);
+                }
                 try subjectPublicationEvent(
                     self,
                     parent,

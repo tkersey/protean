@@ -135,10 +135,15 @@ object level and preserves exact integer values.
 
 Native execution reuses `CaptureAdapter.prepare/acquire/interpret` and the
 existing task owner. Preparation fixes the exact request, selection and plan.
-Dispatch charges a durable physical attempt. Capture is committed before pure
-interpretation; reply, context objects and reported usage are then committed
-before Kosmos consumes the reply. Physical-attempt accounting does not impose a
-stopping condition. Captured replay does not dispatch another attempt.
+Dispatch charges a physical attempt and seals it before the external call.
+Capture, pure interpretation and subsequent pure quantum cuts can share a
+transaction until the next dispatch, outward reply, host wait or close. A
+process loss in that window can lose the response and its usage, leaving the
+sealed attempt with unknown delivery. On a fencing failure, the owner rolls
+back the failing transition and seals its predecessors. If SQLite has already
+rolled the transaction back, recovery uses the preceding durable head.
+Physical-attempt accounting does not impose a stopping condition. Captured
+replay does not dispatch another attempt.
 
 A lost process after dispatch without capture leaves unknown delivery. Neither
 the native host nor the adapter silently retries it. Native restoration and

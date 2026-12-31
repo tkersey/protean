@@ -1,10 +1,14 @@
+const kosmos = @import("kosmos");
 const std = @import("std");
+const turn_verdict = @import("turn_verdict.zig");
+const certification = @import("../certification.zig");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
+const cuts = @import("certified_publication.zig");
 const json = @import("../json.zig");
 const values = @import("../values.zig");
 const workspace = @import("../workspace_state.zig");
@@ -14,8 +18,13 @@ const task_types = @import("types.zig");
 const Admission = task_types.Admission;
 const ControllerAdoption = task_types.ControllerAdoption;
 const ControllerHandoff = task_types.ControllerHandoff;
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 const ControllerSuccessionAdmission = task_types.ControllerSuccessionAdmission;
-const OccurrenceSubject = task_types.OccurrenceSubject;
 const Step = task_types.Step;
 const Work = task_types.Work;
 const operation = task_types.operation;
@@ -23,7 +32,6 @@ const same = task_types.same;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
-        const activateController = Activation.activateController;
         const blockedOccurrence = Root.blockedOccurrence;
         const compatible = ControllerState.compatible;
         const controllerBinding = ControllerState.controllerBinding;
@@ -50,6 +58,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const workspaceStartAdmitted = Start.workspaceStartAdmitted;
         const Activation = @import("controller_activation.zig").Operations(Types, Self);
         const Context = @import("controller_context.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
         const ControllerProtocol = @import("controller_protocol.zig").Operations(Types, Self);
         const ControllerState = @import("controller_state.zig").Operations(Types, Self);
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
@@ -57,7 +66,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Root = @import("root_execution.zig").Operations(Types, Self);
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
+        const Recovery = @import("work_recovery.zig").Operations(Types, Self);
+        const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Control = @import("workspace_control.zig").Operations(Types, Self);
+        const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Start = @import("workspace_start.zig").Operations(Types, Self);
         fn saveControllerSuccession(
@@ -69,6 +81,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
             if (operation_value.diagnostic != null) value.controller_succession = null;
+            if (operation_value.diagnostic != null and state.Blocker.held(value.blocker))
+                value.blocker = null;
             const parked = operation_value.diagnostic != null and
                 operation_value.operator_admission != null and
                 parent.cancellation == null;
@@ -82,8 +96,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.id,
                 operation_value,
             );
+            if (operation_value.diagnostic != null) if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = value.id, .work = operation_value.id },
+                    .boot,
+                );
+                try owner.clearPendingDrop(publisher);
+            };
             try persist(self, a, value, parent.revision, "controller.preparation", .preserve);
-            if (parked) runnableRemove(self, value.id);
+            if (value.controller_succession == null)
+                self.namespace.services.endPreparations(value.id);
+            if (parked) Scheduling.removeRoot(self, value.id);
             return .progressed;
         }
         fn controllerPreparationFailure(
@@ -91,17 +114,44 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             parent: state.Task,
             operation_value: state.ControllerSuccession,
-            err: anyerror,
+            report: kosmos.Report,
         ) !Step {
+            const err = report.failure;
             if (err == error.OutOfMemory or err == error.StorageUnavailable or
                 err == error.CorruptState or err == error.CorruptObject)
                 return err;
+            return endControllerPreparation(self, a, parent, operation_value, .of(report));
+        }
+        const PreparationEnd = struct {
+            phase: @FieldType(state.ControllerSuccession, "phase") = .failed,
+            code: []const u8,
+            reason: []const u8,
+
+            fn of(report: kosmos.Report) PreparationEnd {
+                return .{
+                    .phase = switch (report.failure) {
+                        error.Canceled, error.StaleInstructions, error.StaleController => .aborted,
+                        else => .failed,
+                    },
+                    .code = report.name(),
+                    .reason = report.reason orelse "",
+                };
+            }
+        };
+        fn endControllerPreparation(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            operation_value: state.ControllerSuccession,
+            end: PreparationEnd,
+        ) !Step {
             var next = operation_value;
-            next.phase = if (err == error.Canceled or err == error.StaleInstructions or
-                err == error.StaleController) .aborted else .failed;
-            next.diagnostic = .{ .operation = next.id, .code = .{
-                .bytes = @errorName(err),
-            }, .observation = .{ .bytes = @errorName(err) } };
+            next.phase = end.phase;
+            next.diagnostic = .{
+                .operation = next.id,
+                .code = .{ .bytes = end.code },
+                .observation = .{ .bytes = if (end.reason.len != 0) end.reason else end.code },
+            };
             if (next.conversion_work) |id| {
                 var work = try self.workspaceWork(a, parent.id, id);
                 defer work.deinit();
@@ -110,6 +160,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         std.fmt.bytesToHex(next.id, .lower),
                     });
                     defer a.free(operation_id);
+                    const prior_issuer = Records.issue(self, operation_id);
+                    defer self.owner_operation = prior_issuer;
                     _ = try self.workspaceControl(
                         a,
                         operation_id,
@@ -144,26 +196,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try controllerPermission(self, a, parent)) return error.Unauthorized;
             try requireCustody(self, a, parent.id, null);
             if (self.profile.placement != null) {
-                const p = @import("../placement.zig");
-                const journal = @import("../placement_journal.zig");
+                const custody = @import("placement_custody.zig").Operations(Types, Self);
                 const site = try placementSite(self);
-                try journal.requireSettled(store(self), a, .{ .task = parent.id }, site);
-                var moves = try store(self).database.prepare(
-                    "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body W" ++
-                        "HERE r.kind='placement_move' AND r.task=?",
-                    &.{.{ .blob = &parent.id }},
-                );
-                defer moves.deinit();
-                while (try moves.step() == .row) {
-                    var moving = try contracts.decodeOwned(p.Move, a, try moves.bytes(0));
-                    defer moving.deinit();
-                    if (std.meta.eql(moving.value.owner, site) and moving.value.decision == null and
-                        !moving.value.cancelled)
-                        return error.UnsettledRemoteControl;
-                }
+                try custody.requireSettledPlacement(self, a, .{ .task = parent.id }, site, null);
             }
         }
         pub fn pumpControllerSuccession(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            id: state.Digest,
+        ) !Step {
+            return @import("kosmos").Scope.recording(pumpSuccession, .{ self, a, parent, id });
+        }
+        fn pumpSuccession(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
@@ -182,9 +228,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (operation_value.phase != .preparing and operation_value.phase != .ready)
                 return error.CorruptState;
             controllerCutCurrent(self, a, parent, operation_value) catch |err|
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    kosmos.Scope.report(err),
+                );
             if (operation_value.phase == .ready)
-                return activateController(self, a, parent, operation_value);
+                return advanceControllerBoot(self, a, parent, operation_value, null);
             if (operation_value.conversion_work == null) {
                 return startControllerConversion(self, a, parent, operation_value);
             }
@@ -203,6 +255,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 std.fmt.bytesToHex(id, .lower),
             });
             defer a.free(operation_id);
+            const prior_issuer = Records.issue(self, operation_id);
+            defer self.owner_operation = prior_issuer;
             const input = try store(self).object(
                 a,
                 operation_value.conversion_input orelse return error.CorruptState,
@@ -223,9 +277,188 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .none = .{} },
                 operation_value,
                 null,
-            ) catch |err|
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+            ) catch |err| {
+                if (turn_verdict.recordedRefusal(&self.scheduling, err)) |refused|
+                    return endControllerPreparation(self, a, parent, operation_value, .{
+                        .code = try refused.@"error".text(),
+                        .reason = try refused.reason.text(),
+                    });
+                return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    kosmos.Scope.report(err),
+                );
+            };
             return .progressed;
+        }
+        fn automaticConversion(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            check: union(enum) {
+                enqueue: *workspace.Work,
+                service: *const workspace.Work,
+                history: struct { work: *const workspace.Work, at: u64 },
+            },
+        ) !enum { terminal, idle, blocked, retry } {
+            const work: *const workspace.Work = switch (check) {
+                inline .enqueue, .service => |row| row,
+                .history => |past| past.work,
+            };
+            if (work.terminal()) return .terminal;
+            if (work.current_occurrence != null) return .blocked;
+            const blocker = work.blocker orelse return .idle;
+            if (blocker != .certification_deferred) return .blocked;
+            if (work.cancellation != null or work.policy.continuation != .owner_scheduled)
+                return .idle;
+
+            // The preparing owner checked its cut on entry. A queued child can outlive it.
+            const at = switch (check) {
+                .enqueue => parent.event_high,
+                .service => if (try currentConversion(self, a, parent, work.id))
+                    parent.event_high
+                else
+                    return .idle,
+                .history => |past| if (try Access.workspaceStoppedAt(self, a, parent.id, past.at))
+                    return .idle
+                else
+                    past.at,
+            };
+            if (try Recovery.workspaceExplicitlyParkedAt(self, a, work.*, at)) return .idle;
+
+            // A refused client cut can leave the hold intact. Preview the child's next
+            // turn here. At service pumpWorkCut owns reopening and publishes any lift
+            // before progress, so history must use the record at the preceding event.
+            if (work.cut) |cut| switch (check) {
+                .enqueue => |row| {
+                    const scoped = try Refusals.current(self, a, parent, .{ .work = row }, .{});
+                    if (turn_verdict.Verdict.plan(scoped, .reopen) == .blocks) return .blocked;
+                },
+                .service => {},
+                .history => if (turn_verdict.publicationVerdict(cut, .reopen) == .blocks)
+                    return .blocked,
+            };
+            return .retry;
+        }
+        pub fn deferredConversion(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+        ) !bool {
+            return try automaticConversion(self, a, parent, .{ .service = &work }) == .retry;
+        }
+        fn currentConversion(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work_id: state.Digest,
+        ) !bool {
+            if (parent.cancellation != null or parent.terminal()) return false;
+            const id = parent.controller_succession orelse return false;
+            var saved = try record(
+                self,
+                state.ControllerSuccession,
+                a,
+                "controller_succession",
+                id,
+                parent.id,
+            );
+            defer saved.deinit();
+            const operation_value = saved.value;
+            if (operation_value.phase != .preparing or
+                !contracts.eql(operation_value.conversion_work, @as(?state.Digest, work_id)))
+                return false;
+            controllerCutCurrent(self, a, parent, operation_value) catch |err| switch (err) {
+                error.OutOfMemory,
+                error.StorageUnavailable,
+                error.CorruptState,
+                error.CorruptObject,
+                => return err,
+                else => return false,
+            };
+            return true;
+        }
+        pub fn deferredConversionAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+            watermark: u64,
+        ) !bool {
+            if (try automaticConversion(self, a, parent, .{
+                .history = .{ .work = &work, .at = watermark },
+            }) != .retry) return false;
+            var saved = try conversionSuccession(self, a, parent.id, work.id) orelse return false;
+            defer saved.deinit();
+            const operation_value = saved.value;
+            if (operation_value.phase == .rejected or operation_value.event_cut > watermark)
+                return false;
+            if (operation_value.activation_event) |at| if (watermark >= at) return false;
+            const admitted_event = if (operation_value.operator_admission) |op| op.event else null;
+            return successionCurrentAt(
+                self,
+                a,
+                parent.id,
+                operation_value.event_cut,
+                watermark,
+                admitted_event,
+            );
+        }
+        fn conversionSuccession(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            work_id: state.Digest,
+        ) !?contracts.Decoded(state.ControllerSuccession) {
+            var query = try store(self).database.prepare(
+                "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body WH" ++
+                    "ERE r.kind='controller_succession' AND r.task=?",
+                &.{.{ .blob = &task_id }},
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                var saved = try contracts.decodeOwned(
+                    state.ControllerSuccession,
+                    a,
+                    try query.bytes(0),
+                );
+                if (contracts.eql(saved.value.conversion_work, @as(?state.Digest, work_id)))
+                    return saved;
+                saved.deinit();
+            }
+            return null;
+        }
+        fn successionCurrentAt(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            event_cut: u64,
+            watermark: u64,
+            admitted_event: ?u64,
+        ) !bool {
+            const start = std.math.cast(i64, event_cut) orelse return error.InvalidArchive;
+            const end = std.math.cast(i64, watermark) orelse return error.InvalidArchive;
+            var query = try store(self).database.prepare(
+                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
+                    "ERE e.task=? AND e.seq>? AND e.seq<=? ORDER BY e.seq",
+                &.{ .{ .blob = &task_id }, .{ .integer = start }, .{ .integer = end } },
+            );
+            defer query.deinit();
+            while (try query.step() == .row) {
+                var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
+                defer saved.deinit();
+                if (saved.value.root_publication != null) return false;
+                switch (saved.value.kind) {
+                    .message_queued, .controller => return false,
+                    .controller_requested => if (admitted_event == null or
+                        saved.value.seq != admitted_event.?) return false,
+                    else => {},
+                }
+            }
+            return true;
         }
         fn pumpControllerConversion(
             self: *Self,
@@ -236,16 +469,27 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var conversion =
                 try self.workspaceWork(a, parent.id, operation_value.conversion_work.?);
             defer conversion.deinit();
-            if (!conversion.value.terminal()) {
-                if (conversion.value.blocker != null or conversion.value.current_occurrence != null)
-                    return controllerPreparationFailure(
-                        self,
-                        a,
-                        parent,
-                        operation_value,
-                        error.ControllerConversionBlocked,
-                    );
-                return .idle;
+            switch (try automaticConversion(self, a, parent, .{ .enqueue = &conversion.value })) {
+                .terminal => {},
+                .idle => return .idle,
+                .blocked => return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    .{ .failure = error.ControllerConversionBlocked },
+                ),
+                .retry => {
+                    const subject: workspace.Subject = .{
+                        .task = parent.id,
+                        .work = conversion.value.id,
+                    };
+                    if (self.runnable.find(subject, 0)) |index| {
+                        if (index < self.runnable.len) return .idle;
+                    }
+                    try Scheduling.subjectAdd(self, subject);
+                    return .progressed;
+                },
             }
             if (conversion.value.outcome_kind != .completed)
                 return controllerPreparationFailure(
@@ -253,21 +497,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a,
                     parent,
                     operation_value,
-                    if (conversion.value.outcome_kind == .cancelled)
+                    .{ .failure = if (conversion.value.outcome_kind == .cancelled)
                         error.ControllerConversionCanceled
                     else
-                        error.ControllerConversionFailed,
+                        error.ControllerConversionFailed },
                 );
-            return prepareControllerBoot(self, a, parent, operation_value, conversion.value);
+            const converted = conversion.value.result orelse return error.CorruptState;
+            return advanceControllerBoot(self, a, parent, operation_value, converted);
         }
-        fn prepareControllerBoot(
+        fn advanceControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             operation_value: state.ControllerSuccession,
-            conversion: workspace.Work,
+            converted: ?state.Reference,
         ) !Step {
-            const private_ref = conversion.result orelse return error.CorruptState;
+            const private_ref = switch (try Activation.advance(self, a, parent, operation_value)) {
+                .previewing => return .progressed,
+                .cleanup_pending => return controllerPreparationFailure(
+                    self,
+                    a,
+                    parent,
+                    operation_value,
+                    .{ .failure = error.ControllerCleanupPending },
+                ),
+                .prepare => converted orelse return error.CorruptState,
+                .activated => |step| return step,
+            };
             const private = try store(self).object(a, private_ref, null);
             defer a.free(private);
             var successor = try self.workspaceProgram(
@@ -292,37 +548,317 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(image.bytes);
             return driveControllerBoot(self, a, parent, operation_value, private_ref, input, image);
         }
+        fn retryControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            publisher: certification.request_stage.Publisher,
+            certified: ?evaluator.Certified,
+            retry: bool,
+        ) !Step {
+            if (self.certifier) |owner| {
+                const dropped = if (certified) |held| held.droppedOmission() else null;
+                const recaptured = if (certified) |held| held.evidence() != null else false;
+                try owner.syncPendingDrop(publisher, dropped, recaptured);
+            }
+            try retire(self, a);
+            if (retry) return Scheduling.retryComparison(self, .{ .task = publisher.task });
+            return .progressed;
+        }
         fn commitControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             initial: state.ControllerSuccession,
             private_ref: state.Reference,
-            publication: anytype,
+            input: []const u8,
+            publication: evaluator.Driver.Publication,
+            source: evaluator.Source,
+        ) !Step {
+            const id = initial.id;
+            const publisher = certification.request_stage.Publisher.of(
+                .{ .task = parent.id, .work = id },
+                .boot,
+            );
+            const held = if (self.certifier) |owner| owner.holds(parent.id) else false;
+            const authored = self.residents.active.?.driver.work.sliced();
+            var decided = try cuts.decide(Types, self, a, publication, null, authored);
+            defer decided.deinit();
+            var decision = try cuts.beginCut(
+                Types,
+                self,
+                a,
+                publisher,
+                null,
+                publication,
+                false,
+                if (held) .{
+                    .revision = parent.execution_revision,
+                    .control = id,
+                    .control_revision = parent.revision,
+                } else null,
+                source,
+                &decided,
+            );
+            defer decision.deinit();
+            defer store(self).rollback();
+            const released = switch (decision) {
+                .release => |cut| cut,
+                .restart, .retry => return retryControllerBoot(
+                    self,
+                    a,
+                    publisher,
+                    publication.certified,
+                    decision == .retry,
+                ),
+                .hold => |blocker| return parkControllerBoot(self, a, parent, id, blocker),
+                .refused => |*refused| {
+                    if (refused.settles())
+                        refused.settlement =
+                            self.residents.active.?.driver.work.rejected(publication.certified);
+                    return refusedBoot(self, a, parent, initial, refused.*);
+                },
+            };
+            if (!validControllerBoot(released.decided, input)) {
+                store(self).rollback();
+                try retire(self, a);
+                const report: kosmos.Report = .{ .failure = error.InvalidControllerBoot };
+                return controllerPreparationFailure(self, a, parent, initial, report);
+            }
+            return publishControllerBoot(
+                self,
+                a,
+                parent,
+                initial,
+                private_ref,
+                released,
+            );
+        }
+        fn publishControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: state.ControllerSuccession,
+            private_ref: state.Reference,
+            released: cuts.Released,
         ) !Step {
             var operation_value = initial;
-            const id = operation_value.id;
             operation_value.converted = private_ref;
             operation_value.phase = .ready;
+            operation_value.boot = .{
+                .checkpoint = try store(self).putObject(released.publication.checkpoint),
+                .outcome = try store(self).putObject(released.publication.outcome),
+            };
             var value = parent;
             value.revision = try std.math.add(u64, value.revision, 1);
-            try store(self).begin();
-            defer store(self).rollback();
-            operation_value.boot = .{
-                .checkpoint = try store(self).putObject(publication.checkpoint),
-                .outcome = try store(self).putObject(publication.outcome),
-            };
             try store(self).putRecord(
                 state.ControllerSuccession,
                 "controller_succession",
-                id,
+                operation_value.id,
                 parent.id,
                 operation_value,
             );
+            try released.settle(self.certifier, &value);
             try persist(self, a, value, parent.revision, "controller.boot-ready", .preserve);
+            self.namespace.services.endPreparations(value.id);
             try retire(self, a);
             return .progressed;
         }
+        fn refusedBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            operation_value: state.ControllerSuccession,
+            refused: evaluator.Driver.Refused,
+        ) !Step {
+            const transient = switch (refused.origin) {
+                .kosmos => |failure| certification.cutClass(failure.err) == .transient,
+                .cut => false,
+            };
+            if (transient and refused.settlement == null)
+                return Refusals.refuseBoot(self, a, parent, operation_value, refused);
+            const failure = Refusals.refuseFirst(self, refused);
+            if (store(self).fenced) return failure;
+            const report: kosmos.Report = switch (refused.origin) {
+                .kosmos => |origin| .{
+                    .failure = failure,
+                    .reason = if (origin.reason.len != 0) origin.reason else null,
+                },
+                .cut => .{ .failure = failure },
+            };
+            return endControllerPreparation(self, a, parent, operation_value, .of(report));
+        }
+        fn parkControllerBoot(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            id: state.Digest,
+            blocker: state.Blocker,
+        ) !Step {
+            var latest = parent;
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
+            var value = latest;
+            value.revision = try std.math.add(u64, latest.revision, 1);
+            value.schedule = .parked;
+            value.blocker = blocker;
+            try store(self).begin();
+            defer store(self).rollback();
+            try requireCustody(self, a, value.id, null);
+            if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = value.id, .work = id },
+                    .boot,
+                );
+                try owner.clearPendingDrop(publisher);
+            }
+            try persist(self, a, value, latest.revision, "controller.boot-held", .preserve);
+            runnableRemove(self, value.id);
+            return .waiting;
+        }
+        const Boot = struct {
+            task: state.TaskId,
+            operation_id: state.Digest,
+            image: storage.Content,
+            cut_program: ?kosmos.Prepared = null,
+            input: []const u8,
+            runtime: kosmos.RuntimeArtifact,
+            approval: kosmos.Approval,
+            revision: u64,
+
+            fn identity(boot: Boot, host: *kosmos.Host) !state.Digest {
+                const key = .{
+                    .task = boot.task,
+                    .operation = boot.operation_id,
+                    .image = boot.image.reference,
+                    .input = storage.digest(boot.input),
+                    .runtime = try host.artifactIdentity(boot.runtime),
+                    .producer = boot.approval.producer,
+                };
+                return evaluator.recordDigest(@TypeOf(key), key);
+            }
+            fn open(boot: Boot, self: *Self, a: std.mem.Allocator) !*evaluator.Driver {
+                const owner = self.recordingHost();
+                const execution = self.executionFor(.boot, .{
+                    .task = boot.task,
+                    .work = boot.operation_id,
+                }, boot.revision);
+                if (boot.approval.producer != .authored) return evaluator.Driver.openSelected(
+                    self.allocator,
+                    owner.package(),
+                    boot.image,
+                    .{ .initial_args = boot.input },
+                    boot.runtime,
+                    execution,
+                );
+                const code = try owner.encodeRuntime(boot.runtime, a);
+                defer a.free(code);
+                const host = try kosmos.Host.createWithChecks(
+                    self.allocator,
+                    .{ .prepared = 1, .resident = 1, .runtime = 2 },
+                    self.roots.checks(),
+                );
+                errdefer @import("../workspace_build.zig").destroyHost(host);
+                const root = boot.approval.producer.authored.identity;
+                const runtime = try host.admitRuntime(self.allocator, code, root);
+                defer task_types.releaseRuntime(host, runtime);
+                const driver = try evaluator.Driver.openSelected(
+                    self.allocator,
+                    host.package(),
+                    boot.image,
+                    .{ .initial_args = boot.input },
+                    runtime,
+                    execution,
+                );
+                driver.own(.{ .host = host });
+                return driver;
+            }
+            fn start(
+                boot: Boot,
+                self: *Self,
+                a: std.mem.Allocator,
+                held: *?*task_types.PendingBoot,
+            ) !*evaluator.Driver {
+                if (held.*) |pending| {
+                    if (same(&pending.key, &try boot.identity(self.recordingHost()))) {
+                        const driver = pending.active.driver.work;
+                        driver.revise(boot.revision);
+                        self.residents.active = pending.active;
+                        return driver;
+                    }
+                    pending.destroy();
+                    held.* = null;
+                    if (store(self).fenced) return error.StorageUnavailable;
+                }
+                const driver = try boot.open(self, a);
+                Lifecycle.install(self, .{
+                    .task = boot.task,
+                    .subject = .{ .preparation = boot.operation_id },
+                    .execution_revision = 0,
+                    .driver = .{ .work = driver },
+                });
+                if (self.certifier) |owner| {
+                    const publisher = certification.request_stage.Publisher.of(
+                        .{ .task = boot.task, .work = boot.operation_id },
+                        .boot,
+                    );
+                    errdefer Lifecycle.endActive(self, .discard) catch self.namespace.fence();
+                    if (try owner.pendingDrop(publisher)) |saved| {
+                        try driver.carryDropped(saved);
+                    }
+                }
+                return driver;
+            }
+            fn step(
+                boot: *Boot,
+                self: *Self,
+                a: std.mem.Allocator,
+                driver: *evaluator.Driver,
+                held: *?*task_types.PendingBoot,
+            ) !?evaluator.Driver.Published {
+                if (!driver.sliced()) return try driver.publish(a, .none, 256);
+                if (!driver.advancing()) switch (try driver.beginAdvance(.none, 256)) {
+                    .ok => {},
+                    .refused => |value| return .{ .refused = value },
+                };
+                switch (try driver.pumpCut(self.roots.baseQuantum())) {
+                    .refused => |value| return .{ .refused = value },
+                    .ok => |done| if (done) {
+                        boot.cut_program = try self.recordingHost().prepareWithRuntime(
+                            self.allocator,
+                            boot.image.bytes,
+                            boot.runtime,
+                            boot.approval.policy(),
+                        );
+                        return try driver.publish(a, .none, 0);
+                    },
+                }
+                if (driver.droppedOmission()) |saved| if (self.certifier) |owner| {
+                    const publisher = certification.request_stage.Publisher.of(
+                        .{ .task = boot.task, .work = boot.operation_id },
+                        .boot,
+                    );
+                    try owner.persistPendingDrop(publisher, saved);
+                };
+                const queue = self.runnable;
+                const index = queue.find(.{ .task = boot.task }, 0) orelse
+                    return error.CorruptState;
+                if (index >= queue.len) return error.CorruptState;
+                if (held.* == null) {
+                    const key = try boot.identity(self.recordingHost());
+                    const pending = try self.allocator.create(task_types.PendingBoot);
+                    pending.* = .{
+                        .allocator = self.allocator,
+                        .reaper = self.roots.reaper(),
+                        .key = key,
+                        .active = self.residents.active.?,
+                    };
+                    held.* = pending;
+                }
+                queue.items(.boot)[index] = held.*;
+                held.* = null;
+                self.residents.active = null;
+                return null;
+            }
+        };
         fn driveControllerBoot(
             self: *Self,
             a: std.mem.Allocator,
@@ -332,57 +868,72 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             input: []const u8,
             image: storage.Content,
         ) !Step {
-            const id = operation_value.id;
-            try retire(self, a);
-            var runtime = try self.program.retainRuntime();
-            defer runtime.deinit();
-            const driver = evaluator.Driver.openSelected(
-                self.allocator,
-                image,
-                .{ .initial_args = input },
-                &runtime,
-            ) catch |err| return controllerPreparationFailure(
+            var latest = parent;
+            try Lifecycle.displaceFor(self, a, &latest, .shelve);
+            const host = self.recordingHost();
+            const reference = try ControllerState.successionRuntime(self, a, operation_value);
+            try Observations.requireRuntimePolicy(self, a, latest.id, reference);
+            const runtime = try ControllerState.controllerRuntime(
                 self,
                 a,
-                parent,
-                operation_value,
-                err,
+                latest.id,
+                image.reference,
+                reference,
             );
-            self.active = .{
-                .task = parent.id,
-                .subject = .{ .preparation = id },
-                .execution_revision = 0,
-                .driver = driver,
+            defer task_types.releaseRuntime(host, runtime);
+            var boot: Boot = .{
+                .task = latest.id,
+                .operation_id = operation_value.id,
+                .image = image,
+                .input = input,
+                .runtime = runtime,
+                .approval = try host.approval(runtime, a),
+                .revision = try std.math.add(u64, latest.revision, 1),
             };
-            const publication = driver.drive(a, .none, 256) catch |err| {
-                try retire(self, a);
-                return controllerPreparationFailure(self, a, parent, operation_value, err);
+            defer if (boot.cut_program) |prepared| task_types.releasePrepared(host, prepared);
+            var held = self.runnable.takeBoot(latest.id);
+            const driver = boot.start(self, a, &held) catch |err| {
+                const report = kosmos.Scope.report(err);
+                if (held) |pending| pending.destroy();
+                return controllerPreparationFailure(self, a, latest, operation_value, report);
+            };
+            defer if (held) |pending| pending.allocator.destroy(pending);
+            const published = boot.step(self, a, driver, &held) catch |err| {
+                const report = kosmos.Scope.report(err);
+                if (driver.sliced())
+                    try Lifecycle.endActive(self, .discard)
+                else
+                    try retire(self, a);
+                return controllerPreparationFailure(self, a, latest, operation_value, report);
+            } orelse return .progressed;
+            const publication = switch (published) {
+                .published => |value| value,
+                .refused => |refused| return refusedBoot(self, a, latest, operation_value, refused),
             };
             defer a.free(publication.outcome);
-            var outcome =
-                try data.invocation.decode(data.invocation.Outcome, a, publication.outcome);
-            defer outcome.deinit();
-            if (outcome.value != .requested) {
-                try retire(self, a);
-                return controllerPreparationFailure(
-                    self,
-                    a,
-                    parent,
-                    operation_value,
-                    error.InvalidControllerBoot,
-                );
-            }
-            var request = try data.invocation.decode(
-                data.invocation.Request,
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            var source = try driver.source();
+            if (boot.cut_program) |prepared| source.prepared = prepared;
+            return commitControllerBoot(
+                self,
                 a,
-                outcome.value.requested.request,
+                latest,
+                operation_value,
+                private_ref,
+                input,
+                publication,
+                source,
             );
-            defer request.deinit();
-            if (!same(
+        }
+        fn validControllerBoot(decided: cuts.Decided, input: []const u8) bool {
+            const outcome = decided.outcome orelse return false;
+            if (outcome.value != .requested) return false;
+            const request = decided.request orelse return false;
+            return same(
                 request.value.binding.semantic_identity,
                 contracts.controller.boot_identity,
-            ) or !same(request.value.binding.payload, input)) return error.InvalidControllerBoot;
-            return commitControllerBoot(self, a, parent, operation_value, private_ref, publication);
+            ) and same(request.value.binding.payload, input);
         }
         fn admitControllerSuccession(
             self: *Self,
@@ -400,7 +951,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
                 operator,
             );
-            const successor_id = try wp.identity(command.successor, .program);
+            const binding = try ControllerState.successorBinding(
+                self,
+                a,
+                parent.id,
+                command.successor,
+            ) orelse return error.ArtifactUnavailable;
+            try Observations.requireRuntimePolicy(self, a, parent.id, binding.runtime);
+            const successor_id = binding.program;
             const converter_id = try wp.identity(command.converter, .program);
             var successor = try self.workspaceProgram(a, parent.id, successor_id);
             defer successor.deinit();
@@ -521,6 +1079,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             response: []const u8,
         ) !ControllerHandoff {
+            return kosmos.Scope.recording(selectHandoff, .{ self, a, initial, pending, response });
+        }
+        fn selectHandoff(
+            self: *Self,
+            a: std.mem.Allocator,
+            initial: state.Task,
+            pending: occurrence.Occurrence,
+            response: []const u8,
+        ) !ControllerHandoff {
             const command = (try controllerSelection(self, a, initial, response)) orelse
                 return .ordinary;
             const canonical = try contracts.encodeOwned(wc.Adoption, a, command);
@@ -570,10 +1137,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (err == error.OutOfMemory or err == error.StorageUnavailable or
                     err == error.CorruptState or err == error.CorruptObject)
                     return err;
+                const report = kosmos.Scope.report(err);
                 operation_value.phase = .rejected;
                 operation_value.diagnostic = .{ .operation = id, .code = .{
-                    .bytes = @errorName(err),
-                }, .observation = .{ .bytes = @errorName(err) } };
+                    .bytes = report.name(),
+                }, .observation = .{ .bytes = report.reason orelse report.name() } };
             }
             return saveControllerHandoff(self, a, initial, &operation_value, canonical, input);
         }
@@ -637,8 +1205,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (parent.terminal() or parent.controller_succession != null or
                 parent.cancellation != null)
                 return error.ControllerRecoveryUnavailable;
-            if (self.active) |active| if (std.meta.eql(active.task, parent.id) and
-                active.subject == .root and active.root_control != null)
+            if (self.namespace.services.holdsRoot(parent.id))
                 return error.ControllerRecoveryUnavailable;
             var outer = try rootOperation(self, a, parent);
             defer if (outer) |*saved| saved.deinit();
@@ -646,20 +1213,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return error.ControllerRecoveryUnavailable;
             const current = parent.current_occurrence orelse
                 return error.ControllerRecoveryUnavailable;
-            var pending =
-                try record(self, occurrence.Occurrence, a, "occurrence", current, parent.id);
+            var pending = try Records.read(self, a, .occurrence, current, parent.id);
             defer pending.deinit();
             if (pending.value.state != .ready and pending.value.state != .not_sent)
                 return error.UnsettledOccurrence;
             _ = try occurrenceSubject(self, a, parent, pending.value);
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                current,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, current, parent.id);
             defer route.deinit();
             const id = parent.controller_interaction orelse
                 return error.ControllerRecoveryUnavailable;
@@ -702,14 +1261,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, task_id, null);
             if (parent.value.revision != expected_revision) return error.StaleRevision;
             const interaction = try controllerRecoveryCut(self, a, parent.value);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                parent.value.current_occurrence.?,
-                task_id,
-            );
+            var pending =
+                try Records.read(self, a, .occurrence, parent.value.current_occurrence.?, task_id);
             defer pending.deinit();
             const admitted =
                 try admitControllerSuccession(self, a, parent.value, interaction, command, true);
@@ -743,8 +1296,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(event_data);
             try ensureOwnershipCapacity(self, cut.task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            try retire(self, a);
             var value = cut.parent;
+            try Lifecycle.displaceFor(self, a, &value, .retire);
+            if (value.revision != cut.expected_revision) return error.StaleRevision;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.controller_succession = cut.succession_id;
             value.schedule = .queued;
@@ -811,7 +1365,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             pending: occurrence.Occurrence,
             request: data.invocation.Request,
-            subject: OccurrenceSubject,
         ) !Step {
             var payload = controllerReply(
                 self,
@@ -847,7 +1400,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     },
                 }
             }
-            return publishControllerReply(self, a, initial, pending, request, subject, payload);
+            return publishControllerReply(self, a, initial, pending, request, payload);
         }
         fn publishControllerReply(
             self: *Self,
@@ -855,7 +1408,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             initial: state.Task,
             pending: occurrence.Occurrence,
             request: data.invocation.Request,
-            subject: OccurrenceSubject,
             payload: []const u8,
         ) !Step {
             const reply = try data.invocation.encodeOwned(data.invocation.Result, a, .{
@@ -865,34 +1417,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(reply);
             var attempt: state.Digest = undefined;
             try self.io.randomSecure(&attempt);
-            const binding: occurrence.Binding = .{
-                .id = pending.id,
-                .task = pending.task,
-                .request = pending.request,
-            };
-            const dispatched = try occurrence.dispatch(
-                pending,
-                binding,
-                attempt,
-                subject.cancelling,
-                subject.cleanup,
-            );
-            const acquired =
-                try occurrence.acquired(dispatched, binding, attempt, storage.digest(reply));
             var value = initial;
             value.revision = try std.math.add(u64, value.revision, 1);
             value.schedule = .active;
-            try store(self).begin();
-            defer store(self).rollback();
-            _ = try store(self).putObject(reply);
+            const db = store(self);
+            try db.begin();
+            defer db.rollback();
+            const saved = try db.putObject(reply);
             try storeControllerOffer(self, a, initial, pending, request, payload, &value);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                pending.id,
-                value.id,
-                acquired,
-            );
+            _ = try db.settle(Publish, .{
+                .id = pending.id,
+                .task = value.id,
+                .request = pending.request,
+            }, .immediate, .{ .attempt = attempt, .reply = saved.digest });
             try persist(self, a, value, initial.revision, "controller.acquire", .preserve);
             return .progressed;
         }
@@ -1002,14 +1539,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
         ) !bool {
             if (pending.work != null or pending.residual != null) return false;
-            var route = try record(
-                self,
-                workspace.ExecutionRoute,
-                a,
-                "execution_route",
-                pending.id,
-                parent.id,
-            );
+            var route = try Records.read(self, a, .execution_route, pending.id, parent.id);
             defer route.deinit();
             const id = route.value.interaction orelse return false;
             var saved = try record(

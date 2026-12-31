@@ -43,11 +43,13 @@ and invalid Unicode reject; integer lexemes are retained without floating-point
 conversion. Refusal, incomplete/provider failure, unsupported material and
 capacity are distinct from an accepted application report.
 
-The task owner writes the prepared request and charges the physical attempt
-before I/O. It commits the exact response body plus HTTP status and returned
-request ID before interpretation. Interpretation is a separate pure transition
-which atomically stores the typed result and immutable replay object. A restart
-reuses the raw capture; it cannot call the transport again for that occurrence.
+The task owner seals the prepared request and charges the physical attempt
+before I/O. It stages the exact response body, HTTP status and returned request
+ID before interpretation. A separate pure transition stores the typed result
+and immutable replay object together. Both transitions can share a transaction.
+If the process dies before the owner seals it, recovery can lose the response
+and its usage. Delivery is then unknown, even if the response reached the host.
+Recovery reuses a sealed capture and never automatically repeats the call.
 Returned usage preserves absent counters, including absent versus zero cached
 tokens, and successful interpretation updates the task's output-token total.
 

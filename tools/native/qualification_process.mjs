@@ -145,3 +145,14 @@ export async function runQualificationCommand(command, args, {
     if (!cleanupFailed) rmSync(scope, {recursive: true, force: true});
   }
 }
+
+export async function runQualificationPair(tasks, signal) {
+  const peers = new AbortController();
+  const combined = AbortSignal.any([signal, peers.signal]);
+  const results = await Promise.allSettled(tasks.map(async task => {
+    try { await task(combined); }
+    catch (error) { peers.abort(error); throw error; }
+  }));
+  const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+  if (failures.length) throw new Error([...new Set(failures.map(error => error.message))].join(', '));
+}

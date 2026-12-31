@@ -6,7 +6,7 @@ const registry = @import("registry.zig");
 const json = @import("json.zig");
 const responses = @import("responses.zig");
 const storage = @import("store.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 
 /// Process-local semantic facts, owned and retired by Store. Only the pure
 /// validator below inserts entries; portable records never encode this cache.
@@ -173,21 +173,22 @@ pub fn Projection(comptime P: type) type {
             );
             return decoded;
         }
-        fn validationKey(
+        fn bindingHash(
             ctx: registry.ProjectionContext,
-            reference: Ref,
             audience: []const u8,
             catalog_digest: [32]u8,
-        ) !Cache.Key {
-            try binding(ctx, reference, audience);
-            const encoded = try contracts.encodeOwned(Ref, ctx.allocator, reference);
-            defer ctx.allocator.free(encoded);
+        ) Sha256 {
             var hash = Sha256.init(.{});
             hash.update(&ctx.task);
             hash.update(&storage.digest(ctx.tenant));
             hash.update(&storage.digest(ctx.profile));
             hash.update(&storage.digest(audience));
             hash.update(&catalog_digest);
+            hash.update(&.{
+                @intFromBool(ctx.application != null),
+                @intFromBool(ctx.controller != null),
+                @intFromBool(ctx.trial != null),
+            });
             if (ctx.application) |application| hash.update(&application);
             if (ctx.controller) |controller| {
                 hash.update(&controller.binding);
@@ -197,11 +198,39 @@ pub fn Projection(comptime P: type) type {
                 hash.update(&trial.work);
                 hash.update(&trial.view.digest);
             }
-            var bound: [32]u8 = undefined;
-            hash.final(&bound);
+            return hash;
+        }
+
+        pub fn projectionBinding(
+            ctx: registry.ProjectionContext,
+            audience: []const u8,
+            catalog_digest: [32]u8,
+        ) [32]u8 {
+            var hash = bindingHash(ctx, audience, catalog_digest);
+            hash.update(&.{@intFromBool(ctx.execution != null)});
+            if (ctx.execution) |execution| hash.update(&execution);
+            if (ctx.controller) |controller| {
+                hash.update(std.mem.asBytes(&controller.epoch));
+                hash.update(&controller.overlay.digest);
+                hash.update(std.mem.asBytes(&controller.overlay.bytes));
+            }
+            if (ctx.trial) |trial| hash.update(std.mem.asBytes(&trial.view.bytes));
+            return hash.finalResult();
+        }
+
+        fn validationKey(
+            ctx: registry.ProjectionContext,
+            reference: Ref,
+            audience: []const u8,
+            catalog_digest: [32]u8,
+        ) !Cache.Key {
+            try binding(ctx, reference, audience);
+            const encoded = try contracts.encodeOwned(Ref, ctx.allocator, reference);
+            defer ctx.allocator.free(encoded);
+            var hash = bindingHash(ctx, audience, catalog_digest);
             return .{
                 .validator = &validator_identity,
-                .binding = bound,
+                .binding = hash.finalResult(),
                 .reference = storage.digest(encoded),
             };
         }
@@ -902,9 +931,10 @@ pub fn Projection(comptime P: type) type {
                 state.same_epoch,
                 state.same_profile,
             );
-            state.history_base = try reader.load(old.history, old.plan, catalog);
-            state.history = state.history_base.?.items;
-            state.origins = state.history_base.?.origins;
+            const loaded = try reader.load(old.history, old.plan, catalog);
+            state.history_base = loaded.prefix();
+            state.history = loaded.items;
+            state.origins = loaded.origins;
             state.new_start = state.history.array.items.len;
             try settle(a, &state.history, request, selected.profile.explicit_cache);
             try fillOrigins(
@@ -1392,7 +1422,7 @@ fn ProjectionTypes(comptime P: type) type {
             epoch: ?u64,
         };
         pub const Rendered = struct {
-            history_base: ?History.Loaded,
+            history_base: ?History.Prefix,
             unchanged_prefix: bool,
             /// Committed events, without the transient material of this call.
             history: json.Value,
@@ -1408,7 +1438,7 @@ fn ProjectionTypes(comptime P: type) type {
         const RenderState = struct {
             history: json.Value,
             origins: std.ArrayList(P.ContextOrigin) = .empty,
-            history_base: ?History.Loaded = null,
+            history_base: ?History.Prefix = null,
             same_epoch: bool = false,
             same_profile: bool = false,
             new_start: usize = 0,

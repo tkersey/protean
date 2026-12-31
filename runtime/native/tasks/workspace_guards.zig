@@ -4,19 +4,44 @@ const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
-const evaluator = @import("../driver.zig");
+const evaluator = @import("protean_evaluator");
 const kosmos = @import("kosmos");
+const certification = @import("../certification.zig");
+const cuts = @import("certified_publication.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
 const Admission = task_types.Admission;
+const Stepped = task_types.Stepped;
 const GuardOperation = task_types.GuardOperation;
 const GuardRetention = task_types.GuardRetention;
 const Work = task_types.Work;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+
+fn releaseExperiment(host: *kosmos.Host, experiment: kosmos.Experiment) void {
+    host.releaseExperiment(experiment) catch |err| {
+        std.debug.panic("guard experiment release failed: {s}", .{@errorName(err)});
+    };
+}
+
+fn freeSegment(a: std.mem.Allocator, segment: kosmos.ExperimentSegment) void {
+    a.free(segment.checkpoint);
+    a.free(segment.observation);
+}
+
+pub threadlocal var observe_reference: if (@import("builtin").is_test)
+    ?*const fn (*kosmos.RuntimeObservation) void
+else
+    void = if (@import("builtin").is_test) null else {};
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -42,10 +67,42 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
+        const Refusals = @import("turn_verdict.zig").Operations(Types, Self);
+        const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Publication = @import("workspace_publication.zig").Operations(Types, Self);
         const Realization = @import("workspace_realization.zig").Operations(Types, Self);
+        fn applyGuardCommand(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: *workspace.Work,
+            command: @FieldType(workspace.GuardRequest, "command"),
+        ) !?evaluator.Omission {
+            switch (command) {
+                .guard => |selection| {
+                    if (work.cancellation != null) return error.InvalidState;
+                    if (work.guard != null) return error.GuardAlreadyActive;
+                    if (selection.realization_revision != work.realization_revision)
+                        return error.StaleRevision;
+                    work.guard = try workspaceGuardBinding(self, a, work.*, selection.candidate);
+                    return null;
+                },
+                .unguard => |selection| {
+                    const guard = work.guard orelse return error.GuardUnavailable;
+                    if (selection.guard_revision != guard.revision) return error.StaleRevision;
+                    const drop = if (guard.reference_operation) |pending|
+                        pending.droppedOmission()
+                    else
+                        null;
+                    work.floor =
+                        try Refusals.floorOf(self, a, work.floor, guard.reference_operation);
+                    work.guard = null;
+                    if (state.Blocker.certification(work.blocker)) work.blocker = null;
+                    return drop;
+                },
+            }
+        }
         pub fn workspaceGuard(
             self: *Self,
             a: std.mem.Allocator,
@@ -53,11 +110,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             command: @FieldType(workspace.GuardRequest, "command"),
         ) !Admission {
-            const request =
-                try operation(workspace.GuardRequest, a, .{
-                    .task = task_id,
-                    .command = command,
-                });
+            const request = try operation(workspace.GuardRequest, a, .{
+                .task = task_id,
+                .command = command,
+            });
             if (try replay(self, a, operation_id, request)) |prior| return prior;
             var parent = try self.task(a, task_id);
             defer parent.deinit();
@@ -70,26 +126,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer work.deinit();
             if (command == .guard and (work.value.terminal() or work.value.outer_operation != null))
                 return error.GuestCutUnavailable;
-            switch (command) {
-                .guard => |selection| {
-                    if (work.value.cancellation != null) return error.InvalidState;
-                    if (work.value.guard != null) return error.GuardAlreadyActive;
-                    if (selection.realization_revision != work.value.realization_revision)
-                        return error.StaleRevision;
-                    work.value.guard =
-                        try workspaceGuardBinding(self, a, work.value, selection.candidate);
-                },
-                .unguard => |selection| {
-                    const guard = work.value.guard orelse return error.GuardUnavailable;
-                    if (selection.guard_revision != guard.revision) return error.StaleRevision;
-                    work.value.guard = null;
-                },
-            }
+            const unguard_drop = try applyGuardCommand(self, a, &work.value, command);
             work.value.control_revision = try std.math.add(u64, work.value.control_revision, 1);
             work.value.event_watermark = try std.math.add(u64, parent.value.event_high, 1);
             try store(self).begin();
             defer store(self).rollback();
             const id = work.value.id;
+            if (unguard_drop) |report| if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = task_id, .work = id },
+                    .work,
+                );
+                try owner.stagePendingDropScoped(
+                    publisher,
+                    report,
+                    .forWork(work.value, false),
+                );
+            };
             try writeWorkspaceWork(self, &work.value, .replace);
             const publication: workspace.PublicationCommand = switch (command) {
                 .guard => |selection| .{ .guard = selection },
@@ -135,30 +188,117 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const policy = self.profile.semantic_construction orelse
                 return error.SemanticPolicyDenied;
             if (!policy.guard) return error.GuardPolicyDenied;
-            var candidate = try self.workspaceCandidate(
+            const resolved = try guardTarget(self, a, work, candidate_ref, .establish);
+            return initialGuard(resolved.reference, resolved.code);
+        }
+        const GuardTarget = struct {
+            reference: state.Reference,
+            code: state.Reference,
+            row: state.Digest,
+            kind: state.RecordKind,
+        };
+        const GuardUse = enum { establish, execute, validate };
+        fn guardTarget(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            selection: wc.Ref,
+            comptime use: GuardUse,
+        ) !GuardTarget {
+            const governed = use != .validate;
+            const origin = try Realization.selectionRoot(
+                self,
                 a,
                 work.task,
-                try wp.identity(candidate_ref, .candidate),
+                work.runtime,
+                work.program,
             );
+            if (governed and work.runtime != null)
+                try requireSemanticPolicy(self, origin, kosmos.Compiler.checker_identity);
+            if (selection.kind == .runtime) {
+                const id = try wp.identity(selection, .runtime);
+                var selected = try Programs.workspaceRuntimeMetadata(
+                    self,
+                    a,
+                    work.task,
+                    id,
+                    work.program,
+                );
+                defer selected.deinit();
+                const row = selected.record.value;
+                const ref = try workspace.runtimeSelection(a, row);
+                if (!contracts.eql(ref.digest, id)) return error.InvalidRuntime;
+                const root = try selected.host.approvedRootIdentity(selected.admitted);
+                if (governed)
+                    try requireSemanticPolicy(self, root, kosmos.Compiler.checker_identity);
+                try Realization.requireCompatibleRoots(self, a, origin, root);
+                return .{
+                    .reference = ref,
+                    .code = row.artifact,
+                    .row = row.id,
+                    .kind = .workspace_runtime,
+                };
+            }
+            const id = try wp.identity(selection, .candidate);
+            var candidate = try self.workspaceCandidate(a, work.task, id);
             defer candidate.deinit();
             const description = candidate.value.description;
-            try requireSemanticPolicy(self, description.root, description.checker.bytes);
+            if (governed)
+                try requireSemanticPolicy(self, description.root, description.checker.bytes);
+            try Realization.requireCompatibleRoots(self, a, origin, description.root);
+            if (use == .establish)
+                try Observations.validateCandidateProduction(self, a, candidate.value);
             var program = try self.workspaceProgram(a, work.task, work.program);
             defer program.deinit();
             if (!std.meta.eql(program.value.description.image, description.guest))
                 return error.GuestIdentityMismatch;
-            return initialGuard(candidate.value.artifact, description.code);
+            return .{
+                .reference = candidate.value.artifact,
+                .code = description.code,
+                .row = candidate.value.id,
+                .kind = .workspace_candidate,
+            };
+        }
+        fn savedGuardTarget(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            comptime use: GuardUse,
+        ) !GuardTarget {
+            const guard = work.guard orelse return error.GuardUnavailable;
+            const digest = guard.candidate.digest;
+            const kind = try guardKind(self, a, work.task, digest);
+            const ref = try wp.reference(a, kind, digest);
+            defer a.free(ref.id.bytes);
+            const target = try guardTarget(self, a, work, ref, use);
+            if (!contracts.eql(target.reference, guard.candidate) or
+                !contracts.eql(target.code, guard.code)) return error.InvalidArchive;
+            return target;
+        }
+        fn guardKind(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            digest: state.Digest,
+        ) !@FieldType(wc.Ref, "kind") {
+            const key = try workspace.custodyId(a, task, digest);
+            const bytes = try store(self).recordBytes(a, "workspace_candidate", key, task);
+            defer if (bytes) |body| a.free(body);
+            return if (bytes != null) .candidate else .runtime;
         }
         fn initialGuard(candidate: state.Reference, code: state.Reference) workspace.Guard {
             return .{ .candidate = candidate, .code = code, .revision = 0 };
         }
-        pub fn runtimeProvenance(work: workspace.Work) kosmos.RuntimeCapsule.Provenance {
+        pub fn runtimeProvenance(work: workspace.Work) kosmos.Capsule.Provenance {
             return .{ .execution = work.id, .custody = storage.digest(&work.task), .publication = .{
                 .digest = work.checkpoint.digest,
                 .bytes = work.checkpoint.bytes,
             } };
         }
         pub fn validateGuardSelection(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
             item: state.WorkPublication,
             prior: state.WorkPublication,
             command: workspace.PublicationCommand,
@@ -183,8 +323,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (prior.guard != null or
                         !equalGuards(guard, initialGuard(guard.candidate, guard.code)) or
                         selection.realization_revision != prior.realization_revision or
-                        !std.meta.eql(
-                            try wp.identity(selection.candidate, .candidate),
+                        !contracts.eql(
+                            try wp.identity(selection.candidate, try guardKind(
+                                self,
+                                a,
+                                task,
+                                guard.candidate.digest,
+                            )),
                             guard.candidate.digest,
                         )) return error.InvalidArchive;
                 },
@@ -202,9 +347,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return next.revision > before.revision and
                 item.execution_revision == prior.execution_revision;
         }
-        pub fn guardSchedule(guard: workspace.Guard, policy: workspace.RunPolicy) state.Schedule {
+        pub fn guardSchedule(
+            guard: workspace.Guard,
+            policy: workspace.RunPolicy,
+            blocker: ?state.Blocker,
+        ) state.Schedule {
             return if (guard.disposition == .diverged or guard.failure != null or
-                policy.continuation == .explicit_only) .parked else .queued;
+                policy.continuation == .explicit_only or
+                state.Blocker.certification(blocker)) .parked else .queued;
+        }
+        pub fn agreedGuard(guard: workspace.Guard) !workspace.Guard {
+            std.debug.assert(guard.candidate_segment != null);
+            var next = guard;
+            next.pending_control = null;
+            next.reference_operation = null;
+            next.candidate_segment = null;
+            next.disposition = .agreed;
+            next.revision = try std.math.add(u64, guard.revision, 1);
+            next.agreed_segments = try std.math.add(u64, guard.agreed_segments, 1);
+            return next;
         }
         pub fn validateGuardProgress(
             item: state.WorkPublication,
@@ -246,24 +407,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn equalGuards(left: ?workspace.Guard, right: ?workspace.Guard) bool {
             var lhs = left orelse return right == null;
             var rhs = right orelse return false;
-            if ((lhs.failure == null) != (rhs.failure == null)) return false;
-            if (lhs.failure) |failure| if (!same(failure.bytes, rhs.failure.?.bytes)) return false;
-            if ((lhs.reference_operation == null) != (rhs.reference_operation == null))
-                return false;
-            if (lhs.reference_operation) |*pending| {
-                const other = &rhs.reference_operation.?;
-                if (!std.meta.eql(pending.capsule, other.capsule) or
-                    !std.meta.eql(pending.control, other.control) or
-                    pending.guest_quantum != other.guest_quantum or
-                    pending.dependencies.items.len != other.dependencies.items.len) return false;
-                for (pending.dependencies.items, other.dependencies.items) |left_ref, right_ref|
-                    if (!std.meta.eql(left_ref, right_ref)) return false;
-                lhs.reference_operation = null;
-                rhs.reference_operation = null;
+            lhs.reason = null;
+            rhs.reason = null;
+            for ([_]*workspace.Guard{ &lhs, &rhs }) |guard| {
+                if (guard.reference_operation) |*pending| {
+                    pending.attempt = null;
+                    pending.omission = null;
+                    pending.pair = null;
+                }
             }
-            lhs.failure = null;
-            rhs.failure = null;
-            return std.meta.eql(lhs, rhs);
+            return contracts.eql(lhs, rhs);
         }
         pub fn validateGuardSnapshot(
             self: *Self,
@@ -275,30 +428,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             errdefer std.debug.print("guard snapshot: {s}\n", .{phase});
             const work = snapshot.work;
             const guard = work.guard orelse return error.InvalidArchive;
-            if (work.outer_operation != null or work.cancellation != null)
-                return error.InvalidArchive;
-            var candidate =
-                try self.workspaceCandidate(a, work.task, guard.candidate.digest);
-            defer candidate.deinit();
-            if (!std.meta.eql(candidate.value.artifact, guard.candidate) or
-                !std.meta.eql(candidate.value.description.code, guard.code))
-                return error.InvalidArchive;
-            var current = try self.workspaceWork(a, work.task, work.id);
-            defer current.deinit();
-            if (current.value.guard) |active|
-                if (std.meta.eql(active.candidate, guard.candidate))
-                    try requireGuardPolicy(self, a, current.value);
-            try requireArchiveRecord(records, .workspace_candidate, candidate.value.id);
-            var program = try self.workspaceProgram(a, work.task, work.program);
-            defer program.deinit();
-            if (!std.meta.eql(candidate.value.description.guest, program.value.description.image))
-                return error.InvalidArchive;
+            try kosmos.Report.validate(
+                if (guard.failure) |failure| failure.bytes else null,
+                guard.reason != null,
+            );
+            try work.validateGuardExclusion();
+            const target = try savedGuardTarget(self, a, work, .validate);
+            try requireArchiveRecord(records, target.kind, target.row);
             if (guard.initialized and guard.continuation == null) return error.InvalidArchive;
             if (guard.continuation != null and guard.disposition != .agreed) {
                 phase = "candidate continuation";
-                var candidate_execution = try workspaceGuardExperiment(self, a, work);
-                defer candidate_execution.deinit();
-                if (guard.initialized != (candidate_execution.stage == .advanced))
+                const host = self.recordingHost();
+                const candidate_execution = try workspaceGuardExperiment(self, a, work);
+                defer releaseExperiment(host, candidate_execution);
+                const status = try host.experimentStatus(candidate_execution);
+                if (guard.initialized != (status.stage == .advanced))
                     return error.InvalidArchive;
             }
             phase = "reference";
@@ -319,24 +463,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
-            reference: *kosmos.Session,
+            expected: []const u8,
         ) !void {
             const guard = work.guard orelse return;
             if (guard.disposition != .agreed) return;
             if (!guard.initialized or guard.continuation == null) return error.InvalidArchive;
-            var candidate = try workspaceGuardExperiment(self, a, work);
-            defer candidate.deinit();
-            if (candidate.stage != .advanced or candidate.phase != .ready)
+            const host = self.recordingHost();
+            const candidate = try workspaceGuardExperiment(self, a, work);
+            defer releaseExperiment(host, candidate);
+            const status = try host.experimentStatus(candidate);
+            if (status.stage != .advanced or status.phase != .ready)
                 return error.InvalidArchive;
-            var completed = try candidate.completedSegment(a);
-            defer completed.deinit();
-            const observation =
-                if (reference.view) |view|
-                    view.event.value.observation
-                else
-                    .progressed;
-            const expected = try contracts.encodeOwned(@TypeOf(observation), a, observation);
-            defer a.free(expected);
+            const completed = try host.experimentSegment(candidate, a);
+            defer freeSegment(a, completed);
             if (!std.meta.eql(storage.digest(completed.checkpoint), work.checkpoint.digest) or
                 completed.checkpoint.len != work.checkpoint.bytes or
                 completed.guest_work != work.guest_work or !same(completed.observation, expected))
@@ -350,16 +489,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     guard.continuation == null or
                     (guard.disposition != .incomplete and guard.disposition != .diverged))
                     return error.InvalidArchive;
-                var candidate = try workspaceGuardExperiment(self, a, work);
-                defer candidate.deinit();
-                if (candidate.phase != .ready or candidate.stage != .advanced or
-                    candidate.guest_work != segment.guest_work) return error.InvalidArchive;
+                const host = self.recordingHost();
+                const candidate = try workspaceGuardExperiment(self, a, work);
+                defer releaseExperiment(host, candidate);
+                const status = try host.experimentStatus(candidate);
+                if (status.phase != .ready or status.stage != .advanced or
+                    status.guest_work != segment.guest_work) return error.InvalidArchive;
                 const checkpoint = try store(self).object(a, segment.checkpoint, null);
                 defer a.free(checkpoint);
                 const observation = try store(self).object(a, segment.observation, null);
                 defer a.free(observation);
-                var completed = try candidate.completedSegment(a);
-                defer completed.deinit();
+                const completed = try host.experimentSegment(candidate, a);
+                defer freeSegment(a, completed);
                 if (!same(checkpoint, completed.checkpoint) or
                     !same(observation, completed.observation) or
                     segment.guest_work != completed.guest_work) return error.InvalidArchive;
@@ -405,23 +546,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
         }
         fn requireGuardPolicy(self: *Self, a: std.mem.Allocator, work: workspace.Work) !void {
-            const guard = work.guard orelse return error.GuardUnavailable;
             const policy = self.profile.semantic_construction orelse return error.GuardPolicyDenied;
             if (!policy.guard) return error.GuardPolicyDenied;
-            var candidate =
-                try self.workspaceCandidate(a, work.task, guard.candidate.digest);
-            defer candidate.deinit();
-            try requireSemanticPolicy(
-                self,
-                candidate.value.description.root,
-                candidate.value.description.checker.bytes,
-            );
+            _ = try savedGuardTarget(self, a, work, .execute);
         }
         fn workspaceGuardExperiment(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
-        ) !kosmos.RuntimeExperiment.Experiment {
+        ) !kosmos.Experiment {
             var phase: []const u8 = "program";
             errdefer std.debug.print("guard experiment: {s}\n", .{phase});
             const guard = work.guard orelse return error.GuardUnavailable;
@@ -433,17 +566,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const code = try store(self).object(a, guard.code, null);
             defer a.free(code);
             phase = "candidate artifact admission";
-            var candidate = try kosmos.RuntimeArtifact.init(a, code, guard.code.digest);
-            defer candidate.deinit();
+            const host = self.recordingHost();
+            const candidate = try host.admitRuntime(self.allocator, code, guard.code.digest);
+            defer task_types.releaseRuntime(host, candidate);
             phase = "continuation bytes";
             const ref = guard.continuation orelse work.checkpoint;
             const bytes = try store(self).object(a, ref, null);
             defer a.free(bytes);
             phase = "continuation restore";
             if (guard.continuation != null)
-                return kosmos.RuntimeExperiment.Experiment.restore(a, image, &candidate, bytes);
+                return host.restoreExperiment(candidate, self.allocator, image, bytes);
             phase = "initial experiment";
-            return kosmos.RuntimeExperiment.Experiment.init(a, image, &candidate, bytes);
+            const work_runtime = try Inspection.executionRuntime(self, a, work);
+            defer task_types.releasePrepared(host, work_runtime.prepared);
+            return host.startExperiment(
+                candidate,
+                self.allocator,
+                image,
+                bytes,
+                work_runtime.producer,
+            );
+        }
+        fn pumpGuardCandidate(
+            host: *kosmos.Host,
+            candidate: kosmos.Experiment,
+            base_quantum: u64,
+        ) kosmos.Failure!kosmos.ExperimentPump {
+            return host.pumpExperiment(candidate, base_quantum);
         }
         fn workspaceGuardCandidateAdvance(
             self: *Self,
@@ -457,20 +606,26 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !Admission {
             var work = initial;
             const guard = &work.guard.?;
-            var candidate = workspaceGuardExperiment(self, a, work) catch |err|
-                return workspaceGuardFailure(self, a, parent, work, bytes, err, operation_value);
-            defer candidate.deinit();
-            if (guard.initialized and candidate.phase == .ready)
-                try beginGuardCandidate(a, &candidate, control, guard.guest_quantum);
+            const host = self.recordingHost();
+            var scope: kosmos.Scope = .{ .capture_allocation = true };
+            const candidate = scope.run(workspaceGuardExperiment, .{ self, a, work }) catch |err| {
+                const report = scope.caught(err);
+                return workspaceGuardFailure(self, a, parent, work, bytes, report, operation_value);
+            };
+            defer releaseExperiment(host, candidate);
+            if (guard.initialized and (try host.experimentStatus(candidate)).phase == .ready)
+                try beginGuardCandidate(a, host, candidate, control, guard.guest_quantum);
             const started = std.Io.Clock.awake.now(self.io);
-            var progress = candidate.pump(base_quantum) catch |err|
-                return workspaceGuardFailure(self, a, parent, work, bytes, err, operation_value);
-            defer if (progress == .complete) progress.complete.deinit();
-            guard.candidate_nanoseconds +|= std.math.cast(u64, @max(
-                0,
-                std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
-            )) orelse std.math.maxInt(u64);
+            const progress = scope.run(pumpGuardCandidate, .{
+                host, candidate, base_quantum,
+            }) catch |err| {
+                const report = scope.caught(err);
+                return workspaceGuardFailure(self, a, parent, work, bytes, report, operation_value);
+            };
+            defer if (progress == .complete) freeSegment(self.allocator, progress.complete);
+            guard.candidate_nanoseconds +|= task_types.elapsedSince(self.io, started);
             guard.failure = null;
+            guard.reason = null;
             if (progress == .complete and progress.complete.stage == .initialized) {
                 if (!try guardInitialMatches(self, a, work, progress.complete))
                     return workspaceGuardDiverged(
@@ -479,13 +634,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         parent,
                         work,
                         bytes,
-                        &candidate,
+                        candidate,
                         operation_value,
                     );
                 guard.initialized = true;
-                try beginGuardCandidate(a, &candidate, control, guard.guest_quantum);
+                try beginGuardCandidate(a, host, candidate, control, guard.guest_quantum);
             } else if (progress == .complete) {
-                const capsule = try candidate.checkpointOuter(a);
+                const capsule = try host.checkpointExperiment(candidate, a);
                 defer a.free(capsule);
                 guard.disposition = .incomplete;
                 return workspaceGuardRetain(self, a, parent, work, bytes, .{
@@ -493,7 +648,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     .segment = progress.complete,
                 }, operation_value);
             }
-            const capsule = try candidate.checkpointOuter(a);
+            const capsule = try host.checkpointExperiment(candidate, a);
             defer a.free(capsule);
             guard.disposition = .incomplete;
             return workspaceGuardRetain(
@@ -514,15 +669,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             quantum: u64,
             base_quantum: u64,
-            operation_id: ?[]const u8,
-            request: state.Digest,
-            command: ?workspace.PublicationCommand,
-        ) !Admission {
-            const operation_value: GuardOperation = .{
-                .operation_id = operation_id,
-                .request = request,
-                .command = command,
-            };
+            operation_value: GuardOperation,
+        ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
             try requireGuardPolicy(self, a, work);
@@ -533,7 +681,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (!std.meta.eql(owned.digest, storage.digest(bytes)) or owned.bytes != bytes.len)
                     return error.GuardControlMismatch;
             } else guard.guest_quantum = quantum;
-            _ = try workspaceConsumed(self, a, initial, control);
+            _ = try workspaceConsumed(self, a, parent, initial, control, operation_value.command);
             if (guard.candidate_segment != null)
                 return workspaceGuardReference(
                     self,
@@ -545,7 +693,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     base_quantum,
                     operation_value,
                 );
-            return workspaceGuardCandidateAdvance(
+            return try workspaceGuardCandidateAdvance(
                 self,
                 a,
                 parent,
@@ -560,7 +708,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
-            segment: kosmos.RuntimeExperiment.Segment,
+            segment: kosmos.ExperimentSegment,
         ) !bool {
             const checkpoint = try store(self).object(a, work.checkpoint, null);
             defer a.free(checkpoint);
@@ -568,16 +716,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         fn beginGuardCandidate(
             a: std.mem.Allocator,
-            candidate: *kosmos.RuntimeExperiment.Experiment,
+            host: *kosmos.Host,
+            candidate: kosmos.Experiment,
             control: data.invocation.Control,
             quantum: u64,
         ) !void {
             if (control == .reply) {
                 var reply = try data.invocation.decode(data.invocation.Result, a, control.reply);
                 defer reply.deinit();
-                return candidate.begin(.{ .answer = reply.value.value }, quantum);
+                return host.beginExperiment(
+                    candidate,
+                    .{ .answer = reply.value.value },
+                    quantum,
+                );
             }
-            return candidate.begin(switch (control) {
+            return host.beginExperiment(candidate, switch (control) {
                 .none => .none,
                 .resume_yield => .resume_yield,
                 .cancel => |reason| .{ .cancel = reason },
@@ -590,12 +743,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             work: workspace.Work,
             control: []const u8,
-            failure: anyerror,
+            failure: kosmos.Report,
             operation_value: GuardOperation,
         ) !Admission {
             var next = work;
             next.guard.?.disposition = .incomplete;
-            next.guard.?.failure = try name(@errorName(failure));
+            next.guard.?.failure = try name(failure.name());
+            next.guard.?.reason = if (failure.reason) |text| .{ .bytes = text } else null;
             return workspaceGuardRetain(self, a, parent, next, control, .{}, operation_value);
         }
         fn workspaceGuardDiverged(
@@ -604,12 +758,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             parent: state.Task,
             work: workspace.Work,
             control: []const u8,
-            candidate: *kosmos.RuntimeExperiment.Experiment,
+            candidate: kosmos.Experiment,
             operation_value: GuardOperation,
         ) !Admission {
             var next = work;
             next.guard.?.disposition = .diverged;
-            const capsule = try candidate.checkpointOuter(a);
+            const capsule = try self.recordingHost().checkpointExperiment(candidate, a);
             defer a.free(capsule);
             return workspaceGuardRetain(
                 self,
@@ -634,8 +788,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const guard = &work.guard.?;
             guard.revision = try std.math.add(u64, guard.revision, 1);
             work.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            work.schedule = if (guard.disposition == .diverged or guard.failure != null or
-                work.policy.continuation == .explicit_only) .parked else .queued;
+            if (work.blocker == .publication_refused or
+                state.Blocker.certification(work.blocker))
+                work.blocker = null;
+            work.schedule = guardSchedule(guard.*, work.policy, work.blocker);
             try store(self).begin();
             defer store(self).rollback();
             if (retained.candidate) |bytes| guard.continuation =
@@ -646,17 +802,36 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .observation = try store(self).putObject(segment.observation),
                 .guest_work = segment.guest_work,
             };
-            if (retained.code) |bytes| _ = try store(self).putObject(bytes);
-            if (retained.reference) |bytes| guard.reference_operation = .{
-                .capsule = try store(self).putObject(bytes),
-                .dependencies = .{ .items = try capsuleDependencies(a, bytes) },
-                .control = guard.pending_control.?,
-                .guest_quantum = guard.guest_quantum,
-            };
+            var clear_drop = retained.clear_drop;
+            if (retained.reference) |image| {
+                _ = try store(self).putObject(image.code);
+                const capsule = try store(self).putObject(image.capsule);
+                work.floor = null;
+                const attempt = image.attempt();
+                if (attempt != null) clear_drop = true;
+                const dependencies = try capsuleDependencies(a, image.capsule);
+                errdefer a.free(dependencies);
+                guard.reference_operation = .{
+                    .capsule = capsule,
+                    .origin = image.origin,
+                    .dependencies = .{ .items = dependencies },
+                    .control = guard.pending_control.?,
+                    .guest_quantum = guard.guest_quantum,
+                    .omission = image.omission(),
+                    .attempt = if (attempt) |held| try self.certifier.?.retain(held) else null,
+                };
+                try Refusals.progressTurn(self, a, .{ .work = &work }, image.capsule);
+            }
+            if (clear_drop) if (self.certifier) |owner| try owner.clearPendingDrop(
+                certification.request_stage.Publisher.of(
+                    .{ .task = work.task, .work = work.id },
+                    .work,
+                ),
+            );
             defer if (retained.reference != null) a.free(
                 guard.reference_operation.?.dependencies.items,
             );
-            try store(self).putRecord(workspace.Work, "workspace_work", work.id, work.task, work);
+            try writeWorkspaceWork(self, &work, .guard);
             return workspaceCommit(
                 self,
                 a,
@@ -677,52 +852,54 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             control: data.invocation.Control,
             encoded: []const u8,
             base_quantum: u64,
-            operation_value: GuardOperation,
-        ) !Admission {
+            issued: GuardOperation,
+        ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
             var provisional = work;
             provisional.outer_operation = guard.reference_operation;
-            const driver = try workspaceResident(self, a, provisional);
-            errdefer retire(self, a) catch store(self).fence();
+            var latest = parent;
+            const driver = try workspaceResident(self, a, &latest, provisional);
+            errdefer kosmos.Scope.unrecorded(retire, .{ self, a }) catch self.namespace.fence();
             const started = std.Io.Clock.awake.now(self.io);
-            if (guard.reference_operation == null)
-                try driver.beginAdvance(control, guard.guest_quantum);
-            var progress = try driver.pump(base_quantum);
-            defer progress.deinit();
-            const elapsed = std.math.cast(u64, @max(
-                0,
-                std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
-            )) orelse std.math.maxInt(u64);
+            const refuse = Execution.refuseWork;
+            if (guard.reference_operation == null or !driver.advancing())
+                switch (try driver.beginAdvance(control, guard.guest_quantum)) {
+                    .ok => {},
+                    .refused => |why| return refuse(self, a, initial, why, control, issued),
+                };
+            const progress = switch (try driver.pump(base_quantum)) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, issued),
+            };
+            const elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= elapsed;
-            if (progress == .event and progress.event.value == .cut)
+            if (progress == .cut)
                 return workspaceGuardCompare(
                     self,
                     a,
-                    parent,
+                    latest,
                     work,
                     control,
                     encoded,
                     driver,
                     elapsed,
-                    operation_value,
+                    issued,
                 );
             if (progress != .suspended) return error.InvalidRuntimeProgress;
-            const capsule = try driver.retainCapsule(runtimeProvenance(work));
-            const code = try driver.runtimeBytes(a);
-            defer a.free(code);
-            const admitted = try workspaceGuardRetain(
-                self,
-                a,
-                parent,
-                work,
-                encoded,
-                .{ .reference = capsule, .code = code },
-                operation_value,
-            );
-            self.active.?.outer_operation = .{
-                .digest = storage.digest(capsule),
-                .bytes = capsule.len,
+            const provenance = runtimeProvenance(work);
+            const retained = switch (try driver.retainOperation(self.allocator, provenance)) {
+                .ok => |image| image,
+                .refused => |why| return refuse(self, a, initial, why, control, issued),
+            };
+            defer retained.deinit(self.allocator);
+            const admitted = try workspaceGuardRetain(self, a, latest, work, encoded, .{
+                .reference = retained,
+            }, issued);
+            driver.slotCommitted(retained.attempt() != null);
+            self.residents.active.?.outer_operation = .{
+                .digest = storage.digest(retained.capsule),
+                .bytes = retained.capsule.len,
             };
             return admitted;
         }
@@ -736,51 +913,432 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             driver: *evaluator.Driver,
             elapsed: u64,
             operation_value: GuardOperation,
-        ) !Admission {
+        ) !Stepped {
             var work = initial;
             const guard = &work.guard.?;
             const started = std.Io.Clock.awake.now(self.io);
-            var observed = try driver.runtimeObservation(a);
-            defer observed.deinit();
-            const segment = guard.candidate_segment.?;
-            var publication = try driver.drive(a, .none, 0);
+            const refuse = Execution.refuseWork;
+            var observed = switch (try driver.runtimeObservation(a)) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            defer a.free(observed.observation);
+            if (@import("builtin").is_test) if (observe_reference) |probe| probe(&observed);
+            var publication = switch (try driver.publish(a, .none, 0)) {
+                .published => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
             publication.guest_work = observed.guest_work;
             defer a.free(publication.outcome);
-            const preparation_elapsed = std.math.cast(u64, @max(
-                0,
-                std.Io.Clock.awake.now(self.io).nanoseconds - started.nanoseconds,
-            )) orelse std.math.maxInt(u64);
+            const preparation_elapsed = task_types.elapsedSince(self.io, started);
             guard.reference_nanoseconds +|= preparation_elapsed;
-            const agrees =
-                std.meta.eql(storage.digest(publication.checkpoint), segment.checkpoint.digest) and
-                publication.checkpoint.len == segment.checkpoint.bytes and
-                std.meta.eql(storage.digest(observed.observation), segment.observation.digest) and
-                observed.observation.len == segment.observation.bytes and
-                observed.guest_work == segment.guest_work;
-            if (!agrees) {
-                try retire(self, a);
-                guard.disposition = .diverged;
-                return workspaceGuardRetain(self, a, parent, work, encoded, .{}, operation_value);
-            }
-            guard.pending_control = null;
-            guard.reference_operation = null;
-            guard.candidate_segment = null;
-            guard.disposition = .agreed;
-            guard.revision = try std.math.add(u64, guard.revision, 1);
-            guard.agreed_segments = try std.math.add(u64, guard.agreed_segments, 1);
-            errdefer store(self).fence();
+            return evaluateGuardCut(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                driver,
+                publication,
+                observed,
+                elapsed +| preparation_elapsed,
+                operation_value,
+            );
+        }
+        fn evaluateGuardCut(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            driver: *evaluator.Driver,
+            publication: evaluator.Driver.Publication,
+            observed: kosmos.RuntimeObservation,
+            elapsed: u64,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const segment = work.guard.?.candidate_segment.?;
+            const agreed = segmentAgrees(segment, publication.checkpoint, observed);
+            const reason = cuts.cancellationAfter(work, control);
+            var decided = try cuts.decide(Types, self, a, publication, reason, driver.sliced());
+            defer decided.deinit();
+            const requested = if (decided.outcome) |h| h.value == .requested else false;
+            if (publication.certified) |held| if (self.certifier) |owner| {
+                if (try owner.fenced(held.pair) and
+                    !(decided.cause == null and agreed and !requested))
+                    return Execution.restartWorkspaceFinish(
+                        self,
+                        a,
+                        parent,
+                        work,
+                        control,
+                        operation_value.operation_id,
+                        operation_value.request,
+                        operation_value.command,
+                        held,
+                    );
+            };
+            if (decided.cause == null and !agreed) return resolveGuardDisagreement(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                driver,
+                publication.certified,
+                elapsed,
+                operation_value,
+            );
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
             return workspaceFinish(
+                Publish,
                 self,
                 a,
                 parent,
                 work,
                 control,
                 publication,
-                elapsed +| preparation_elapsed,
-                operation_value.operation_id,
-                operation_value.request,
-                operation_value.command,
+                &decided,
+                elapsed,
+                .{ .issued = operation_value },
+            );
+        }
+        fn resolveGuardDisagreement(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            driver: *evaluator.Driver,
+            certified: ?evaluator.Certified,
+            elapsed: u64,
+            op: GuardOperation,
+        ) !Stepped {
+            const held = certified orelse
+                return finishGuardDisagreement(self, a, parent, work, control, encoded, op, null);
+            const owner = self.certifier orelse
+                return finishGuardDisagreement(self, a, parent, work, control, encoded, op, null);
+            if (held.evidence()) |attempt| return resolveGuardEvidence(
+                self,
+                a,
+                parent,
+                work,
+                control,
+                encoded,
+                driver,
+                owner,
+                held,
+                attempt,
+                op,
+            );
+            return verifyGuardAgainstBase(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                elapsed,
+                held.pair,
+                held.droppedOmission(),
+                op,
+            );
+        }
+        fn resolveGuardEvidence(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            driver: *evaluator.Driver,
+            owner: *certification.Owner,
+            held: evaluator.Certified,
+            attempt: evaluator.Attempt,
+            op: GuardOperation,
+        ) !Stepped {
+            const subject: certification.Subject = .{ .task = work.task, .work = work.id };
+            const checked = try owner.checkGuardDivergence(
+                subject,
+                attempt,
+                try driver.source(),
+            );
+            if (checked == .mismatch) return Execution.restartWorkspaceFinish(
+                self,
+                a,
+                parent,
+                work,
+                control,
+                op.operation_id,
+                op.request,
+                op.command,
+                held,
+            );
+            return finishGuardDisagreement(self, a, parent, work, control, encoded, op, checked);
+        }
+        fn openGuardBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+        ) !*evaluator.Driver {
+            var artifact = try self.workspaceProgram(a, work.task, work.program);
+            defer artifact.deinit();
+            const image =
+                try store(self).objectContent(a, artifact.value.description.image, null);
+            defer a.free(image.bytes);
+            const checkpoint = try store(self).object(a, work.checkpoint, null);
+            defer a.free(checkpoint);
+            var selected: ?task_types.SelectedRuntime = if (work.runtime) |ref|
+                try Programs.workspaceRuntime(self, a, work.task, ref.digest, work.program)
+            else
+                null;
+            defer if (selected) |*item| item.deinit();
+            if (selected) |item| if (!contracts.eql(
+                work.runtime.?,
+                try workspace.runtimeSelection(a, item.record.value),
+            )) return error.InvalidRuntime;
+            const host = self.recordingHost();
+            const packaged = try self.roots.retainRuntime();
+            defer task_types.releaseRuntime(host, packaged);
+            const runtime = if (selected) |item| item.admitted else packaged;
+            const floor = try Refusals.floorOf(
+                self,
+                a,
+                work.floor,
+                work.guard.?.reference_operation,
+            ) orelse 0;
+            return evaluator.Driver.openFloored(
+                self.allocator,
+                host.package(),
+                image,
+                .{ .state = checkpoint },
+                runtime,
+                .reference,
+                floor,
+            );
+        }
+        fn verifyGuardAgainstBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            elapsed: u64,
+            proven_pair: certification.Pair,
+            dropped: ?evaluator.Omission,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            if (dropped) |report| if (self.certifier) |owner| {
+                const publisher = certification.request_stage.Publisher.of(
+                    .{ .task = work.task, .work = work.id },
+                    .work,
+                );
+                try owner.persistPendingDropScoped(
+                    publisher,
+                    report,
+                    .forWork(work, false),
+                );
+            };
+            try Lifecycle.endActive(self, .discard);
+            const base_driver = try openGuardBase(self, a, work);
+            Lifecycle.install(self, .{
+                .task = work.task,
+                .subject = .{ .work = work.id },
+                .execution_revision = work.execution_revision,
+                .realization_revision = work.realization_revision,
+                .driver = .{ .work = base_driver },
+            });
+            errdefer if (self.residents.active) |active| {
+                if (active.driver == .work and active.driver.work == base_driver)
+                    Lifecycle.endActive(self, .discard) catch self.namespace.fence();
+            };
+            return driveGuardBase(
+                self,
+                a,
+                parent,
+                initial,
+                work,
+                control,
+                encoded,
+                base_driver,
+                elapsed,
+                proven_pair,
+                operation_value,
+            );
+        }
+        fn driveGuardBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            base_driver: *evaluator.Driver,
+            elapsed: u64,
+            proven_pair: certification.Pair,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const refuse = Execution.refuseWork;
+            switch (try base_driver.beginAdvance(control, work.guard.?.guest_quantum)) {
+                .ok => {},
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            }
+            const progress = switch (try base_driver.pump(std.math.maxInt(u64))) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            if (progress != .cut) return error.InvalidRuntimeProgress;
+            const observed = switch (try base_driver.runtimeObservation(a)) {
+                .ok => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            defer a.free(observed.observation);
+            var base_pub = switch (try base_driver.publish(a, .none, 0)) {
+                .published => |value| value,
+                .refused => |why| return refuse(self, a, initial, why, control, operation_value),
+            };
+            base_pub.guest_work = observed.guest_work;
+            defer a.free(base_pub.outcome);
+            return finishGuardBase(
+                self,
+                a,
+                parent,
+                work,
+                control,
+                encoded,
+                base_driver,
+                base_pub,
+                observed,
+                elapsed,
+                proven_pair,
+                operation_value,
+            );
+        }
+        fn finishGuardBase(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            work: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            base_driver: *evaluator.Driver,
+            base_pub: evaluator.Driver.Publication,
+            observed: kosmos.RuntimeObservation,
+            elapsed: u64,
+            proven_pair: certification.Pair,
+            operation_value: GuardOperation,
+        ) !Stepped {
+            const reason = cuts.cancellationAfter(work, control);
+            var decided = try cuts.decide(Types, self, a, base_pub, reason, base_driver.sliced());
+            defer decided.deinit();
+            if (decided.cause == null) {
+                const segment = work.guard.?.candidate_segment.?;
+                if (!segmentAgrees(segment, base_pub.checkpoint, observed))
+                    return finishGuardDisagreement(
+                        self,
+                        a,
+                        parent,
+                        work,
+                        control,
+                        encoded,
+                        operation_value,
+                        null,
+                    );
+                if (self.certifier) |owner| try owner.fenceGuardMismatch(proven_pair);
+            }
+            const fallback = Refusals.guardPublication(self);
+            errdefer fallback.failed();
+            const stepped = try workspaceFinish(
+                Publish,
+                self,
+                a,
+                parent,
+                work,
+                control,
+                base_pub,
+                &decided,
+                elapsed,
+                .{ .issued = operation_value },
+            );
+            if (self.residents.active) |active| {
+                if (active.driver == .work and active.driver.work == base_driver)
+                    try Lifecycle.endActive(self, .retire);
+            }
+            return stepped;
+        }
+        fn finishGuardDisagreement(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+            initial: workspace.Work,
+            control: data.invocation.Control,
+            encoded: []const u8,
+            operation_value: GuardOperation,
+            checked: ?certification.Owner.GuardDivergenceCheck,
+        ) !Stepped {
+            std.debug.assert(checked != .mismatch);
+            const fallback: state.Blocker = if (checked == .deferred)
+                .certification_deferred
+            else
+                .certification_incomplete;
+            const held = cuts.stagedHold(
+                self,
+                a,
+                .of(.{ .task = initial.task, .work = initial.id }, .work),
+                .forWork(initial, control),
+                .{ .disagreement = fallback },
+            ) catch |err| if (certification.deferrable(err))
+                state.Blocker.certification_deferred
+            else
+                return err;
+            if (held != null or checked == .deferred or checked == .incomplete)
+                return Execution.holdWorkspace(
+                    self,
+                    a,
+                    parent,
+                    initial,
+                    control,
+                    held orelse fallback,
+                    operation_value,
+                    .{ .recaptured = checked != null },
+                );
+            var work = initial;
+            const guard = &work.guard.?;
+            var latest = parent;
+            try Lifecycle.displaceFor(self, a, &latest, .retire);
+            work.floor = try Refusals.floorOf(self, a, work.floor, guard.reference_operation);
+            guard.reference_operation = null;
+            guard.disposition = .diverged;
+            return try workspaceGuardRetain(
+                self,
+                a,
+                latest,
+                work,
+                encoded,
+                .{ .clear_drop = checked != null },
+                operation_value,
             );
         }
     };
+}
+
+fn segmentAgrees(segment: anytype, checkpoint: []const u8, observed: anytype) bool {
+    return contracts.eql(storage.digest(checkpoint), segment.checkpoint.digest) and
+        checkpoint.len == segment.checkpoint.bytes and
+        contracts.eql(storage.digest(observed.observation), segment.observation.digest) and
+        observed.observation.len == segment.observation.bytes and
+        observed.guest_work == segment.guest_work;
 }

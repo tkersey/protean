@@ -13,11 +13,16 @@ pub fn History(comptime P: type) type {
         const Projection = @import("adaptive_context.zig").Projection(P);
         const Plan = @FieldType(P.AdaptiveRequest, "plan");
         pub const Checkpoint = struct { reference: P.HistoryReference };
+        pub const Prefix = struct { fingerprints: []const [32]u8, checkpoints: []const Checkpoint };
         pub const Loaded = struct {
             items: json.Value,
             origins: std.ArrayList(P.ContextOrigin),
             fingerprints: [][32]u8,
             checkpoints: []Checkpoint,
+
+            pub fn prefix(self: Loaded) Prefix {
+                return .{ .fingerprints = self.fingerprints, .checkpoints = self.checkpoints };
+            }
         };
         pub const Published = struct { root: ?P.HistoryReference, objects: []const []const u8 };
         pub const Reader = struct {
@@ -197,7 +202,7 @@ pub fn History(comptime P: type) type {
         /// fingerprints are independent of mutable JSON objects in the projection.
         fn sharedRoot(
             a: std.mem.Allocator,
-            prior: ?Loaded,
+            prior: ?Prefix,
             unchanged_prefix: bool,
             items: json.Value,
             origins: []const P.ContextOrigin,
@@ -230,7 +235,7 @@ pub fn History(comptime P: type) type {
         }
         pub fn publish(
             ctx: registry.ProjectionContext,
-            prior: ?Loaded,
+            prior: ?Prefix,
             unchanged_prefix: bool,
             items: json.Value,
             origins: []const P.ContextOrigin,
