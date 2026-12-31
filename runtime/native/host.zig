@@ -14,7 +14,8 @@ const Session = @import("session.zig").Session;
 const c = @import("native_c");
 const identity = @import("identity.zig");
 const certification = @import("certification.zig");
-
+const promotion = @import("promotion.zig");
+pub const testing_promotion = if (@import("builtin").is_test) promotion else void;
 const Shutdown = enum { park, cancel };
 /// One bounded, nonblocking fatal diagnostic. Error names contain no request,
 /// profile, credential, path or provider payload data.
@@ -26,6 +27,8 @@ pub fn reportFailure(err: anyerror) u8 {
     const message = switch (err) {
         error.UnsupportedStateFormat => "protean: unsupported state format; " ++
             "use a fresh state directory for this release\n",
+        error.MissingNamespace => "protean: --state-dir names no namespace; " ++
+            "promote export reads an existing deployment's state directory\n",
         error.MissingCredentialSource => "protean: select --credential-file FILE " ++
             "or --chatgpt-account LABEL\n",
         error.ConflictingCredentialSources => "protean: --credential-file and " ++
@@ -608,6 +611,9 @@ fn runApplication(
     };
     if (namespace) |*owner| service =
         try tasks.Service(Types).init(a, init.io, owner, assets, &application, handlers, profile);
+    if (options.promotion_directory) |directory|
+        return promoteExport(Types, profile_allocator, &service.?, directory, .stdout()) catch |err|
+            promotionCode(err);
     var launch: Launch(Types, Environment) = .{
         .init = init,
         .assets = assets,
@@ -625,6 +631,28 @@ fn runApplication(
     if (try launch.configure()) |code| return code;
     if (try launch.finalize()) |code| return code;
     return launch.execute();
+}
+pub fn promoteExport(
+    comptime Types: type,
+    arena: std.mem.Allocator,
+    service: *tasks.Service(Types),
+    directory: []const u8,
+    out: std.Io.File,
+) !u8 {
+    var result = try promotion.exportGeneration(
+        arena,
+        service.certifier.?,
+        service.roots.source(),
+        directory,
+        .none,
+    );
+    if (service.namespace.degradedDurability()) result.degraded_durability = true;
+    const line = try std.json.Stringify.valueAlloc(arena, result, .{
+        .emit_null_optional_fields = false,
+    });
+    try out.writeStreamingAll(service.io, line);
+    try out.writeStreamingAll(service.io, "\n");
+    return 0;
 }
 const OfflineProfile = struct { profile: tasks.Profile, grants: []registry.Grant };
 fn offlineProfile(
@@ -2137,7 +2165,7 @@ fn printHelp(comptime Environment: type, io: std.Io) !void {
             "N [--operation-id ID]\nexport-checkpoint --offline --state-dir PATH [-" ++
             "-task-id ID] --output FILE\nimport-checkpoint --offline --state-dir NE" ++
             "W_PATH --input FILE [--operation-id ID]\n" ++
-            "\nA state directory enables d" ++
+            "promote export DIR --offline --state-dir PATH\n\nA state directory enables d" ++
             "urable tasks. Without it, serve provides discovery only.\nTask selecti" ++
             "on is required when more than one applicable task exists.\nWith --oper" ++
             "ation-id, resume/cancel/respond require --task-id; resume also require" ++
@@ -2169,6 +2197,7 @@ const LaunchOptions = struct {
     serving: bool,
     validating: bool,
     human: ?HumanCommand,
+    promotion_directory: ?[]const u8 = null,
     offline: bool = false,
     test_provider: bool = false,
     stdio: bool = false,
@@ -2192,20 +2221,31 @@ const LaunchOptions = struct {
             .validating = std.mem.eql(u8, command, "validate"),
             .human = std.meta.stringToEnum(HumanCommand, command),
         };
-        if (!result.demo and !result.serving and !result.validating and result.human == null)
+        if (std.mem.eql(u8, command, "promote")) {
+            if (!std.mem.eql(u8, args.next() orelse return error.InvalidArguments, "export"))
+                return error.InvalidArguments;
+            const directory = args.next() orelse return error.InvalidArguments;
+            if (!std.fs.path.isAbsolute(directory)) return error.InvalidArguments;
+            result.promotion_directory = directory;
+        } else if (!result.demo and !result.serving and !result.validating and result.human == null)
             return error.InvalidArguments;
         while (args.next()) |arg| {
+            if (result.promotion_directory != null and
+                !std.mem.eql(u8, arg, "--offline") and !std.mem.eql(u8, arg, "--state-dir"))
+                return error.InvalidArguments;
             try result.consume(arg, args);
         }
+        if (result.promotion_directory != null and !result.offline) return error.InvalidArguments;
         try result.validate(Environment);
         return result;
     }
     fn openState(
-        _: LaunchOptions,
+        self: LaunchOptions,
         a: std.mem.Allocator,
         io: std.Io,
         path: []const u8,
     ) !Namespace {
+        if (self.promotion_directory != null) return Namespace.openExisting(a, io, path);
         return Namespace.open(a, io, path);
     }
     fn consume(self: *LaunchOptions, arg: []const u8, args: anytype) !void {
@@ -2475,6 +2515,15 @@ fn namespaceCode(err: anyerror) !u8 {
         error.Busy => 75,
         error.UnsafeStatePath, error.ForeignNamespace => 64,
         error.UnsupportedStateFormat, error.MissingNamespace => err,
+        else => 74,
+    };
+}
+
+fn promotionCode(err: anyerror) u8 {
+    _ = reportFailure(err);
+    return switch (err) {
+        error.InvalidArguments, error.NotDir, error.SymLinkLoop, error.NameTooLong => 64,
+        error.Busy => 75,
         else => 74,
     };
 }

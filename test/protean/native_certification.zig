@@ -363,6 +363,15 @@ pub fn fundedWork(
     return error.AdaptiveRightNeverFunded;
 }
 
+pub fn certifyWithinBudget(service: anytype) !bool {
+    const owner = service.certifier.?;
+    const job = try onlyJob(owner);
+    const right = try owner.slice(job);
+    const covered = (try owner.ledger(job.task)).unspent() >= right.nanoseconds;
+    try std.testing.expectEqual(covered, try fundedCertify(service));
+    return covered;
+}
+
 const funded_waits = 4;
 const funded_step = slice_charge * ((2 << funded_waits) - 1);
 
@@ -17136,6 +17145,33 @@ fn publishForkJob(owner: *certification.Owner, job: certification.Job) !void {
     };
     row.uses +|= 1;
     try owner.inheritExposure(subject, pair, &row, .{}, job);
+}
+
+pub fn seedSharedTransfer(owner: *certification.Owner, task: [16]u8) !certification.Job {
+    var job = forkPublication(task, null);
+    for ([_]u8{ 1, 3, 4, 5, 6, 2, 7 }) |index| {
+        if (index == 2) try owner.activateController(task, @splat(0), @splat(0));
+        job.pair.code = @splat(index);
+        for ([_]bool{ false, true }) |child| {
+            if (index != 2 and index != 7 and child != (index == 6)) continue;
+            job.has_work = @intFromBool(child);
+            job.key.issuer = 91 + job.has_work;
+            const revisions: []const u64 = if (index < 5) &.{ 1, 2 } else &.{4};
+            for (revisions) |revision| {
+                job.revision = revision;
+                job.key.sequence = 10 * @as(u64, index) + revision;
+                try publishForkJob(owner, job);
+                if (index < 4) try owner.releaseExposure(job, false);
+            }
+            if (index == 1) {
+                const pair = job.pair.toPair();
+                var checked = (try owner.exposure(job.subject(), pair)).?;
+                checked.uses += 1;
+                try owner.putExposure(job.subject(), pair, checked);
+            }
+        }
+    }
+    return job;
 }
 
 fn sharedReplay(agree: bool, child_first: bool, shared: bool) !void {
