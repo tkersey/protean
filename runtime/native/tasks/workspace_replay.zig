@@ -408,6 +408,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validation.residualEvents(event_value, command, admission);
                     try validation.readEvent(event_value);
                     try validation.workEvents(event_value, command, admission);
+                    if (Access.stopsParent(event_value.kind))
+                        validation.prefix.parent_stopped = true;
                 }
                 fn finalRecords(validation: *@This()) !void {
                     if (validation.admissions.count() != 0 or
@@ -489,6 +491,68 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try validation.root_history.observeRead(read);
                     try validation.root_history.finish(validation.parent);
                 }
+                fn trialCapture(validation: *@This(), item: state.WorkPublication, seq: u64) !void {
+                    if (!item.control.trial) return;
+                    const prior = validation.prefix.latest.get(item.work);
+                    if (item.control.delivery != .captured and
+                        (prior == null or prior.?.publication.control.delivery != .captured))
+                        return;
+                    const last = prior orelse return error.InvalidArchive;
+                    if (last.publication.execution_revision != item.execution_revision)
+                        return error.InvalidArchive;
+                    var arena = std.heap.ArenaAllocator.init(validation.service.allocator);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    const task = validation.parent.id;
+                    var initial = try Access.publishedWork(
+                        validation.service,
+                        a,
+                        task,
+                        last.seq,
+                        last.publication,
+                    );
+                    defer initial.deinit();
+                    var observed = try Access.publishedWork(validation.service, a, task, seq, item);
+                    defer observed.deinit();
+                    const before = initial.value.occurrence orelse return error.InvalidArchive;
+                    const after = observed.value.occurrence orelse return error.InvalidArchive;
+                    if (!std.meta.eql(initial.value.work.current_occurrence, before.id) or
+                        !std.meta.eql(observed.value.work.current_occurrence, after.id))
+                        return error.InvalidArchive;
+                    const binding: occurrence.Binding = .{
+                        .id = after.id,
+                        .task = task,
+                        .work = item.work,
+                        .request = after.request,
+                    };
+                    if (after.state == .settled_reply) {
+                        const reply = after.state.settled_reply;
+                        const saved = occurrence.acquired(
+                            before,
+                            binding,
+                            reply.attempt,
+                            reply.reply,
+                        ) catch return error.InvalidArchive;
+                        if (!std.meta.eql(saved, after)) return error.InvalidArchive;
+                        return validateHistoricalOccurrence(validation.service, a, observed.value);
+                    }
+                    if (after.state != .captured) return error.InvalidArchive;
+                    if (before.state == .captured) {
+                        if (!std.meta.eql(before, after)) return error.InvalidArchive;
+                        return;
+                    }
+                    // Establish provenance once, at entry to the captured state.
+                    const key = try Snapshots.SnapshotValidation.captureKey(a, after);
+                    if (validation.checked.facts.get(key) != .checked) return error.InvalidArchive;
+                    const id = after.state.captured.id;
+                    const saved = if (before.state == .unknown)
+                        occurrence.recoveredCapture(before, binding, id)
+                    else
+                        occurrence.captured(before, binding, id);
+                    if (!std.meta.eql(saved catch return error.InvalidArchive, after))
+                        return error.InvalidArchive;
+                }
+
                 fn workEvent(
                     validation: *@This(),
                     event_value: state.Event,
@@ -498,6 +562,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     try requireArchiveRecord(validation.records, .workspace_work, item.work);
                     try validation.prefix.validateOuterCursor(item);
+                    try validation.trialCapture(item, event_value.seq);
                     if (validation.prefix.latest.get(item.work)) |prior| {
                         if (prior.seq >= event_value.seq) return error.InvalidArchive;
                         inline for (.{ "execution_revision", "control_revision" }) |field| {

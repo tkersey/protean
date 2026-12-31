@@ -300,7 +300,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     control: @FieldType(workspace.PublicationCommand, "control"),
                 ) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    if (control.execution != before.execution_revision or
+                    if (!Access.controlAllowed(ctx.prefix.parent_stopped, control.command) or
+                        control.execution != before.execution_revision or
                         control.control != before.control_revision)
                         return error.InvalidArchive;
                     if (before.control.outcome == .completed or before.control.outcome == .failed or
@@ -354,12 +355,28 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
 
                 fn queueTrial(ctx: *@This(), old: state.WorkPublication) !bool {
-                    const queued = queuedTrial(old.control, old.outer_operation != null) orelse
-                        return false;
-                    if (ctx.execution_changed or ctx.item.outer_operation != null or
-                        ctx.item.control_revision -| old.control_revision != 1)
+                    if (!old.control.trial or old.control.delivery == null) return false;
+                    const prior = ctx.prefix.latest.get(old.work) orelse
                         return error.InvalidArchive;
-                    ctx.expected = queued;
+                    var arena = std.heap.ArenaAllocator.init(ctx.self.allocator);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    var observed = try Access.publishedWork(
+                        ctx.self,
+                        a,
+                        ctx.parent.id,
+                        prior.seq,
+                        old,
+                    );
+                    defer observed.deinit();
+                    const queued = try queuedTrial(observed.value, ctx.event_value.seq) orelse
+                        return false;
+                    const expected = try Access.workPublication(a, queued);
+                    if (!try Access.samePublication(a, ctx.item, expected))
+                        return error.InvalidArchive;
+                    ctx.expected.delivery = expected.control.delivery;
+                    ctx.expected.schedule = expected.control.schedule;
+                    ctx.expected.blocker = expected.control.blocker;
                     return true;
                 }
 
@@ -368,7 +385,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     selection: @FieldType(workspace.PublicationCommand, "pump"),
                 ) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    if (selection.expected.execution_revision != before.execution_revision or
+                    if (!Access.pumpAllowed(
+                        ctx.prefix.parent_stopped,
+                        before.control.cancellation != null,
+                    ) or selection.expected.execution_revision != before.execution_revision or
                         selection.expected.control_revision != before.control_revision or
                         !std.meta.eql(
                             try wp.identity(selection.expected.work, .work),

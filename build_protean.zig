@@ -678,6 +678,10 @@ const BuildGraph = struct {
             .{ "prompt_unknown_field", "protean.prompt.literal unknown source field 'contents'" },
             .{ "skill_unknown_field", "protean.skill unknown source field 'actons'" },
             .{ "contract_identity_equality", "compare identity with ==" },
+            .{
+                "contract_type_equality",
+                "contracts.eql cannot compare identity of type; compare identity with ==",
+            },
         }) |negative| {
             const rejected = s.b.addTest(.{
                 .root_module = s.g.module("test/protean/" ++ negative[0] ++ ".zig"),

@@ -978,8 +978,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
-            if (workspaceParentStopped(self, parent.value) and
-                work.value.cancellation == null) return error.InvalidState;
+            if (!Access.pumpAllowed(
+                workspaceParentStopped(self, parent.value),
+                work.value.cancellation != null,
+            )) return error.InvalidState;
             if (try queueControllerTrial(
                 self,
                 a,
@@ -1004,21 +1006,39 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
         }
         pub fn queuedTrial(
-            before: workspace.ControlObservation,
-            has_outer: bool,
-        ) ?workspace.ControlObservation {
-            if (!before.trial or before.port or has_outer) return null;
-            if (before.cancellation != null and !before.cancellation_applied) return null;
+            before: workspace.WorkObservation,
+            seq: u64,
+        ) !?workspace.WorkObservation {
+            const work = before.work;
+            if (work.trial == null or work.current_port != null or work.outer_operation != null)
+                return null;
+            const pending = before.occurrence orelse return null;
             var after = before;
-            switch (before.delivery orelse return null) {
-                .ready, .not_sent => after.delivery = .ready,
-                .captured => if (before.schedule != .parked) return null,
+            switch (pending.state) {
+                .ready, .not_sent => {
+                    if (work.cancellation != null and !work.cancellation_applied) return null;
+                    if (pending.state == .not_sent) after.occurrence = try occurrence.rearm(
+                        pending,
+                        .{
+                            .id = work.current_occurrence orelse return error.InvalidState,
+                            .task = work.task,
+                            .work = work.id,
+                            .request = pending.request,
+                        },
+                    );
+                },
+                // Pending cancellation still needs the captured reply. Only
+                // local interpretation can proceed, never another dispatch.
+                .captured => if (work.schedule != .parked) return null,
                 else => return null,
             }
-            after.schedule = .queued;
-            after.blocker = null;
+            after.work.control_revision = try std.math.add(u64, work.control_revision, 1);
+            after.work.event_watermark = seq;
+            after.work.schedule = .queued;
+            after.work.blocker = null;
             return after;
         }
+
         pub fn queueControllerTrial(
             self: *Self,
             a: std.mem.Allocator,
@@ -1033,31 +1053,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
             defer pending.deinit();
-            const before = workspace.ControlObservation.from(.{
+            const after = try queuedTrial(.{
                 .work = initial,
                 .occurrence = pending.value,
-            });
-            const after = queuedTrial(before, initial.outer_operation != null) orelse return null;
+            }, try std.math.add(u64, parent.event_high, 1)) orelse return null;
             try requireCustody(self, a, parent.id, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            var value = initial;
-            value.control_revision = try std.math.add(u64, value.control_revision, 1);
-            value.event_watermark = try std.math.add(u64, parent.event_high, 1);
-            value.schedule = after.schedule;
-            value.blocker = after.blocker;
+            var value = after.work;
             try store(self).begin();
             defer store(self).rollback();
-            if (before.delivery != after.delivery) try store(self).putRecord(
+            if (!std.meta.eql(pending.value, after.occurrence.?)) try store(self).putRecord(
                 occurrence.Occurrence,
                 "occurrence",
                 id,
                 parent.id,
-                try occurrence.rearm(pending.value, .{
-                    .id = id,
-                    .task = parent.id,
-                    .work = value.id,
-                    .request = pending.value.request,
-                }),
+                after.occurrence.?,
             );
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(

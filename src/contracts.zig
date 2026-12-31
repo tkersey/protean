@@ -99,8 +99,20 @@ fn Equality(comptime T: type) type {
                 _ = Equality(info.child).compare;
                 break :blk std.meta.eql;
             },
-            .@"opaque", .@"fn" => rejectIdentity(),
-            else => scalar,
+            .type, .@"opaque", .@"fn", .frame, .@"anyframe", .spirv => rejectIdentity(),
+            .undefined => @compileError("contracts.eql cannot compare undefined values"),
+            .void,
+            .bool,
+            .noreturn,
+            .int,
+            .float,
+            .comptime_float,
+            .comptime_int,
+            .null,
+            .error_set,
+            .@"enum",
+            .enum_literal,
+            => std.meta.eql,
         };
 
         fn rejectIdentity() noreturn {
@@ -147,14 +159,9 @@ fn Equality(comptime T: type) type {
 
         fn result(a: T, b: T) bool {
             const left = a catch |err| {
-                _ = b catch |other| return err == other;
-                return false;
+                if (b) |_| return false else |other| return err == other;
             };
             return Equality(@TypeOf(left)).compare(left, b catch return false);
-        }
-
-        fn scalar(a: T, b: T) bool {
-            return a == b;
         }
     };
 }

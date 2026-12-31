@@ -160,6 +160,29 @@ test "contract equality compares wide answer variants" {
     try std.testing.expect(!contracts.eql(last, .{ .@"0" = 7 }));
 }
 
+test "contract equality distinguishes errors at each result layer" {
+    const Payload = struct {
+        pub const Element = u8;
+        bytes: []const Element,
+    };
+    const Inner = error{ Closed, Malformed }!Payload;
+    const Outer = error{Closed}!Inner;
+    const copy = try std.testing.allocator.dupe(u8, "ok");
+    defer std.testing.allocator.free(copy);
+    const values = [_]Outer{
+        error.Closed,
+        @as(Inner, error.Closed),
+        @as(Inner, error.Malformed),
+        @as(Inner, Payload{ .bytes = "ok" }),
+        @as(Inner, Payload{ .bytes = copy }),
+    };
+    for (values, 0..) |a, i| for (values, 0..) |b, j| {
+        try std.testing.expectEqual(i == j or (i >= 3 and j >= 3), contracts.eql(a, b));
+    };
+    const closed: error{Closed}!noreturn = error.Closed;
+    try std.testing.expect(contracts.eql(closed, closed));
+}
+
 test "model effect is ordinary and a typed question requires no executable tool" {
     const Question = invocation.Question(i64, "answer", "Answer the integer question.", limits);
     var builder = horos.source.Builder.init(std.testing.allocator);

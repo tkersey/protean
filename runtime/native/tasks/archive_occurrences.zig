@@ -1213,10 +1213,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         evidence.proof.value.id,
                     );
                     defer attempt.deinit();
-                    if (!same(&attempt.value.occurrence, &evidence.saved.id) or !std.meta.eql(
-                        attempt.value.request,
-                        evidence.saved.request_object,
-                    )) return error.InvalidArchive;
+                    if (!same(&attempt.value.id, &attempt_id) or
+                        !same(&attempt.value.task, &evidence.saved.task) or
+                        !same(&attempt.value.occurrence, &evidence.saved.id) or
+                        !std.meta.eql(attempt.value.request, evidence.saved.request_object))
+                        return error.InvalidArchive;
                     if (evidence.saved.state == .captured and entry.declaration.capture == null)
                         return error.InvalidArchive;
                     if ((acquired != null and entry.declaration.capture != null) or
@@ -1232,8 +1233,25 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             evidence.proof.value.id,
                         );
                         defer raw_capture.deinit();
-                        if (!same(&raw_capture.value.occurrence, &evidence.saved.id))
+                        const raw = raw_capture.value;
+                        if (!same(&raw.occurrence, &evidence.saved.id) or
+                            !same(&raw.task, &evidence.saved.task) or
+                            !same(&raw.attempt, &attempt_id) or
+                            raw.disposition != .complete or raw.response == null or
+                            !std.meta.eql(raw.request, attempt.value.prepared orelse
+                                return error.InvalidArchive))
                             return error.InvalidArchive;
+                        if (evidence.saved.work != null) {
+                            // Synthetic trial replies never enter this live acquisition path.
+                            var captured = evidence.saved;
+                            captured.state = .{ .captured = .{ .id = attempt_id } };
+                            const checked = evidence.proof.checked;
+                            const key = try Snapshots.SnapshotValidation.captureKey(
+                                evidence.temporary,
+                                captured,
+                            );
+                            try checked.facts.put(checked.allocator, key, .checked);
+                        }
                     }
                 }
                 fn workspaceEvidence(

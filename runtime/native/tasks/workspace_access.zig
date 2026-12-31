@@ -148,6 +148,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return parent.terminal() or parent.cancellation != null or
                 if (self.remote_stopped_parent) |id| std.meta.eql(id, parent.id) else false;
         }
+        pub fn controlAllowed(stopped: bool, command: workspace.Command) bool {
+            return !stopped or command == .park or command == .cancel;
+        }
+        pub fn pumpAllowed(stopped: bool, cancelling: bool) bool {
+            return !stopped or cancelling;
+        }
+        pub fn stopsParent(kind: state.EventType) bool {
+            return switch (kind) {
+                .cancellation_requested, .completed, .failed, .cancelled => true,
+                else => false,
+            };
+        }
         pub fn workspaceInteractionAllowed(parent_stopped: bool, child: workspace.Work) bool {
             return !child.terminal() and
                 (child.cancellation == null or child.cancellation_applied) and
@@ -171,10 +183,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                switch (saved.value.kind) {
-                    .cancellation_requested, .completed, .failed, .cancelled => return true,
-                    else => {},
-                }
+                if (stopsParent(saved.value.kind)) return true;
             }
             return false;
         }
@@ -294,6 +303,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .observation = storage.digest(bytes),
                 .control = workspace.ControlObservation.from(observed),
             };
+        }
+        pub fn publishedWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            task: state.TaskId,
+            seq: u64,
+            item: state.WorkPublication,
+        ) !contracts.Decoded(workspace.WorkObservation) {
+            const bytes = try store(self).acquiredObject(a, item.observation, null);
+            defer a.free(bytes);
+            var observed = try contracts.decodeOwned(workspace.WorkObservation, a, bytes);
+            errdefer observed.deinit();
+            if (observed.value.work.event_watermark != seq or
+                !std.meta.eql(observed.value.work.task, task) or
+                !try samePublication(a, item, try workPublication(a, observed.value)))
+                return error.InvalidArchive;
+            return observed;
         }
         pub fn samePublication(
             a: std.mem.Allocator,

@@ -13257,7 +13257,7 @@ fn startCapturedCleanupTrial(service: anytype, a: std.mem.Allocator, task: [16]u
         built.observation_json.bytes,
     });
     try std.testing.expectEqual(.observed, built.disposition);
-    return startLiveTrial(service, a, task, built.program.?, .owner_scheduled);
+    return startLiveTrial(service, a, task, built.program.?, .owner_scheduled, false);
 }
 
 fn startLiveTrial(
@@ -13266,6 +13266,7 @@ fn startLiveTrial(
     task: [16]u8,
     program: contracts.workspace.Ref,
     continuation: @FieldType(contracts.workspace.Policy, "continuation"),
+    cleanup: bool,
 ) ![32]u8 {
     const input = try reconstructionValue(
         Reconstruction.Types.ControllerInput,
@@ -13280,7 +13281,14 @@ fn startLiveTrial(
             .program = program,
             .input = .{ .reference = input },
             .policy = .{ .continuation = continuation, .stop = .terminal },
-            .trial = .{ .synthetic = .{ .responses = .{ .items = &.{} }, .live_inference = true } },
+            .trial = .{ .synthetic = .{
+                .responses = .{ .items = if (cleanup) &.{.{
+                    .identity = .{ .bytes = contracts.controller.effect_prefix ++ "snapshot" },
+                    .payload = try reconstructionValue(u64, service, a, task, "cleanup-value", 7),
+                    .response = try reconstructionValue(void, service, a, task, "cleanup-unit", {}),
+                }} else &.{} },
+                .live_inference = true,
+            } },
         } },
     });
     try std.testing.expectEqual(.observed, started.disposition);
@@ -13328,15 +13336,121 @@ fn captureExplicitTrial(
     return error.TrialDidNotDispatch;
 }
 
+fn finishCancelledTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    captured: native.workspace.Work,
+    control_revision: u64,
+    attempt: [32]u8,
+) !void {
+    const fixture = .{ .namespace = service.namespace, .task = captured.task };
+    const oid = captured.current_occurrence.?;
+    var reply: ?native.testing.occurrence.Acquired = null;
+    var consumed = false;
+    var cleanup = false;
+    for (0..16) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        var child = try service.workspaceWork(a, captured.task, captured.id);
+        defer child.deinit();
+        const value = child.value;
+        const control = control_revision + @as(u64, @intFromBool(cleanup));
+        try std.testing.expectEqual(control, value.control_revision);
+        try std.testing.expectEqualDeep(captured.policy, value.policy);
+        try std.testing.expectEqualStrings("stop trial", value.cancellation.?.bytes);
+        const saved = try reconstructionRecord(
+            native.testing.occurrence.Occurrence,
+            fixture,
+            a,
+            "occurrence",
+            oid,
+        );
+        if (value.execution_revision == captured.execution_revision) {
+            try std.testing.expect(!value.cancellation_applied);
+            try std.testing.expectEqualDeep(oid, value.current_occurrence.?);
+            if (saved.state == .captured) continue;
+            try std.testing.expectEqual(.settled_reply, std.meta.activeTag(saved.state));
+            try std.testing.expectEqualDeep(attempt, saved.state.settled_reply.attempt);
+            try std.testing.expectEqual(.queued, value.schedule);
+            try std.testing.expect(value.blocker == null);
+            reply = saved.state.settled_reply;
+            continue;
+        }
+        try std.testing.expectEqual(.admitted, std.meta.activeTag(saved.state));
+        try std.testing.expectEqualDeep(reply.?, saved.state.admitted.reply);
+        if (!value.cancellation_applied) {
+            try std.testing.expectEqual(captured.execution_revision + 1, value.execution_revision);
+            try std.testing.expectEqual(0, value.guest_work);
+            try std.testing.expect(value.current_occurrence == null);
+            consumed = true;
+        } else if (value.schedule == .parked and !value.terminal()) {
+            try std.testing.expect(consumed and !cleanup);
+            try std.testing.expect(!std.meta.eql(value.current_occurrence.?, oid));
+            _ = try service.workspaceControl(
+                a,
+                "trial-cleanup",
+                value.task,
+                value.id,
+                value.execution_revision,
+                control,
+                .advance,
+            );
+            cleanup = true;
+        } else if (value.terminal()) {
+            try std.testing.expect(consumed and cleanup);
+            try std.testing.expectEqual(.cancelled, value.outcome_kind);
+            return;
+        }
+    }
+    return error.TrialDidNotCancel;
+}
+
+fn pumpUntilTrialParks(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !void {
+    for (0..16) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        var current = try service.workspaceWork(a, task, id);
+        defer current.deinit();
+        if (current.value.schedule == .parked) return;
+    }
+    return error.TrialDidNotPark;
+}
+
+fn rejectChangedTrialAttempt(
+    service: anytype,
+    a: std.mem.Allocator,
+    parked: native.workspace.Work,
+    pending: native.testing.occurrence.Occurrence,
+) !void {
+    const store = &service.namespace.store;
+    var changed = pending;
+    changed.state.captured.id[0] ^= 1;
+    try store.begin();
+    defer store.rollback();
+    const snapshot = try store.putObject(try contracts.encodeOwned(
+        native.workspace.WorkObservation,
+        a,
+        .{ .work = parked, .occurrence = changed },
+    ));
+    try replaceWorkPublicationEvent(
+        store,
+        a,
+        parked.task,
+        parked.id,
+        parked.event_watermark,
+        snapshot,
+    );
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, parked.task));
+}
+
 fn retryExplicitTrial(
     service: anytype,
     a: std.mem.Allocator,
     task: [16]u8,
     program: contracts.workspace.Ref,
+    cancel: bool,
 ) !void {
     try service.park(a);
     errdefer if (service.work) |work| support.expectCleanup(service.notSent(a, work));
-    const id = try startLiveTrial(service, a, task, program, .explicit_only);
+    const id = try startLiveTrial(service, a, task, program, .explicit_only, cancel);
     const call = try captureExplicitTrial(service, a, task, id);
     const oid = call.occurrence;
     const fixture = .{ .namespace = service.namespace, .task = task };
@@ -13346,19 +13460,28 @@ fn retryExplicitTrial(
     var captured = try service.workspaceWork(a, task, id);
     defer captured.deinit();
     const revision = captured.value.execution_revision;
+    var control = captured.value.control_revision;
+    if (cancel) {
+        _ = try service.workspaceControl(a, "trial-cancel", task, id, revision, control, .{
+            .cancel = .{ .bytes = "stop trial" },
+        });
+        control += 1;
+    }
     ReconstructionModel.failures = 2;
     defer ReconstructionModel.failures = 0;
     for (0..3) |step| {
-        for (0..16) |_| {
-            try std.testing.expect(try service.pump(a) != .work);
-            var current = try service.workspaceWork(a, task, id);
-            defer current.deinit();
-            if (current.value.schedule == .parked) break;
-        } else return error.TrialDidNotPark;
+        if (step == 2 and cancel) {
+            try finishCancelledTrial(service, a, captured.value, control, call.attempt);
+            break;
+        }
+        try pumpUntilTrialParks(service, a, task, id);
         var parked = try service.workspaceWork(a, task, id);
         defer parked.deinit();
         try std.testing.expectEqualDeep(oid, parked.value.current_occurrence.?);
         try std.testing.expectEqual(revision, parked.value.execution_revision);
+        try std.testing.expectEqual(control, parked.value.control_revision);
+        try std.testing.expectEqual(cancel, parked.value.cancellation != null);
+        try std.testing.expect(!parked.value.cancellation_applied);
         try std.testing.expectEqual(.explicit_only, parked.value.policy.continuation);
         const saved = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
         if (step == 2) {
@@ -13369,33 +13492,46 @@ fn retryExplicitTrial(
         }
         try std.testing.expectEqualDeep(pending, saved);
         try std.testing.expectEqual(.unavailable_environment, parked.value.blocker.?);
-        const expected: contracts.workspace.Expected = .{
-            .work = try workspaceRef(a, .work, id),
-            .execution_revision = parked.value.execution_revision,
-            .control_revision = parked.value.control_revision,
-        };
-        const command: contracts.workspace.Command = .{
-            .work = if (step == 0) .{ .advance = expected } else .{ .pump = .{
-                .expected = expected,
-                .base_quantum = 1,
-            } },
-        };
-        const key = if (step == 0) "trial-retry-advance" else "trial-retry-pump";
-        const retried = try service.workspaceCommand(a, key, task, command);
-        try std.testing.expectEqual(.observed, retried.disposition);
+        try retryTrialCommand(service, a, parked.value, step);
+        control += 1;
         var queued = try service.workspaceWork(a, task, id);
         defer queued.deinit();
         try std.testing.expectEqual(.queued, queued.value.schedule);
         try std.testing.expectEqual(revision, queued.value.execution_revision);
-        try std.testing.expectEqual(expected.control_revision + 1, queued.value.control_revision);
+        try std.testing.expectEqual(control, queued.value.control_revision);
+        try std.testing.expectEqualDeep(captured.value.policy, queued.value.policy);
+        try std.testing.expectEqualDeep(parked.value.cancellation, queued.value.cancellation);
         const active = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
         try std.testing.expectEqualDeep(pending, active);
         try service.validateWorkspace(a, task);
+        if (step == 0 and !cancel) try rejectChangedTrialAttempt(service, a, parked.value, active);
     }
     var parent = try service.task(a, task);
     defer parent.deinit();
     try std.testing.expectEqual(1, parent.value.inference_attempts);
     try service.validateWorkspace(a, task);
+}
+
+fn retryTrialCommand(
+    service: anytype,
+    a: std.mem.Allocator,
+    parked: native.workspace.Work,
+    step: usize,
+) !void {
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(a, .work, parked.id),
+        .execution_revision = parked.execution_revision,
+        .control_revision = parked.control_revision,
+    };
+    const command: contracts.workspace.Command = .{
+        .work = if (step == 0) .{ .advance = expected } else .{ .pump = .{
+            .expected = expected,
+            .base_quantum = 1,
+        } },
+    };
+    const key = if (step == 0) "trial-retry-advance" else "trial-retry-pump";
+    const retried = try service.workspaceCommand(a, key, parked.task, command);
+    try std.testing.expectEqual(.observed, retried.disposition);
 }
 
 fn parkCapturedCleanupTrial(
@@ -14402,10 +14538,12 @@ pub const ReconstructionCase = enum {
     operator_failure_plain,
     operator_cancel,
     trial_retry,
+    trial_retry_cancel,
 };
 
 test "WORK-C03 explicit trial retries captured inference" {
     try reconstructionContinuity(null, .trial_retry);
+    try reconstructionContinuity(null, .trial_retry_cancel);
 }
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
@@ -20080,11 +20218,13 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
         a_ref,
         service_owner.source_owner.*.original_source.*,
     );
-    if (service_owner.scenario.* == .trial_retry) return retryExplicitTrial(
+    const cancel_trial = service_owner.scenario.* == .trial_retry_cancel;
+    if (service_owner.scenario.* == .trial_retry or cancel_trial) return retryExplicitTrial(
         &service_owner.service.*,
         service_owner.scratch.*,
         task,
         a_ref,
+        cancel_trial,
     );
     try reconstructionProgramsOwner(.{
         .task = &task,
