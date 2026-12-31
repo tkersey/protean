@@ -17,6 +17,7 @@ runtime/native/adaptive_context.zig
 runtime/native/adaptive_history.zig
 runtime/native/adaptive_responses.zig
 runtime/native/archive.zig
+runtime/native/certification_runner.zig
 runtime/native/chatgpt_tests.zig
 runtime/native/client.zig
 runtime/native/configuration.zig
@@ -38,6 +39,7 @@ runtime/native/host.zig
 runtime/native/https.zig
 runtime/native/identity.zig
 runtime/native/inbox.zig
+runtime/native/jobs.zig
 runtime/native/json.zig
 runtime/native/kosmos_refusal.zig
 runtime/native/namespace.zig
@@ -54,6 +56,7 @@ runtime/native/projection_proposal.zig
 runtime/native/protected_roots.zig
 runtime/native/protocol.zig
 runtime/native/registry.zig
+runtime/native/replay_seam.zig
 runtime/native/repository.zig
 runtime/native/responses.zig
 runtime/native/responses_contract.zig
