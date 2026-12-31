@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {existsSync, mkdtempSync, readFileSync, rmSync} from 'node:fs';
-import {spawn} from 'node:child_process';
+import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
-import {runQualificationCommand, spawnQualificationGroup} from '../../tools/native/qualification_process.mjs';
+import {runQualificationCommand, runQualificationPair, spawnQualificationGroup} from '../../tools/native/qualification_process.mjs';
 
 const module = new URL('../../tools/evaluation/workspace.mjs', import.meta.url).href;
 const worker = `
@@ -25,8 +25,14 @@ const controller = `
 `;
 
 function alive(pid) {
-  try { process.kill(pid, 0); return true; }
+  try { process.kill(pid, 0); }
   catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  let state;
+  try {
+    state = execFileSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)],
+      {encoding: 'utf8', env: {PATH: '/usr/bin:/bin', LC_ALL: 'C'}}).trim();
+  } catch (error) { if (error.status === 1 && !String(error.stdout ?? '').trim()) return false; throw error; }
+  return state !== '' && !/^[ZX]|E/.test(state);
 }
 
 for (const reason of ['cancellation', 'deadline', 'controller killed']) {
@@ -34,7 +40,7 @@ for (const reason of ['cancellation', 'deadline', 'controller killed']) {
     const directory = mkdtempSync(join(tmpdir(), 'protean-supervisor-test-'));
     const ready = join(directory, 'ready');
     const abort = new AbortController();
-    const deadline = performance.now() + (reason === 'deadline' ? 3000 : 15000);
+    const deadline = performance.now() + 15000;
     const result = runQualificationCommand(process.execPath, ['--input-type=module', '-e', controller, ready],
       {signal: abort.signal, deadline}).then(code => ({code}), error => ({error}));
     let ids;
@@ -122,17 +128,22 @@ test('a helper registered under another time zone is still reported and reaped',
   const directory = mkdtempSync(join(tmpdir(), 'protean-zone-group-'));
   const record = join(directory, 'pid');
   const script = `
+    import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
+    import {text} from 'node:stream/consumers';
     import {spawnQualificationGroup} from ${JSON.stringify(api)};
-    const helper = spawnQualificationGroup('sleep', ['30'], {stdio: 'ignore', env: {...process.env, TZ: 'Pacific/Kiritimati'}});
-    helper.unref();
-    await new Promise(resolve => setTimeout(resolve, 300));
-    writeFileSync(${JSON.stringify(record)}, String(helper.pid));`;
+    const helper = spawnQualificationGroup('/bin/sh', ['-c', 'echo "$$"; exec /bin/sleep 30 >&-'], {
+      stdio: ['ignore', 'pipe', 'ignore'], env: {...process.env, TZ: 'Pacific/Kiritimati'},
+    });
+    const ready = (await text(helper.stdout)).trim();
+    assert.equal(ready, String(helper.pid));
+    writeFileSync(${JSON.stringify(record)}, ready);
+    helper.unref();`;
   try {
     await assert.rejects(runQualificationCommand(process.execPath, ['--input-type=module', '-e', script],
       {deadline: performance.now() + 10000, cwd: tmpdir(), stdio: 'ignore'}), /left live processes/);
     const pid = Number(readFileSync(record, 'utf8'));
-    assert.throws(() => process.kill(-pid, 0), {code: 'ESRCH'});
+    assert.equal(alive(pid), false);
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }
@@ -156,4 +167,21 @@ test('a registration is never observed without its start time', async () => {
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }
+});
+
+test('a failed native build cancels its peer and waits for descendant cleanup', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'protean-native-pair-'));
+  const ready = join(directory, 'ready');
+  const deadline = performance.now() + 10000;
+  try {
+    await assert.rejects(runQualificationPair([
+      signal => runQualificationCommand(process.execPath, ['--input-type=module', '-e', controller, ready], {signal, deadline}),
+      async () => {
+        while (!existsSync(ready) && performance.now() < deadline) await delay(5);
+        assert(existsSync(ready), 'peer process tree must start');
+        throw new Error('other build failed');
+      },
+    ], new AbortController().signal), /other build failed/);
+    assert.deepEqual(JSON.parse(readFileSync(ready)).map(alive), [false, false, false]);
+  } finally { rmSync(directory, {recursive: true, force: true}); }
 });

@@ -55,7 +55,7 @@ export async function install(source, prefix) {
   return {current: current.executable, previous: previous?.executable ?? null, namespaces: 'unchanged; continue existing tasks with their retained runtime and original state directory'};
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)) {
   if (process.argv.length !== 4) throw new Error('Usage: node tools/native/install.mjs EXECUTABLE PREFIX');
   console.log(JSON.stringify(await install(process.argv[2], process.argv[3])));
 }
