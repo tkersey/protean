@@ -58,8 +58,9 @@ const Read = struct {
 const Message = struct {
     pub fn declare(c: protean.Context) !protean.interaction.Definition {
         const unit = try horos_authoring.interop.schemaId(c.author, try c.schema(void));
-        return protean.interaction.define(c.builder, .{
-            .name = "message",
+        const a = c.builder.allocator();
+        var message = try protean.interaction.define(c.builder, .{
+            .name = try a.dupe(u8, "message"),
             .channel = unit,
             .purpose = unit,
             .presentation = unit,
@@ -69,6 +70,10 @@ const Message = struct {
             ),
             .input = unit,
         });
+        const original = message.contract.name;
+        message.contract.name = try a.dupe(u8, original);
+        try std.testing.expect(message.contract.name.ptr != original.ptr);
+        return message;
     }
 };
 

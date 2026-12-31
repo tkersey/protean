@@ -70,6 +70,46 @@ pub fn exceeds(length: usize, maximum: anytype) bool {
     return if (maximum) |limit| length > limit else false;
 }
 
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    comptime refuseIdentity(@TypeOf(a));
+    return data.record.equal(@TypeOf(a), a, b);
+}
+
+const identity_steps_max = 1 << 16;
+
+fn refuseIdentity(comptime Root: type) void {
+    comptime {
+        @setEvalBranchQuota(1 << 22);
+        var pending: []const type = &.{Root};
+        var seen: []const type = &.{};
+        const finished = for (0..identity_steps_max) |_| {
+            if (pending.len == 0) break true;
+            const T = pending[0];
+            pending = pending[1..];
+            const visited = for (seen) |known| {
+                if (known == T) break true;
+            } else false;
+            if (visited) continue;
+            seen = seen ++ .{T};
+            switch (@typeInfo(T)) {
+                .pointer => |info| if (info.size == .slice) {
+                    pending = pending ++ .{info.child};
+                } else @compileError("contracts.eql cannot compare identity of " ++
+                    @typeName(T) ++ "; compare identity with =="),
+                .@"opaque", .@"fn" => @compileError("contracts.eql cannot compare identity of " ++
+                    @typeName(T) ++ "; compare identity with =="),
+                .array => |info| pending = pending ++ .{info.child},
+                .optional => |info| pending = pending ++ .{info.child},
+                .@"struct" => |info| pending = pending ++ info.field_types,
+                .@"union" => |info| pending = pending ++ info.field_types,
+                else => {},
+            }
+        } else false;
+        if (!finished) @compileError("contracts.eql type graph of " ++ @typeName(Root) ++
+            " is too large");
+    }
+}
+
 pub const Error = wire.Error || std.mem.Allocator.Error || error{InvalidValue};
 pub const Descriptor = data.schema.Descriptor;
 
