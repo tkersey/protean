@@ -16,6 +16,53 @@ import {decodeValue, encodeValue} from '../support/values.mjs';
 const executable = process.argv[2];
 const root = await realpath(await mkdtemp(join(tmpdir(), 'protean-recurrence-driver-')));
 const children = [];
+
+function checkPublicationMetrics(archive, application, work) {
+  const metric = workspaceMetrics(archive, application);
+  const event = archive.manifest[7].map(([,, body]) => decodeValue(archive.schemas.get('event'), archive.object(body)))
+    .find(event => event[5].some(row => Buffer.from(row[0]).equals(Buffer.from(work.id))));
+  const publication = event[5].find(row => Buffer.from(row[0]).equals(Buffer.from(work.id)));
+  const checkpoint = publication[8].value;
+  assert.equal(metric.work_items, 1);
+  assert.equal(metric.current_checkpoint_bytes, archive.object(checkpoint).length);
+  assert.equal(metric.checkpoint_publications, Number(publication[1]));
+  assert.equal(metric.result_bytes, Number(work.result.bytes));
+  assert(metric.native_publication_nanoseconds > 0);
+
+  const manifest = archive.manifest.slice(), objects = new Map(archive.objects);
+  const store = (name, value) => {
+    const bytes = Buffer.from(encodeValue(archive.schemas.get(name), value));
+    const digest = createHash('sha256').update(bytes).digest();
+    objects.set(digest.toString('hex'), bytes);
+    return [[...digest], BigInt(bytes.length)];
+  };
+  const none = {tag: 0, value: null}, some = value => ({tag: 1, value});
+  const succession = (phase, conversion, cut) => {
+    const id = Array(32).fill(phase);
+    return [27, id, store('controller_succession', [id, work.task, checkpoint, id, id, checkpoint, checkpoint,
+      1n, 1n, checkpoint, none, none, none, [], conversion, none, none, phase, none, none, none, none, none, cut])];
+  };
+  const name = [0, Array(64).fill(0)];
+  const cut = [work.id, work.id, none, 0, 0, none, false, name, name, none];
+  manifest[6] = [...manifest[6], succession(2, some(work.id), none), succession(3, none, some(cut))];
+  const guarded = (revision, segments, reference, candidate) => {
+    const observation = structuredClone(event);
+    observation[1] = revision + 1n;
+    const row = [...publication];
+    row[12] = some([checkpoint, checkpoint, revision, none, none, true, 1n, 1, none, none,
+      segments, reference, candidate, none, none]);
+    observation[5] = [row];
+    return [observation[1], work.task, store('event', observation)];
+  };
+  manifest[7] = [guarded(2n, 5n, 171n, 311n), guarded(1n, 3n, 93n, 104n)];
+  const observed = workspaceMetrics({...archive, manifest, object: ref => objects.get(Buffer.from(ref[0]).toString('hex'))}, application);
+  assert.equal(observed.controller_adoptions, 1);
+  assert.equal(observed.rejected_adoptions, 1);
+  assert.equal(observed.conversion_publication_nanoseconds, metric.native_publication_nanoseconds);
+  assert.equal(observed.guard_reference_nanoseconds, 171);
+  assert.equal(observed.guard_candidate_nanoseconds, 311);
+}
+
 function launch(task, state = 'state', options = []) {
   const child = spawn(executable, ['--offline', '--state-dir', join(root, state),
     ...options, ...(task ? ['--profile-task', task] : [])], {stdio: ['pipe', 'pipe', 'pipe']});
@@ -227,6 +274,9 @@ try {
   assert(program && work && computed && view, 'native owner must publish every workspace record');
   assert.notDeepEqual(program.value.id, program.value.artifact.digest);
   assert.deepEqual(work.value.program, program.value.artifact.digest);
+  assert.equal(work.value.outcome_kind, 'completed');
+  assert.deepEqual(work.value.input, nativeRecords.records.find(row => row.kind === 'workspace_value' &&
+    row.value.derivation.kind === 'hypothesis').value.description.value);
   assert.deepEqual(computed.value.derivation.program.digest, program.value.artifact.digest);
   assert.deepEqual(computed.value.derivation.work, work.value.id);
   assert.deepEqual(work.value.result.digest, computed.value.description.value.digest);
@@ -269,6 +319,7 @@ try {
   fixtureChild.stdin.end();
   assert.deepEqual(await fixtureChild.exited, [0, null]);
   const example = readArchive(await readFile(exampleArchive));
+  checkPublicationMetrics(example, application, work.value);
   const scalarProjection = {id: hex(program.value.artifact.digest),
     source: example.object([program.value.description.source.digest, BigInt(program.value.description.source.bytes)]).toString()};
   await checkInterfaceRepair(launch, root, {sources, application, config, scalarProjection});
