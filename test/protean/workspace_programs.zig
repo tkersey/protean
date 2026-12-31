@@ -6701,6 +6701,14 @@ test "workspace commands admit a refused work after its own runtime switch" {
     try withContextOwner(refusedRuntimeSwitch);
 }
 
+test "workspace commands block a guarded work whose guard cut is refused" {
+    try withContextOwner(refusedGuardCut);
+}
+
+test "workspace commands count queued guard references and refusals on resume" {
+    try withContextOwner(queuedWorkReopens);
+}
+
 test "workspace commands resume active and shelved work only for the selected task" {
     try withContextOwner(liveWorkReopens);
 }
@@ -6758,6 +6766,10 @@ fn liveWorkReopens(fixture: anytype) !void {
         try std.testing.expectEqual(work.outer_operation.?.capsule, work.cut.?.at.?.capsule.?);
     }
     try service.validateWorkspace(a, task);
+}
+
+test "workspace commands start cancellation with a fresh count after a guard reference" {
+    try withContextOwner(cancelGuardReference);
 }
 
 fn cancelGuardReference(fixture: anytype) !void {
@@ -7377,6 +7389,10 @@ fn pumpGuarded(
         });
     }
     return error.UnfinishedWork;
+}
+
+test "workspace commands guard an approved authored root's work only within its root family" {
+    try withContextOwner(authoredGuard);
 }
 
 const Authored = struct {
@@ -26769,6 +26785,12 @@ fn verifyGuardedRestartFloor(
     try service.validateWorkspace(a, task);
 }
 
+test "workspace commands guarded work raises floor from guard reference on fenced restart" {
+    try withContextOwner(guardedFencedRestartFloor);
+    try refusedGuardRestart(true, false);
+    try refusedGuardRestart(false, true);
+}
+
 fn refusedGuardRestart(advance: bool, transient: bool) !void {
     GuardRestartFence.site = if (advance) .advance else .pump;
     GuardRestartFence.transient = transient;
@@ -27740,6 +27762,14 @@ test "workspace commands release pump dependencies on a failed control write" {
     }.run);
 }
 
+test "workspace commands release guard dependencies on a failed attempt write" {
+    try withContextOwner(struct {
+        fn run(fixture: anytype) !void {
+            try workspaceRetention(fixture, .{ .guarded = true });
+        }
+    }.run);
+}
+
 const ControllerCutReplay = struct {
     const Order = enum { root_only, boot_then_root, root_then_boot };
     const busy: S6cFault = .{ .err = error.Busy, .drops = false, .expect = .transient };
@@ -28469,6 +28499,74 @@ fn e16AssertWorkLiveDropSettled(
     try service.validateWorkspace(a, task);
 }
 
+fn e16RunLiveDropWorkRestart(fixture: anytype, guarded: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const profile = service.profile.*;
+    try validatedPolicy(service, null);
+    const roots = service.profile.semantic_construction.?.roots;
+    defer {
+        service.allocator.free(roots);
+        service.profile.* = profile;
+    }
+    service.profile.semantic_construction.?.guard = true;
+    const seeded = try e16SetupSpinRequestWork(service, a, guarded);
+    const task = seeded.task;
+    const id = seeded.id;
+    try std.testing.expect(!try service.certifier.?.currentHold(task));
+    try pumpQuantum(service, a, task, id, "e16-park", 1);
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const before_op = if (guarded)
+        before.guard.?.reference_operation.?
+    else
+        before.outer_operation.?;
+    const armed_key = before_op.attempt.?.key;
+    try std.testing.expectEqual(null, before_op.omission);
+    const pair1 = try e16RewriteWorkAttempt(service, a, task, id, @splat(0x5c));
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.endActive(service, .discard);
+    const fault = native.evaluator.kosmosRefusals();
+    defer fault.* = .{};
+    fault.* = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    GuardRestartFence.owner = service.certifier.?;
+    GuardRestartFence.pair = pair1;
+    GuardRestartFence.fired = false;
+    GuardRestartFence.site = .none;
+    service.certifier.?.probe.releasing = GuardRestartFence.fence;
+    defer {
+        service.certifier.?.probe.releasing = null;
+        GuardRestartFence.owner = null;
+        GuardRestartFence.pair = null;
+    }
+    try pumpQuantum(service, a, task, id, "e16-go", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), fault.fired);
+    try std.testing.expect(GuardRestartFence.fired);
+    fault.* = .{};
+    try e16AssertWorkLiveDropSettled(
+        service,
+        a,
+        task,
+        id,
+        guarded,
+        before.execution_revision,
+        armed_key,
+        pair1,
+    );
+}
+
+fn e16UnguardedLiveDropRestart(fixture: anytype) !void {
+    try e16RunLiveDropWorkRestart(fixture, false);
+}
+
+fn e16GuardedLiveDropRestart(fixture: anytype) !void {
+    try e16RunLiveDropWorkRestart(fixture, true);
+}
+
+test "workspace commands E16 F2 live drop after restore survives work and guard gate restart" {
+    try withContextOwner(e16UnguardedLiveDropRestart);
+    try withContextOwner(e16GuardedLiveDropRestart);
+}
+
 fn e16AutomaticWorkLiveDropSuspend(fixture: anytype) !void {
     const a = fixture.scratch;
     const service = fixture.service;
@@ -28533,6 +28631,19 @@ fn e16AutomaticWorkLiveDropSuspend(fixture: anytype) !void {
 test "workspace commands E16 F3 automatic sliced work live drop on suspend survives fence" {
     try withContextOwner(e16AutomaticWorkLiveDropSuspend);
 }
+
+const E17F20Hold = struct {
+    var active = false;
+
+    fn verdict(value: native.certification.Verdict) native.certification.Verdict {
+        if (!active) return value;
+        active = false;
+        return switch (value) {
+            .agreement => |agreed| .{ .incomplete = .{ .key = agreed.key, .reason = .capture } },
+            else => value,
+        };
+    }
+};
 
 const E17F05Probe = struct {
     var owner: ?*native.certification.Owner = null;
@@ -28650,6 +28761,28 @@ test "workspace commands E17 F05 retained work restart drop survives deferred re
     try withContextOwner(e17F05Guarded);
 }
 
+const E18Policy = struct {
+    prior: native.tasks.Profile,
+    roots: []const [32]u8,
+
+    fn enable(service: anytype, guard: bool) !E18Policy {
+        return enableRoot(service, guard, null);
+    }
+
+    fn enableRoot(service: anytype, guard: bool, root: ?[32]u8) !E18Policy {
+        const prior = service.profile.*;
+        try validatedPolicy(service, root);
+        const roots = service.profile.semantic_construction.?.roots;
+        if (guard) service.profile.semantic_construction.?.guard = true;
+        return .{ .prior = prior, .roots = roots };
+    }
+
+    fn deinit(self: E18Policy, service: anytype) void {
+        service.allocator.free(self.roots);
+        service.profile.* = self.prior;
+    }
+};
+
 fn e18DummyDrop(pair: native.certification.Pair, seq: u64) native.evaluator.Omission {
     return .{
         .pair = pair,
@@ -28659,6 +28792,144 @@ fn e18DummyDrop(pair: native.certification.Pair, seq: u64) native.evaluator.Omis
             .bytes = 128,
         },
     };
+}
+
+fn e18BuildSpin(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    op: []const u8,
+) ![32]u8 {
+    var b = source.Builder.init(a);
+    defer b.deinit();
+    const encoded = try native.source_records.encode(a, try spinRequest(&b));
+    const built = try service.workspaceCommand(a, op, task, .{
+        .program = .{ .build = .{
+            .source = .{ .json_text = .{ .bytes = encoded } },
+            .source_kind = .source_records,
+            .exposures = .{ .items = &.{.{ .effect = 0, .class = .input }} },
+        } },
+    });
+    return nativeIdentity(built.program.?);
+}
+
+fn e18UnguardWork(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    op: []const u8,
+) !native.workspace.Work {
+    const work = (try service.workspaceWork(a, task, id)).value;
+    _ = try service.workspaceGuard(a, op, task, .{ .unguard = .{
+        .expected = .{
+            .work = try workspaceRef(a, .work, id),
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        },
+        .guard_revision = work.guard.?.revision,
+    } });
+    return (try service.workspaceWork(a, task, id)).value;
+}
+
+fn e18SwapGuardResident(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    prog: [32]u8,
+    tag: []const u8,
+) !void {
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.discardSubject(service, .{ .task = task, .work = id });
+    const w_alt = try e18StartSpin(service, a, task, prog, 41, tag);
+    try std.testing.expect(contracts.eql(service.residents.active.?.subject.work, w_alt));
+    service.residents.active.?.subject = .{ .work = id };
+}
+
+fn failGuardPublication(_: *@FieldType(native.Namespace, "store"), transition: []const u8) !void {
+    if (std.mem.eql(u8, transition, "workspace.publish")) return error.InjectedFault;
+}
+
+fn checkGuardRecapture(fixture: anytype, rollback: bool) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, true);
+    defer pol.deinit(service);
+    const seeded = try e16SetupSpinRequestWork(service, a, true);
+    const task = seeded.task;
+    const id = seeded.id;
+    const prog = (try service.workspaceWork(a, task, id)).value.program;
+    const owner = service.certifier.?;
+    const live_pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    var stale_pair = live_pair;
+    stale_pair.compiler[0] ^= 0x5c;
+    owner.namespace.fences.committed.?.commit(stale_pair);
+    const pub_work = StagePublisher.of(.{ .task = task, .work = id }, .work);
+    try owner.persistPendingDrop(pub_work, e18DummyDrop(stale_pair, 77));
+    try std.testing.expect((try owner.pendingDrop(pub_work)) != null);
+    try e18SwapGuardResident(service, a, task, id, prog, "e18-f03-alt");
+    const before = (try service.workspaceWork(a, task, id)).value;
+    owner.hold = true;
+    owner.probe.replay_allocator = std.testing.failing_allocator;
+    if (rollback) service.namespace.store.observe_transition = failGuardPublication;
+    const result = pumpQuantum(service, a, task, id, "e18-f03-ref", 1048576);
+    service.namespace.store.observe_transition = null;
+    owner.hold = false;
+    owner.probe.replay_allocator = null;
+    if (rollback) {
+        try std.testing.expectError(error.InjectedFault, result);
+        try reopenSharing(fixture);
+        const after = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expect(contracts.eql(before, after));
+        const current = try service.certifier.?.pendingDrop(pub_work);
+        try std.testing.expect(contracts.eql(
+            e18DummyDrop(stale_pair, 77),
+            current orelse return error.LostGuardDrop,
+        ));
+        return;
+    }
+    try result;
+    const held = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    try std.testing.expectEqual(.incomplete, held.guard.?.disposition);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    const unguarded = try e18UnguardWork(service, a, task, id, "e18-f03-unguard");
+    try std.testing.expectEqual(null, unguarded.guard);
+    try std.testing.expectEqual(null, unguarded.blocker);
+    try std.testing.expectEqual(null, try owner.pendingDrop(pub_work));
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E18 F03 F06 guarded deferred clean recapture clears stale pending_drop" {
+    inline for (.{ false, true }) |rollback| {
+        try withContextOwner(struct {
+            fn run(fixture: anytype) !void {
+                try checkGuardRecapture(fixture, rollback);
+            }
+        }.run);
+    }
+}
+
+fn e18GraduatePair(service: anytype, pair: native.certification.Pair) !void {
+    const code: native.certification.Code = .of(pair);
+    const passed: native.certification.PairState = .{
+        .pair = code,
+        .ordinal = native.certification.probation,
+        .publications = native.certification.probation,
+        .compared_publications = native.certification.probation,
+        .agreements = native.certification.probation,
+    };
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.putCertification(
+        @backingInt(native.certification.Kind.pair),
+        std.mem.asBytes(&code),
+        std.mem.asBytes(&passed),
+    );
+    try service.namespace.commit("test.e18-f09-probation");
 }
 
 fn e18PumpCandidateSegment(
@@ -28675,4 +28946,551 @@ fn e18PumpCandidateSegment(
         try pumpQuantum(service, a, task, id, op, 1048576);
     }
     return error.UnfinishedWork;
+}
+
+fn e18StartSpin(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    prog: [32]u8,
+    n: u64,
+    op: []const u8,
+) ![32]u8 {
+    const started = try service.workspaceStart(
+        a,
+        op,
+        task,
+        prog,
+        try contracts.encodeOwned(u64, a, n),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    );
+    return started.receipt.workspace.?;
+}
+
+fn e18F09FinishGuardBaseFences(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, true);
+    defer pol.deinit(service);
+    const owner = service.certifier.?;
+    owner.frozen = owner.now();
+    defer owner.frozen = null;
+    const task = (try service.submit(a, "e18-f09-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const prog = try e18BuildSpin(service, a, task, "e18-f09-prog");
+    const w_id = try e18StartSpin(service, a, task, prog, 40, "e18-f09-w");
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    try e18GraduatePair(service, pair);
+    const w_exp = try e18StartSpin(service, a, task, prog, 1, "e18-f09-exp");
+    try pumpQuantum(service, a, task, w_exp, "e18-f09-exp-run", 1048576);
+    const exp_subject: native.certification.Subject = .{ .task = task, .work = w_exp };
+    try std.testing.expect((try owner.exposure(exp_subject, pair)) != null);
+    try std.testing.expect(!try owner.suspected(exp_subject));
+    try std.testing.expect(!try owner.fenced(pair));
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        prog,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const runtime_ref = try workspaceRef(a, .runtime, binding.digest);
+    try guardCandidate(service, a, task, w_id, runtime_ref, "e18-f09-g");
+    try e18PumpCandidateSegment(service, a, task, w_id, "e18-f09");
+    const Lifecycle = native.testing.lifecycle.Operations(ContextTypes, @TypeOf(service.*));
+    try Lifecycle.discardSubject(service, .{ .task = task, .work = w_id });
+    const w_alt = try e18StartSpin(service, a, task, prog, 41, "e18-f09-alt");
+    try std.testing.expect(contracts.eql(service.residents.active.?.subject.work, w_alt));
+    service.residents.active.?.subject = .{ .work = w_id };
+    try pumpQuantum(service, a, task, w_id, "e18-f09-ref", 1048576);
+    try std.testing.expect(try owner.fenced(pair));
+    try std.testing.expect(try owner.suspected(exp_subject));
+    const guard_witness: native.certification.Witness = .{};
+    try std.testing.expectEqualDeep(guard_witness, (try owner.pairState(pair)).witness);
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try owner.importFence(pair, .{ .issuer = 1, .sequence = 8 });
+    try service.namespace.commit("test.guard-first-witness");
+    try std.testing.expectEqualDeep(guard_witness, (try owner.pairState(pair)).witness);
+    const covered = (try owner.exposure(exp_subject, pair)).?;
+    try std.testing.expectEqualDeep(guard_witness, covered.witness);
+    const after = (try service.workspaceWork(a, task, w_id)).value;
+    try std.testing.expectEqual(.agreed, after.guard.?.disposition);
+    try std.testing.expectEqual(.requested, after.outcome_kind);
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E18 F09 F20 finishGuardBase fences divergent compiled pair on base agreement" {
+    try withContextOwner(e18F09FinishGuardBaseFences);
+}
+
+const GuardReplyCheck = enum {
+    both,
+    interrupted,
+    candidate_only,
+    replay,
+    refused,
+
+    const guards = native.testing.workspace_guards;
+    const cert = native.certification;
+    threadlocal var check: GuardReplyCheck = undefined;
+    threadlocal var reference_work: ?u64 = null;
+    threadlocal var base_work: ?u64 = null;
+    threadlocal var compared: usize = 0;
+
+    fn observeReference(observed: *native.kosmos.RuntimeObservation) void {
+        guards.observe_reference = null;
+        reference_work = observed.guest_work;
+        if (check != .candidate_only and check != .replay) observed.guest_work ^= 1;
+        if (check == .refused) native.evaluator.kosmosRefusals().* = .{
+            .err = error.InvalidInput,
+            .site = .observe,
+            .times = 1,
+        };
+    }
+
+    fn observeBase(observed: *const native.kosmos.RuntimeObservation) void {
+        base_work = observed.guest_work;
+    }
+
+    fn compare(verdict: cert.Verdict) cert.Verdict {
+        if (verdict == .agreement) compared += 1;
+        return verdict;
+    }
+
+    fn pump(service: anytype, a: std.mem.Allocator, work: native.workspace.Work) !void {
+        const owner = service.certifier.?;
+        const refusals = native.evaluator.kosmosRefusals();
+        reference_work = null;
+        base_work = null;
+        compared = 0;
+        guards.observe_reference = observeReference;
+        guards.observe_base = observeBase;
+        owner.probe.verdict = compare;
+        owner.hold = check == .replay;
+        if (check == .interrupted)
+            service.namespace.store.observe_transition = failGuardPublication;
+        defer {
+            guards.observe_reference = null;
+            guards.observe_base = null;
+            owner.probe.verdict = null;
+            owner.hold = false;
+            service.namespace.store.observe_transition = null;
+            refusals.* = .{};
+        }
+        const result = pumpQuantum(service, a, work.task, work.id, "guard-reference", 1048576);
+        if (check == .interrupted) {
+            try std.testing.expectError(error.InjectedFault, result);
+        } else try result;
+        try std.testing.expectEqual(3, reference_work.?);
+        try std.testing.expectEqual(@intFromBool(check == .replay), compared);
+        try std.testing.expectEqual(@intFromBool(check == .refused), refusals.fired);
+        if (check == .replay or check == .refused) {
+            try std.testing.expectEqual(null, base_work);
+        } else try std.testing.expectEqual(3, base_work.?);
+    }
+
+    fn checkCoverage(
+        owner: *cert.Owner,
+        pair: cert.Pair,
+        prior: []const cert.Exposure,
+    ) !void {
+        const fenced = check == .both or check == .interrupted;
+        try std.testing.expectEqual(fenced, try owner.fenced(pair));
+        const state = try owner.pairState(pair);
+        try std.testing.expectEqual(@intFromBool(fenced), state.fenced);
+        try std.testing.expectEqualDeep(cert.Witness{}, state.witness);
+        var affected: usize = 0;
+        var unrelated: usize = 0;
+        for (prior) |before| {
+            const same = contracts.eql(before.pair, cert.Code.of(pair));
+            const subject: cert.Subject = .{
+                .task = before.task,
+                .work = if (before.has_work == 0) null else before.work,
+            };
+            var expected = before;
+            if (before.unchecked != 0) {
+                try std.testing.expectEqual(0, before.suspect);
+                if (same) {
+                    affected += 1;
+                    expected.suspect = @intFromBool(fenced);
+                    try std.testing.expectEqual(fenced, try owner.suspected(subject));
+                } else unrelated += 1;
+            }
+            const after = (try owner.exposure(subject, before.pair.toPair())).?;
+            try std.testing.expectEqualDeep(expected, after);
+        }
+        try std.testing.expect(affected >= 2 and unrelated != 0);
+    }
+
+    fn start(service: anytype, a: std.mem.Allocator, task: [16]u8) !native.workspace.Work {
+        const program = try support.semanticGuestProgram(a, service, task, "guard-guest");
+        const input = try contracts.encodeOwned(@import(
+            "workspace_sources.zig",
+        ).SemanticGuestInput, a, .{ .yields = 0, .seed = 100 });
+        const warmed = try service.workspaceStart(a, "guard-warm", task, program, input, .{});
+        const pair = (try service.residents.active.?.driver.work.description()).pair.?;
+        try e18GraduatePair(service, pair);
+        const earlier = try service.workspaceStart(a, "guard-prior", task, program, input, .{});
+        const main = try service.workspaceStart(a, "guard-work", task, program, input, .{});
+        const id = main.receipt.workspace.?;
+        try std.testing.expect(!contracts.eql(warmed.receipt.workspace, earlier.receipt.workspace));
+        try std.testing.expect(!try service.certifier.?.fenced(pair));
+        const work = (try service.workspaceWork(a, task, id)).value;
+        try std.testing.expectEqual(.requested, work.outcome_kind);
+        return work;
+    }
+
+    fn seedUnrelated(owner: *cert.Owner, task: [16]u8, pair: cert.Pair) !void {
+        // Distinct guest programs can share the same compiled runtime.
+        var other = pair;
+        other.artifact[0] ^= 1;
+        try owner.namespace.store.begin();
+        defer owner.namespace.store.rollback();
+        try owner.putExposure(.{ .task = task }, other, .{
+            .task = task,
+            .pair = .of(other),
+            .uses = 1,
+            .unchecked = 1,
+            .first = 1,
+            .last = 1,
+        });
+        try owner.namespace.commit("test.guard-unrelated-exposure");
+    }
+
+    fn run(fixture: anytype) !void {
+        const a = fixture.scratch;
+        const service = fixture.service;
+        const policy = try E18Policy.enable(service, true);
+        defer policy.deinit(service);
+        const owner = service.certifier.?;
+        owner.frozen = owner.now();
+        const task = (try service.submit(a, "guard-task", .{ .program = .{ .describe = .{
+            .section = .runtimes,
+            .page = .{},
+        } } })).receipt.task;
+        const work = try start(service, a, task);
+        const pair = (try service.residents.active.?.driver.work.description()).pair.?;
+        try seedUnrelated(owner, task, pair);
+        const interaction = try support.acquireGuardReply(a, service, work);
+        const answered = (try service.workspaceWork(a, task, work.id)).value;
+        const occurrence = try support.guardReplyOccurrence(a, service, answered);
+        const acquired = occurrence.value.state.settled_reply;
+        const bytes = try support.packagedRuntime(service.roots, a);
+        const candidate = try support.guardReplyCandidate(a, service, answered, bytes);
+        try guardCandidate(service, a, task, work.id, candidate, "guard-enable");
+        try e18PumpCandidateSegment(service, a, task, work.id, "guard-answer");
+        try support.assertWrongReplyState(a, service, answered, acquired.reply);
+        const ready = (try service.workspaceWork(a, task, work.id)).value;
+        try std.testing.expectEqual(3, ready.guard.?.candidate_segment.?.guest_work);
+        const prior = try cert.Owner.storedExposures(a, &service.namespace.store, null);
+        try pump(service, a, ready);
+        const construction = service.profile.semantic_construction;
+        try reopenSharing(fixture);
+        try checkCoverage(service.certifier.?, pair, prior.items);
+        if (check == .interrupted) {
+            const restored = (try service.workspaceWork(a, task, work.id)).value;
+            try std.testing.expectEqualDeep(ready, restored);
+            service.profile.semantic_construction = construction;
+            try pumpQuantum(service, a, task, work.id, "guard-reference", 1048576);
+        }
+        const after = (try service.workspaceWork(a, task, work.id)).value;
+        try std.testing.expectEqualDeep(ready.checkpoint, after.checkpoint);
+        try std.testing.expectEqual(ready.execution_revision, after.execution_revision);
+        try std.testing.expectEqual(ready.current_occurrence, after.current_occurrence);
+        const pending = (try support.guardReplyOccurrence(a, service, after)).value;
+        try std.testing.expectEqualDeep(acquired, pending.state.settled_reply);
+        if (check == .refused) {
+            try std.testing.expectEqual(.publication_refused, after.blocker.?);
+            try std.testing.expectEqual(.incomplete, after.guard.?.disposition);
+        } else try std.testing.expectEqual(.diverged, after.guard.?.disposition);
+        const replay = try service.workspaceInteract(a, "guard-reply-capture", task, interaction);
+        try std.testing.expect(replay.replayed);
+        try std.testing.expectEqual(1, try support.guardReplyCount(service, task));
+        try checkCoverage(service.certifier.?, pair, prior.items);
+        try service.validateWorkspace(a, task);
+    }
+};
+
+test "WORK-C07 guarded reply judges candidate divergence and reference containment independently" {
+    for (std.enums.values(GuardReplyCheck)) |check| {
+        errdefer std.debug.print("guarded reply fallback {s}\n", .{@tagName(check)});
+        GuardReplyCheck.check = check;
+        try withContextOwner(GuardReplyCheck.run);
+    }
+}
+
+const E18FenceAlloc = struct {
+    backing: std.mem.Allocator,
+    owner: *native.certification.Owner,
+    pair: native.certification.Pair,
+    mode: enum { outcome, stage_oversize },
+    saved_limit: u31 = 0,
+    target_len: usize = 0,
+    fired: bool = false,
+    lowered: bool = false,
+    err: ?anyerror = null,
+
+    fn allocator(self: *E18FenceAlloc) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = allocate,
+            .free = release,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+        } };
+    }
+
+    fn allocate(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const self: *E18FenceAlloc = @ptrCast(@alignCast(ctx));
+        if (!self.fired) switch (self.mode) {
+            .outcome => if (native.evaluator.outcomes().fired != 0) {
+                self.fired = true;
+                self.owner.namespace.fences.committed.?.commit(self.pair);
+            },
+            .stage_oversize => if (self.owner.namespace.store.transaction and len > 256) {
+                self.fired = true;
+                self.target_len = len;
+                self.owner.namespace.fences.committed.?.commit(self.pair);
+                const db = self.owner.namespace.store.database;
+                db.limitLength(@intCast(len - 1)) catch |caught| {
+                    self.err = caught;
+                    return self.backing.rawAlloc(len, alignment, ret);
+                };
+                self.lowered = true;
+            },
+        };
+        return self.backing.rawAlloc(len, alignment, ret);
+    }
+
+    fn release(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self: *E18FenceAlloc = @ptrCast(@alignCast(ctx));
+        if (self.lowered and memory.len == self.target_len) {
+            self.lowered = false;
+            const db = self.owner.namespace.store.database;
+            db.limitLength(self.saved_limit) catch |caught| {
+                self.err = caught;
+            };
+        }
+        self.backing.rawFree(memory, alignment, ret);
+    }
+};
+
+fn e18F16EvaluateGuardCutFenced(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, true);
+    defer pol.deinit(service);
+    const seeded = try e16SetupSpinRequestWork(service, a, true);
+    const task = seeded.task;
+    const id = seeded.id;
+    const owner = service.certifier.?;
+    const pair = (try service.residents.active.?.driver.work.description()).pair orelse
+        return error.MissingPair;
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const opens_before = service.scheduling.resident_opens;
+    const outcomes = native.evaluator.outcomes();
+    defer outcomes.* = .{};
+    outcomes.* = .{ .kind = .undecodable, .times = 1 };
+    var hook: E18FenceAlloc = .{
+        .backing = a,
+        .owner = owner,
+        .pair = pair,
+        .mode = .outcome,
+    };
+    try pumpQuantum(service, hook.allocator(), task, id, "e18-f16-ref", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), outcomes.fired);
+    try std.testing.expect(hook.fired);
+    outcomes.* = .{};
+    try std.testing.expect(try owner.fenced(pair));
+    try std.testing.expect(service.scheduling.resident_opens > opens_before);
+    const mid = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, mid.blocker);
+    try std.testing.expectEqual(null, mid.cut);
+    var after = mid;
+    for (0..16) |step| {
+        if (after.execution_revision > before.execution_revision) break;
+        const op = try std.fmt.allocPrint(a, "e18-f16-fin-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+        after = (try service.workspaceWork(a, task, id)).value;
+    }
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(.agreed, after.guard.?.disposition);
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expectEqual(null, after.cut);
+    try service.validateWorkspace(a, task);
+}
+
+fn e18F21BeginGateOversizeFenced(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, true);
+    defer pol.deinit(service);
+    const seeded = try e16SetupSpinRequestWork(service, a, true);
+    const task = seeded.task;
+    const id = seeded.id;
+    const owner = service.certifier.?;
+    const driver = service.residents.active.?.driver.work;
+    const pair = (try driver.description()).pair orelse return error.MissingPair;
+    {
+        try fixture.namespace.store.begin();
+        defer fixture.namespace.store.rollback();
+        try owner.bindOrigin(pair.artifact, try driver.source());
+        try fixture.namespace.commit("test.e18-f21-origin");
+    }
+    const before = (try service.workspaceWork(a, task, id)).value;
+    const opens_before = service.scheduling.resident_opens;
+    const db = fixture.namespace.store.database;
+    const saved_limit: u31 = @intCast(try db.blobLimit());
+    const prior_alloc = owner.allocator;
+    var hook: E18FenceAlloc = .{
+        .backing = prior_alloc,
+        .owner = owner,
+        .pair = pair,
+        .mode = .stage_oversize,
+        .saved_limit = saved_limit,
+    };
+    var restore_err: ?anyerror = null;
+    owner.hold = true;
+    owner.allocator = hook.allocator();
+    defer {
+        owner.hold = false;
+        owner.allocator = prior_alloc;
+        if (hook.lowered) db.limitLength(saved_limit) catch |caught| {
+            restore_err = caught;
+        };
+    }
+    try pumpQuantum(service, a, task, id, "e18-f21-ref", 1048576);
+    owner.hold = false;
+    owner.allocator = prior_alloc;
+    if (hook.lowered) try db.limitLength(saved_limit);
+    if (restore_err) |caught| return caught;
+    if (hook.err) |caught| return caught;
+    try std.testing.expect(hook.fired);
+    try std.testing.expect(try owner.fenced(pair));
+    try std.testing.expect(service.scheduling.resident_opens > opens_before);
+    const mid = (try service.workspaceWork(a, task, id)).value;
+    try std.testing.expectEqual(null, mid.blocker);
+    try std.testing.expectEqual(null, mid.cut);
+    var after = mid;
+    for (0..16) |step| {
+        if (after.execution_revision > before.execution_revision) break;
+        const op = try std.fmt.allocPrint(a, "e18-f16-fin-{d}", .{step});
+        try pumpQuantum(service, a, task, id, op, 1048576);
+        after = (try service.workspaceWork(a, task, id)).value;
+    }
+    try std.testing.expectEqual(before.execution_revision + 1, after.execution_revision);
+    try std.testing.expectEqual(.agreed, after.guard.?.disposition);
+    try std.testing.expectEqual(null, after.blocker);
+    try std.testing.expectEqual(null, after.cut);
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E18 F16 F21 evaluateGuardCut restarts inadmissible cut on already-fenced pair" {
+    try withContextOwner(e18F16EvaluateGuardCutFenced);
+    try withContextOwner(e18F21BeginGateOversizeFenced);
+}
+
+fn e18StartGuardedSpin(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    prog: [32]u8,
+    runtime_ref: contracts.workspace.Ref,
+    tag: []const u8,
+) ![32]u8 {
+    const start_op = try std.fmt.allocPrint(a, "{s}-start", .{tag});
+    const guard_op = try std.fmt.allocPrint(a, "{s}-guard", .{tag});
+    const id = (try service.workspaceStart(
+        a,
+        start_op,
+        task,
+        prog,
+        try contracts.encodeOwned(u64, a, 40),
+        .{ .stop = .terminal, .continuation = .owner_scheduled },
+    )).receipt.workspace.?;
+    try guardCandidate(service, a, task, id, runtime_ref, guard_op);
+    try e18PumpCandidateSegment(service, a, task, id, tag);
+    return id;
+}
+
+fn e18ParkGuardedHold(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    prog: [32]u8,
+    op: []const u8,
+    deferred: bool,
+) !void {
+    const alt_op = try std.fmt.allocPrint(a, "{s}-alt", .{op});
+    try e18SwapGuardResident(service, a, task, id, prog, alt_op);
+    const owner = service.certifier.?;
+    if (deferred) {
+        owner.probe.replay_allocator = std.testing.failing_allocator;
+    } else {
+        E17F20Hold.active = true;
+        owner.probe.verdict = E17F20Hold.verdict;
+    }
+    defer {
+        owner.probe.replay_allocator = null;
+        owner.probe.verdict = null;
+        E17F20Hold.active = false;
+    }
+    try pumpQuantum(service, a, task, id, op, 1048576);
+    const held = (try service.workspaceWork(a, task, id)).value;
+    const expected: native.testing.state.Blocker = if (deferred)
+        .certification_deferred
+    else
+        .certification_incomplete;
+    try std.testing.expectEqual(expected, held.blocker.?);
+    try std.testing.expectEqual(.incomplete, held.guard.?.disposition);
+}
+
+fn e18F12GuardBlockerClears(fixture: anytype) !void {
+    const a = fixture.scratch;
+    const service = fixture.service;
+    const pol = try E18Policy.enable(service, true);
+    defer pol.deinit(service);
+    const task = (try service.submit(a, "e18-f12-task", .{ .program = .{ .describe = .{
+        .section = .runtimes,
+        .page = .{},
+    } } })).receipt.task;
+    const prog = try e18BuildSpin(service, a, task, "e18-f12-prog");
+    const packaged = try support.packagedRuntime(service.roots, a);
+    const binding = try service.workspaceInstallRoot(
+        a,
+        task,
+        prog,
+        packaged,
+        native.testing.digest(packaged),
+    );
+    const runtime_ref = try workspaceRef(a, .runtime, binding.digest);
+    const w1 = try e18StartGuardedSpin(service, a, task, prog, runtime_ref, "e18-f12-w1");
+    try e18ParkGuardedHold(service, a, task, w1, prog, "e18-f12-h1", false);
+    try pumpQuantum(service, a, task, w1, "e18-f12-retain", 1);
+    const retained = (try service.workspaceWork(a, task, w1)).value;
+    try std.testing.expectEqual(null, retained.blocker);
+    try std.testing.expect(retained.guard.?.reference_operation != null);
+    const w2 = try e18StartGuardedSpin(service, a, task, prog, runtime_ref, "e18-f12-w2");
+    try e18ParkGuardedHold(service, a, task, w2, prog, "e18-f12-h2", true);
+    try e18SwapGuardResident(service, a, task, w2, prog, "e18-f12-div-alt");
+    try pumpQuantum(service, a, task, w2, "e18-f12-diverge", 1048576);
+    const diverged = (try service.workspaceWork(a, task, w2)).value;
+    try std.testing.expectEqual(.diverged, diverged.guard.?.disposition);
+    try std.testing.expectEqual(null, diverged.blocker);
+    const w3 = try e18StartGuardedSpin(service, a, task, prog, runtime_ref, "e18-f12-w3");
+    try e18ParkGuardedHold(service, a, task, w3, prog, "e18-f12-h3", false);
+    const unguarded = try e18UnguardWork(service, a, task, w3, "e18-f12-unguard");
+    try std.testing.expectEqual(null, unguarded.guard);
+    try std.testing.expectEqual(null, unguarded.blocker);
+    try service.validateWorkspace(a, task);
+}
+
+test "WORK-C07 E18 F12 guard certification blocker clears on retain diverge and unguard" {
+    try withContextOwner(e18F12GuardBlockerClears);
 }

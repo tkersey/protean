@@ -6075,6 +6075,136 @@ fn guardedQuestion(
     return .{ .task = task, .work = id };
 }
 
+fn pumpGuarded(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+    name: []const u8,
+    base_quantum: u64,
+) !native.workspace.Work {
+    const before = (try service.workspaceWork(a, started.task, started.work)).value;
+    _ = try service.workspacePump(a, name, started.task, .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, started.work),
+            .execution_revision = before.execution_revision,
+            .control_revision = before.control_revision,
+        },
+        .base_quantum = base_quantum,
+    });
+    return (try service.workspaceWork(a, started.task, started.work)).value;
+}
+
+fn suspendGuardReference(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+) !native.workspace.Work {
+    for (0..16) |round| {
+        const current = (try service.workspaceWork(a, started.task, started.work)).value;
+        const guard = current.guard orelse return error.GuardUnavailable;
+        if (guard.candidate_segment != null)
+            return pumpGuarded(service, a, started, "reference-slice", 1);
+        _ = try pumpGuarded(service, a, started, try label(a, "candidate", round), 1048576);
+    }
+    return error.CandidateSegmentMissing;
+}
+
+fn finishFencedReference(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+    suspended: native.workspace.Work,
+) !native.workspace.Work {
+    for (0..16) |round| {
+        const current = (try service.workspaceWork(a, started.task, started.work)).value;
+        if (current.execution_revision != suspended.execution_revision) return current;
+        if (current.guard.?.reference_operation == null) return current;
+        _ = try pumpGuarded(service, a, started, try label(a, "fenced-reference", round), 65536);
+    }
+    return error.ReferenceDidNotFinish;
+}
+
+const GuardCheck = enum { fence, agreement, mismatch, incomplete };
+
+fn fencedGuardedRequest(phase: *[]const u8, check: GuardCheck) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    phase.* = "guard";
+    const started = try guardedQuestion(&service, a, &roots);
+    phase.* = "suspended reference";
+    const suspended = try suspendGuardReference(&service, a, started);
+    const guard = suspended.guard.?;
+    const pending = guard.reference_operation orelse return error.ReferenceNotSuspended;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    const pair: certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    if (check != .fence) {
+        owner.hold = true;
+        if (check == .mismatch) owner.probe.verdict = mismatched;
+        if (check == .incomplete) owner.probe.verdict = incompleteComparison;
+        const held = try finishFencedReference(&service, a, started, suspended);
+        phase.* = "guarded hold";
+        if (check == .agreement) {
+            try std.testing.expectEqual(suspended.execution_revision + 1, held.execution_revision);
+            try std.testing.expect(held.current_occurrence != null);
+        } else {
+            try std.testing.expectEqual(suspended.execution_revision, held.execution_revision);
+            try std.testing.expectEqual(.parked, held.schedule);
+            if (check == .mismatch) {
+                try std.testing.expectEqual(.certification_mismatch, held.blocker.?);
+            } else {
+                try std.testing.expectEqual(.certification_incomplete, held.blocker.?);
+            }
+            try std.testing.expectEqual(guard.revision + 1, held.guard.?.revision);
+            try std.testing.expectEqual(null, held.guard.?.reference_operation);
+        }
+        try std.testing.expect(!namespace.store.fenced);
+        phase.* = "held validation";
+        return service.validateWorkspace(a, started.task);
+    }
+    try namespace.store.begin();
+    try owner.importFence(pair, .{});
+    try namespace.commit("certification.test-guard-fence");
+    const prior = try owner.pairState(pair);
+    phase.* = "fenced reference";
+    const after = try finishFencedReference(&service, a, started, suspended);
+    phase.* = "agreement";
+    try std.testing.expectEqual(suspended.execution_revision + 1, after.execution_revision);
+    try std.testing.expect(after.current_occurrence != null);
+    const agreed = after.guard orelse return error.GuardUnavailable;
+    try std.testing.expectEqual(.agreed, agreed.disposition);
+    try std.testing.expectEqual(guard.agreed_segments + 1, agreed.agreed_segments);
+    try std.testing.expect(agreed.candidate_segment == null);
+    try std.testing.expect(agreed.pending_control == null);
+    try std.testing.expect(agreed.reference_operation == null);
+    try std.testing.expectEqual(prior.publications, (try owner.pairState(pair)).publications);
+    try std.testing.expect(!namespace.store.fenced);
+    phase.* = "validation";
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. a fenced guarded request compares its stored segment again" {
+    var phase: []const u8 = "setup";
+    for (std.enums.values(GuardCheck)) |check| fencedGuardedRequest(&phase, check) catch |err| {
+        std.debug.print("fenced guarded request: {s}: {s}\n", .{ phase, @errorName(err) });
+        return err;
+    };
+}
+
 const excess_refusals = 6;
 const scheduled_revision: u64 = 7;
 
@@ -12760,6 +12890,45 @@ test "native_certification. suspended cut clears when a fenced publication is re
     try service.validateWorkspace(a, parked.task);
 }
 
+test "native_certification. L12 a refusal under a guard reference key is recorded" {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    const suspended = try suspendGuardReference(&service, a, started);
+    const pending = suspended.guard.?.reference_operation orelse
+        return error.ReferenceNotSuspended;
+    const attempt = pending.attempt orelse return error.AttemptNotRetained;
+    const key = attempt.key;
+    const prior = try owner.pairState(attemptPair(attempt));
+    defer evaluator.kosmos_refusals = .{};
+    evaluator.kosmos_refusals = .{ .err = error.InvalidInput, .site = .pump, .times = 1 };
+    const guarded = pumpGuarded(&service, a, started, "refused-reference", 65536);
+    if (guarded) |_| {} else |err| if (err != error.PublicationRefused) return err;
+    try std.testing.expectEqual(1, evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    const refused = (try service.workspaceWork(a, started.task, started.work)).value;
+    try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    if (refused.guard) |guard| if (guard.reference_operation) |turn| if (turn.attempt) |held|
+        try std.testing.expect(!contracts.eql(held.key, key));
+    const job = try keyedJob(owner, a, key) orelse return error.SettlementLost;
+    try std.testing.expectEqual(.refusal, job.outcome);
+    try std.testing.expectEqual(prior.ordinal + 1, job.ordinal);
+    try namespace.barrier();
+    try std.testing.expect(!namespace.custody.contains(key));
+    try service.validateWorkspace(a, started.task);
+}
+
 test "native_certification. T-B7 an adaptive key's transient work refusal retries from its park" {
     const parent = std.testing.allocator;
     var owned: Owned = undefined;
@@ -14130,6 +14299,74 @@ test "native_certification. L6 no refusal escapes the pump: work and work-start 
         };
     }
     try std.testing.expectEqual(0, failed);
+}
+
+fn s6cGuardRefusal(cell: fair.S6cCell) !void {
+    const parent = std.testing.allocator;
+    var owned: Owned = undefined;
+    try owned.init(parent);
+    defer owned.deinit();
+    var namespace = try native.Namespace.open(parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(parent));
+    var arena = std.heap.ArenaAllocator.init(parent);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    for (0..16) |round| {
+        const pending = try s6cWork(&service, a, started);
+        if (pending.guard.?.candidate_segment != null) break;
+        _ = try pumpGuarded(&service, a, started, try label(a, "candidate", round), 1048576);
+    } else return error.CandidateSegmentMissing;
+    const quantum: u64 = switch (cell.site) {
+        .copy, .retain, .runtime => 1,
+        else => 1048576,
+    };
+    evaluator.kosmos_refusals = cell.injection();
+    defer evaluator.kosmos_refusals = .{};
+    const result = pumpGuarded(&service, a, started, "guard-refusal", quantum);
+    if (result) |_| {} else |err| if (err != error.PublicationRefused) return err;
+    try std.testing.expectEqual(cell.fires(), evaluator.kosmos_refusals.fired);
+    try std.testing.expect(!namespace.store.fenced);
+    const refused = try s6cWork(&service, a, started);
+    try fair.s6cExpectRecord(refused.cut, cell);
+    evaluator.kosmos_refusals = .{};
+    if (cell.expect() == .deterministic) {
+        try std.testing.expectEqual(.publication_refused, refused.blocker.?);
+    } else {
+        try waitForWork(&service, refused);
+        const next = try pumpGuarded(&service, a, started, "guard-retry", 1048576);
+        try std.testing.expect(next.execution_revision > refused.execution_revision);
+        try std.testing.expectEqual(null, next.cut);
+        try std.testing.expectEqual(.agreed, next.guard.?.disposition);
+    }
+    try service.validateWorkspace(a, started.task);
+}
+
+fn s6cGuardRefusals(sites: []const evaluator.RefusalSite) !void {
+    var failed: u32 = 0;
+    for (fair.s6c_faults) |fault| for (sites) |site| {
+        const cell: fair.S6cCell = .{ .site = site, .fault = fault };
+        s6cGuardRefusal(cell) catch |err| {
+            cell.report("guard", err);
+            failed += 1;
+        };
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: execution" {
+    try s6cGuardRefusals(&.{ .advance, .pump });
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: quantum 1" {
+    try s6cGuardRefusals(&.{ .retain, .copy, .runtime });
+}
+
+test "native_certification. L6 no refusal escapes the pump: guarded reference calls: publication" {
+    try s6cGuardRefusals(&.{ .publish, .observe });
 }
 
 var s6c_adaptive: struct {
@@ -15944,6 +16181,11 @@ test "native_certification. retention checks suspended root dependencies" {
     try auditSuspension(.root, false, 1);
 }
 
+test "native_certification. retention checks suspended workspace and guard dependencies" {
+    try auditSuspension(.work, true, 1);
+    try auditSuspension(.guard, false, 1);
+}
+
 fn saveStatusTurn(
     held: *VerifierFixture,
     task: [16]u8,
@@ -16094,6 +16336,16 @@ test "native_certification. status preserves a blocked root refusal" {
     try statusSuspension(.root, false, false);
 }
 
+test "native_certification. status and cancellation preserve a guard" {
+    try statusSuspension(.guard, false, false);
+    try statusSuspension(.work, true, false);
+}
+
+test "native_certification. terminal cancellation checks a guard before retry" {
+    try statusSuspension(.guard, true, true);
+    try statusSuspension(.work, false, true);
+}
+
 fn embeddedWork(
     held: *VerifierFixture,
     comptime site: SuspensionSite,
@@ -16200,12 +16452,81 @@ fn embeddedValue(semantic: bool, queued: bool, quantum: u64) !void {
     try checkEmbeddedEdges(&held, native.testing.digest(record), child.digest);
 }
 
+fn embeddedEvent(page: bool, queued: bool, quantum: u64, after: u64) !void {
+    var held: VerifierFixture = undefined;
+    try held.init("embedded-guard");
+    defer held.deinit();
+    const a = held.fixture.arena.allocator();
+    const store = &held.namespace.store;
+    var row = try embeddedWork(&held, .guard, queued, quantum);
+    defer row.deinit();
+    defer store.rollback();
+    const work = row.value;
+    const observed: native.workspace.WorkObservation = .{ .work = work, .occurrence = null };
+    const snapshot = try contracts.encodeOwned(native.workspace.WorkObservation, a, observed);
+    const frozen = try store.putObject(snapshot);
+    var root = try store.decodedTask(a, work.task);
+    defer root.deinit();
+    var next = root.value;
+    next.revision += 1;
+    next.event_high += 1;
+    try std.testing.expectEqual(work.event_watermark, next.event_high);
+    const data = try std.fmt.allocPrint(a, "{{\"workspace_id\":\"{s}\"}}", .{
+        std.fmt.bytesToHex(work.id, .lower),
+    });
+    const event: native.testing.state.Event = .{
+        .task = work.task,
+        .seq = next.event_high,
+        .revision = next.revision,
+        .kind = .workspace_progress,
+        .data = .{ .bytes = data },
+        .workspace_publications = .{ .items = &.{.{
+            .work = work.id,
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+            .runtime = work.runtime,
+            .checkpoint = work.checkpoint,
+            .observation = frozen.digest,
+            .control = .from(observed),
+            .guard = work.guard,
+        }} },
+    };
+    try store.putEvent(event);
+    try store.putTask(next, root.value.revision);
+    try held.namespace.commit("test.guard-publication");
+    var client: native.client.Client(Types) = .{ .service = &held.service };
+    const current = try client.events(a, work.task, after, 2);
+    const items = current.object.get("events").?.array.items;
+    try std.testing.expectEqual(2 - after, items.len);
+    const last = items[items.len - 1].object;
+    try std.testing.expectEqualStrings("workspace_progress", last.get("type").?.string);
+    try std.testing.expectEqualStrings(data, try native.json.canonical(a, last.get("data").?));
+    try std.testing.expectEqualStrings("2", current.object.get("next_after_seq").?.string);
+    if (page) {
+        const end = try client.events(a, work.task, next.event_high, 2);
+        try std.testing.expectEqual(0, end.object.get("events").?.array.items.len);
+        try std.testing.expect(!end.object.get("has_more").?.bool);
+    }
+    const encoded = try contracts.encodeOwned(native.testing.state.Event, a, event);
+    const child = work.guard.?.reference_operation.?.dependencies.items[0];
+    try store.begin();
+    try checkEmbeddedEdges(&held, native.testing.digest(encoded), child.digest);
+}
+
 test "native_certification. retention reads a suspended outer inspection" {
     try embeddedValue(false, false, 1);
 }
 
 test "native_certification. retention reads a suspended semantic source" {
     try embeddedValue(true, true, 129);
+}
+
+test "native_certification. retention checks guarded event dependencies" {
+    try embeddedEvent(false, true, 1, 0);
+}
+
+test "native_certification. event pages expose guarded progress" {
+    try embeddedEvent(true, false, 129, 1);
 }
 
 fn wideResume(held: *VerifierFixture) ![16]u8 {
@@ -17316,6 +17637,10 @@ test "native_certification. shorter pump preserves interrupted work comparison" 
     try retryShorterPump(false);
 }
 
+test "native_certification. shorter pump preserves interrupted guard comparison" {
+    try retryShorterPump(true);
+}
+
 test "native_certification. a refused retry of an interrupted pump keeps the matching attempt" {
     var owned: Owned = undefined;
     try owned.init(std.testing.allocator);
@@ -17465,6 +17790,50 @@ test "native_certification. E7 F9 explicit_only work.pump discards stage on tran
     var saved = try certification.request_stage.load(a, &ns.store, subject);
     defer if (saved) |*s| s.deinit();
     try std.testing.expectEqual(null, saved);
+}
+
+test "native_certification. E7 F10 delegated suspended and guarded work stay parked on cert hold" {
+    const Exec = native.testing.workspace_execution.Operations(OwnerTypes, OwnerService);
+    const Guards = native.testing.workspace_guards.Operations(OwnerTypes, OwnerService);
+    const Access = native.testing.workspace_access.Operations(OwnerTypes, OwnerService);
+    var work: native.workspace.Work = undefined;
+    work.cancellation = null;
+    work.policy = .{ .continuation = .owner_scheduled };
+    const guard: native.workspace.Guard = .{
+        .candidate = .{ .digest = @splat(1), .bytes = 1 },
+        .code = .{ .digest = @splat(2), .bytes = 1 },
+        .revision = 1,
+        .disposition = .agreed,
+    };
+    for ([_]native.testing.state.Blocker{
+        .certification_deferred,
+        .certification_incomplete,
+        .certification_mismatch,
+        .certification_suspect,
+    }) |blocker| {
+        work.blocker = blocker;
+        try std.testing.expectEqual(.parked, Exec.suspendedSchedule(work, true, null));
+        try std.testing.expectEqual(.parked, Guards.guardSchedule(guard, work.policy, blocker));
+        const obs: native.workspace.ControlObservation = .{
+            .schedule = .queued,
+            .blocker = blocker,
+            .policy = work.policy,
+            .cancellation = null,
+            .cancellation_applied = false,
+            .outcome = .yielded,
+            .instrument = false,
+            .port = false,
+            .delivery = null,
+        };
+        const delegated = Access.delegatedControl(obs, false, null, work.policy);
+        try std.testing.expectEqual(.parked, delegated.schedule);
+        work.cancellation = .{ .bytes = "stop" };
+        try std.testing.expectEqual(.parked, Exec.suspendedSchedule(work, false, null));
+        work.cancellation = null;
+    }
+    work.blocker = null;
+    try std.testing.expectEqual(.queued, Exec.suspendedSchedule(work, false, null));
+    try std.testing.expectEqual(.queued, Guards.guardSchedule(guard, work.policy, null));
 }
 
 test "native_jobs. E7 F15 HostLoop.shutdown queues server.closed before waiting for replays" {
@@ -17720,6 +18089,215 @@ test "native_certification. E9 F5 reconcileRemoteWork preserves sibling and conf
     try owner.reconcileRemoteWork(subject, empty_obs);
     try std.testing.expectEqual(null, try owner.selection(task));
     try ns.commit("test.e9-f5");
+}
+
+const E17F01Fence = struct {
+    var owner: ?*certification.Owner = null;
+    var pair: ?certification.Pair = null;
+    var key: ?certification.Key = null;
+    var fired = false;
+
+    fn onKey(observed: certification.Key, event: evaluator.KeyEvent) void {
+        if (fired or event != .hand) return;
+        const wanted = key orelse return;
+        if (!contracts.eql(observed, wanted)) return;
+        const current = owner orelse return;
+        const target = pair orelse return;
+        current.namespace.fences.committed.?.commit(target);
+        fired = true;
+    }
+};
+
+fn e17TamperCandidateSegment(
+    service: *OwnerService,
+    a: std.mem.Allocator,
+    started: Started,
+) !void {
+    const store = &service.namespace.store;
+    var row = (try service.workspaceWork(a, started.task, started.work)).value;
+    row.guard.?.candidate_segment.?.guest_work += 1;
+    try store.begin();
+    defer store.rollback();
+    try store.putTurnRecord(
+        native.workspace.Work,
+        "workspace_work",
+        started.work,
+        started.task,
+        row,
+    );
+    try service.namespace.commit("test.e17-f01-tamper");
+}
+
+const E17WorkOmitted = struct {
+    rows: usize = 0,
+    bytes: u64 = 0,
+    outcome: ?certification.Outcome = null,
+    key: ?certification.Key = null,
+};
+
+fn e17WorkOverflowRows(
+    store: *Store,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+) !E17WorkOmitted {
+    var found: E17WorkOmitted = .{};
+    const kind = @backingInt(certification.Kind.overflow);
+    for (try store.certifications(a, kind)) |raw| {
+        const row = std.mem.bytesToValue(certification.Overflow, raw);
+        if (!contracts.eql(row.task, task) or row.has_work == 0 or
+            !contracts.eql(row.work, work_id)) continue;
+        found.rows += 1;
+        found.bytes = row.bytes;
+        found.outcome = row.outcome;
+        found.key = row.key;
+    }
+    return found;
+}
+
+fn e17F01FencedAndMiscompiled(miscompiled: bool) !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    const suspended = try suspendGuardReference(&service, a, started);
+    const attempt = suspended.guard.?.reference_operation.?.attempt.?;
+    const pair: certification.Pair = .{
+        .artifact = attempt.artifact,
+        .compiler = attempt.compiler,
+        .code = attempt.code,
+    };
+    try e17TamperCandidateSegment(&service, a, started);
+    const opens_before = service.scheduling.resident_opens;
+    const prior_pubs = (try owner.pairState(pair)).publications;
+    if (miscompiled) {
+        owner.probe.verdict = mismatched;
+    } else {
+        E17F01Fence.owner = owner;
+        E17F01Fence.pair = pair;
+        E17F01Fence.key = attempt.key;
+        E17F01Fence.fired = false;
+        evaluator.key_observer = E17F01Fence.onKey;
+    }
+    defer {
+        owner.probe.verdict = null;
+        evaluator.key_observer = null;
+        E17F01Fence.owner = null;
+        E17F01Fence.pair = null;
+        E17F01Fence.key = null;
+    }
+    const after = try pumpGuarded(&service, a, started, "e17-f01-ref", 1048576);
+    if (!miscompiled) try std.testing.expect(E17F01Fence.fired);
+    if (miscompiled) try std.testing.expect(try owner.fenced(pair));
+    try std.testing.expect(service.scheduling.resident_opens > opens_before);
+    try std.testing.expectEqual(prior_pubs, (try owner.pairState(pair)).publications);
+    try std.testing.expectEqual(.diverged, after.guard.?.disposition);
+}
+
+fn e17F01RefusableCut() !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    _ = try suspendGuardReference(&service, a, started);
+    try e17TamperCandidateSegment(&service, a, started);
+    evaluator.outcomes = .{ .kind = .undecodable, .times = 1 };
+    defer evaluator.outcomes = .{};
+    const after = try pumpGuarded(&service, a, started, "e17-f01-refuse", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.outcomes.fired);
+    try std.testing.expectEqual(.publication_refused, after.blocker.?);
+    try std.testing.expectEqual(.incomplete, after.guard.?.disposition);
+    try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+}
+
+fn e17F01DivergeDropAcrossUnguard() !void {
+    var owned: Owned = undefined;
+    try owned.init(std.testing.allocator);
+    defer owned.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var namespace = try native.Namespace.open(owned.parent, std.testing.io, owned.path);
+    defer expectCleanup(namespace.close());
+    var service = try owned.service(&namespace);
+    defer expectCleanup(service.close(owned.parent));
+    const owner = service.certifier.?;
+    var roots: [1][32]u8 = .{@splat(0)};
+    const started = try guardedQuestion(&service, a, &roots);
+    const suspended = try suspendGuardReference(&service, a, started);
+    const armed_key = suspended.guard.?.reference_operation.?.attempt.?.key;
+    try e17TamperCandidateSegment(&service, a, started);
+    evaluator.kosmos_refusals = .{ .site = .pump, .err = error.OutOfMemory, .times = 1 };
+    defer evaluator.kosmos_refusals = .{};
+    const diverged = try pumpGuarded(&service, a, started, "e17-f01-drop", 1048576);
+    try std.testing.expectEqual(@as(u32, 1), evaluator.kosmos_refusals.fired);
+    evaluator.kosmos_refusals = .{};
+    try std.testing.expectEqual(.diverged, diverged.guard.?.disposition);
+    const publisher = certification.request_stage.Publisher.of(
+        .{ .task = started.task, .work = started.work },
+        .work,
+    );
+    const saved = ((try owner.pendingDrop(publisher)) orelse
+        return error.MissingPendingDrop).dropped orelse return error.MissingDroppedReport;
+    try std.testing.expectEqualDeep(armed_key, saved.key);
+    try std.testing.expect(saved.bytes > 0);
+    const pre = try e17WorkOverflowRows(&namespace.store, a, started.task, started.work);
+    try std.testing.expectEqual(@as(usize, 0), pre.rows);
+    _ = try service.workspaceGuard(a, "e17-f01-unguard", started.task, .{ .unguard = .{
+        .expected = .{
+            .work = try workspace_support.workspaceRef(a, .work, started.work),
+            .execution_revision = diverged.execution_revision,
+            .control_revision = diverged.control_revision,
+        },
+        .guard_revision = diverged.guard.?.revision,
+    } });
+    try std.testing.expect(try owner.pendingDrop(publisher) != null);
+    const unguarded = (try service.workspaceWork(a, started.task, started.work)).value;
+    _ = try service.workspaceControl(
+        a,
+        "e17-f01-advance",
+        started.task,
+        started.work,
+        unguarded.execution_revision,
+        unguarded.control_revision,
+        .advance,
+    );
+    for (0..32) |_| {
+        const cur = (try service.workspaceWork(a, started.task, started.work)).value;
+        if (cur.execution_revision > suspended.execution_revision) break;
+        _ = try service.pump(a);
+    } else return error.UnfinishedWork;
+    try std.testing.expectEqual(null, try owner.pendingDrop(publisher));
+    const post = try e17WorkOverflowRows(&namespace.store, a, started.task, started.work);
+    try std.testing.expectEqual(@as(usize, 1), post.rows);
+    try std.testing.expectEqual(.publication, post.outcome.?);
+    try std.testing.expectEqualDeep(armed_key, post.key.?);
+    try std.testing.expectEqual(saved.bytes, post.bytes);
+    try workspace_support.expectKeyLinearity(&service, a);
+}
+
+test "native_certification. E17 F01 guard divergence gates fenced and miscompiled references" {
+    try e17F01FencedAndMiscompiled(false);
+    try e17F01FencedAndMiscompiled(true);
+    try e17F01RefusableCut();
+    try e17F01DivergeDropAcrossUnguard();
 }
 
 const E17F18Defer = struct {
@@ -18256,4 +18834,229 @@ fn e18F31RefusedDeferredCancel(use_advance: bool) !void {
 test "native_certification. E18 F31 F34 blocking request_cut on deferred cancel abandons" {
     try e18F31RefusedDeferredCancel(false);
     try e18F31RefusedDeferredCancel(true);
+}
+
+const GuardRetry = enum { deferred, fenced, suspect, superseded };
+
+fn deferredGuardRefusal(mode: GuardRetry, bad_bytes: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = fixture.arena.allocator();
+    const owner = service.certifier.?;
+    const store = &fixture.namespace.store;
+    const started = try guardedQuestion(service, a, &fixture.roots);
+    if (mode == .fenced) _ = try drain(service);
+    _ = try suspendGuardReference(service, a, started);
+    owner.hold = true;
+    E17F18Defer.fired = false;
+    owner.probe.comparing = E17F18Defer.deferOnce;
+    defer owner.probe.comparing = null;
+    try advanceWork(service, a, started, 1);
+    try std.testing.expect(E17F18Defer.fired);
+    const held = try fixture.work(started);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    const subject: certification.Subject = .{ .task = started.task, .work = started.work };
+    const stage = certification.request_stage;
+    var saved = try stage.load(a, store, subject) orelse return error.MissingStage;
+    defer saved.deinit();
+    try std.testing.expectEqual(held.control_revision, saved.value.control_revision);
+    if (mode != .deferred) {
+        try store.begin();
+        defer store.rollback();
+        try owner.importFence(saved.value.pair.toPair(), .{});
+        try fixture.namespace.commit("test.guard-fence");
+    }
+    const suspect = mode == .suspect or mode == .superseded;
+    try std.testing.expectEqual(suspect, try owner.suspected(subject));
+    e18ClearWorkBackoff(service, started.task, started.work);
+    evaluator.outcomes = .{
+        .kind = if (bad_bytes) .undecodable else .needs_capacity,
+        .times = 1,
+    };
+    defer evaluator.outcomes = .{};
+    if (mode == .superseded) {
+        _ = try pumpGuarded(service, a, started, "supersede", 1048576);
+    } else try advanceWork(service, a, started, 2);
+    try std.testing.expectEqual(1, evaluator.outcomes.fired);
+    const after = try fixture.work(started);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(null, after.current_occurrence);
+    try std.testing.expectEqual(held.execution_revision, after.execution_revision);
+    try std.testing.expectEqual(
+        held.control_revision + @intFromBool(mode == .superseded),
+        after.control_revision,
+    );
+    if (mode == .fenced or mode == .suspect) {
+        const expected: native.testing.state.Blocker = if (suspect)
+            .certification_suspect
+        else
+            .certification_mismatch;
+        try std.testing.expectEqual(expected, after.blocker.?);
+        try std.testing.expectEqual(null, after.cut);
+        var kept = try stage.load(a, store, subject) orelse return error.MissingStage;
+        defer kept.deinit();
+        var retired = saved.value;
+        retired.control_revision = null;
+        try std.testing.expect(contracts.eql(retired, kept.value));
+    } else {
+        try std.testing.expectEqual(.publication_refused, after.blocker.?);
+        try std.testing.expectEqual(.deterministic, after.cut.?.class.?);
+        try std.testing.expect(!try stage.present(store, .of(subject, .work)));
+    }
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. guarded refusals keep suspect or mismatched stages on retry" {
+    for (std.enums.values(GuardRetry)) |mode| for ([_]bool{ false, true }) |bad_bytes| {
+        try deferredGuardRefusal(mode, bad_bytes);
+    };
+}
+
+const GuardHistory = enum {
+    absent,
+    undecided,
+    fenced,
+    suspect,
+    settled,
+    imported,
+    retired,
+    miscompiled,
+};
+
+fn alterReference(observation: *native.kosmos.RuntimeObservation) void {
+    native.testing.workspace_guards.observe_reference = null;
+    observation.guest_work ^= 1;
+}
+
+fn guardDisagreementSetup(fixture: *SwitchFixture, history: GuardHistory) !Started {
+    const service = &fixture.service;
+    const owner = service.certifier.?;
+    const store = &fixture.namespace.store;
+    const a = fixture.arena.allocator();
+    const started = try guardedQuestion(service, a, &fixture.roots);
+    if (history != .suspect) _ = try drain(service);
+    _ = try suspendGuardReference(service, a, started);
+    owner.hold = true;
+    if (history == .absent) return started;
+    {
+        owner.probe.replay_allocator = std.testing.failing_allocator;
+        defer owner.probe.replay_allocator = null;
+        try advanceWork(service, a, started, 1);
+    }
+    const held = try fixture.work(started);
+    try std.testing.expectEqual(.certification_deferred, held.blocker.?);
+    const subject: certification.Subject = .{ .task = started.task, .work = started.work };
+    const stage = certification.request_stage;
+    var saved = try stage.load(a, store, subject) orelse return error.MissingStage;
+    defer saved.deinit();
+    try std.testing.expectEqual(held.control_revision, saved.value.control_revision);
+    e18ClearWorkBackoff(service, started.task, started.work);
+    switch (history) {
+        .absent => unreachable,
+        .undecided => {},
+        .miscompiled => owner.probe.verdict = mismatched,
+        .fenced, .suspect, .retired, .imported => {
+            try store.begin();
+            defer store.rollback();
+            if (history == .imported) {
+                const parked = try stage.parkedStages(a, store, started.task);
+                try stage.importParked(a, store, started.task, parked);
+            } else try owner.importFence(saved.value.pair.toPair(), .{});
+            try fixture.namespace.commit("test.guard-retry");
+            try std.testing.expectEqual(history == .suspect, try owner.suspected(subject));
+            if (history == .retired) {
+                try advanceWork(service, a, started, 2);
+                const row = try fixture.work(started);
+                try std.testing.expectEqual(.certification_mismatch, row.blocker.?);
+            }
+        },
+        .settled => {
+            const publisher = stage.Publisher.of(subject, .work);
+            const run = store.request_holds.stages.getPtr(publisher) orelse
+                return error.MissingComparison;
+            try std.testing.expect(run.started and run.verdict == null);
+            try std.testing.expectEqual(saved.value.key, run.key);
+            run.verdict = .{ .mismatch = .{
+                .key = run.key.raw(),
+                .pair = saved.value.pair.toPair(),
+                .step = 0,
+                .field = .outcome,
+            } };
+            try std.testing.expect(owner.settledHoldMismatch(publisher, saved.value));
+        },
+    }
+    return started;
+}
+
+fn guardedDisagreement(history: GuardHistory, supersede: bool) !void {
+    var fixture: SwitchFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const store = &fixture.namespace.store;
+    const a = fixture.arena.allocator();
+    const started = try guardDisagreementSetup(&fixture, history);
+    defer service.certifier.?.probe.verdict = null;
+    const before = try fixture.work(started);
+    const subject: certification.Subject = .{ .task = started.task, .work = started.work };
+    const stages = certification.request_stage;
+    const prior = try stages.parkedStages(a, store, started.task);
+    const guards = native.testing.workspace_guards;
+    guards.observe_reference = alterReference;
+    defer guards.observe_reference = null;
+    if (supersede) {
+        _ = try pumpGuarded(service, a, started, "supersede", 1048576);
+    } else try advanceWork(service, a, started, 3);
+    try std.testing.expectEqual(null, guards.observe_reference);
+    const after = try fixture.work(started);
+    try std.testing.expectEqual(null, after.current_occurrence);
+    try std.testing.expectEqual(.parked, after.schedule);
+    try std.testing.expectEqual(before.execution_revision, after.execution_revision);
+    const revision = before.control_revision + @intFromBool(supersede);
+    try std.testing.expectEqual(revision, after.control_revision);
+    const expected: ?native.testing.state.Blocker = if (supersede and history != .imported)
+        null
+    else switch (history) {
+        .absent, .retired => null,
+        .suspect => .certification_suspect,
+        .undecided, .imported => .certification_incomplete,
+        .fenced, .settled, .miscompiled => .certification_mismatch,
+    };
+    try std.testing.expectEqual(expected, after.blocker);
+    const parked = try stages.parkedStages(a, store, started.task);
+    try std.testing.expectEqual(@intFromBool(expected != null), parked.len);
+    if (expected == null) {
+        try std.testing.expectEqual(.diverged, after.guard.?.disposition);
+    } else {
+        try std.testing.expectEqual(.incomplete, after.guard.?.disposition);
+        try std.testing.expectEqual(null, after.guard.?.reference_operation);
+        try std.testing.expect(prior.len == 1);
+        if (history == .imported) {
+            try std.testing.expectError(
+                error.PrivateStageUnavailable,
+                stages.load(a, store, subject),
+            );
+        } else {
+            var kept = try stages.load(a, store, subject) orelse return error.MissingStage;
+            defer kept.deinit();
+            try std.testing.expectEqual(null, kept.value.control_revision);
+            try std.testing.expectEqual(prior[0].key, kept.value.key);
+            if (history == .miscompiled)
+                try std.testing.expect(try service.certifier.?.fenced(kept.value.pair.toPair()));
+        }
+    }
+    try service.validateWorkspace(a, started.task);
+}
+
+test "native_certification. guarded disagreement preserves the current request decision" {
+    for (std.enums.values(GuardHistory)) |history| for ([_]bool{ false, true }) |supersede| {
+        if (history == .miscompiled and supersede) continue;
+        errdefer std.debug.print("guard history {s}, supersede={}\n", .{
+            @tagName(history),
+            supersede,
+        });
+        try guardedDisagreement(history, supersede);
+    };
 }

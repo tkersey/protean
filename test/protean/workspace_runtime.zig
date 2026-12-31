@@ -16,6 +16,13 @@ const compile = support.compile;
 const OwnerTypes = support.OwnerTypes;
 const expectContextOutputBound = support.expectContextOutputBound;
 const nativeIdentity = support.nativeIdentity;
+const guardReplyCandidate = support.guardReplyCandidate;
+const guardReplyCount = support.guardReplyCount;
+const guardReplyOccurrence = support.guardReplyOccurrence;
+const acquireGuardReply = support.acquireGuardReply;
+const assertWrongReplyState = support.assertWrongReplyState;
+const semanticReference = support.semanticReference;
+const semanticGuestProgram = support.semanticGuestProgram;
 const fixtureManifest = support.fixtureManifest;
 const gcd = @import("workspace_sources.zig").gcd;
 const listLength = @import("workspace_sources.zig").listLength;
@@ -213,139 +220,6 @@ fn restartGuardOwner(a: std.mem.Allocator, service: anytype) !void {
     );
 }
 
-fn wrongAnswerSource(a: std.mem.Allocator, module: source.Module) !source.Module {
-    const control = for (module.effects) |effect| {
-        if (std.mem.startsWith(u8, effect.identity, "kosmos.semantic-service/")) {
-            const advance = module.schemas[@intCast(effect.result)].sum[0];
-            break module.schemas[@intCast(advance)].product[0];
-        }
-    } else return error.MissingServiceBridge;
-    const bytes = module.schemas[@intCast(control)].sum[1];
-    try std.testing.expect(module.schemas[@intCast(bytes)] == .bytes);
-    const constants = try a.alloc(data.program.Literal, module.constants.len + 1);
-    @memcpy(constants[0..module.constants.len], module.constants);
-    constants[module.constants.len] = .{ .schema = bytes, .bytes = &.{ 1, 0 } };
-    const values = try a.alloc(source.ast.Value, module.values.len + 1);
-    @memcpy(values[0..module.values.len], module.values);
-    values[module.values.len] = .{ .schema = bytes, .expression = .{
-        .literal = module.constants.len,
-    } };
-    const terms = try a.dupe(source.ast.Term, module.terms);
-    var changed: usize = 0;
-    for (module.terms) |term| {
-        if (term != .match_sum or module.values[
-            @intCast(term.match_sum.value)
-        ].schema != control) continue;
-        try std.testing.expectEqual(@as(usize, 4), term.match_sum.cases.len);
-        const body = term.match_sum.cases[1].body;
-        const call = terms[@intCast(body)].call;
-        try std.testing.expectEqual(@as(usize, 2), call.arguments.len);
-        const arguments = try a.dupe(Id, call.arguments);
-        arguments[1] = module.values.len;
-        terms[@intCast(body)] = .{ .call = .{ .function = call.function, .arguments = arguments } };
-        changed += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), changed);
-    var result = module;
-    result.values = values;
-    result.constants = constants;
-    result.terms = terms;
-    return result;
-}
-
-fn guardReplyCandidate(
-    a: std.mem.Allocator,
-    service: anytype,
-    work: native.workspace.Work,
-    bytes: []const u8,
-) !contracts.workspace.Ref {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const exported = (try kosmos.Compiler.exportSource(
-        arena.allocator(),
-        bytes,
-        native.evaluator.referenceOf(bytes).digest,
-        .{},
-    )).source.lowering;
-    const proposal = try native.source_records.encodeRecord(
-        native.program_construction.CandidateDocument,
-        a,
-        .{
-            .version = 1,
-            .proposal = .{ .selected = try wrongAnswerSource(
-                a,
-                exported.selected.module,
-            ), .steps = &.{} },
-        },
-    );
-    const response = try service.workspaceCommand(a, "guard-reply-derive", work.task, .{
-        .program = .{ .derive = .{
-            .ancestor = .{ .work = .{
-                .expected = .{
-                    .work = try workspaceRef(a, .work, work.id),
-                    .execution_revision = work.execution_revision,
-                    .control_revision = work.control_revision,
-                },
-                .realization_revision = work.realization_revision,
-            } },
-            .program = try workspaceRef(a, .program, work.program),
-            .proposal = .{ .json_text = .{ .bytes = proposal } },
-        } },
-    });
-    return semanticReference(a, response, "candidate");
-}
-
-fn guardReplyCount(service: anytype, task: native.testing.state.TaskId) !i64 {
-    var query = try service.namespace.store.database.prepare(
-        "SELECT count(*) FROM records WHERE task=? AND kind='workspace_port_reply'",
-        &.{.{ .blob = &task }},
-    );
-    defer query.deinit();
-    try std.testing.expectEqual(.row, try query.step());
-    return query.integer(0);
-}
-
-fn guardReplyOccurrence(
-    a: std.mem.Allocator,
-    service: anytype,
-    work: native.workspace.Work,
-) !contracts.Decoded(native.testing.occurrence.Occurrence) {
-    const bytes = (try service.namespace.store.recordBytes(
-        a,
-        "occurrence",
-        work.current_occurrence.?,
-        work.task,
-    )).?;
-    defer a.free(bytes);
-    return contracts.decodeOwned(native.testing.occurrence.Occurrence, a, bytes);
-}
-
-fn acquireGuardReply(
-    a: std.mem.Allocator,
-    service: anytype,
-    work: native.workspace.Work,
-) !@FieldType(contracts.workspace.Work, "interact") {
-    const bytes = try service.namespace.store.object(a, work.current_port.?, null);
-    defer a.free(bytes);
-    var port = try contracts.decodeOwned(native.workspace.Port, a, bytes);
-    defer port.deinit();
-    const interaction: @FieldType(contracts.workspace.Work, "interact") = .{
-        .expected = .{
-            .work = try workspaceRef(a, .work, work.id),
-            .execution_revision = work.execution_revision,
-            .control_revision = work.control_revision,
-        },
-        .port = try workspaceRef(a, .port, port.value.id),
-        .generation = port.value.generation,
-        .command = .{ .resume_value = .{ .inline_json = .{
-            .schema = try workspaceRef(a, .schema, port.value.interface.argument.digest),
-            .json_text = .{ .bytes = "true" },
-        } } },
-    };
-    _ = try service.workspaceInteract(a, "guard-reply-capture", work.task, interaction);
-    return interaction;
-}
-
 fn pumpWrongReply(
     a: std.mem.Allocator,
     service: anytype,
@@ -379,60 +253,6 @@ fn pumpWrongReply(
         try std.testing.expectEqual(.incomplete, after.value.guard.?.disposition);
     }
     return error.GuardReplyDidNotDiverge;
-}
-
-fn assertWrongReplyState(
-    a: std.mem.Allocator,
-    service: anytype,
-    initial: native.workspace.Work,
-    reply: native.testing.state.Digest,
-) !void {
-    var work = try service.workspaceWork(a, initial.task, initial.id);
-    defer work.deinit();
-    try std.testing.expect(work.value.guard.?.initialized);
-    const segment = work.value.guard.?.candidate_segment.?;
-    try std.testing.expect(segment.guest_work > 0);
-    const candidate_state = try service.namespace.store.object(a, segment.checkpoint, null);
-    const candidate_observation = try service.namespace.store.object(a, segment.observation, null);
-    var program = try service.workspaceProgram(a, initial.task, initial.program);
-    defer program.deinit();
-    const image = try service.namespace.store.object(a, program.value.description.image, null);
-    const checkpoint = try service.namespace.store.object(a, initial.checkpoint, null);
-    const acquired = try service.namespace.store.acquiredObject(a, reply, null);
-    var bound = try data.invocation.decode(data.invocation.Result, a, acquired);
-    defer bound.deinit();
-    try std.testing.expectEqualSlices(u8, &.{1}, bound.value.value);
-    const host = service.roots.host();
-    const prepared = try host.prepare(service.allocator, image, .core);
-    defer host.releasePrepared(prepared) catch |err| {
-        std.debug.panic("reference preparation release failed: {s}", .{@errorName(err)});
-    };
-    const reference = try host.restore(
-        prepared,
-        service.allocator,
-        checkpoint,
-        kosmos.packaged_root,
-    );
-    defer support.expectCleanup(host.discardResident(reference));
-    const publication = try host.publish(
-        reference,
-        .{ .encoded = a },
-        .{ .reply = acquired },
-        .{ .quantum = 256, .checkpoint = .receipt },
-    );
-    defer a.free(publication.outcome.encoded);
-    defer service.allocator.free(publication.checkpoint.?.state);
-    const observation = try host.runtimeObservation(reference, a);
-    defer a.free(observation.observation);
-    try std.testing.expectEqualSlices(u8, candidate_observation, observation.observation);
-    try std.testing.expectEqual(publication.guest_work, segment.guest_work);
-    try std.testing.expect(!std.mem.eql(u8, publication.checkpoint.?.state, candidate_state));
-    var canonical = try data.state_image.decodeGraphBorrowed(a, candidate_state, .{});
-    defer canonical.deinit();
-    const guest = try data.program_image.Admitted.decode(a, image);
-    defer guest.deinit();
-    try data.state_admission.validateAdmitted(a, guest, canonical.state);
-    try std.testing.expectEqual(.yielded, canonical.state.status);
 }
 
 fn finishGuardReplyCancellation(
@@ -1132,54 +952,6 @@ fn rewriteControllerRealization(
         },
     );
     try std.testing.expectEqual(@as(u64, 1), try service.namespace.store.database.changes());
-}
-
-fn semanticReference(
-    a: std.mem.Allocator,
-    response: contracts.workspace.Reply,
-    field: []const u8,
-) !contracts.workspace.Ref {
-    if (response.disposition == .rejected)
-        std.debug.print("semantic {s}: {s}\n", .{ field, response.observation_json.bytes });
-    try std.testing.expectEqual(.observed, response.disposition);
-    var parsed = try native.json.parseAsset(
-        a,
-        response.observation_json.bytes,
-        response.observation_json.bytes.len,
-    );
-    defer parsed.deinit();
-    const value = parsed.value.object.get(field) orelse {
-        std.debug.print("missing semantic {s}: {s}\n", .{ field, response.observation_json.bytes });
-        return error.MissingSemanticReference;
-    };
-    var reference = try native.values.fromJson(contracts.workspace.Ref, a, value);
-    reference.id.bytes = try a.dupe(u8, reference.id.bytes);
-    return reference;
-}
-
-fn semanticGuestProgram(
-    a: std.mem.Allocator,
-    service: anytype,
-    task: native.testing.state.TaskId,
-    label: []const u8,
-) !native.testing.state.Digest {
-    var builder = source.Builder.init(a);
-    defer builder.deinit();
-    const document = try native.source_records.encode(
-        a,
-        try @import("workspace_sources.zig").semanticGuest(&builder),
-    );
-    defer a.free(document);
-    const built = try service.workspaceCommand(a, label, task, .{ .program = .{ .build = .{
-        .source = .{ .json_text = .{ .bytes = document } },
-        .source_kind = .source_records,
-        .exposures = .{ .items = &.{
-            .{ .effect = 0, .class = .input },
-            .{ .effect = 1, .class = .observation },
-            .{ .effect = 2, .class = .alternative },
-        } },
-    } } });
-    return nativeIdentity(built.program.?);
 }
 
 fn semanticGuestReply(
