@@ -43,6 +43,17 @@ pub fn render(
     };
 }
 
+pub fn recheck(ctx: registry.ProjectionContext, reference: wc.Ref) !void {
+    var view = (try ctx.objects.workspaceView(ctx.allocator, reference)) orelse
+        return error.ProjectionUnavailable;
+    defer view.deinit();
+    if (view.value.description.projection) |selected| {
+        var saved = try open(workspace.ReplyObservation, ctx, selected.observation);
+        defer saved.deinit();
+        try ctx.objects.requireConsumer(ctx.allocator, saved.value);
+    }
+}
+
 fn renderIn(
     ctx: registry.ProjectionContext,
     reference: wc.Ref,

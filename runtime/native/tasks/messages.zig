@@ -2,8 +2,8 @@ const std = @import("std");
 const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
-const occurrence = @import("../occurrence.zig");
 const storage = @import("../store.zig");
+const Occurrence = @import("../occurrence.zig").Occurrence;
 const registry = @import("../registry.zig");
 const json = @import("../json.zig");
 const task_types = @import("types.zig");
@@ -13,6 +13,12 @@ const answerDigest = task_types.answerDigest;
 const name = task_types.name;
 const operation = task_types.operation;
 const same = task_types.same;
+
+const Publish = opaque {};
+
+pub fn publishes(comptime T: type) bool {
+    return T == Publish;
+}
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
     return struct {
@@ -26,11 +32,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const persist = Records.persist;
         const persistScheduled = Records.persistScheduled;
         const receipt = Records.receipt;
-        const record = Records.record;
         const replay = Records.replay;
         const requireCustody = Lifecycle.requireCustody;
         const retire = Lifecycle.retire;
-        const rootProgramIdentity = Controller.rootProgramIdentity;
+        const Root = @import("root_execution.zig").Operations(Types, Self);
         const runnableRemove = Scheduling.runnableRemove;
         const store = Lifecycle.store;
         const admission_ops = @import("admission.zig").Operations(Types, Self);
@@ -107,6 +112,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try receipt(self, a, .message, id, request, value, .queued, identity, null);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             try persist(self, a, value, previous, "task.message", .preserve);
+            if (value.controller_succession != null) {
+                Scheduling.unpace(self, .{ .task = task_id });
+                self.namespace.services.endPreparations(task_id);
+            }
             return admitted;
         }
         pub fn respond(
@@ -123,20 +132,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var decoded = try self.task(a, task_id);
             defer decoded.deinit();
             const value = decoded.value;
-            // Client-selected identities may be absent without corrupting the
-            // store. Missing references from durable state still use record().
             const question_bytes =
                 (try store(self).recordBytes(a, "question", question_id, task_id)) orelse {
-                    // Missing durable current-question references remain storage
-                    // corruption even when discovered during a client lookup.
-                    var current = try self.pendingQuestion(a, task_id);
-                    if (current) |*question| question.deinit();
+                    try Tasks.checkQuestionReferences(self, a, value);
                     return error.StaleInteraction;
                 };
             defer a.free(question_bytes);
             var question_decoded = try contracts.decodeOwned(state.Question, a, question_bytes);
             defer question_decoded.deinit();
             const question = question_decoded.value;
+            if (!same(&question.id, &question_id) or !same(&question.task, &task_id))
+                return error.CorruptState;
             if (question.revision != revision or !same(&question.request_digest, &request_digest) or
                 !same(question.answer_schema_id.bytes, schema_id)) return error.StaleInteraction;
             const answer = try encodeAnswer(self, a, schema_id, question, answer_json);
@@ -154,7 +160,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try requireCustody(self, a, task_id, null);
             if (question.answer != null)
                 return replayAnswer(self, a, id, request, question, answer);
-            return admitAnswer(self, a, id, request, value, question, question_id, answer);
+            return admitAnswer(self, a, id, request, value, question, answer);
         }
         fn encodeAnswer(
             self: *Self,
@@ -190,14 +196,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = try contracts.encodeOwned(state.Receipt, a, original);
             defer a.free(bytes);
             const key = try operationKey(self, a, id);
-            try store(self).begin();
-            defer store(self).rollback();
-            try store(self).putReceipt(&key, request, bytes);
-            try self.namespace.commit("task.respond.replay");
+            if (!try Records.matchesReceipt(self, a, &key, bytes, original))
+                return error.CorruptState;
             var retained = original;
             retained.client_operation_id = .{
                 .bytes = try a.dupe(u8, original.client_operation_id.bytes),
             };
+            errdefer a.free(retained.client_operation_id.bytes);
+            try store(self).begin();
+            defer store(self).rollback();
+            try store(self).putReceipt(&key, request, bytes);
+            try self.namespace.commit("task.respond.replay");
             return .{ .receipt = retained, .replayed = true };
         }
         fn admitAnswer(
@@ -207,45 +216,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             value: state.Task,
             question: state.Question,
-            question_id: state.Digest,
             answer: []const u8,
         ) !Admission {
             const task_id = value.id;
-            if (question.retired or
-                value.terminal() or
-                (value.cancellation != null and !value.cancellation_applied) or
-                value.current_occurrence == null or
-                !same(&value.current_occurrence.?, &question.occurrence))
-                return error.StaleInteraction;
-            try admitQuestionRequest(self, a, value, question);
-            var pending = try record(
-                self,
-                occurrence.Occurrence,
-                a,
-                "occurrence",
-                question.occurrence,
-                task_id,
-            );
-            defer pending.deinit();
+            if (question.retired) return error.StaleInteraction;
+            const pending = try admitQuestionRequest(self, a, value, question);
             const bound = try data.invocation.encodeOwned(data.invocation.Result, a, .{
                 .request_identity = question.request_digest,
                 .value = answer,
             });
             defer a.free(bound);
-            const binding: occurrence.Binding = .{
-                .id = pending.value.id,
-                .task = task_id,
-                .request = pending.value.request,
-            };
-            const acquired = try occurrence.answered(
-                pending.value,
-                binding,
-                question_id,
-                question.pending_digest,
-                storage.digest(answer),
-                storage.digest(bound),
-                false,
-            );
             try ensureOwnershipCapacity(self, task_id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
             return publishAnswer(
@@ -255,10 +235,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request,
                 value,
                 question,
-                question_id,
+                pending,
                 answer,
                 bound,
-                acquired,
             );
         }
         fn admitQuestionRequest(
@@ -266,22 +245,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             value: state.Task,
             question: state.Question,
-        ) !void {
+        ) !Occurrence {
+            var saved = try Records.read(self, a, .occurrence, question.occurrence, value.id);
+            defer saved.deinit();
+            const pending = saved.value;
+            if (pending.work != null or pending.state != .awaiting or
+                !same(&pending.state.awaiting.question, &question.id) or
+                (pending.residual == null and value.terminal())) return error.StaleInteraction;
+            if (!same(&pending.task, &value.id) or !same(&pending.id, &question.occurrence) or
+                !same(&pending.request, &question.request_digest) or
+                !contracts.eql(pending.request_object, question.request)) return error.CorruptState;
+            const subject = Root.occurrenceSubject(self, a, value, pending) catch |err| {
+                if (err == error.StaleOccurrence) return error.StaleInteraction;
+                return err;
+            };
+            if (subject.cancellation == .preempt) return error.StaleInteraction;
             const original_request = try store(self).object(a, question.request, null);
             defer a.free(original_request);
             var admitted_request =
                 try data.invocation.decode(data.invocation.Request, a, original_request);
             defer admitted_request.deinit();
-            _ = try self.handlers.admit(
+            const entry = try self.handlers.admit(
                 admitted_request.value,
                 self.profile.authority,
-                try rootProgramIdentity(self, a, value),
+                subject.image,
                 registry.resourceIdentity(
                     self.application.image_identity,
                     value.profile.digest,
                     value.resources.items,
                 ),
             );
+            if (entry.declaration.kind != .question or
+                !same(entry.declaration.answer_schema_id.?, question.answer_schema_id.bytes) or
+                !same(&storage.digest(entry.resume_schema), &question.answer_schema_digest))
+                return error.IncompatibleProfile;
+            return pending;
         }
         fn publishAnswer(
             self: *Self,
@@ -290,29 +288,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             request: state.Digest,
             initial: state.Task,
             original_question: state.Question,
-            question_id: state.Digest,
+            pending: Occurrence,
             answer: []const u8,
             bound: []const u8,
-            acquired: occurrence.Occurrence,
         ) !Admission {
             var value = initial;
             var question = original_question;
+            const question_id = question.id;
             const task_id = value.id;
             const previous = value.revision;
             value.revision = try std.math.add(u64, previous, 1);
-            value.schedule = .queued;
+            if (pending.residual == null) value.schedule = .queued;
             try store(self).begin();
             defer store(self).rollback();
             question.answer = try store(self).putObject(answer);
-            _ = try store(self).putObject(bound);
-            try store(self).putRecord(
-                occurrence.Occurrence,
-                "occurrence",
-                acquired.id,
-                task_id,
-                acquired,
-            );
+            const reply = try store(self).putObject(bound);
+            _ = try store(self).settle(Publish, pending.binding(task_id), .answered, .{
+                .question = question_id,
+                .pending_digest = question.pending_digest,
+                .digest = question.answer.?.digest,
+                .reply = reply.digest,
+            });
             try event(self, &value, .input_accepted, "{}");
+            try Root.effectSchedule(self, a, &value, pending, .queued, null);
             const admitted = try receipt(
                 self,
                 a,
@@ -333,9 +331,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 previous,
                 "task.respond",
                 .preserve,
-                &.{.{
-                    .task = task_id,
-                }},
+                &.{.{ .task = task_id, .residual = pending.residual }},
             );
             claim(self, task_id);
             return admitted;

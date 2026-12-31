@@ -184,6 +184,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             pending: occurrence.Occurrence,
             selection: @FieldType(wc.Work, "wait"),
         ) !?Step {
+            Waits.requireWaitSource(selection, pending.residual != null) catch |err|
+                return try rejectWorkspace(
+                    self,
+                    a,
+                    initial,
+                    pending,
+                    .operation,
+                    RefusalScope.report(err),
+                );
             var refusal: RefusalScope = .{};
             const ready = refusal.run(workspaceWaitReady, .{
                 self, a, initial, selection, pending.residual != null,
@@ -232,7 +241,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return null;
         }
-        fn parkWorkspaceWait(
+        pub fn parkWorkspaceWait(
             self: *Self,
             a: std.mem.Allocator,
             initial: state.Task,
