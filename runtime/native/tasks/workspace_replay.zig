@@ -1507,6 +1507,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer authorized.deinit();
             if (missing != (pending.workspace_cut != null)) return error.InvalidArchive;
             const command = authorized.value.command;
+            if (command == .work and command.work == .wait)
+                try validateWaitReply(command.work.wait, pending.residual != null, saved.evidence);
             const operation_id = std.fmt.bytesToHex(pending.id, .lower);
             const expected: wc.Reply = switch (saved.evidence) {
                 .placement => |reference| try workspaceReplyPlacement(
@@ -1547,8 +1549,29 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &operation_id,
                 ),
             };
-            if (!same(reply, try expected.encodeOwned(a)))
-                return error.InvalidArchive;
+            if (!same(reply, try expected.encodeOwned(a))) return error.InvalidArchive;
+        }
+        fn validateWaitReply(
+            selection: @FieldType(wc.Work, "wait"),
+            residual: bool,
+            evidence: workspace.ReplyEvidence,
+        ) !void {
+            Waits.requireWaitSource(selection, residual) catch |err| {
+                if (evidence != .rejected or evidence.rejected.stage != .operation or
+                    !same(evidence.rejected.code.bytes, @errorName(err)))
+                    return error.InvalidArchive;
+                return;
+            };
+            if (evidence != .read) return;
+            if (evidence.read != .wait) return error.InvalidArchive;
+            const wait = evidence.read.wait;
+            if (wait.interrupted) return;
+            for (wait.works.items) |item| {
+                const observed = item orelse return error.InvalidArchive;
+                if (observed.work.event_watermark > selection.after or observed.work.terminal())
+                    return;
+            }
+            return error.InvalidArchive;
         }
         fn validateWorkspaceAuthorizationFailure(
             a: std.mem.Allocator,

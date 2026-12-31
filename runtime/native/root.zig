@@ -76,6 +76,7 @@ pub const testing = if (@import("builtin").is_test) struct {
     pub const workspace_publication = @import("tasks/workspace_publication.zig");
     pub const workspace_consumers = @import("tasks/workspace_consumers.zig");
     pub const workspace_replay = @import("tasks/workspace_replay.zig");
+    pub const workspace_builds = @import("tasks/workspace_builds.zig");
     pub const workspace_commands = @import("tasks/workspace_commands.zig");
     pub const workspace_snapshots = @import("tasks/workspace_snapshots.zig");
     pub const adaptive_history = @import("adaptive_history.zig");
