@@ -1,7 +1,7 @@
 //! Runtime artifact identity is observed from the executing binary, not inferred
 //! from a WASM digest or from metadata that can survive a native code change.
 const std = @import("std");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 pub const Identity = struct { sha256: [32]u8, bytes: u64 };
 
 pub fn executable(io: std.Io) !Identity {

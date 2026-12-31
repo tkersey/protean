@@ -1,16 +1,20 @@
 //! One stdin reader and stdout writer; protocol admission grants no effects.
 const std = @import("std");
+const kosmos = @import("kosmos");
 const json = @import("json.zig");
 const protocol = @import("protocol.zig");
 const registry = @import("registry.zig");
 const discovery = @import("discovery.zig");
 const client_api = @import("client.zig");
 const tasks = @import("tasks.zig");
+const evaluator = @import("protean_evaluator");
 const Namespace = @import("namespace.zig").Namespace;
 const transport_api = @import("transport.zig");
 const Session = @import("session.zig").Session;
 const c = @import("native_c");
 const identity = @import("identity.zig");
+const certification = @import("certification.zig");
+
 const Shutdown = enum { park, cancel };
 /// One bounded, nonblocking fatal diagnostic. Error names contain no request,
 /// profile, credential, path or provider payload data.
@@ -58,7 +62,7 @@ pub fn reportFailure(err: anyerror) u8 {
     _ = c.write(c.STDERR_FILENO, message.ptr, message.len);
     return 74;
 }
-fn Connection(comptime Types: type) type {
+pub fn Connection(comptime Types: type) type {
     return struct {
         application: *const discovery.Application,
         instance: []const u8,
@@ -69,8 +73,20 @@ fn Connection(comptime Types: type) type {
         recovery_offset: usize = 0,
         limits: protocol.Limits = .{},
         client: ?*client_api.Client(Types) = null,
+        status: ?evaluator.Status = null,
         launch_profile: ?discovery.LaunchProfile = null,
-        fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
+        pub fn call(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
+            const admits = self.initialized and self.shutdown == null and
+                client_api.acknowledgesAdmission(request.method);
+            if (!admits) if (self.client) |client| {
+                if (self.initialized and client.service.namespace.store.fenced) {
+                    if (try self.control(a, request)) |result| return result;
+                }
+                client.service.namespace.barrier() catch |err| {
+                    const kind = failureKind(err);
+                    return protocol.failure(a, request.id, kind, failureRecovery(kind));
+                };
+            };
             if (request.method == .initialize) return self.initialize(a, request);
             if (!self.initialized) return protocol.failure(
                 a,
@@ -86,6 +102,7 @@ fn Connection(comptime Types: type) type {
                     request.method == .@"task.respond" or
                     request.method == .@"task.reconcile" or
                     request.method == .@"task.adopt" or
+                    request.method == .@"task.dispose" or
                     request.method == .placement))
                 return protocol.failure(
                     a,
@@ -144,7 +161,31 @@ fn Connection(comptime Types: type) type {
         fn ping(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             var result = json.object();
             try json.put(a, &result, "server_instance_id", json.string(self.instance));
+            if (self.client) |client| {
+                const service = client.service;
+                try json.put(a, &result, "degraded_durability", .{
+                    .bool = service.namespace.degradedDurability(),
+                });
+                if (!service.namespace.store.fenced) {
+                    if (service.certifier) |owner| {
+                        const report = certificationReport(a, owner) catch |err|
+                            return protocol.failure(
+                                a,
+                                request.id,
+                                failureKind(err),
+                                failureRecovery(failureKind(err)),
+                            );
+                        try json.put(a, &result, "certification", report);
+                    }
+                    try json.put(a, &result, "scheduling", try schedulingReport(a, service));
+                }
+            }
+            try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
+        }
+        fn realizationFallbacks(self: *@This(), a: std.mem.Allocator) !json.Value {
+            const status = self.status orelse return .null;
+            return json.string(try std.fmt.allocPrint(a, "{d}", .{status.fallbacks.*}));
         }
         fn describe(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             const launch = if (self.client) |client|
@@ -198,6 +239,14 @@ fn Connection(comptime Types: type) type {
             err: anyerror,
         ) !json.Value {
             const kind = failureKind(err);
+            if (kind == .PublicationRefused) {
+                const record = client.refusal();
+                const recovery = client.refusalHint();
+                var failure = try protocol.failure(a, request.id, kind, recovery);
+                const details = failure.object.getPtr("error").?.object.getPtr("data").?;
+                try json.put(a, details, "refusal", try client_api.refusalJson(a, record));
+                return failure;
+            }
             if (kind == .CursorExpired) {
                 const range = client.cursorRange(
                     a,
@@ -229,7 +278,17 @@ fn Connection(comptime Types: type) type {
                 );
                 return failure;
             }
-            return protocol.failure(a, request.id, kind, failureRecovery(kind));
+            var failure = try protocol.failure(a, request.id, kind, failureRecovery(kind));
+            if (request.method == .placement) {
+                const marker = switch (err) {
+                    error.PreparationPending => "preparation_pending",
+                    error.WorkRetryPending => "work_retry_pending",
+                    else => return failure,
+                };
+                const details = failure.object.getPtr("error").?.object.getPtr("data").?;
+                try json.put(a, details, marker, .{ .bool = true });
+            }
+            return failure;
         }
         fn initialize(self: *@This(), a: std.mem.Allocator, request: protocol.Call) !json.Value {
             if (self.initialized) return protocol.failure(
@@ -288,31 +347,32 @@ fn Connection(comptime Types: type) type {
             const limits = try json.parse(a, limits_bytes, .{});
             try json.put(a, &result, "limits", limits.value);
             try json.put(a, &result, "capabilities", try self.describeCapabilities(a));
+            try json.put(a, &result, "kosmos_realization", if (self.status) |status|
+                json.string(@tagName(status.realization))
+            else
+                .null);
+            try json.put(a, &result, "realization_fallbacks", try self.realizationFallbacks(a));
             return protocol.response(a, request.id, result);
         }
         fn describeCapabilities(self: *@This(), a: std.mem.Allocator) !json.Value {
-            var capabilities = json.object();
             var messages = false;
             if (self.client) |client| for (client.service.handlers.entries) |entry| {
                 messages = messages or entry.declaration.kind == .inbox;
             };
-            try json.put(a, &capabilities, "task_events", .{ .bool = self.client != null });
-            try json.put(a, &capabilities, "message_input", .{ .bool = messages });
-            try json.put(a, &capabilities, "task_execution", .{ .bool = self.client != null });
-            try json.put(a, &capabilities, "task_reconciliation", .{ .bool = self.client != null });
-            try json.put(a, &capabilities, "placement", .{
-                .bool = if (self.client) |client|
+            return @import("values.zig").toJson(protocol.Capabilities, a, .{
+                .task_events = self.client != null,
+                .message_input = messages,
+                .task_execution = self.client != null,
+                .task_reconciliation = self.client != null,
+                .placement = if (self.client) |client|
                     client.service.profile.placement != null
                 else
                     false,
-            });
-            try json.put(a, &capabilities, "semantic_construction", .{
-                .bool = if (self.client) |client|
+                .semantic_construction = if (self.client) |client|
                     client.service.profile.semantic_construction != null
                 else
                     false,
             });
-            return capabilities;
         }
         fn member(
             self: *@This(),
@@ -329,6 +389,13 @@ fn Connection(comptime Types: type) type {
                     "correct_request",
                 ),
                 .call => |request| try self.call(a, request),
+            };
+        }
+        pub fn reply(self: *@This(), a: std.mem.Allocator, value: json.Value) !?[]u8 {
+            const response = try self.frame(a, value) orelse return null;
+            return json.frame(a, response) catch |err| {
+                if (err != error.Capacity or response != .array) return err;
+                return try fitPingBatch(a, value.array.items, self.limits, response);
             };
         }
         fn frame(self: *@This(), a: std.mem.Allocator, value: json.Value) !?json.Value {
@@ -348,11 +415,57 @@ fn Connection(comptime Types: type) type {
         }
     };
 }
+const PingSample = struct {
+    items: *[]json.Value,
+    full: []json.Value,
+
+    fn limit(samples: []const PingSample, count: usize) void {
+        for (samples) |sample| sample.items.* = sample.full[0..@min(count, sample.full.len)];
+    }
+};
+
+fn fitPingBatch(
+    a: std.mem.Allocator,
+    requests: []const json.Value,
+    limits: protocol.Limits,
+    response: json.Value,
+) ![]u8 {
+    var samples: std.ArrayList(PingSample) = .empty;
+    defer samples.deinit(a);
+    var index: usize = 0;
+    for (requests) |request| {
+        const admitted = protocol.admit(request, limits, true);
+        if (admitted == .notification) continue;
+        const reply = response.array.items[index];
+        index += 1;
+        if (admitted != .call or admitted.call.method != .ping) continue;
+        const result = json.get(reply, "result") orelse continue;
+        const report = json.get(result, "certification") orelse continue;
+        for ([_][]const u8{ "fences", "suspected" }) |name| {
+            const items = &report.object.getPtr(name).?.array.items;
+            try samples.append(a, .{ .items = items, .full = items.* });
+        }
+    }
+    std.debug.assert(index == response.array.items.len);
+    if (samples.items.len == 0) return error.Capacity;
+
+    var low: usize = 0;
+    var high: usize = certification.report_limit;
+    while (high - low > 1) {
+        const mid = low + (high - low) / 2;
+        PingSample.limit(samples.items, mid);
+        if (try json.fits(a, response, .{})) low = mid else high = mid;
+    }
+    PingSample.limit(samples.items, low);
+    return json.frame(a, response);
+}
+
 fn failureRecovery(kind: protocol.Kind) []const u8 {
     // Projection/encoding can fail after an admission has committed. Capacity
     // or internal failure is therefore not proof that a new operation is safe.
     return switch (kind) {
         .StorageUnavailable, .Overloaded, .InternalError => "retry_same_operation_or_inspect",
+        .PublicationRefused => "cancel_or_change_premises",
         else => "correct_request",
     };
 }
@@ -368,6 +481,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         => .StateConflict,
         error.Unauthorized,
         error.DisclosureDenied,
+        error.ArchiveLimitExceeded,
         error.KeyOwnerMismatch,
         error.SignatureVerificationFailed,
         error.SemanticPolicyDenied,
@@ -376,8 +490,16 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.StaleInteraction, error.QuestionMismatch, error.StaleOccurrence => .StaleInteraction,
         error.AnswerConflict => .AnswerConflict,
         error.CursorExpired => .CursorExpired,
-        error.Capacity, error.OutOfMemory, error.Overloaded => .Overloaded,
+        error.Capacity,
+        error.OutOfMemory,
+        error.Overloaded,
+        error.PreparationPending,
+        error.WorkRetryPending,
+        error.PeerBusy,
+        => .Overloaded,
         error.TerminalTask,
+        error.InvalidControl,
+        error.ObservationBlocked,
         error.StaleRevision,
         error.UnsettledOccurrence,
         error.IncompatibleProfile,
@@ -385,6 +507,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.ShuttingDown,
         error.NonPortable,
         error.NonEmptyNamespace,
+        error.ChildCustodyRetained,
         error.AlreadyExists,
         error.ControllerRecoveryUnavailable,
         error.StaleInstructions,
@@ -401,6 +524,7 @@ fn failureKind(err: anyerror) protocol.Kind {
         error.ScheduledObserverMobilityUnsupported,
         => .UnsupportedCapability,
         error.StorageUnavailable, error.CorruptState => .StorageUnavailable,
+        error.PublicationRefused => .PublicationRefused,
         error.InvalidParams,
         error.InvalidValue,
         error.InvalidJson,
@@ -415,6 +539,7 @@ fn failureKind(err: anyerror) protocol.Kind {
 pub fn run(
     comptime Types: type,
     comptime Environment: type,
+    comptime Launcher: type,
     init: std.process.Init,
     assets: discovery.Assets,
 ) !u8 {
@@ -428,18 +553,19 @@ pub fn run(
     }
     if (std.mem.eql(u8, command, "describe-build") or std.mem.eql(u8, command, "licenses")) {
         if (args.next() != null) return 64;
-        try printManifest(Types, Environment, init, assets);
+        try printManifest(Types, Environment, init, assets, Launcher.product_realization);
         return 0;
     }
     var options = LaunchOptions.parse(Environment, command, &args) catch |err| {
         _ = reportFailure(err);
         return 64;
     };
-    return runApplication(Types, Environment, init, assets, &options);
+    return runApplication(Types, Environment, Launcher, init, assets, &options);
 }
 fn runApplication(
     comptime Types: type,
     comptime Environment: type,
+    comptime Launcher: type,
     init: std.process.Init,
     assets: discovery.Assets,
     options: *LaunchOptions,
@@ -458,34 +584,30 @@ fn runApplication(
         _ = reportFailure(err);
     };
     if (options.state_path) |path|
-        namespace = Namespace.open(a, init.io, path) catch |err| return namespaceCode(err);
+        namespace = options.openState(a, init.io, path) catch |err| return namespaceCode(err);
     var profile_arena = std.heap.ArenaAllocator.init(a);
     defer profile_arena.deinit();
     const profile_allocator = profile_arena.allocator();
-    const initial = try offlineProfile(
-        Types,
-        profile_allocator,
-        assets,
-        handlers,
-        artifact_identity.sha256,
-    );
+    const initial =
+        try offlineProfile(Types, profile_allocator, assets, handlers, artifact_identity.sha256);
     var profile = initial.profile;
     defer if (comptime @hasDecl(Environment, "release")) {
         if (profile.environment) |owner| Environment.release(owner);
     };
+    const launched = if (namespace != null)
+        try Launcher.launch(a, application.image, options.realization)
+    else
+        null;
+    defer if (launched) |owned| owned.close() catch |err| {
+        _ = reportFailure(err);
+    };
+    if (launched) |owned| profile.roots = owned.roots;
     var service: ?tasks.Service(Types) = null;
     defer if (service) |*owner| owner.close(a) catch |err| {
         _ = reportFailure(err);
     };
-    if (namespace) |*owner| service = try tasks.Service(Types).init(
-        a,
-        init.io,
-        owner,
-        assets,
-        &application,
-        handlers,
-        profile,
-    );
+    if (namespace) |*owner| service =
+        try tasks.Service(Types).init(a, init.io, owner, assets, &application, handlers, profile);
     var launch: Launch(Types, Environment) = .{
         .init = init,
         .assets = assets,
@@ -495,6 +617,7 @@ fn runApplication(
         .profile = &profile,
         .grants = initial.grants,
         .service = &service,
+        .status = if (launched) |owned| owned.witness.status() else null,
         .application = &application,
         .instance = &instance,
         .artifact_identity = artifact_identity,
@@ -544,6 +667,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
         profile: *tasks.Profile,
         grants: []registry.Grant,
         service: *?tasks.Service(Types),
+        status: ?evaluator.Status,
         application: *discovery.Application,
         instance: []const u8,
         artifact_identity: identity.Identity,
@@ -596,7 +720,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                     std.debug.assert(self.profile.*.id.len > 0 and
                         !self.profile.*.authority.revoked);
                     self.application.execution_mode = if (self.options.offline) .offline else .live;
-                    if (self.service.*) |*owner| owner.profile = self.profile.*;
+                    if (self.service.*) |*owner| owner.profile.* = self.profile.*;
                 }
             }
             return null;
@@ -688,13 +812,15 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
                 selected,
                 self.options.human_options,
                 self.instance,
-            ) catch |err| return self.humanFailure(err);
+                .stdout(),
+            ) catch |err| return self.humanFailure(&client.?, err);
             if (self.options.demo) return self.demo(&self.service.*.?, &client.?);
             var connection: Connection(Types) = .{
                 .application = self.application,
                 .instance = self.instance,
                 .artifact_identity = self.artifact_identity.sha256,
                 .client = if (client) |*value| value else null,
+                .status = if (client != null) self.status else null,
                 // Derive once from the finalized immutable launch inputs, using the
                 // same resource identity that issued the capability grants above.
                 .launch_profile = if (client != null) .{
@@ -727,7 +853,7 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
             try std.Io.File.stdout().writeStreamingAll(self.init.io, "\n");
             return 0;
         }
-        fn humanFailure(self: *@This(), err: anyerror) !u8 {
+        fn humanFailure(self: *@This(), client: *client_api.Client(Types), err: anyerror) !u8 {
             var arena = std.heap.ArenaAllocator.init(self.a);
             defer arena.deinit();
             const frame = arena.allocator();
@@ -735,7 +861,17 @@ fn Launch(comptime Types: type, comptime Environment: type) type {
             var failure = json.object();
             try json.put(frame, &failure, "error", json.string(@tagName(kind)));
             try json.put(frame, &failure, "reason", json.string(@errorName(err)));
-            try json.put(frame, &failure, "recovery", json.string(failureRecovery(kind)));
+            const recovery = if (kind == .PublicationRefused)
+                client.refusalHint()
+            else
+                failureRecovery(kind);
+            try json.put(frame, &failure, "recovery", json.string(recovery));
+            if (kind == .PublicationRefused) try json.put(
+                frame,
+                &failure,
+                "refusal",
+                try client_api.refusalJson(frame, client.refusal()),
+            );
             try std.Io.File.stdout().writeStreamingAll(
                 self.init.io,
                 try json.canonical(frame, failure),
@@ -820,7 +956,7 @@ fn selectTask(
 }
 /// CLI selection and rendering only. All admissions and execution use the same
 /// client mapping, task owner and isolated I/O slot as the protocol front end.
-fn humanCommand(
+pub fn humanCommand(
     comptime Types: type,
     a: std.mem.Allocator,
     service: *tasks.Service(Types),
@@ -828,6 +964,7 @@ fn humanCommand(
     command: HumanCommand,
     options: HumanOptions,
     fallback_operation_id: []const u8,
+    out: std.Io.File,
 ) !u8 {
     const operation_id = options.operation_id orelse fallback_operation_id;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -842,6 +979,7 @@ fn humanCommand(
         .options = options,
         .params = &params,
         .operation_id = operation_id,
+        .out = out,
     };
     var id: [16]u8 = undefined;
     var imported: ?tasks.Admission = null;
@@ -878,6 +1016,7 @@ fn HumanOperation(comptime Types: type) type {
         options: HumanOptions,
         params: *json.Value,
         operation_id: []const u8,
+        out: std.Io.File,
         fn finish(
             self: *@This(),
             a: std.mem.Allocator,
@@ -910,11 +1049,11 @@ fn HumanOperation(comptime Types: type) type {
                 if (command == .status) .@"task.status" else .@"task.result",
                 self.params.*,
             );
-            try std.Io.File.stdout().writeStreamingAll(
+            try self.out.writeStreamingAll(
                 self.service.io,
                 try json.canonical(self.frame, result),
             );
-            try std.Io.File.stdout().writeStreamingAll(self.service.io, "\n");
+            try self.out.writeStreamingAll(self.service.io, "\n");
             if (command != .status and command != .result and command != .@"import-checkpoint") {
                 return executionExit(result, shutdown_incomplete);
             }
@@ -956,6 +1095,8 @@ fn HumanOperation(comptime Types: type) type {
                 self.options.checkpoint_output.?,
             );
             var result = json.object();
+            if (self.service.namespace.degradedDurability())
+                try json.put(self.frame, &result, "degraded_durability", .{ .bool = true });
             try json.put(self.frame, &result, "format", json.string("agent-native-checkpoint/1"));
             try json.put(self.frame, &result, "task_id", self.params.object.get("task_id").?);
             try json.put(
@@ -970,11 +1111,11 @@ fn HumanOperation(comptime Types: type) type {
                 "bytes",
                 json.string(try std.fmt.allocPrint(self.frame, "{d}", .{exported.bytes})),
             );
-            try std.Io.File.stdout().writeStreamingAll(
+            try self.out.writeStreamingAll(
                 self.service.io,
                 try json.canonical(self.frame, result),
             );
-            try std.Io.File.stdout().writeStreamingAll(self.service.io, "\n");
+            try self.out.writeStreamingAll(self.service.io, "\n");
             return 0;
         }
         fn update(self: *@This(), command: HumanCommand, id: [16]u8) !void {
@@ -1117,12 +1258,14 @@ fn driveHuman(
     defer c.protean_native_signals_end();
     var session = try Session(Types).init(service);
     const slot = &session;
-    defer {
+    var active_session = true;
+    defer if (active_session) {
+        slot.stop();
         if (slot.busy()) std.process.exit(2);
         slot.deinit() catch |err| {
             _ = reportFailure(err);
         };
-    }
+    };
     var shutdown_at: ?i64 = null;
     while (true) { // tiger: event-loop -- drives CLI task until parked or interrupted
         var arena = std.heap.ArenaAllocator.init(a);
@@ -1130,9 +1273,10 @@ fn driveHuman(
         const frame = arena.allocator();
         const signals = interrupts.load(.acquire);
         const time = std.Io.Clock.awake.now(service.io).toMilliseconds();
-        if (signals > 1 or (shutdown_at != null and time - shutdown_at.? >= 5000)) std.process.exit(
-            2,
-        );
+        if (signals > 1 or (shutdown_at != null and time - shutdown_at.? >= 5000)) {
+            slot.stop();
+            std.process.exit(2);
+        }
         if (signals != 0 and shutdown_at == null) {
             shutdown_at = time;
             const digest = @import("store.zig").digest(operation_id);
@@ -1148,16 +1292,31 @@ fn driveHuman(
             .waiting, .idle => {
                 if (!humanCanPark(
                     slot.busy(),
-                    service.runnable.items.len != 0,
+                    step == .idle,
                     service.placementActive(),
+                    service.shutdownWaiting(),
                 )) {
-                    if (step == .idle) _ = c.poll(null, 0, 20);
+                    if (step == .idle) try slot.idleWait(.fromMilliseconds(20));
                     continue;
                 }
-                try service.park(frame);
-                return shutdown_at != null and try service.shutdownIncomplete(frame);
+                try slot.park(frame);
+                const incomplete = shutdown_at != null and try service.shutdownIncomplete(frame);
+                try awaitReplays(Types, slot, shutdown_at orelse time);
+                active_session = false;
+                try slot.deinit();
+                return incomplete;
             },
         }
+    }
+}
+fn awaitReplays(comptime Types: type, slot: *Session(Types), started: i64) !void {
+    while (slot.verifying()) {
+        _ = try slot.service.collectVerifications();
+        if (!slot.verifying()) return;
+        const time = std.Io.Clock.awake.now(slot.service.io).toMilliseconds();
+        if (interrupts.load(.acquire) > 1 or time - started >= 5000) return slot.stop();
+        slot.mailbox.drain();
+        try slot.waitReplays(.fromMilliseconds(20));
     }
 }
 var interrupts: std.atomic.Value(u32) = .init(0);
@@ -1244,26 +1403,44 @@ fn shutdownDisposition(code: u8, settled: bool, delivery_pending: bool) u8 {
     if (delivery_pending) return 74;
     return if (code == 0 and !settled) 2 else code;
 }
-fn shutdownCanPark(mode: Shutdown, code: u8, pump_idle: bool, placement_active: bool) bool {
-    return mode == .park or code != 0 or (pump_idle and !placement_active);
+fn shutdownCanPark(
+    mode: Shutdown,
+    pump_failed: bool,
+    pump_idle: bool,
+    placement_active: bool,
+    shutdown_waiting: bool,
+) bool {
+    return mode == .park or pump_failed or (pump_idle and !placement_active and !shutdown_waiting);
 }
-fn humanCanPark(worker_live: bool, runnable: bool, placement_active: bool) bool {
-    return !worker_live and !runnable and !placement_active;
+fn humanCanPark(
+    worker_live: bool,
+    pump_idle: bool,
+    placement_active: bool,
+    shutdown_waiting: bool,
+) bool {
+    const idle = !worker_live and pump_idle;
+    return shutdownCanPark(.cancel, false, idle, placement_active, shutdown_waiting);
 }
 test "cancel shutdown retains placement activity until quiescence or failure" {
     for ([_]bool{ false, true }) |idle| {
         for ([_]bool{ false, true }) |placement_active| {
-            try std.testing.expectEqual(
-                idle and !placement_active,
-                shutdownCanPark(.cancel, 0, idle, placement_active),
-            );
-            try std.testing.expect(shutdownCanPark(.park, 0, idle, placement_active));
-            try std.testing.expect(shutdownCanPark(.cancel, 74, idle, placement_active));
-            for ([_]bool{ false, true }) |worker_live| {
+            for ([_]bool{ false, true }) |waiting| {
                 try std.testing.expectEqual(
-                    !worker_live and idle and !placement_active,
-                    humanCanPark(worker_live, !idle, placement_active),
+                    idle and !placement_active and !waiting,
+                    shutdownCanPark(.cancel, false, idle, placement_active, waiting),
                 );
+                try std.testing.expect(
+                    shutdownCanPark(.park, false, idle, placement_active, waiting),
+                );
+                try std.testing.expect(
+                    shutdownCanPark(.cancel, true, idle, placement_active, waiting),
+                );
+                for ([_]bool{ false, true }) |worker_live| {
+                    try std.testing.expectEqual(
+                        !worker_live and idle and !placement_active and !waiting,
+                        humanCanPark(worker_live, idle, placement_active, waiting),
+                    );
+                }
             }
         }
     }
@@ -1533,9 +1710,10 @@ fn serve(
     else
         null;
     const worker: ?*Session(Types) = if (session) |*owner| owner else null;
-    defer if (worker) |slot| {
-        // Unexpected failure with live I/O uses process-crash recovery. Never
-        // release the namespace while a thread can still dispatch or publish.
+    var active_session = worker != null;
+    defer if (active_session) {
+        const slot = worker.?;
+        slot.stop();
         if (slot.busy()) std.process.exit(74);
         slot.deinit() catch |err| {
             _ = reportFailure(err);
@@ -1549,10 +1727,19 @@ fn serve(
     while (true) { // tiger: event-loop -- stdio host loop until shutdown or EOF
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        if (try host.tick(arena.allocator())) |code| return code;
+        if (try host.tick(arena.allocator())) |code| {
+            if (worker) |slot| {
+                active_session = false;
+                slot.deinit() catch |err| {
+                    _ = reportFailure(err);
+                    return if (code != 0) code else 74;
+                };
+            }
+            return code;
+        }
     }
 }
-fn HostLoop(comptime Types: type) type {
+pub fn HostLoop(comptime Types: type) type {
     return struct {
         transport: *transport_api.Transport,
         connection: *Connection(Types),
@@ -1561,12 +1748,14 @@ fn HostLoop(comptime Types: type) type {
         code: u8 = 0,
         writable: bool = true,
         cancelled_owned: bool = false,
+        pump_failed: bool = false,
         parked: bool = false,
         closed_notice: bool = false,
         progressed: bool = false,
         fn tick(self: *@This(), frame: std.mem.Allocator) !?u8 {
             self.progressed = false;
             const time = self.transport.now();
+            const started = std.Io.Clock.awake.now(self.transport.io);
             try self.prepare(frame, time);
             try self.receive(frame, time);
             if (self.transport.eof or
@@ -1583,8 +1772,13 @@ fn HostLoop(comptime Types: type) type {
             const mode = self.connection.shutdown orelse .park;
             try self.progress(frame, time, mode);
             if (try self.shutdown(frame, time, mode)) |code| return code;
+            if (!self.progressed) if (self.worker) |slot| {
+                if (!slot.service.namespace.store.fenced) try slot.barrier();
+            };
+            self.observeStep(started);
             self.transport.wait(
                 !self.parked and !self.connection.closing and self.transport.canAdmit(),
+                if (self.worker) |slot| slot.wakeHandle() else -1,
                 if (self.progressed) 0 else 20,
             ) catch {
                 self.writable = false;
@@ -1593,13 +1787,24 @@ fn HostLoop(comptime Types: type) type {
             };
             return null;
         }
+        fn observeStep(self: *@This(), started: std.Io.Timestamp) void {
+            const client = self.connection.client orelse return;
+            const elapsed = started.durationTo(std.Io.Clock.awake.now(self.transport.io));
+            const nanoseconds = std.math.cast(u64, @max(elapsed.nanoseconds, 0)) orelse
+                std.math.maxInt(u64);
+            const scheduling = &client.service.scheduling;
+            scheduling.owner_step_ns_max = @max(scheduling.owner_step_ns_max, nanoseconds);
+        }
         fn prepare(self: *@This(), frame: std.mem.Allocator, time: i64) !void {
             const signals = interrupts.load(.acquire);
             if (signals != 0 and self.shutdown_at == null) {
                 self.shutdown_at = time;
                 self.connection.shutdown = .cancel;
             }
-            if (signals > 1) std.process.exit(2);
+            if (signals > 1) {
+                if (self.worker) |slot| slot.stop();
+                std.process.exit(2);
+            }
             // Owner work can take longer than the output stall interval. Give the
             // nonblocking writer an opportunity before classifying elapsed time as
             // backpressure. A blocked writer makes no progress and still expires.
@@ -1716,18 +1921,32 @@ fn HostLoop(comptime Types: type) type {
                 break :blk true;
             };
             if (admitted) {
-                if (try self.connection.frame(frame, value)) |response| {
-                    const encoded = try json.frame(frame, response);
+                if (try self.connection.reply(frame, value)) |encoded| {
                     try self.transport.enqueue(encoded, ids, self.connection.client != null);
                 }
                 self.transport.consumed();
                 self.progressed = true;
             }
         }
-        fn progress(self: *@This(), frame: std.mem.Allocator, time: i64, mode: Shutdown) !void {
+        pub fn progress(self: *@This(), frame: std.mem.Allocator, time: i64, mode: Shutdown) !void {
             if (self.connection.client) |client| {
                 const service = client.service;
                 const slot = self.worker.?;
+                if (service.namespace.store.fenced) {
+                    if (self.shutdown_at == null) self.shutdown_at = time;
+                    self.code = 74;
+                    self.pump_failed = true;
+                    if (slot.busy()) self.finishWorker(frame, time, .park, slot) catch |err| {
+                        _ = reportFailure(err);
+                    };
+                    self.parked = !slot.busy();
+                    return;
+                }
+                if (self.shutdown_at != null) service.rechecks.drain(
+                    service.allocator,
+                    service.recordingHost(),
+                    if (mode == .cancel) service.placement_pending.items else &.{},
+                );
                 if (self.shutdown_at != null and mode == .cancel and !self.cancelled_owned) {
                     try service.cancelOwned(
                         frame,
@@ -1753,12 +1972,13 @@ fn HostLoop(comptime Types: type) type {
                     !slot.busy() and
                     shutdownCanPark(
                         mode,
-                        self.code,
+                        self.pump_failed,
                         pump_idle,
                         service.placementActive(),
+                        service.shutdownWaiting(),
                     ))
                 {
-                    if (!service.namespace.store.fenced) try service.park(frame);
+                    if (!service.namespace.store.fenced) try slot.park(frame);
                     std.debug.assert(self.shutdown_at != null and !slot.busy());
                     self.parked = true;
                     if (self.code == 0 and try service.shutdownIncomplete(frame)) self.code = 2;
@@ -1791,23 +2011,48 @@ fn HostLoop(comptime Types: type) type {
             mode: Shutdown,
             slot: *Session(Types),
         ) !bool {
-            if (self.parked or (self.shutdown_at != null and
-                (mode != .cancel or self.code != 0))) return true;
+            if (self.parked or self.pump_failed or
+                (self.shutdown_at != null and mode == .park)) return true;
             const step = slot.advance(frame) catch |err| {
                 if (self.shutdown_at == null) self.shutdown_at = time;
                 _ = reportFailure(err);
+                self.pump_failed = true;
                 self.code = if (err == error.Denied) 2 else 74;
                 return true;
             };
             if (step != .idle) self.progressed = true;
             return step == .idle;
         }
-        fn shutdown(self: *@This(), frame: std.mem.Allocator, time: i64, mode: Shutdown) !?u8 {
+        fn collectShutdownVerifications(self: *@This()) void {
+            const slot = self.worker orelse return;
+            if (!slot.verifying()) return;
+            if (self.pump_failed or slot.service.namespace.store.fenced) {
+                slot.stop();
+                return;
+            }
+            const settled = slot.service.collectVerifications() catch |err| {
+                _ = reportFailure(err);
+                self.pump_failed = true;
+                self.code = if (err == error.Denied) 2 else 74;
+                slot.stop();
+                return;
+            };
+            if (settled.progressed or settled.yield_adaptive) self.progressed = true;
+        }
+        pub fn shutdown(
+            self: *@This(),
+            frame: std.mem.Allocator,
+            time: i64,
+            mode: Shutdown,
+        ) !?u8 {
             if (self.shutdown_at) |start| {
+                if (self.parked or mode == .park or self.pump_failed)
+                    self.collectShutdownVerifications();
                 if (time - start >= self.connection.limits.output_stall_ms) {
                     // A joined worker is the only ordinary path to releasing the
                     // lock. At the hard deadline process exit terminates all native
                     // threads together; durable DISPATCHING recovers as UNKNOWN.
+                    if (self.worker) |slot| slot.stop();
                     const worker_live = if (self.worker) |slot| slot.busy() else false;
                     const notice_pending = self.parked and
                         self.writable and
@@ -1839,8 +2084,11 @@ fn HostLoop(comptime Types: type) type {
                             mode,
                             self.code,
                         );
+                        if (self.closed_notice) self.progressed = true;
                     }
-                    if (!self.writable or self.transport.count == 0) return self.code;
+                    const replaying = if (self.worker) |slot| slot.verifying() else false;
+                    if (!replaying and (!self.writable or self.transport.count == 0))
+                        return self.code;
                 }
             }
             return null;
@@ -1888,11 +2136,14 @@ fn printHelp(comptime Environment: type, io: std.Io) !void {
             "-id ID --question-revision N --request-digest SHA256 --answer-json JSO" ++
             "N [--operation-id ID]\nexport-checkpoint --offline --state-dir PATH [-" ++
             "-task-id ID] --output FILE\nimport-checkpoint --offline --state-dir NE" ++
-            "W_PATH --input FILE [--operation-id ID]\n\nA state directory enables d" ++
+            "W_PATH --input FILE [--operation-id ID]\n" ++
+            "\nA state directory enables d" ++
             "urable tasks. Without it, serve provides discovery only.\nTask selecti" ++
             "on is required when more than one applicable task exists.\nWith --oper" ++
             "ation-id, resume/cancel/respond require --task-id; resume also require" ++
-            "s --expected-revision. Preserve those parameters on retries.\n",
+            "s --expected-revision. Preserve those parameters on retries.\n" ++
+            "--kosmos-realization core|direct overrides this build's default Kosmos " ++
+            "realization for one launch; saved tasks remain compatible.\n",
     );
 }
 fn printManifest(
@@ -1900,6 +2151,7 @@ fn printManifest(
     comptime Environment: type,
     init: std.process.Init,
     assets: discovery.Assets,
+    realization: evaluator.Realization,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(init.gpa);
     defer arena.deinit();
@@ -1908,7 +2160,7 @@ fn printManifest(
     defer handlers.deinit();
     var application = try discovery.Application.init(Types, a, assets, handlers);
     defer application.deinit();
-    const report = try application.describeBuild(a, init.io);
+    const report = try application.describeBuild(a, init.io, realization);
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
     try std.Io.File.stdout().writeStreamingAll(init.io, "\n");
 }
@@ -1931,6 +2183,7 @@ const LaunchOptions = struct {
     profile_task: ?[]const u8 = null,
     task_text: ?[]const u8 = null,
     authorize_inference: bool = false,
+    realization: ?evaluator.Realization = null,
     human_options: HumanOptions = .{},
     fn parse(comptime Environment: type, command: []const u8, args: anytype) !LaunchOptions {
         var result: LaunchOptions = .{
@@ -1941,9 +2194,19 @@ const LaunchOptions = struct {
         };
         if (!result.demo and !result.serving and !result.validating and result.human == null)
             return error.InvalidArguments;
-        while (args.next()) |arg| try result.consume(arg, args);
+        while (args.next()) |arg| {
+            try result.consume(arg, args);
+        }
         try result.validate(Environment);
         return result;
+    }
+    fn openState(
+        _: LaunchOptions,
+        a: std.mem.Allocator,
+        io: std.Io,
+        path: []const u8,
+    ) !Namespace {
+        return Namespace.open(a, io, path);
     }
     fn consume(self: *LaunchOptions, arg: []const u8, args: anytype) !void {
         if (std.mem.eql(
@@ -1983,6 +2246,9 @@ const LaunchOptions = struct {
             self.profile_task = args.next() orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--authorize-inference") and !self.authorize_inference) {
             self.authorize_inference = true;
+        } else if (std.mem.eql(u8, arg, "--kosmos-realization") and self.realization == null) {
+            self.realization =
+                try launchRealization(args.next() orelse return error.InvalidArguments);
         } else try self.consumeAuthentication(arg, args);
     }
     fn consumeAuthentication(self: *LaunchOptions, arg: []const u8, args: anytype) !void {
@@ -2154,6 +2420,50 @@ const LaunchOptions = struct {
     }
 };
 
+fn launchRealization(text: []const u8) !evaluator.Realization {
+    if (std.meta.stringToEnum(evaluator.Realization, text)) |selected| return selected;
+    if (std.mem.eql(u8, text, "lockstep")) return error.UnsupportedRealization;
+    return error.InvalidArguments;
+}
+
+test "launch realization selects core or direct and lockstep only in test builds" {
+    try std.testing.expectEqual(.core, try launchRealization("core"));
+    try std.testing.expectEqual(.direct, try launchRealization("direct"));
+    try std.testing.expectEqual(.lockstep, try launchRealization("lockstep"));
+    try std.testing.expectError(error.InvalidArguments, launchRealization("Direct"));
+    const Arguments = struct {
+        items: []const []const u8,
+        index: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.index == self.items.len) return null;
+            self.index += 1;
+            return self.items[self.index - 1];
+        }
+    };
+    const flag = "--kosmos-realization";
+    var direct: Arguments = .{ .items = &.{ "--offline", "--state-dir", "s", flag, "direct" } };
+    const options = try LaunchOptions.parse(struct {}, "status", &direct);
+    try std.testing.expectEqual(.direct, options.realization.?);
+    var omitted: Arguments = .{ .items = &.{ "--offline", "--state-dir", "s" } };
+    const unselected = try LaunchOptions.parse(struct {}, "status", &omitted);
+    try std.testing.expect(unselected.realization == null);
+    for ([_][]const []const u8{
+        &.{ "--offline", "--state-dir", "s", flag, "core", flag, "core" },
+        &.{ "--offline", "--state-dir", "s", flag },
+        &.{ "--offline", "--state-dir", "s", flag, "lockstep-candidate" },
+    }) |items| {
+        var rejected: Arguments = .{ .items = items };
+        try std.testing.expectError(
+            error.InvalidArguments,
+            LaunchOptions.parse(struct {}, "status", &rejected),
+        );
+    }
+}
+
+test "launch profiles carry no realization" {
+    try std.testing.expect(!@hasField(tasks.Profile, "realization"));
+}
+
 fn newInstance(io: std.Io) ![32]u8 {
     var bytes: [16]u8 = undefined;
     try io.randomSecure(&bytes);
@@ -2164,7 +2474,118 @@ fn namespaceCode(err: anyerror) !u8 {
     return switch (err) {
         error.Busy => 75,
         error.UnsafeStatePath, error.ForeignNamespace => 64,
-        error.UnsupportedStateFormat => err,
+        error.UnsupportedStateFormat, error.MissingNamespace => err,
         else => 74,
     };
+}
+
+fn decimal(a: std.mem.Allocator, value: u64) !json.Value {
+    return json.string(try std.fmt.allocPrint(a, "{d}", .{value}));
+}
+
+fn schedulingReport(a: std.mem.Allocator, service: anytype) !json.Value {
+    var result = json.object();
+    const scheduling = &service.scheduling;
+    try json.put(a, &result, "attempts", try decimal(a, service.attempts.items.items.len));
+    var builds: usize = 0;
+    for (service.attempts.items.items) |work| {
+        if (work.operation == .workspace_build) builds += 1;
+    }
+    try json.put(a, &result, "builds", try decimal(a, builds));
+    try json.put(a, &result, "resident_releases", try decimal(a, scheduling.resident_releases));
+    try json.put(a, &result, "owner_step_ns_max", try decimal(a, scheduling.owner_step_ns_max));
+    scheduling.owner_step_ns_max = 0;
+    return result;
+}
+
+fn hexadecimal(a: std.mem.Allocator, bytes: anytype) !json.Value {
+    return json.string(try a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower)));
+}
+
+fn certifiedPair(
+    a: std.mem.Allocator,
+    result: *json.Value,
+    pair: certification.Code,
+    witness: certification.Witness,
+) !void {
+    try json.put(a, result, "artifact", try hexadecimal(a, pair.artifact));
+    try json.put(a, result, "compiler", try hexadecimal(a, pair.compiler));
+    try json.put(a, result, "code", try hexadecimal(a, pair.code));
+    var mismatch = json.object();
+    inline for (.{ "issuer", "sequence", "step", "field" }) |name|
+        try json.put(a, &mismatch, name, try decimal(a, @field(witness, name)));
+    try json.put(a, result, "witness", mismatch);
+}
+
+pub fn certificationReport(a: std.mem.Allocator, owner: *certification.Owner) !json.Value {
+    var result = json.object();
+    var samples: certification.Owner.Samples = .{};
+    defer samples.fences.deinit(a);
+    defer samples.suspects.deinit(a);
+    const statistics = try owner.summary(a, &samples);
+    inline for (@typeInfo(certification.Statistics).@"struct".field_names) |name|
+        try json.put(a, &result, name, try decimal(a, @field(statistics, name)));
+    var fences: std.array_list.Managed(json.Value) = .init(a);
+    for (samples.fences.items) |value| {
+        var fence = json.object();
+        try certifiedPair(a, &fence, value.pair, value.witness);
+        try json.put(a, &fence, "publications", try decimal(a, value.publications));
+        try fences.append(fence);
+    }
+    try json.put(a, &result, "fences", .{ .array = fences });
+    var suspects: std.array_list.Managed(json.Value) = .init(a);
+    for (samples.suspects.items) |value| {
+        var subject = json.object();
+        try json.put(a, &subject, "task_id", try hexadecimal(a, value.task));
+        try json.put(a, &subject, "work_id", if (value.has_work != 0)
+            try hexadecimal(a, value.work)
+        else
+            .null);
+        try certifiedPair(a, &subject, value.pair, value.witness);
+        inline for (.{ "first", "last", "uses", "unchecked" }) |name|
+            try json.put(a, &subject, name, try decimal(a, @field(value, name)));
+        try suspects.append(subject);
+    }
+    try json.put(a, &result, "suspected", .{ .array = suspects });
+    return result;
+}
+
+test "placement overload identifies pending preparation independently of resource errors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host: Connection(CloseTestTypes) = undefined;
+    var client: client_api.Client(CloseTestTypes) = undefined;
+    const errors = [_]anyerror{
+        error.Capacity,
+        error.OutOfMemory,
+        error.PreparationPending,
+        error.WorkRetryPending,
+        error.Overloaded,
+        error.PeerBusy,
+    };
+    for (errors) |err| {
+        const reply = try host.clientFailure(a, .{
+            .id = json.string("1"),
+            .method = .placement,
+            .params = json.object(),
+        }, &client, err);
+        const fault = json.get(reply, "error").?;
+        try std.testing.expectEqualStrings("Overloaded", (json.get(fault, "message").?).string);
+        const details = json.get(fault, "data").?;
+        try std.testing.expectEqualStrings(
+            "retry_same_operation_or_inspect",
+            (json.get(details, "recovery").?).string,
+        );
+        const pending = json.get(details, "preparation_pending");
+        if (err == error.PreparationPending)
+            try std.testing.expect(pending.?.bool)
+        else
+            try std.testing.expect(pending == null);
+        const waiting = json.get(details, "work_retry_pending");
+        if (err == error.WorkRetryPending)
+            try std.testing.expect(waiting.?.bool)
+        else
+            try std.testing.expect(waiting == null);
+    }
 }
