@@ -2,6 +2,7 @@ const std = @import("std");
 const horos = @import("horos");
 const protean = @import("protean");
 const kosmos = @import("kosmos");
+const kosmos_invocation = @import("invocation.zig");
 const contracts = protean.contracts;
 const model = protean.model_invocation;
 const source = horos.source;
@@ -284,18 +285,26 @@ fn expectNormalized(expected: P.Result, actual: P.Result) !void {
     try std.testing.expectEqualSlices(u8, expected_bytes, actual_bytes);
 }
 
-fn start(program: data.program_image.Image, value: Input) !kosmos.invocation.Outcome {
-    const bytes = try contracts.encodeOwned(Input, allocator, value);
+fn start(program: data.program_image.Image, value: Input) !kosmos_invocation.Outcome {
+    return runModel(program, value);
+}
+
+fn runModel(program: data.program_image.Image, value: anytype) !kosmos_invocation.Outcome {
+    const bytes = try contracts.encodeOwned(@TypeOf(value), allocator, value);
     defer allocator.free(bytes);
-    const invocation_image_0 = try horos.data.program_image.encodeAlloc(allocator, program);
+    const invocation_image_0 = try allocator.alloc(
+        u8,
+        try horos.data.program_image.encodedLength(program),
+    );
     defer allocator.free(invocation_image_0);
-    return kosmos.invocation.invoke(allocator, .{
+    _ = try horos.data.program_image.encode(allocator, program, invocation_image_0);
+    return kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_0,
         .instance = .{ .initial_args = bytes },
     });
 }
 
-fn expectRequest(outcome: kosmos.invocation.Outcome, value: Input) !void {
+fn expectRequest(outcome: kosmos_invocation.Outcome, value: Input) !void {
     try std.testing.expect(outcome.record == .requested);
     var request_owner_0 = try data.invocation.decode(
         data.invocation.Request,
@@ -346,9 +355,9 @@ fn result(items: []const P.OutputItem) P.Result {
 fn resumeResult(
     comptime Result: type,
     program: data.program_image.Image,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
     reply: Result,
-) !kosmos.invocation.Outcome {
+) !kosmos_invocation.Outcome {
     try std.testing.expect(parked.record == .requested);
     var request_owner_1 = try data.invocation.decode(
         data.invocation.Request,
@@ -373,9 +382,13 @@ fn resumeResult(
     const bytes = try allocator.alloc(u8, length);
     defer allocator.free(bytes);
     _ = try data.invocation.encode(data.invocation.Result, allocator, bound, bytes);
-    const invocation_image_1 = try horos.data.program_image.encodeAlloc(allocator, program);
+    const invocation_image_1 = try allocator.alloc(
+        u8,
+        try horos.data.program_image.encodedLength(program),
+    );
     defer allocator.free(invocation_image_1);
-    return kosmos.invocation.invoke(allocator, .{
+    _ = try horos.data.program_image.encode(allocator, program, invocation_image_1);
+    return kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_1,
         .instance = .{ .state = parked.record.requested.state.? },
         .control = .{ .reply = bytes },
@@ -385,7 +398,7 @@ fn resumeResult(
 fn finish(
     comptime T: type,
     program: data.program_image.Image,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
     reply: P.Result,
 ) !contracts.Decoded(T) {
     var outcome = try resumeResult(P.Result, program, parked, reply);
@@ -410,9 +423,13 @@ test "model responder derives held offers and preserves the complete semantic re
         const value: Input = .{ .request = template(&forged, single), .offered = offered };
         const bytes = try contracts.encodeOwned(Input, allocator, value);
         defer allocator.free(bytes);
-        const invocation_image_2 = try compiled.encode(allocator);
+        const invocation_image_2 = try allocator.alloc(
+            u8,
+            try horos.data.program_image.encodedLength(compiled.image()),
+        );
         defer allocator.free(invocation_image_2);
-        var parked = try kosmos.invocation.invoke(allocator, .{
+        _ = try horos.data.program_image.encode(allocator, compiled.image(), invocation_image_2);
+        var parked = try kosmos_invocation.invoke(allocator, .{
             .image = invocation_image_2,
             .instance = .{ .initial_args = bytes },
         });
@@ -471,6 +488,156 @@ test "model responder rejects forged names variants ordinals and a later caller 
         var observed = try finish(P.Interpretation, compiled.image(), parked, result(&.{item}));
         defer observed.deinit();
         try std.testing.expectEqual(expected, observed.value.rejected);
+    }
+}
+
+const InterpreterInput = struct {
+    result: P.Result,
+    offered: [2]bool = .{ true, false },
+    policy: model.Selection = batch,
+};
+
+fn interpretResult(
+    comptime T: type,
+    program: data.program_image.Image,
+    input: InterpreterInput,
+) !contracts.Decoded(T) {
+    var outcome = try runModel(program, input);
+    defer outcome.deinit();
+    try std.testing.expect(outcome.record == .completed);
+    return contracts.decodeOwned(T, allocator, outcome.record.completed);
+}
+
+fn expectBatchRejection(
+    program: data.program_image.Image,
+    input: InterpreterInput,
+    expected: P.InterpretationFailure,
+) !void {
+    var observed = try interpretResult(P.BatchInterpretation, program, input);
+    defer observed.deinit();
+    try std.testing.expectEqual(expected, observed.value.rejected);
+}
+
+fn admissionCall(value: u64) P.OutputItem {
+    // Only the decoded value differs. Neither the call ID nor raw JSON identifies a candidate.
+    var item = call(.choose, 42);
+    item.function_call.call_id.bytes = "call";
+    item.function_call.decoded_action.decoded.choose.value = value;
+    return item;
+}
+
+fn checkBatchPolicy(program: data.program_image.Image) !void {
+    const items = [_]P.OutputItem{
+        .{ .reasoning = .{ .summary = .{ .bytes = "context" } } },
+        admissionCall(42),
+        .{ .message = .{ .role = .assistant, .content = .{ .bytes = "a note" } } },
+        admissionCall(73),
+    };
+    var input: InterpreterInput = .{ .result = result(&items) };
+    var observed = try interpretResult(P.BatchInterpretation, program, input);
+    defer observed.deinit();
+    try std.testing.expectEqual(2, observed.value.accepted.len);
+    try std.testing.expectEqual(42, observed.value.accepted[0].choose.value);
+    try std.testing.expectEqual(73, observed.value.accepted[1].choose.value);
+
+    input.policy.parallel_calls = false;
+    try expectBatchRejection(program, input, .parallel_disallowed);
+    input.policy = .{ .minimum_calls = 1, .maximum_calls = 1, .parallel_calls = true };
+    try expectBatchRejection(program, input, .multiple_calls);
+    input.policy = batch;
+    input.policy.minimum_calls = 3;
+    try expectBatchRejection(program, input, .missing_answer);
+    const calls = [_]P.OutputItem{ call(.choose, 42), call(.choose, 73) };
+    for ([_]P.Result{ result(&items), result(&calls) }) |reply| {
+        input.result = reply;
+        input.policy = .{ .minimum_calls = 5, .maximum_calls = 4, .parallel_calls = true };
+        try expectBatchRejection(program, input, .invalid_selection);
+        input.policy = .{ .minimum_calls = 0, .maximum_calls = 9, .parallel_calls = true };
+        try expectBatchRejection(program, input, .invalid_selection);
+    }
+    input.policy = batch;
+    input.policy.minimum_calls = 0;
+    input.result = result(&.{});
+    var empty = try interpretResult(P.BatchInterpretation, program, input);
+    defer empty.deinit();
+    try std.testing.expectEqual(0, empty.value.accepted.len);
+}
+
+fn checkBatchRejections(program: data.program_image.Image) !void {
+    const original = admissionCall(42);
+    var items = [_]P.OutputItem{original};
+    const input: InterpreterInput = .{ .result = result(&items) };
+    items[0].function_call.name.bytes = "other";
+    try expectBatchRejection(program, input, .declaration_mismatch);
+    items[0] = original;
+    items[0].function_call.tool_ordinal_claim = 1;
+    try expectBatchRejection(program, input, .declaration_mismatch);
+    items[0] = original;
+    items[0].function_call.decoded_action.decoded = .{ .other = .{ .value = 42 } };
+    try expectBatchRejection(program, input, .declaration_mismatch);
+    items[0] = original;
+    var unoffered = input;
+    unoffered.offered[0] = false;
+    try expectBatchRejection(program, unoffered, .unoffered);
+    items[0].function_call.decoded_action = .{ .invalid = .integer_range };
+    try expectBatchRejection(program, input, .invalid_arguments);
+
+    const Case = struct { reply: P.Result, rejection: P.InterpretationFailure };
+    const cases = [_]Case{
+        .{ .reply = .{ .refusal = .{ .bytes = "declined" } }, .rejection = .refusal },
+        .{ .reply = .{ .transport_failure = .interrupted }, .rejection = .transport },
+        .{
+            .reply = .{ .provider_failure = .{ .kind = .http_status, .http_status = 503 } },
+            .rejection = .provider,
+        },
+        .{ .reply = .{ .unsupported_response = .invalid_utf8 }, .rejection = .unsupported },
+        .{
+            .reply = .{ .preparation_rejected = .{
+                .code = .stale,
+                .view = .{ .kind = .view, .id = .{ .bytes = "retained-view" } },
+            } },
+            .rejection = .unsupported,
+        },
+    };
+    for (cases) |case| {
+        try expectBatchRejection(program, .{ .result = case.reply }, case.rejection);
+    }
+}
+
+fn checkSinglePolicy(program: data.program_image.Image, items: [2]P.OutputItem) !void {
+    var input: InterpreterInput = .{ .result = result(items[0..1]), .policy = single };
+    var valid = try interpretResult(P.Interpretation, program, input);
+    defer valid.deinit();
+    try std.testing.expectEqual(42, valid.value.accepted.choose.value);
+    input.result = result(&items);
+    var many = try interpretResult(P.Interpretation, program, input);
+    defer many.deinit();
+    try std.testing.expectEqual(.multiple_calls, many.value.rejected);
+    input.policy = batch;
+    var policy = try interpretResult(P.Interpretation, program, input);
+    defer policy.deinit();
+    try std.testing.expectEqual(.non_single_policy, policy.value.rejected);
+}
+
+test "direct model interpreters enforce selection bounds and preserve an allowed empty batch" {
+    inline for (.{ P.Interpretation, P.BatchInterpretation }) |T| {
+        var b = source.Builder.init(allocator);
+        defer b.deinit();
+        var registry = protean.admission.Registry.init(b.allocator());
+        defer registry.deinit();
+        const c = try protean.Context.init(&b, &registry);
+        const entry = if (T == P.Interpretation) try P.interpreter(c) else try P.interpretAll(c);
+        const module = try c.author.module(entry, try c.schema(void));
+        try protean.admission.verify(allocator, module, &registry);
+        var compiled = try horos.program.compile(allocator, module);
+        defer compiled.deinit();
+        if (T == P.Interpretation) {
+            try checkSinglePolicy(compiled.image(), .{ call(.choose, 42), call(.choose, 73) });
+            try checkSinglePolicy(compiled.image(), .{ admissionCall(42), admissionCall(73) });
+        } else {
+            try checkBatchPolicy(compiled.image());
+            try checkBatchRejections(compiled.image());
+        }
     }
 }
 
@@ -560,9 +727,13 @@ test "two scoped model calls retain separate offered sets and post answer contin
     };
     const bytes = try contracts.encodeOwned(PairInput, allocator, input);
     defer allocator.free(bytes);
-    const invocation_image_3 = try compiled.encode(allocator);
+    const invocation_image_3 = try allocator.alloc(
+        u8,
+        try horos.data.program_image.encodedLength(compiled.image()),
+    );
     defer allocator.free(invocation_image_3);
-    var first = try kosmos.invocation.invoke(allocator, .{
+    _ = try horos.data.program_image.encode(allocator, compiled.image(), invocation_image_3);
+    var first = try kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_3,
         .instance = .{ .initial_args = bytes },
     });
@@ -661,9 +832,13 @@ test "model responder executes indexes 31 32 and 63 while an unoffered declarati
         .offered = offered,
     });
     defer allocator.free(bytes);
-    const invocation_image_4 = try compiled.encode(allocator);
+    const invocation_image_4 = try allocator.alloc(
+        u8,
+        try horos.data.program_image.encodedLength(compiled.image()),
+    );
     defer allocator.free(invocation_image_4);
-    var parked = try kosmos.invocation.invoke(allocator, .{
+    _ = try horos.data.program_image.encode(allocator, compiled.image(), invocation_image_4);
+    var parked = try kosmos_invocation.invoke(allocator, .{
         .image = invocation_image_4,
         .instance = .{ .initial_args = bytes },
     });
@@ -807,7 +982,7 @@ fn checkIndependentLimits(program: data.program_image.Image) !void {
     }
 }
 
-fn expectManyRequest(comptime Q: type, parked: kosmos.invocation.Outcome) !void {
+fn expectManyRequest(comptime Q: type, parked: kosmos_invocation.Outcome) !void {
     var request_owner_2 = try data.invocation.decode(
         data.invocation.Request,
         allocator,
@@ -857,7 +1032,7 @@ fn adaptiveAuthorityInput() Input {
     };
 }
 
-fn expectAdaptivePayload(input: Input, parked: kosmos.invocation.Outcome) !void {
+fn expectAdaptivePayload(input: Input, parked: kosmos_invocation.Outcome) !void {
     var request = try data.invocation.decode(
         data.invocation.Request,
         allocator,
@@ -884,7 +1059,7 @@ fn expectAdaptivePayload(input: Input, parked: kosmos.invocation.Outcome) !void 
 
 fn expectAdaptiveAnswers(
     program: data.program_image.Image,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
 ) !void {
     inline for (.{ .choose, .other }) |answer| {
         const reply: P.AdaptiveResult = .{
@@ -913,7 +1088,7 @@ fn expectAdaptiveAnswers(
 
 fn expectAdaptiveReplay(
     program: data.program_image.Image,
-    parked: kosmos.invocation.Outcome,
+    parked: kosmos_invocation.Outcome,
 ) !void {
     const reference: model.AdaptiveContextReference = .{
         .object = .{ .digest = @splat(1), .bytes = 1234 },

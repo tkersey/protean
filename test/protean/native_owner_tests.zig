@@ -1,5 +1,7 @@
 //! Task, occurrence, model and disclosure ownership checks.
 test {
+    _ = @import("bounded_history.zig");
+    _ = @import("callable_runtime.zig");
     _ = @import("native_tasks.zig");
     _ = @import("native_notification.zig");
     _ = @import("native_attempt_views.zig");

@@ -1,7 +1,7 @@
 const std = @import("std");
 const protocol = @import("siwc_protocol.zig");
 const process = @import("siwc_process.zig");
-const Sha256 = @import("hash_abi.zig").Sha256;
+const Sha256 = @import("protean_content").Sha256;
 const Allocator = std.mem.Allocator;
 pub const Cancellation = process.Cancellation;
 pub const Clock = process.Clock;

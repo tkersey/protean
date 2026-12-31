@@ -3,6 +3,7 @@ const horos = @import("horos");
 const protean = @import("protean");
 const kosmos = @import("kosmos");
 const witness = @import("callable.zig");
+const invocation = @import("invocation.zig");
 
 test "static-code callable preserves actual Kosmos observations and branch work" {
     const allocator = std.testing.allocator;
@@ -28,16 +29,9 @@ test "static-code callable preserves actual Kosmos observations and branch work"
         defer raw.deinit();
         var selected = try horos.program.compile(allocator, changed);
         defer selected.deinit();
-        var raw_stats: kosmos.Statistics = .{};
-        var selected_stats: kosmos.Statistics = .{};
-        var before = try observe(allocator, raw.image(), &raw_stats);
-        defer before.deinit();
-        var after = try observe(allocator, selected.image(), &selected_stats);
-        defer after.deinit();
-        try std.testing.expect(before.record == .completed);
-        try std.testing.expect(after.record == .completed);
-        try std.testing.expectEqualSlices(u8, &.{}, before.record.completed);
-        try std.testing.expectEqualSlices(u8, before.record.completed, after.record.completed);
+        const raw_stats = try observe(allocator, raw.image());
+        const selected_stats = try observe(allocator, selected.image());
+        try std.testing.expect(selected_stats.transitions > 0);
         try std.testing.expectEqual(count, selected_stats.multi_templates);
         try std.testing.expectEqual(count * 2, selected_stats.branch_activations);
         try std.testing.expectEqual(raw_stats.transitions, selected_stats.transitions);
@@ -72,14 +66,17 @@ test "static-code callable preserves actual Kosmos observations and branch work"
 
 fn observe(
     allocator: std.mem.Allocator,
-    program: horos.data.program_image.Image,
-    statistics: *kosmos.Statistics,
-) !kosmos.invocation.Outcome {
-    const image = try horos.data.program_image.encodeAlloc(allocator, program);
+    compiled: horos.data.program_image.Image,
+) !kosmos.Diagnostics.Statistics {
+    const image = try horos.data.program_image.encodeAlloc(allocator, compiled);
     defer allocator.free(image);
-    var session = try kosmos.Session.initImage(allocator, image, &.{});
+    var program = try invocation.Program.init(allocator, image);
+    defer program.deinit();
+    var session = try invocation.Execution.start(&program, allocator, &.{});
     defer session.deinit();
-    session.setStatistics(statistics);
-    _ = try kosmos.invocation.advance(&session, .none, null);
-    return kosmos.invocation.finish(allocator, &session, true);
+    try kosmos.Diagnostics.observeStatistics(program.host, session.resident);
+    const outcome = try session.run(std.math.maxInt(u64));
+    try std.testing.expect(outcome == .completed);
+    try std.testing.expectEqualSlices(u8, &.{}, outcome.completed);
+    return kosmos.Diagnostics.statistics(program.host, session.resident);
 }
