@@ -1462,7 +1462,7 @@ fn checkPublishedHistory(
     try reader.validate(published.root, plan, catalog);
     const unchanged = try History.publish(
         ctx,
-        loaded,
+        loaded.prefix(),
         false,
         loaded.items,
         loaded.origins.items,
@@ -1496,7 +1496,7 @@ fn checkRevisedHistory(
     )).value;
     const revised = try History.publish(
         ctx,
-        loaded,
+        loaded.prefix(),
         false,
         loaded.items,
         loaded.origins.items,
@@ -1514,7 +1514,7 @@ fn checkRevisedHistory(
     try revised_history.origins.append(a, .{ .watermark = 0 });
     const appended = try History.publish(
         ctx,
-        revised_history,
+        revised_history.prefix(),
         true,
         revised_history.items,
         revised_history.origins.items,

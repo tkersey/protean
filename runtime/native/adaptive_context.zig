@@ -902,9 +902,10 @@ pub fn Projection(comptime P: type) type {
                 state.same_epoch,
                 state.same_profile,
             );
-            state.history_base = try reader.load(old.history, old.plan, catalog);
-            state.history = state.history_base.?.items;
-            state.origins = state.history_base.?.origins;
+            const loaded = try reader.load(old.history, old.plan, catalog);
+            state.history_base = loaded.prefix();
+            state.history = loaded.items;
+            state.origins = loaded.origins;
             state.new_start = state.history.array.items.len;
             try settle(a, &state.history, request, selected.profile.explicit_cache);
             try fillOrigins(
@@ -1392,7 +1393,7 @@ fn ProjectionTypes(comptime P: type) type {
             epoch: ?u64,
         };
         pub const Rendered = struct {
-            history_base: ?History.Loaded,
+            history_base: ?History.Prefix,
             unchanged_prefix: bool,
             /// Committed events, without the transient material of this call.
             history: json.Value,
@@ -1408,7 +1409,7 @@ fn ProjectionTypes(comptime P: type) type {
         const RenderState = struct {
             history: json.Value,
             origins: std.ArrayList(P.ContextOrigin) = .empty,
-            history_base: ?History.Loaded = null,
+            history_base: ?History.Prefix = null,
             same_epoch: bool = false,
             same_profile: bool = false,
             new_start: usize = 0,
