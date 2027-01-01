@@ -364,8 +364,7 @@ pub const RemoteWorkState = struct {
     creation: ?Observation = null,
     activation: ?Observation = null,
     pause: ?Observation = null,
-    queued: ?Observation = null,
-    controls: std.AutoHashMap(u64, Transition),
+    controls: std.AutoHashMap(u64, History),
 
     // The receipt describes the operation. The accompanying lifecycle can be
     // sampled much later, when an interrupted report is finally published.
@@ -373,7 +372,7 @@ pub const RemoteWorkState = struct {
         execution_revision: u64,
         control_revision: u64,
         event: u64,
-        epoch: ?u64,
+        epoch: u64,
         schedule: state.Schedule,
         outcome: state.Outcome,
         delivery: ?std.meta.Tag(occurrence.State),
@@ -381,6 +380,21 @@ pub const RemoteWorkState = struct {
         blocker: ?state.Blocker,
         outer: bool,
         runnable: ?bool,
+        pending_cancel: bool,
+
+        fn pendingCancellation(v: json.Value, report: p.Report) !bool {
+            const lifecycle = report.work_state orelse return false;
+            if (lifecycle.cancellation == null) return false;
+            const blocked = json.get(v, "observation_blocked") orelse return false;
+            if (blocked != .bool) return error.CorruptState;
+            if (blocked.bool) return false;
+            const evidence = json.get(v, "interpretation_evidence") orelse return false;
+            const trace = json.get(evidence, "observed_control_trace") orelse return false;
+            const control = json.get(trace, "control") orelse return false;
+            const applied = json.get(control, "cancellation_applied") orelse return false;
+            if (applied != .bool) return error.CorruptState;
+            return !applied.bool;
+        }
 
         fn revision(value: json.Value, key: []const u8) !u64 {
             const n = json.get(value, key) orelse return error.CorruptState;
@@ -420,6 +434,7 @@ pub const RemoteWorkState = struct {
                 .blocker = try tag(state.Blocker, v, "blocker"),
                 .outer = same(try json.text(cut), "outer_execution"),
                 .runnable = if (runnable) |r| r.bool else null,
+                .pending_cancel = try pendingCancellation(v, report),
             };
         }
 
@@ -436,16 +451,19 @@ pub const RemoteWorkState = struct {
         // Each transfer imports exactly one checkpoint. Only executor epochs
         // account for these events, independently of controller succession.
         fn adjacent(self: Observation, prior: Observation, steps: u64) bool {
-            const epoch = self.epoch orelse return false;
-            const before = prior.epoch orelse epoch;
-            return epoch >= before and self.event -| prior.event -| (epoch - before) == steps;
+            return self.epoch >= prior.epoch and
+                self.event -| prior.event -| (self.epoch - prior.epoch) == steps;
+        }
+
+        pub fn beforeRequest(self: Observation) bool {
+            return self.schedule == .queued and
+                (self.outer or self.outcome == .yielded or self.outcome == .progressed);
         }
 
         fn advancesTo(self: Observation, next: Observation, controls: u64) bool {
             const advances = next.execution_revision -| self.execution_revision;
-            return self.schedule == .queued and
-                (self.outer or self.outcome == .yielded or self.outcome == .progressed) and
-                advances > 0 and next.adjacent(self, advances +| controls);
+            return self.beforeRequest() and advances > 0 and
+                next.adjacent(self, advances +| controls);
         }
 
         fn continuesTo(self: Observation, next: Observation) bool {
@@ -482,8 +500,38 @@ pub const RemoteWorkState = struct {
         receipt: Observation,
     };
 
+    const History = struct {
+        step: ?Transition = null,
+        first: ?Observation = null,
+        queued: ?Observation = null,
+
+        fn inspect(self: *History, seen: Observation) void {
+            if (self.first == null or
+                self.first.?.execution_revision < seen.execution_revision or
+                (self.first.?.execution_revision == seen.execution_revision and
+                    self.first.?.event > seen.event)) self.first = seen;
+            if (seen.schedule == .queued and
+                (self.queued == null or self.queued.?.event < seen.event)) self.queued = seen;
+        }
+
+        fn through(self: History, start: Observation) Observation {
+            var prior = start;
+            for ([_]?Observation{ self.first, self.queued }) |sample| {
+                const seen = sample orelse continue;
+                if (seen.event > prior.event and prior.continuesTo(seen)) prior = seen;
+            }
+            return prior;
+        }
+    };
+
     pub fn init(a: std.mem.Allocator, grant: ?Grant) @This() {
-        return .{ .cleanup = grant, .controls = std.AutoHashMap(u64, Transition).init(a) };
+        return .{ .cleanup = grant, .controls = std.AutoHashMap(u64, History).init(a) };
+    }
+
+    fn history(self: *@This(), revision: u64) !*History {
+        const slot = try self.controls.getOrPut(revision);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        return slot.value_ptr;
     }
 
     pub fn observe(
@@ -506,8 +554,11 @@ pub const RemoteWorkState = struct {
                     self.inspection = seen;
                     self.inspected_at = work.observed_at;
                 }
-                if (seen.schedule == .queued and
-                    (self.queued == null or self.queued.?.event < seen.event)) self.queued = seen;
+                if (seen.beforeRequest()) {
+                    self.remember(seen);
+                } else if (seen.delivery == .ready and seen.blocker != null) {
+                    (try self.history(seen.control_revision)).inspect(seen);
+                }
                 return;
             },
             .advance, .park, .stop_observing => |v| v,
@@ -527,16 +578,16 @@ pub const RemoteWorkState = struct {
         const e = receipt.execution_revision;
         const control = c > 0 and before.control_revision == c - 1;
         if (!control and (value.command != .advance or before.control_revision != c)) return;
-        if (control) try self.controls.put(c, .{
+        if (control) (try self.history(c)).step = .{
             .command = std.meta.activeTag(value.command),
             .receipt = receipt,
-        });
+        };
         if (e > 0 and before.execution_revision == e - 1) {
             self.remember(receipt);
             return;
         }
         if (before.execution_revision != e) return;
-        if (receipt.outer) {
+        if (receipt.outer or receipt.beforeRequest()) {
             self.remember(receipt);
             return;
         }
@@ -550,36 +601,36 @@ pub const RemoteWorkState = struct {
             self.activation = receipt;
     }
 
-    fn remember(self: *@This(), receipt: Observation) void {
+    pub fn remember(self: *@This(), receipt: Observation) void {
         if (self.creation == null or self.creation.?.event < receipt.event)
             self.creation = receipt;
     }
 
-    pub fn needsLocalHistory(self: *const @This(), child: workspace.Work) bool {
-        const seen = self.inspection orelse return false;
-        return child.trial != null and child.cancellation_applied and child.blocker != null and
-            child.blocker == seen.blocker and
-            child.execution_revision == seen.execution_revision and
-            seen.delivery == .ready and std.meta.eql(child.current_occurrence, seen.request) and
-            (self.creation == null or self.creation.?.execution_revision < seen.execution_revision);
-    }
-
     // Moving only the controller preserves the old executor's published prefix.
     // The copy cannot establish liveness, custody or a new right to retry.
-    pub fn rememberLocal(self: *@This(), child: workspace.Work) void {
-        self.remember(.{
+    pub fn localPrefix(self: *const @This(), child: workspace.Work) ?Observation {
+        const seen = self.inspection orelse return null;
+        if (child.trial == null or child.cancellation == null or child.blocker == null or
+            child.blocker != seen.blocker or seen.delivery != .ready or
+            (self.creation != null and self.creation.?.event >= child.event_watermark)) return null;
+        const prior: Observation = .{
             .execution_revision = child.execution_revision,
             .control_revision = child.control_revision,
             .event = child.event_watermark,
-            .epoch = null,
+            .epoch = 0,
             .schedule = child.schedule,
             .outcome = child.outcome_kind,
-            .delivery = .ready,
+            .delivery = if (child.current_occurrence == null) null else .ready,
             .request = child.current_occurrence,
             .blocker = child.blocker,
             .outer = child.outer_operation != null,
             .runnable = null,
-        });
+            .pending_cancel = false,
+        };
+        if (prior.beforeRequest() and prior.execution_revision < seen.execution_revision)
+            return prior;
+        if (child.cancellation_applied and prior.sameRequest(seen) and !prior.outer) return prior;
+        return null;
     }
 
     // Mirror workspaceExplicitlyParked: only a scheduling control replaces
@@ -588,7 +639,7 @@ pub const RemoteWorkState = struct {
         const paused = self.pause orelse return false;
         var c = current.control_revision;
         while (c > paused.control_revision) : (c -= 1) {
-            const step = self.controls.get(c) orelse return false;
+            const step = (self.controls.get(c) orelse return false).step orelse return false;
             switch (step.command) {
                 .advance, .delegate, .park, .cancel => return false,
                 else => {},
@@ -606,17 +657,13 @@ pub const RemoteWorkState = struct {
         var prior = self.creation orelse return false;
         const seen = self.inspection.?;
         while (prior.control_revision < seen.control_revision) {
-            if (self.queued) |queued| {
-                if (prior.control_revision == queued.control_revision and
-                    queued.event > prior.event and prior.continuesTo(queued)) prior = queued;
-            }
-            const step = self.controls.get(prior.control_revision + 1) orelse return false;
+            if (self.controls.get(prior.control_revision)) |span| prior = span.through(prior);
+            const span = self.controls.get(prior.control_revision + 1) orelse return false;
+            const step = span.step orelse return false;
             const next = step.receipt;
             if (prior.blocker != next.blocker or next.delivery != .ready) return false;
             switch (step.command) {
-                .request_cut, .realize, .guard, .unguard, .delegate => {},
-                .park => if (self.pause == null or
-                    self.pause.?.control_revision != next.control_revision) return false,
+                .request_cut, .realize, .guard, .unguard, .delegate, .park => {},
                 else => return false,
             }
             if (prior.sameRequest(next)) {
@@ -628,7 +675,9 @@ pub const RemoteWorkState = struct {
             } else if (!prior.advancesTo(next, 1)) return false;
             prior = next;
         }
-        return prior.control_revision == seen.control_revision and prior.continuesTo(seen);
+        if (prior.control_revision != seen.control_revision) return false;
+        if (self.controls.get(seen.control_revision)) |span| prior = span.through(prior);
+        return prior.continuesTo(seen);
     }
 
     pub fn deinit(self: *@This()) void {

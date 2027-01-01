@@ -983,12 +983,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const reply_value = try evidence.replyValue(entry, acquired);
                     switch (entry.declaration.kind) {
                         .leaf => {
-                            const rejected =
-                                try evidence.preparationRejected(entry, acquired, reply_value);
-                            const source: ?occurrence.State = if (rejected)
-                                .ready
-                            else
-                                try evidence.leaf(entry, acquired);
+                            if (try evidence.preparationRejected(entry, acquired, reply_value))
+                                return;
+                            const source = try evidence.leaf(entry, acquired);
                             if (trial_kind == .live) {
                                 if (source) |state_value| try evidence.acquisition(state_value);
                             }

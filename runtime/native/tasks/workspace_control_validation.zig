@@ -461,11 +461,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     // Closing the parent can park a child or race an in-flight worker.
                     // Only a host step needs permission to run the trial at this cut.
                     if (before.control.trial and ctx.item.control_revision ==
-                        before.control_revision and before.control.delivery != .dispatching and
-                        (before.control.schedule != .queued or !Access.pumpAllowed(
+                        before.control_revision and before.control.delivery != .dispatching)
+                    {
+                        if (before.control.schedule != .queued or !Access.pumpAllowed(
                             ctx.prefix.parent_stopped,
                             before.control.cancellation != null,
-                        ))) return error.InvalidArchive;
+                        )) return error.InvalidArchive;
+                        if (before.outer_operation == null and
+                            Execution.trialReplyNeedsCommand(before.control))
+                        {
+                            if (ctx.execution_changed or ctx.guarded_progress or
+                                ctx.actual.delivery != .settled_reply) return error.InvalidArchive;
+                            ctx.expected.schedule = .parked;
+                            return;
+                        }
+                    }
                     if (ctx.item.execution_revision > before.execution_revision) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;
@@ -628,14 +638,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (before.control.trial and ctx.actual.delivery == before.control.delivery and
                         ctx.actual.delivery != .settled_reply and ctx.actual.blocker == null)
                         return error.InvalidArchive;
-                    if (ctx.actual.delivery == .settled_reply and
-                        before.control.delivery == .settled_reply and
-                        before.control.trial and
-                        before.control.policy.continuation == .explicit_only and
-                        before.control.cancellation == null)
-                    {
-                        ctx.expected.schedule = .parked;
-                    } else if (ctx.actual.delivery == before.control.delivery and
+                    if (ctx.actual.delivery == before.control.delivery and
                         ctx.actual.blocker != null)
                     {
                         // A dispatch/interpretation rejection records an actual

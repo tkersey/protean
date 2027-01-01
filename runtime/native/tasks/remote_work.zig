@@ -181,9 +181,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer child.deinit();
             if (try Tasks.workspaceWorkSettled(self, a, child.value, true, false)) return false;
             const Observations = @import("workspace_observations.zig").Operations(Types, Self);
-            if (observed.needsLocalHistory(child.value) and
-                try Observations.inheritedTrialBlocker(self, child.value))
-                observed.rememberLocal(child.value);
+            if (observed.localPrefix(child.value)) |prior| {
+                if (prior.beforeRequest() or
+                    try Observations.inheritedTrialBlocker(self, child.value))
+                    observed.remember(prior);
+            }
             const reference = try wp.reference(a, .work, work_id);
             var predecessor: state.Digest = @splat(0);
             const command = try remoteSettlementCommand(
@@ -284,7 +286,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             switch (seen.delivery orelse return .wait) {
                 .dispatching => return .inspect,
                 .settled_reply => return .pump,
-                .not_sent => return if (seen.blocker == null) .pump else .wait,
+                .not_sent => return if (seen.pending_cancel or seen.blocker == null)
+                    .pump
+                else
+                    .wait,
                 .ready => {},
                 else => return .wait,
             }
@@ -294,7 +299,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (seen.outer) return .pump;
             if (facts.activated())
                 return if (queued and seen.runnable == null) .inspect else .wait;
-            if (seen.blocker != null and !facts.inheritedDiagnostic()) return .wait;
+            if (seen.blocker != null and !seen.pending_cancel and !facts.inheritedDiagnostic())
+                return .wait;
             // Legacy executors cannot condition the pump on delivery. Pause a
             // running queue first so a racing failure remains observable.
             return if (queued and seen.runnable == null) .pause else .pump;

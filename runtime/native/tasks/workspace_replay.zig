@@ -138,6 +138,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
                 preparation: ?struct { seq: u64, revision: u64, attempt: state.Reference } = null,
+                trial_rejection: ?occurrence.Occurrence = null,
                 has_trials: bool = false,
                 fn admitReceipts(validation: *@This()) !void {
                     var operations = try store(validation.service).database.prepare(
@@ -179,8 +180,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             try query.bytes(0),
                         );
                         defer saved.deinit();
+                        const previous_revision = validation.root_history.previous_revision;
+                        if (validation.trial_rejection != null and
+                            (saved.value.revision != previous_revision or
+                                saved.value.workspace_publications.items.len != 1))
+                            return error.InvalidArchive;
                         try validation.event(saved.value);
+                        if (validation.trial_rejection != null) return error.InvalidArchive;
+                        const rejected = saved.value.preparation_rejection orelse continue;
+                        const work = rejected.occurrence.work orelse continue;
+                        const last = validation.prefix.latest.get(work) orelse
+                            return error.InvalidArchive;
+                        if (!last.publication.control.trial) continue;
+                        if (saved.value.revision <= previous_revision) return error.InvalidArchive;
+                        validation.trial_rejection = rejected.occurrence;
                     }
+                    if (validation.trial_rejection != null) return error.InvalidArchive;
                 }
                 fn validateCommand(
                     validation: *@This(),
@@ -640,7 +655,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             break :blk occurrence.captured(before, binding, attempt.id);
                         },
                         .settled_reply => |reply| blk: {
-                            try validation.requireAcquisition(a, before);
+                            if (validation.trial_rejection) |rejected| {
+                                if (before.state != .ready or !std.meta.eql(rejected, after))
+                                    return error.InvalidArchive;
+                                validation.trial_rejection = null;
+                            } else try validation.requireAcquisition(a, before);
                             try validateHistoricalOccurrence(validation.service, a, observed);
                             const dispatched = if (before.state == .ready)
                                 occurrence.dispatch(

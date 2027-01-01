@@ -808,6 +808,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try persist(self, a, value, parent.revision, "controller.trial-reply", .preserve);
             return .progressed;
         }
+        pub fn trialReplyNeedsCommand(control: workspace.ControlObservation) bool {
+            return control.trial and control.delivery == .settled_reply and
+                control.policy.continuation == .explicit_only and control.cancellation == null;
+        }
         fn parkControllerTrialReply(
             self: *Self,
             a: std.mem.Allocator,
@@ -887,9 +891,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.value,
             )) |step| return step;
             if (pending.value.state != .settled_reply) return .idle;
-            if (value.trial != null and
-                value.policy.continuation == .explicit_only and value.cancellation == null)
-                return parkControllerTrialReply(self, a, parent, value);
+            if (trialReplyNeedsCommand(workspace.ControlObservation.from(.{
+                .work = value,
+                .occurrence = pending.value,
+            }))) return parkControllerTrialReply(self, a, parent, value);
             const reply =
                 try store(self).acquiredObject(a, pending.value.state.settled_reply.reply, null);
             defer a.free(reply);
