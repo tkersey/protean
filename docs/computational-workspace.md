@@ -477,6 +477,13 @@ occurrence with the work observation, including before the next evaluator step.
 An explicit trial parks after that host reply; a fresh `advance` or bounded `pump`
 consumes it. Host settlement does not grant an additional evaluator quantum.
 
+Replay checks the permission to start or interpret a trial at the point it
+ran. A worker already dispatched can finish after the parent stops. Each
+prepared dispatch follows its own preparation, and rearming a prepared
+attempt requires the retained evidence that it was never sent. When the guest
+advances, the retired occurrence must record the reply or cancellation it
+actually consumed.
+
 Behavioral succession and controller movement advance one authority lineage.
 Frozen movement excludes activation; preparation excludes a controller move.
 Signed behavioral transitions precede later remote commands through the existing
@@ -660,17 +667,27 @@ park without changing either work revision. When cancellation consumes a
 blocked request, the next cleanup request gets its own first attempt. A
 failure of that new request still requires an explicit retry.
 
-For a queued, ready trial under parent cancellation, a live remote inspection
+For a queued, ready trial with cancellation pending, a live remote inspection
 reports whether the executor still owns the task in `trial_runnable`.
 While the owner can run cleanup, the controller keeps inspecting. After a
-restart or transfer the queue alone cannot run. The controller can send one
-automatic pump for that request under the current cancellation and custody.
-If the executor closes again before scheduling it, a fresh command is needed.
-For an older executor reporting a blocker, a matching cancellation receipt
-must show that the new request already carried the diagnostic at creation.
+restart or transfer the queue alone cannot run. The controller can activate
+the request once under the current parent stop and executor custody. Finishing
+a suspended operation does not spend that opportunity. An explicit requeue
+does not renew it. If the executor closes again before scheduling the request,
+a fresh command is needed.
 
-Each automatic cleanup request names the controller's durable cancellation
-event. A later explicit executor park remains parked until a fresh cancellation
+Older executors can omit the ownership signal. Before activating a queued
+request the controller parks it and inspects again, so a failure that raced
+the park stays visible. It continues inspecting after activation. A signed
+cancellation or pump receipt can show that a new request inherited an earlier
+diagnostic, including across a handoff. If intervening events make it impossible
+to distinguish the inherited diagnostic from another failure, cleanup stays
+incomplete until an explicit retry or reconciliation.
+
+Automatic cancellation commands name the controller's durable cancellation
+event. If the child was cancelled independently and the parent finished
+normally, automatic trial activation uses the parent's terminal execution
+revision. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and
 resumes when an abort or refusal restores local custody. Cancel-mode shutdown
 drains active placement transport within its existing deadline and reports

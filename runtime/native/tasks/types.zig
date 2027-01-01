@@ -356,38 +356,79 @@ pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state
 pub const RemoteWorkState = struct {
     latest: ?contracts.Decoded(@import("../placement.zig").ControlRecord) = null,
     inspection: ?Observation = null,
-    admission: ?Observation = null,
     pending: bool = false,
     retry_pending: ?state.Digest = null,
+    cleanup: ?u64 = null,
+    creation: ?Observation = null,
+    activation: ?u64 = null,
+    pause: ?Observation = null,
+    before_pause: ?Observation = null,
 
-    const Observation = struct {
+    pub const Observation = struct {
         id: state.Digest,
         observed_at: u64,
         execution_revision: u64,
         control_revision: u64,
+
+        pub fn matches(self: @This(), work: @import("../placement.zig").WorkState) bool {
+            return self.execution_revision == work.execution_revision and
+                self.control_revision == work.control_revision;
+        }
     };
 
+    // Across executor generations compare work revisions, never store-local clocks.
     pub fn observe(
         self: *@This(),
         id: state.Digest,
         value: @import("../placement.zig").Control,
-        current: @import("../placement.zig").WorkState,
+        work: @import("../placement.zig").WorkState,
+        current: bool,
+        same_executor: bool,
     ) void {
         if (value.expansion != null) return;
-        // Only an inspection observes live delivery. A mutation records what it admitted.
-        const slot = switch (value.command) {
-            .inspect => &self.inspection,
-            .cancel, .pump => &self.admission,
+        const report: Observation = .{
+            .id = id,
+            .observed_at = work.observed_at,
+            .execution_revision = work.execution_revision,
+            .control_revision = work.control_revision,
+        };
+        if (value.command == .inspect and current) {
+            if (self.inspection) |previous| {
+                const older = if (previous.observed_at > work.observed_at) report else previous;
+                if (previous.control_revision != work.control_revision and
+                    (self.before_pause == null or
+                        self.before_pause.?.observed_at < older.observed_at))
+                    self.before_pause = older;
+                if (previous.observed_at > work.observed_at) return;
+            }
+            self.inspection = report;
+        }
+        const grant = self.cleanup orelse return;
+        const before = switch (value.command) {
+            .cancel => |v| v.expected,
+            .pump => |v| v.expected,
+            .park => |v| v,
             else => return,
         };
-        if (slot.*) |prior| if (prior.observed_at > current.observed_at) return;
-        slot.* = .{
-            .id = id,
-            .observed_at = current.observed_at,
-            .execution_revision = current.execution_revision,
-            .control_revision = current.control_revision,
-        };
+        if (work.control_revision == 0 or
+            before.control_revision != work.control_revision - 1) return;
+        if (work.execution_revision != 0 and
+            before.execution_revision == work.execution_revision - 1)
+        {
+            if (self.creation == null or
+                self.creation.?.execution_revision < work.execution_revision)
+                self.creation = report;
+            return;
+        }
+        if (before.execution_revision != work.execution_revision or
+            !value.parent_stopped or value.cleanup_request != grant) return;
+        if (value.command == .park and work.cancellation != null and
+            (self.pause == null or self.pause.?.control_revision < work.control_revision))
+            self.pause = report;
+        if (value.command == .pump and same_executor)
+            self.activation = @max(self.activation orelse 0, work.execution_revision);
     }
+
     pub fn deinit(self: *@This()) void {
         if (self.latest) |*saved| saved.deinit();
     }

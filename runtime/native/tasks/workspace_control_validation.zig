@@ -457,6 +457,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
+                    // Closing the parent can park a child or race an in-flight worker.
+                    // Only a host step needs permission to run the trial at this cut.
+                    if (before.control.trial and ctx.item.control_revision ==
+                        before.control_revision and before.control.delivery != .dispatching and
+                        (before.control.schedule != .queued or !Access.pumpAllowed(
+                            ctx.prefix.parent_stopped,
+                            before.control.cancellation != null,
+                        ))) return error.InvalidArchive;
                     if (ctx.item.execution_revision > before.execution_revision) {
                         if (ctx.item.control_revision != before.control_revision)
                             return error.InvalidArchive;
@@ -616,13 +624,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.control_revision != before.control_revision or
                         ctx.actual.delivery == null)
                         return error.InvalidArchive;
-                    if (before.control.trial and ctx.actual.delivery == before.control.delivery) {
-                        // A worker completion changes delivery. Only a runnable host
-                        // step can park the same trial reply or record a local failure.
-                        if (before.control.schedule != .queued or
-                            (ctx.actual.delivery != .settled_reply and ctx.actual.blocker == null))
-                            return error.InvalidArchive;
-                    }
+                    if (before.control.trial and ctx.actual.delivery == before.control.delivery and
+                        ctx.actual.delivery != .settled_reply and ctx.actual.blocker == null)
+                        return error.InvalidArchive;
                     if (ctx.actual.delivery == .settled_reply and
                         before.control.delivery == .settled_reply and
                         before.control.trial and

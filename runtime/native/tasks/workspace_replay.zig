@@ -3,6 +3,7 @@ const contracts = @import("protean_contracts");
 const data = @import("horos_data");
 const state = @import("../state.zig");
 const occurrence = @import("../occurrence.zig");
+const storage = @import("../store.zig");
 const registry = @import("../registry.zig");
 const json = @import("../json.zig");
 const workspace = @import("../workspace_state.zig");
@@ -55,11 +56,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Transport = @import("placement_transport.zig").Operations(Types, Self);
         const Records = @import("records.zig").Operations(Types, Self);
         const Recovery = @import("work_recovery.zig").Operations(Types, Self);
+        const Root = @import("root_execution.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Admission = @import("workspace_admission.zig").Operations(Types, Self);
         const Commands = @import("workspace_commands.zig").Operations(Types, Self);
         const ControlValidation =
             @import("workspace_control_validation.zig").Operations(Types, Self);
+        const Execution = @import("workspace_execution.zig").Operations(Types, Self);
         const Observations = @import("workspace_observations.zig").Operations(Types, Self);
         const Observers = @import("workspace_observers.zig").Operations(Types, Self);
         const Realization = @import("workspace_realization.zig").Operations(Types, Self);
@@ -134,6 +137,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 admissions: *std.AutoHashMap(u64, WorkspaceAdmission),
                 replies: *std.AutoHashMap(state.Digest, void),
                 residuals: *std.AutoHashMap(state.Digest, state.ResidualPublication),
+                preparation: ?struct { seq: u64, revision: u64, attempt: state.Reference } = null,
+                has_trials: bool = false,
                 fn admitReceipts(validation: *@This()) !void {
                     var operations = try store(validation.service).database.prepare(
                         "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.rec" ++
@@ -408,6 +413,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     try validation.residualEvents(event_value, command, admission);
                     try validation.readEvent(event_value);
                     try validation.workEvents(event_value, command, admission);
+                    validation.preparation = if (event_value.kind == .preparation) .{
+                        .seq = event_value.seq,
+                        .revision = event_value.revision,
+                        .attempt = event_value.preparation_attempt orelse
+                            return error.InvalidArchive,
+                    } else null;
                     if (Access.stopsParent(event_value.kind))
                         validation.prefix.parent_stopped = true;
                 }
@@ -416,6 +427,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         validation.compiler_reads.count() != 0)
                         return error.InvalidArchive;
                     for (validation.records) |row| {
+                        if (validation.has_trials and row.kind == .attempt)
+                            try validation.checkTrialDispatch(row.id);
                         if (row.kind == .workspace_port_reply and
                             !validation.replies.contains(row.id)) return error.InvalidArchive;
                         if (row.kind == .controller_residual) {
@@ -461,6 +474,33 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             )) return error.InvalidArchive;
                     }
                 }
+                fn checkTrialDispatch(validation: *@This(), id: state.Digest) !void {
+                    const task = validation.parent.id;
+                    if (validation.checked.facts.get(.{
+                        .kind = .dispatch,
+                        .task = task,
+                        .identity = id,
+                    }) == .checked) return;
+                    var arena = std.heap.ArenaAllocator.init(validation.service.allocator);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    var attempt =
+                        try record(validation.service, state.Attempt, a, "attempt", id, task);
+                    defer attempt.deinit();
+                    var pending = try record(
+                        validation.service,
+                        occurrence.Occurrence,
+                        a,
+                        "occurrence",
+                        attempt.value.occurrence,
+                        task,
+                    );
+                    defer pending.deinit();
+                    const work = pending.value.work orelse return;
+                    const latest = validation.prefix.latest.get(work) orelse
+                        return error.InvalidArchive;
+                    if (latest.publication.control.trial) return error.InvalidArchive;
+                }
                 fn observerHeads(validation: *@This()) !void {
                     var active_count: usize = 0;
                     var publications = validation.prefix.latest.iterator();
@@ -494,9 +534,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn trialDelivery(
                     validation: *@This(),
                     item: state.WorkPublication,
-                    seq: u64,
+                    event_value: state.Event,
                 ) !void {
                     if (!item.control.trial) return;
+                    validation.has_trials = true;
                     const prior = validation.prefix.latest.get(item.work);
                     const advanced = prior == null or
                         prior.?.publication.execution_revision != item.execution_revision;
@@ -513,7 +554,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     defer arena.deinit();
                     const a = arena.allocator();
                     const task = validation.parent.id;
-                    var observed = try Access.publishedWork(validation.service, a, task, seq, item);
+                    var observed = try Access.publishedWork(
+                        validation.service,
+                        a,
+                        task,
+                        event_value.seq,
+                        item,
+                    );
                     defer observed.deinit();
                     const after = observed.value.occurrence orelse return error.InvalidArchive;
                     if (advanced) {
@@ -542,14 +589,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     defer initial.deinit();
                     const before = initial.value.occurrence orelse return error.InvalidArchive;
-                    if (!std.meta.eql(initial.value.work.current_occurrence, before.id) or
+                    if (!std.meta.eql(initial.value.work.trial, observed.value.work.trial) or
+                        !std.meta.eql(initial.value.work.current_occurrence, before.id) or
                         !std.meta.eql(observed.value.work.current_occurrence, after.id))
                         return error.InvalidArchive;
                     if (std.meta.activeTag(before.state) == std.meta.activeTag(after.state)) {
                         if (!std.meta.eql(before, after)) return error.InvalidArchive;
                         return;
                     }
-                    try validation.trialTransition(a, initial.value, observed.value);
+                    try validation.trialTransition(a, initial.value, observed.value, event_value);
                 }
 
                 fn trialTransition(
@@ -557,6 +605,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     a: std.mem.Allocator,
                     initial: workspace.WorkObservation,
                     observed: workspace.WorkObservation,
+                    event_value: state.Event,
                 ) !void {
                     const work = initial.work;
                     const before = initial.occurrence.?;
@@ -567,14 +616,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .work = work.id,
                         .request = after.request,
                     };
-                    // A worker may finish after park. Starting a dispatch or interpreting
-                    // its result, however, requires the executor to have runnable work.
-                    if ((before.state == .ready or before.state == .captured) and
-                        work.schedule != .queued) return error.InvalidArchive;
+                    if (after.state != .ready and event_value.kind != .workspace_progress)
+                        return error.InvalidArchive;
                     const expected = switch (after.state) {
                         .ready => occurrence.rearm(before, binding),
                         .dispatching => |attempt| blk: {
-                            try validation.trialDispatch(a, before, attempt.id);
+                            try validation.trialDispatch(a, initial, event_value, attempt.id);
                             break :blk occurrence.dispatch(
                                 before,
                                 binding,
@@ -583,7 +630,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 work.cancellation_applied,
                             );
                         },
-                        .not_sent => |attempt| occurrence.notSent(before, binding, attempt.id),
+                        .not_sent => |attempt| blk: {
+                            try validation.requireNonTransmission(a, before, attempt.id);
+                            break :blk occurrence.notSent(before, binding, attempt.id);
+                        },
                         .unknown => |attempt| occurrence.unknown(before, binding, attempt.id),
                         .captured => |attempt| blk: {
                             try validation.requireAcquisition(a, after);
@@ -627,17 +677,52 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 fn trialDispatch(
                     validation: *@This(),
                     a: std.mem.Allocator,
-                    pending: occurrence.Occurrence,
+                    initial: workspace.WorkObservation,
+                    event_value: state.Event,
                     id: state.Digest,
                 ) !void {
+                    const pending = initial.occurrence.?;
+                    const self = validation.service;
                     var saved = try Occurrences.boundAttempt(
-                        validation.service,
+                        self,
                         a,
                         validation.records,
                         pending,
                         id,
                     );
                     defer saved.deinit();
+                    const request_bytes = try store(self).object(a, pending.request_object, null);
+                    var request =
+                        try data.invocation.decode(data.invocation.Request, a, request_bytes);
+                    defer request.deinit();
+                    if (try Execution.controllerTrialDecision(
+                        self,
+                        a,
+                        initial.work,
+                        request.value,
+                    ) != .live) return error.InvalidArchive;
+                    const handler = try self.handlers.resolve(
+                        request.value,
+                        try Root.occurrenceImage(self, a, validation.parent, pending),
+                    );
+                    const attempt = saved.value;
+                    if (attempt.operation != .environment or !attempt.inference or
+                        !same(attempt.capability.bytes, handler.declaration.identity) or
+                        (handler.declaration.capture != null) != (attempt.prepared != null) or
+                        (attempt.prepared != null) != (attempt.preparation_cut != null))
+                        return error.InvalidArchive;
+                    // A prepared worker and its dispatch are published in one transaction.
+                    if (attempt.preparation_cut) |cut| {
+                        const prior = validation.preparation orelse return error.InvalidArchive;
+                        if (event_value.seq < 2 or cut != event_value.seq - 2 or
+                            prior.seq != event_value.seq - 1 or
+                            prior.revision != event_value.revision)
+                            return error.InvalidArchive;
+                        const bytes = try contracts.encodeOwned(state.Attempt, a, attempt);
+                        if (prior.attempt.bytes != bytes.len or
+                            !std.meta.eql(prior.attempt.digest, storage.digest(bytes)))
+                            return error.InvalidArchive;
+                    }
                     const checked = validation.checked;
                     const entry = try checked.facts.getOrPut(checked.allocator, .{
                         .kind = .dispatch,
@@ -646,6 +731,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     });
                     if (entry.found_existing) return error.InvalidArchive;
                     entry.value_ptr.* = .checked;
+                }
+
+                fn requireNonTransmission(
+                    validation: *@This(),
+                    a: std.mem.Allocator,
+                    pending: occurrence.Occurrence,
+                    id: state.Digest,
+                ) !void {
+                    var attempt = try Occurrences.boundAttempt(
+                        validation.service,
+                        a,
+                        validation.records,
+                        pending,
+                        id,
+                    );
+                    defer attempt.deinit();
+                    const prepared = attempt.value.prepared orelse return;
+                    try requireArchiveRecord(validation.records, .capture, id);
+                    var raw = try record(
+                        validation.service,
+                        state.Capture,
+                        a,
+                        "capture",
+                        id,
+                        pending.task,
+                    );
+                    defer raw.deinit();
+                    if (!std.meta.eql(raw.value, state.Capture{
+                        .task = pending.task,
+                        .occurrence = pending.id,
+                        .attempt = id,
+                        .request = prepared,
+                        .response = null,
+                        .disposition = .definitely_not_sent,
+                    })) return error.InvalidArchive;
                 }
 
                 fn workEvent(
@@ -657,7 +777,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     try requireArchiveRecord(validation.records, .workspace_work, item.work);
                     try validation.prefix.validateOuterCursor(item);
-                    try validation.trialDelivery(item, event_value.seq);
+                    try validation.trialDelivery(item, event_value);
                     if (validation.prefix.latest.get(item.work)) |prior| {
                         if (prior.seq >= event_value.seq) return error.InvalidArchive;
                         inline for (.{ "execution_revision", "control_revision" }) |field| {

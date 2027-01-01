@@ -635,7 +635,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return error.ObservationUnavailable;
         }
-        pub fn controllerTrialReply(
+        fn controllerTrialReply(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
@@ -693,7 +693,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return controllerTrialResponse(self, a, trial.value, request);
         }
-        pub fn controllerTrialAllowsLive(
+        fn controllerTrialAllowsLive(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
@@ -719,6 +719,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return trial.value.selection == .synthetic and
                 trial.value.selection.synthetic.live_inference;
         }
+        pub fn controllerTrialDecision(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            request: data.invocation.Request,
+        ) !union(enum) { reply: []u8, live, unavailable, rejected: anyerror } {
+            const payload = controllerTrialReply(self, a, work, request) catch |err| {
+                if (err != error.ObservationUnavailable) return .{ .rejected = err };
+                if (try controllerTrialAllowsLive(self, a, work, request)) return .live;
+                return .unavailable;
+            };
+            return .{ .reply = payload };
+        }
         fn settleControllerTrial(
             self: *Self,
             a: std.mem.Allocator,
@@ -730,13 +743,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(request_bytes);
             var request = try data.invocation.decode(data.invocation.Request, a, request_bytes);
             defer request.deinit();
-            const payload = controllerTrialReply(self, a, work, request.value) catch |err| {
-                if (err == error.ObservationUnavailable) {
-                    if (try controllerTrialAllowsLive(self, a, work, request.value))
-                        return dispatch(self, a, parent, pending);
-                    return blockedOccurrence(self, a, parent, pending, .unavailable_environment);
-                }
-                return blockControllerRequest(self, a, parent, pending, err);
+            const payload = switch (try controllerTrialDecision(self, a, work, request.value)) {
+                .live => return dispatch(self, a, parent, pending),
+                .unavailable => return blockedOccurrence(
+                    self,
+                    a,
+                    parent,
+                    pending,
+                    .unavailable_environment,
+                ),
+                .rejected => |err| return blockControllerRequest(self, a, parent, pending, err),
+                .reply => |reply| reply,
             };
             defer a.free(payload);
             var schema = try data.schema.decode(a, request.value.binding.resume_schema);
@@ -900,9 +917,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             var parent = try self.task(a, task_id);
             defer parent.deinit();
-            if ((parent.value.cancellation != null or parent.value.terminal()) and
-                saved.value.cancellation == null)
-            {
+            if (!Access.pumpAllowed(
+                workspaceParentStopped(self, parent.value),
+                saved.value.cancellation != null,
+            )) {
                 try parkWorkspaceOnClose(self, a, task_id, work_id);
                 subjectRemove(self, subject);
                 return .progressed;
@@ -1314,21 +1332,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var pending =
                     try record(self, occurrence.Occurrence, a, "occurrence", id, work.task);
                 defer pending.deinit();
-                return try occurrence.consumed(
-                    pending.value,
-                    .{
-                        .id = id,
-                        .task = work.task,
-                        .work = work.id,
-                        .request = pending.value.request,
-                    },
-                    if (control == .cancel) .cancel else .{
-                        .reply = storage.digest(control.reply),
-                    },
-                    work.cancellation != null,
-                );
+                return try consumeWorkspaceOccurrence(work, pending.value, control);
             };
             return null;
+        }
+        pub fn consumeWorkspaceOccurrence(
+            work: workspace.Work,
+            pending: occurrence.Occurrence,
+            control: data.invocation.Control,
+        ) occurrence.Error!occurrence.Occurrence {
+            return occurrence.consumed(
+                pending,
+                .{
+                    .id = work.current_occurrence orelse return error.StaleOccurrence,
+                    .task = work.task,
+                    .work = work.id,
+                    .request = pending.request,
+                },
+                switch (control) {
+                    .cancel => .cancel,
+                    .reply => |reply| .{ .reply = storage.digest(reply) },
+                    else => return error.InvalidControl,
+                },
+                work.cancellation != null,
+            );
         }
         pub fn workspaceAdvance(
             self: *Self,

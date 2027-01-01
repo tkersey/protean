@@ -32,6 +32,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
+        const Execution = @import("workspace_execution.zig").Operations(Types, Self);
+        const Records = @import("records.zig").Operations(Types, Self);
         pub fn validateWorkspaceGuestWork(
             self: *Self,
             task_id: state.TaskId,
@@ -201,6 +203,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 ctx.control = ctx.frozen_control.?.value;
                                 ctx.quantum = guard.guest_quantum;
                             };
+                    if (before.execution_revision != ctx.item.execution_revision and
+                        before.control.trial and before.control.delivery != null)
+                        try ctx.trialRetirement(initial.value);
+                }
+
+                fn trialRetirement(ctx: *@This(), initial: workspace.WorkObservation) !void {
+                    const pending = initial.occurrence orelse return error.InvalidArchive;
+                    var work = initial.work;
+                    work.cancellation = ctx.item.control.cancellation;
+                    const consumed = Execution.consumeWorkspaceOccurrence(
+                        work,
+                        pending,
+                        ctx.control,
+                    ) catch return error.InvalidArchive;
+                    var retired = try Records.record(
+                        ctx.self,
+                        occurrence.Occurrence,
+                        ctx.a,
+                        "occurrence",
+                        pending.id,
+                        ctx.task_id,
+                    );
+                    defer retired.deinit();
+                    if (!std.meta.eql(consumed, retired.value)) return error.InvalidArchive;
                 }
 
                 fn replay(ctx: *@This(), prepared: *kosmos.Prepared, fact_key: state.Digest) !void {

@@ -21,8 +21,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const allowed = Lifecycle.allowed;
         const controllerInternal = Context.controllerInternal;
         const controllerStoredReply = ControllerProtocol.controllerStoredReply;
-        const controllerTrialAllowsLive = Execution.controllerTrialAllowsLive;
-        const controllerTrialReply = Execution.controllerTrialReply;
         const messageDigest = messages_ops.messageDigest;
         const occurrenceImage = Root.occurrenceImage;
         const operationKey = Records.operationKey;
@@ -1097,60 +1095,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     }
                 }
                 fn trial(evidence: *@This()) !enum { other, synthetic, live } {
-                    if (evidence.saved.work) |work_id| {
-                        var child = try workspaceWork(
-                            evidence.proof.service,
-                            evidence.temporary,
-                            evidence.proof.value.id,
-                            work_id,
-                        );
-                        defer child.deinit();
-                        if (child.value.trial != null) {
-                            if (controllerTrialReply(
-                                evidence.proof.service,
-                                evidence.temporary,
-                                child.value,
-                                evidence.request,
-                            )) |expected| {
-                                const acquired = switch (evidence.saved.state) {
-                                    .settled_reply => |reply| reply,
-                                    .admitted => |admitted| if (admitted ==
-                                        .reply) admitted.reply else return error.InvalidArchive,
-                                    else => return error.InvalidArchive,
-                                };
-                                if (acquired.answer != null or !std.meta.eql(
-                                    acquired.attempt,
-                                    evidence.saved.id,
-                                )) return error.InvalidArchive;
-                                var reply = try data.invocation.decode(
-                                    data.invocation.Result,
-                                    evidence.temporary,
-                                    try store(evidence.proof.service).acquiredObject(
-                                        evidence.temporary,
-                                        acquired.reply,
-                                        null,
-                                    ),
-                                );
-                                defer reply.deinit();
-                                if (!std.meta.eql(
-                                    reply.value.request_identity,
-                                    evidence.saved.request,
-                                ) or !same(reply.value.value, expected))
-                                    return error.InvalidArchive;
-                                return .synthetic;
-                            } else |err| {
-                                if (err != error.ObservationUnavailable or
-                                    !try controllerTrialAllowsLive(
-                                        evidence.proof.service,
-                                        evidence.temporary,
-                                        child.value,
-                                        evidence.request,
-                                    )) return error.InvalidArchive;
-                                return .live;
-                            }
-                        }
-                    }
-                    return .other;
+                    const work_id = evidence.saved.work orelse return .other;
+                    const self = evidence.proof.service;
+                    const a = evidence.temporary;
+                    var child = try workspaceWork(self, a, evidence.proof.value.id, work_id);
+                    defer child.deinit();
+                    if (child.value.trial == null) return .other;
+                    const expected = switch (try Execution.controllerTrialDecision(
+                        self,
+                        a,
+                        child.value,
+                        evidence.request,
+                    )) {
+                        .live => return .live,
+                        .reply => |payload| payload,
+                        .unavailable, .rejected => return error.InvalidArchive,
+                    };
+                    const acquired = switch (evidence.saved.state) {
+                        .settled_reply => |reply| reply,
+                        .admitted => |admitted| if (admitted ==
+                            .reply) admitted.reply else return error.InvalidArchive,
+                        else => return error.InvalidArchive,
+                    };
+                    if (acquired.answer != null or !std.meta.eql(
+                        acquired.attempt,
+                        evidence.saved.id,
+                    )) return error.InvalidArchive;
+                    var reply = try data.invocation.decode(
+                        data.invocation.Result,
+                        a,
+                        try store(self).acquiredObject(a, acquired.reply, null),
+                    );
+                    defer reply.deinit();
+                    if (!std.meta.eql(reply.value.request_identity, evidence.saved.request) or
+                        !same(reply.value.value, expected)) return error.InvalidArchive;
+                    return .synthetic;
                 }
                 fn internal(evidence: *@This()) !void {
                     if (evidence.saved.residual != null) return error.InvalidArchive;

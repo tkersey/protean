@@ -14475,7 +14475,47 @@ const PlacedTrial = struct {
     source: []const u8,
     held: bool,
     unsent: ?enum { answerable, unanswered, queued },
+    independent: bool,
     pumps: u32 = 0,
+
+    fn startCleanup(self: PlacedTrial, host: anytype, a: std.mem.Allocator, task: [16]u8) !void {
+        if (!self.independent) {
+            _ = try host.requestCancel(a, "stop-parent", task, "stop trial");
+            return;
+        }
+        var child = try host.workspaceWork(a, task, self.id);
+        defer child.deinit();
+        _ = try host.placementControl(a, "stop-trial", task, .{ .cancel = .{
+            .expected = .{
+                .work = try workspaceRef(a, .work, self.id),
+                .execution_revision = child.value.execution_revision,
+                .control_revision = child.value.control_revision,
+            },
+            .reason = .{ .bytes = "stop trial" },
+        } });
+    }
+
+    fn applyReport(
+        self: PlacedTrial,
+        host: anytype,
+        a: std.mem.Allocator,
+        command: native.placement.Control,
+        report: native.placement.Signed(native.placement.Report),
+    ) !void {
+        const task = command.subject.task;
+        try host.placementApplyReport(a, task, native.placement.controlId(command), report);
+        if (!self.independent) return;
+        if (command.command == .pump) {
+            var parent = try host.task(a, task);
+            defer parent.deinit();
+            const revision: ?u64 = parent.value.execution_revision;
+            try std.testing.expectEqual(revision, command.cleanup_request);
+        } else try std.testing.expect(command.cleanup_request == null);
+        try std.testing.expectEqual(command.command != .cancel, command.parent_stopped);
+        if (command.command == .cancel) try finishTrialParent(host, a, task);
+        if (report.value.work_state.?.outcome == .cancelled)
+            try std.testing.expect(!try host.shutdownIncomplete(a));
+    }
 
     fn stopped(self: PlacedTrial, finished: bool, last: native.placement.WorkState) !bool {
         if (self.unsent != null) try std.testing.expectEqual(1, self.pumps);
@@ -14502,7 +14542,7 @@ fn placeCapturedTrial(owner: anytype, task: [16]u8, program: contracts.workspace
     const unsent: @FieldType(PlacedTrial, "unsent") = switch (owner.scenario.*) {
         .trial_placed_unsent => .answerable,
         .trial_placed_unanswered => .unanswered,
-        .trial_placed_queued => .queued,
+        .trial_placed_queued, .trial_placed_independent => .queued,
         else => null,
     };
     const cleanup = unsent != .unanswered;
@@ -14513,6 +14553,8 @@ fn placeCapturedTrial(owner: anytype, task: [16]u8, program: contracts.workspace
         try dispatchExplicitTrial(service, a, task, id, .not_sent)
     else
         try captureExplicitTrial(service, a, task, id);
+    if (unsent == .answerable)
+        try rejectMissingNonTransmission(service, a, task, capture.attempt);
     var parent = try service.task(a, task);
     defer parent.deinit();
     try std.testing.expectEqual(1, parent.value.inference_attempts);
@@ -14528,11 +14570,29 @@ fn placeCapturedTrial(owner: anytype, task: [16]u8, program: contracts.workspace
             .source = ns.path.*,
             .held = owner.scenario.* == .trial_placed_held,
             .unsent = unsent,
+            .independent = owner.scenario.* == .trial_placed_independent,
         },
         ns.destination_identity.*.?,
         owner.service_open,
         ns.namespace_open,
     );
+}
+
+fn rejectMissingNonTransmission(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    attempt: [32]u8,
+) !void {
+    try service.validateWorkspace(a, task);
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    try store.database.run("DELETE FROM records WHERE kind='capture' AND id=? AND task=?", &.{
+        .{ .blob = &attempt },
+        .{ .blob = &task },
+    });
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, task));
 }
 
 fn reconstructionModelMove(
@@ -14667,11 +14727,13 @@ pub const ReconstructionCase = enum {
     trial_placed_unsent,
     trial_placed_unanswered,
     trial_placed_queued,
+    trial_placed_independent,
 
     fn placedTrial(self: ReconstructionCase) bool {
         return switch (self) {
             .trial_placed, .trial_placed_held => true,
-            .trial_placed_unsent, .trial_placed_unanswered, .trial_placed_queued => true,
+            .trial_placed_unsent, .trial_placed_unanswered => true,
+            .trial_placed_queued, .trial_placed_independent => true,
             else => false,
         };
     }
@@ -14689,6 +14751,10 @@ test "WORK-C03 placed trial cancellation gives a new snapshot one automatic pump
 
 test "WORK-C03 placed trial reopens before a queued snapshot can run" {
     try reconstructionContinuity(null, .trial_placed_queued);
+}
+
+test "WORK-C03 placed trial cancelled independently gets one pump after parent completion" {
+    try reconstructionContinuity(null, .trial_placed_independent);
 }
 
 test "WORK-C03 explicit trial retries captured inference" {
@@ -16804,8 +16870,8 @@ fn drivePlacedTrial(
         } else {
             if (turn == 1) {
                 try host.placementApplyDecision(a, subject, decision);
-                _ = try host.requestCancel(a, "stop-parent", task, "stop trial");
-            } else try host.placementApplyReport(a, task, p.controlId(command.value), report);
+                try trial.startCleanup(&host, a, task);
+            } else try trial.applyReport(&host, a, command.value, report);
             command = try nextTrialCleanup(&host, a, task) orelse {
                 try std.testing.expect(cancelled);
                 if (try trial.stopped(finished, report.value.work_state.?)) return;
@@ -16818,6 +16884,30 @@ fn drivePlacedTrial(
         }
     }
     return error.TrialCleanupDidNotStop;
+}
+
+fn finishTrialParent(host: anytype, a: std.mem.Allocator, task: [16]u8) !void {
+    var paused = try host.task(a, task);
+    defer paused.deinit();
+    _ = try host.resumeTask(a, "finish-parent", task, paused.value.revision);
+    errdefer if (host.work) |work| support.expectCleanup(host.notSent(a, work));
+    const reply = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
+    for (0..128) |_| {
+        var parent = try host.task(a, task);
+        defer parent.deinit();
+        if (parent.value.terminal()) {
+            try std.testing.expectEqual(.completed, parent.value.outcome_kind);
+            try std.testing.expect(parent.value.cancellation == null);
+            try std.testing.expect(try host.shutdownIncomplete(a));
+            return;
+        }
+        const next = try host.pump(a);
+        if (next != .work) continue;
+        try std.testing.expect(next.work.subject_work == null);
+        try std.testing.expect(next.work.subject_residual == null);
+        try host.acquire(a, next.work, if (next.work.entry.declaration.inference) reply else &.{});
+    }
+    return error.TrialParentDidNotComplete;
 }
 
 fn challengeTrialHold(

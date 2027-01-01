@@ -110,8 +110,8 @@ pub const Control = struct {
         reference: contracts.workspace.Ref,
         page: contracts.workspace.Page,
     } = null,
-    /// The controller's durable cancellation event revision. It orders repeated
-    /// cleanup requests without comparing clocks across namespaces.
+    /// Automatic cleanup names the controller's cancellation event revision or,
+    /// for closing work after normal termination, its terminal execution revision.
     cleanup_request: ?u64 = null,
     parent_stopped: bool = false,
 };

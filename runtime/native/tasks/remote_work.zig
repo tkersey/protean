@@ -53,7 +53,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             work_id: state.Digest,
         ) !RemoteWorkState {
-            var result: RemoteWorkState = .{};
+            return scanRemoteWork(self, a, task_id, work_id, null);
+        }
+        fn scanRemoteWork(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            work_id: state.Digest,
+            cleanup: ?u64,
+        ) !RemoteWorkState {
+            var result: RemoteWorkState = .{ .cleanup = cleanup };
             errdefer result.deinit();
             var custody =
                 try @import("../placement_journal.zig").custody(store(self), a, .{
@@ -104,29 +113,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, p.ControlRecord, a, "placement_control", id, task_id);
             errdefer saved.deinit();
             const control = saved.value.control.value;
-            if (!std.meta.eql(control.subject.work, work_id) or !std.meta.eql(
-                control.controller,
-                controller_custody.owner,
-            ) or control.controller_epoch != controller_custody.epoch) {
+            if (!std.meta.eql(control.subject.work, work_id)) {
                 saved.deinit();
                 return;
             }
+            const local = std.meta.eql(control.controller, controller_custody.owner) and
+                control.controller_epoch == controller_custody.epoch;
             if (saved.value.report) |report| {
-                if (!std.meta.eql(report.value.executor, custody.owner) or
-                    report.value.custody_epoch != custody.epoch)
+                const same_executor = std.meta.eql(report.value.executor, custody.owner) and
+                    report.value.custody_epoch == custody.epoch;
+                const current = local and same_executor;
+                if (!current and (result.cleanup == null or
+                    (control.command != .pump and control.command != .cancel and
+                        control.command != .park) or
+                    (!local and !try retainsController(self, a, control))))
                 {
                     saved.deinit();
                     return;
                 }
                 if (report.value.work_state) |observed| {
                     try p.matchReport(a, control, saved.value.route.items, report);
-                    if (!std.meta.eql(report.value.control, try p.digest(p.Control, a, control)) or
-                        report.value.custody_epoch != custody.epoch)
-                    {
-                        return error.InvalidRemoteCommand;
-                    }
                     if (report.value.reply.disposition == .observed)
-                        result.observe(id, control, observed);
+                        result.observe(id, control, observed, current, same_executor);
+                    if (!current) {
+                        saved.deinit();
+                        return;
+                    }
                     if (result.latest == null or
                         observed.observed_at >=
                             result.latest.?.value.report.?.value.work_state.?.observed_at)
@@ -136,7 +148,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return;
                     }
                 }
-            } else {
+            } else if (local) {
                 result.pending = true;
                 if (saved.value.last_error == null) result.retry_pending = saved.value.id;
             }
@@ -151,7 +163,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const cancellation_revision: ?u64 =
                 if (parent.cancellation !=
                 null) try parentCancellationRevision(self, a, parent.id) else null;
-            var observed = try remoteWorkState(self, a, parent.id, work_id);
+            var observed = try scanRemoteWork(
+                self,
+                a,
+                parent.id,
+                work_id,
+                cancellation_revision orelse parent.execution_revision,
+            );
             defer observed.deinit();
             if (observed.pending) {
                 if (observed.retry_pending) |id| {
@@ -175,12 +193,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observed,
                 &predecessor,
             ) orelse return false;
+            const closing_trial = child.value.trial != null and
+                (command == .pump or command == .park) and
+                observed.latest.?.value.report.?.value.work_state.?.cancellation != null;
             return publishRemoteSettlement(
                 self,
                 a,
                 parent,
                 work_id,
-                cancellation_revision,
+                if (closing_trial) observed.cleanup else cancellation_revision,
                 predecessor,
                 command,
             );
@@ -210,7 +231,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // A signed rejection at unchanged revisions needs operator
             // reconciliation; do not generate an unbounded retry stream.
             if (report.value.reply.disposition == .rejected and
-                saved.value.control.value.cleanup_request == cancellation_revision)
+                (saved.value.control.value.cleanup_request == cancellation_revision or
+                    saved.value.control.value.cleanup_request == observed.cleanup))
             {
                 const prior = switch (saved.value.control.value.command) {
                     .cancel => |v| v.expected,
@@ -225,15 +247,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         return null;
             }
             if (current.observer_active) return .{ .stop_observing = expected };
+            const paused = if (observed.pause) |pinned| pinned.matches(current) else false;
+            const parked = current.explicitly_parked and !paused;
             if (cancellation_revision) |revision| {
                 const acknowledged =
                     try remoteCancellationAcknowledged(self, a, parent.id, child.id, revision);
-                if (acknowledged and current.explicitly_parked) return null;
+                if (acknowledged and parked) return null;
                 if (current.cancellation == null or !acknowledged) return .{ .cancel = .{
                     .expected = expected,
                     .reason = parent.cancellation.?,
                 } };
-            } else if (current.explicitly_parked) {
+            } else if (parked) {
                 if (current.parkSettled()) return null;
             } else if (current.cancellation == null) return .{ .park = expected };
 
@@ -241,23 +265,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // an inspection at the current revisions can authorize a trial pump.
             if (current.outcome == .requested and child.trial != null) {
                 const seen = observed.inspection orelse return inspect;
-                if (seen.execution_revision != current.execution_revision or
-                    seen.control_revision != current.control_revision) return inspect;
-                switch (try trialSettlement(self, a, observed, cancellation_revision)) {
+                if (!seen.matches(current)) return inspect;
+                switch (try trialSettlement(self, a, observed, paused)) {
                     .inspect => return inspect,
                     .wait => return null,
-                    .pump => if (current.explicitly_parked) return null,
+                    .pause => return .{ .park = expected },
+                    .pump => if (parked) return null,
                 }
             }
-            if (current.explicitly_parked) return inspect;
+            if (parked) return inspect;
             return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
         }
         fn trialSettlement(
             self: *Self,
             a: std.mem.Allocator,
             facts: RemoteWorkState,
-            cancellation_revision: ?u64,
-        ) !enum { inspect, wait, pump } {
+            paused: bool,
+        ) !enum { inspect, wait, pause, pump } {
             const p = @import("../placement.zig");
             const latest = facts.latest.?.value;
             const inspection = facts.inspection.?.id;
@@ -286,78 +310,98 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.mem.eql(u8, tag, "ready")) return .wait;
             const schedule = json.get(observed.value, "schedule") orelse return .wait;
             const parked = std.mem.eql(u8, try json.text(schedule), "parked");
-            if (parked and !blocked) return .pump;
-            if (!parked) {
-                if (!std.mem.eql(u8, try json.text(schedule), "queued")) return .wait;
-                if (json.get(observed.value, "trial_runnable")) |active| {
-                    if (active == .bool and active.bool) return .inspect;
-                }
-            }
-            const revision = cancellation_revision orelse return .wait;
-            return if (try activateTrial(self, a, facts, observed.value, revision, blocked))
-                .pump
-            else
-                .wait;
+            if (!parked and !std.mem.eql(u8, try json.text(schedule), "queued")) return .wait;
+            const runnable = json.get(observed.value, "trial_runnable");
+            if (!parked and runnable != null and runnable.? == .bool and runnable.?.bool)
+                return .inspect;
+
+            // A suspended pump still owes the prior operation. Only a pump that
+            // reached the queue at this guest cut could spend its activation.
+            const cut = json.get(observed.value, "available_cut") orelse return .wait;
+            if (std.mem.eql(u8, try json.text(cut), "outer_execution")) return .pump;
+            if (facts.activation == facts.inspection.?.execution_revision)
+                return if (!parked and runnable == null) .inspect else .wait;
+            if (blocked and !try inheritedDiagnostic(self, a, facts, observed.value, paused))
+                return .wait;
+            // Legacy executors may still be running and cannot condition a pump
+            // on delivery. Park first so a racing failure remains observable.
+            return if (!parked and runnable == null) .pause else .pump;
         }
-        fn activateTrial(
+        fn inheritedDiagnostic(
             self: *Self,
             a: std.mem.Allocator,
             facts: RemoteWorkState,
             live: json.Value,
-            revision: u64,
-            blocked: bool,
+            paused: bool,
         ) !bool {
+            const created = facts.creation orelse return false;
             const seen = facts.inspection.?;
-            const prior = facts.admission orelse return !blocked;
-            if (prior.execution_revision != seen.execution_revision or
-                prior.control_revision != seen.control_revision) return !blocked;
+            if (created.execution_revision != seen.execution_revision or
+                created.control_revision != seen.control_revision -| @as(u64, @intFromBool(paused)))
+                return false;
+            const task_id = facts.latest.?.value.task;
+            var frozen = try controlObservation(self, a, task_id, created.id);
+            defer frozen.deinit();
+            for ([_][]const u8{ "occurrence", "delivery", "blocker" }) |key| {
+                const old = json.get(frozen.value, key) orelse return false;
+                const current = json.get(live, key) orelse return false;
+                if (!std.mem.eql(u8, try json.text(old), try json.text(current))) return false;
+            }
+            const schedule = try json.text(json.get(frozen.value, "schedule") orelse return false);
+            if (!paused) return std.mem.eql(u8, schedule, try json.text(
+                json.get(live, "schedule") orelse return false,
+            ));
+            if (!std.mem.eql(u8, schedule, "queued")) return false;
+
+            // The old peer can park a second time after failing with exactly the
+            // inherited diagnostic. Only adjacent publications exclude that race.
+            const prior = facts.before_pause orelse return false;
+            if (prior.execution_revision != created.execution_revision or
+                prior.control_revision != created.control_revision) return false;
+            var previous = try controlObservation(self, a, task_id, prior.id);
+            defer previous.deinit();
+            const before = json.get(previous.value, "schedule") orelse return false;
+            if (!std.mem.eql(u8, try json.text(before), "queued")) return false;
+            var stopped = try controlObservation(self, a, task_id, facts.pause.?.id);
+            defer stopped.deinit();
+            return try eventWatermark(stopped.value) -| try eventWatermark(previous.value) == 1;
+        }
+
+        fn eventWatermark(observation: json.Value) !u64 {
+            const event = json.get(observation, "event_watermark") orelse return error.CorruptState;
+            if (event != .number_string) return error.CorruptState;
+            return json.numberInteger(u64, event.number_string);
+        }
+        fn controlObservation(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            id: state.Digest,
+        ) !std.json.Parsed(json.Value) {
             var saved = try record(
                 self,
                 @import("../placement.zig").ControlRecord,
                 a,
                 "placement_control",
-                prior.id,
-                facts.latest.?.value.task,
+                id,
+                task_id,
             );
             defer saved.deinit();
-            const control = saved.value.control.value;
-            // A pump can itself create the next request. Only count one that
-            // admitted this request under this cancellation and custody.
-            if (!blocked) {
-                if (control.command != .pump or control.cleanup_request != revision) return true;
-                const expected = control.command.pump.expected;
-                return expected.execution_revision != seen.execution_revision or
-                    seen.control_revision == 0 or
-                    expected.control_revision != seen.control_revision - 1;
-            }
-
-            // Older executors carried a diagnostic into a new request. Only
-            // the actual cancellation receipt can show it was there before any pump.
-            if (control.command != .cancel) return false;
-            const before = control.command.cancel.expected;
-            if (seen.execution_revision == 0 or seen.control_revision == 0 or
-                before.execution_revision != seen.execution_revision - 1 or
-                before.control_revision != seen.control_revision - 1) return false;
             const reply = saved.value.report.?.value.reply.observation_json.bytes;
-            var frozen = try json.parseAsset(a, reply, reply.len);
-            defer frozen.deinit();
-            for ([_][]const u8{ "occurrence", "delivery", "schedule", "blocker" }) |key| {
-                const old = json.get(frozen.value, key) orelse return false;
-                const current = json.get(live, key) orelse return false;
-                if (!std.mem.eql(u8, try json.text(old), try json.text(current))) return false;
-            }
-            return true;
+            return json.parseAsset(a, reply, reply.len);
         }
         fn publishRemoteSettlement(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
             work_id: state.Digest,
-            cancellation_revision: ?u64,
+            cleanup_request: ?u64,
             predecessor: state.Digest,
             command: wc.Work,
         ) !bool {
             const p = @import("../placement.zig");
+            const cancellation_revision =
+                if (parent.cancellation != null) cleanup_request else null;
             const identity = if (cancellation_revision) |revision|
                 try operation(struct {
                     work: state.Digest,
@@ -394,7 +438,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
                 null,
                 true,
-                cancellation_revision,
+                cleanup_request,
             ) catch |err| switch (err) {
                 error.CustodyNotRemote, error.UnsupportedCapability, error.Denied => return false,
                 else => return err,
