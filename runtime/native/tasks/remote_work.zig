@@ -1,5 +1,6 @@
 const std = @import("std");
 const contracts = @import("protean_contracts");
+const json = @import("../json.zig");
 const state = @import("../state.zig");
 const workspace = @import("../workspace_state.zig");
 const wp = @import("../workspace_projection.zig");
@@ -161,9 +162,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             if (try retainedWorkspaceDisposed(self, a, parent.id, work_id)) return false;
             const reference = try wp.reference(a, .work, work_id);
-            var command: wc.Work = .{ .inspect = .{ .work = reference } };
             var predecessor: state.Digest = @splat(0);
-            command = try remoteSettlementCommand(
+            const command = try remoteSettlementCommand(
                 self,
                 a,
                 parent,
@@ -194,53 +194,72 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             predecessor: *state.Digest,
         ) !?wc.Work {
             const p = @import("../placement.zig");
-            var command: wc.Work = .{ .inspect = .{ .work = reference } };
-            if (observed.latest) |saved| {
-                const report = saved.value.report.?;
-                const current = report.value.work_state.?;
-                if (remoteDisposed(current)) return null;
-                predecessor.* = try p.digest(p.Report, a, report.value);
-                const expected: wc.Expected = .{
-                    .work = reference,
-                    .execution_revision = current.execution_revision,
-                    .control_revision = current.control_revision,
+            const inspect: wc.Work = .{ .inspect = .{ .work = reference } };
+            const saved = observed.latest orelse return inspect;
+            const report = saved.value.report.?;
+            const current = report.value.work_state.?;
+            if (remoteDisposed(current)) return null;
+            predecessor.* = try p.digest(p.Report, a, report.value);
+            const expected: wc.Expected = .{
+                .work = reference,
+                .execution_revision = current.execution_revision,
+                .control_revision = current.control_revision,
+            };
+            // A signed rejection at unchanged revisions needs operator
+            // reconciliation; do not generate an unbounded retry stream.
+            if (report.value.reply.disposition == .rejected and
+                saved.value.control.value.cleanup_request == cancellation_revision)
+            {
+                const prior = switch (saved.value.control.value.command) {
+                    .cancel => |v| v.expected,
+                    .pump => |v| v.expected,
+                    .park, .stop_observing => |v| v,
+                    else => null,
                 };
-                // A signed rejection at unchanged revisions needs operator
-                // reconciliation; do not generate an unbounded retry stream.
-                if (report.value.reply.disposition == .rejected and
-                    saved.value.control.value.cleanup_request == cancellation_revision)
-                {
-                    const prior = switch (saved.value.control.value.command) {
-                        .cancel => |v| v.expected,
-                        .pump => |v| v.expected,
-                        .park, .stop_observing => |v| v,
-                        else => null,
-                    };
-                    if (prior == null) return null;
-                    if (prior) |revision|
-                        if (revision.execution_revision == expected.execution_revision and
-                            revision.control_revision == expected.control_revision)
-                            return null;
-                }
-                if (current.observer_active) {
-                    command = .{ .stop_observing = expected };
-                } else if (cancellation_revision) |revision| {
-                    const acknowledged =
-                        try remoteCancellationAcknowledged(self, a, parent.id, work_id, revision);
-                    if (acknowledged and current.explicitly_parked) return null;
-                    command = if (current.cancellation == null or !acknowledged) .{ .cancel = .{
-                        .expected = expected,
-                        .reason = parent.cancellation.?,
-                    } } else .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
-                } else {
-                    if (current.explicitly_parked) {
-                        if (current.parkSettled()) return null;
-                    } else command = if (current.cancellation == null) .{
-                        .park = expected,
-                    } else .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
-                }
+                if (prior == null) return null;
+                if (prior) |revision|
+                    if (revision.execution_revision == expected.execution_revision and
+                        revision.control_revision == expected.control_revision)
+                        return null;
             }
-            return command;
+            if (current.observer_active) return .{ .stop_observing = expected };
+            if (cancellation_revision) |revision| {
+                const acknowledged =
+                    try remoteCancellationAcknowledged(self, a, parent.id, work_id, revision);
+                if (acknowledged and current.explicitly_parked) return null;
+                if (current.cancellation == null or !acknowledged) return .{ .cancel = .{
+                    .expected = expected,
+                    .reason = parent.cancellation.?,
+                } };
+            } else if (current.explicitly_parked) {
+                return if (current.parkSettled()) null else inspect;
+            } else if (current.cancellation == null) return .{ .park = expected };
+
+            // Admission can precede interpretation. Refresh once, then leave the
+            // capture to its executor or an explicit retry, even if still queued.
+            if (current.outcome == .requested and try reportsTrialCapture(a, saved.value)) {
+                if (saved.value.control.value.command == .inspect) return null;
+                return inspect;
+            }
+            return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
+        }
+        fn reportsTrialCapture(
+            a: std.mem.Allocator,
+            saved: @import("../placement.zig").ControlRecord,
+        ) !bool {
+            const control = saved.control.value;
+            const reply = saved.report.?.value.reply;
+            if (control.expansion != null or reply.disposition != .observed) return false;
+            switch (control.command) {
+                .inspect, .cancel, .pump => {},
+                else => return false,
+            }
+            const bytes = reply.observation_json.bytes;
+            var observed = try json.parseAsset(a, bytes, bytes.len);
+            defer observed.deinit();
+            const trial = json.get(observed.value, "trial") orelse return false;
+            const delivery = json.get(observed.value, "delivery") orelse return false;
+            return trial != .null and std.mem.eql(u8, try json.text(delivery), "captured");
         }
         fn publishRemoteSettlement(
             self: *Self,

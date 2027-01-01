@@ -13301,12 +13301,14 @@ fn startLiveTrial(
     ));
 }
 
+const TrialCapture = struct { attempt: [32]u8, occurrence: [32]u8 };
+
 fn captureExplicitTrial(
     service: anytype,
     a: std.mem.Allocator,
     task: [16]u8,
     id: [32]u8,
-) !struct { attempt: [32]u8, occurrence: [32]u8 } {
+) !TrialCapture {
     for (0..128) |step| {
         var work = try service.workspaceWork(a, task, id);
         defer work.deinit();
@@ -14412,27 +14414,60 @@ fn expectControllerValueBound(
     try service.validateWorkspaceRecordsPrepared(a, task, index.records.items, &facts);
 }
 
+const PlacedTrial = struct {
+    id: [32]u8,
+    capture: TrialCapture,
+    request_bytes: u64,
+    source: []const u8,
+    held: bool,
+};
+
+fn placeCapturedTrial(owner: anytype, task: [16]u8, program: contracts.workspace.Ref) !void {
+    const service = owner.service;
+    const a = owner.scratch.*;
+    const ns = owner.namespace_owner.*;
+    try service.park(a);
+    errdefer if (owner.service_open.*) {
+        if (service.work) |work| support.expectCleanup(service.notSent(a, work));
+    };
+    const id = try startLiveTrial(service, a, task, program, .explicit_only, true);
+    const capture = try captureExplicitTrial(service, a, task, id);
+    var parent = try service.task(a, task);
+    defer parent.deinit();
+    try std.testing.expectEqual(1, parent.value.inference_attempts);
+    try reconstructionModelMove(
+        service,
+        a,
+        ns.path_buffer.*[0..ns.length.*],
+        task,
+        .{
+            .id = id,
+            .capture = capture,
+            .request_bytes = parent.value.inference_request_bytes,
+            .source = ns.path.*,
+            .held = owner.scenario.* == .trial_placed_held,
+        },
+        ns.destination_identity.*.?,
+        owner.service_open,
+        ns.namespace_open,
+    );
+}
+
 fn reconstructionModelMove(
     service: anytype,
     a: std.mem.Allocator,
     root: []const u8,
     task: [16]u8,
-    work: native.tasks.Work,
+    trial: ?PlacedTrial,
     destination_identity: [32]u8,
     service_open: *bool,
     namespace_open: *bool,
 ) !void {
-    try materializeModelMoveSource(service, a, task, work);
-    const io = service.io;
-    const assets = service.assets;
-    const application = service.application;
-    const handlers = service.handlers;
-    const source_namespace = service.namespace;
     const p = native.placement;
     const source_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(81));
     const destination_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(82));
     var disclosure: u8 = 0;
-    const destination_peer = try reconstructionDestinationPeer(
+    var destination_peer = try reconstructionDestinationPeer(
         service,
         a,
         task,
@@ -14445,6 +14480,10 @@ fn reconstructionModelMove(
     source_peer.site = .{
         .key = source_key.public_key.toBytes(),
         .namespace = service.namespace.identity,
+    };
+    if (trial != null) destination_peer.channel = .{
+        .argv = &.{"/usr/bin/false"},
+        .remote_name = "source",
     };
     const source_config: p.Configuration = .{ .signing_key = source_key, .peers = &.{
         destination_peer,
@@ -14467,12 +14506,14 @@ fn reconstructionModelMove(
         service_open,
         namespace_open,
         .{
-            .io = io,
-            .assets = assets,
-            .application = application,
-            .handlers = handlers,
-            .source_namespace = source_namespace,
+            .io = service.io,
+            .assets = service.assets,
+            .application = service.application,
+            .handlers = service.handlers,
+            .source_namespace = service.namespace,
+            .source_profile = service.profile,
             .profile = profile,
+            .trial = trial,
         },
     );
 }
@@ -14539,7 +14580,14 @@ pub const ReconstructionCase = enum {
     operator_cancel,
     trial_retry,
     trial_retry_cancel,
+    trial_placed,
+    trial_placed_held,
 };
+
+test "WORK-C03 placed trial cleanup leaves a failed capture for explicit retry" {
+    try reconstructionContinuity(null, .trial_placed_held);
+    try reconstructionContinuity(null, .trial_placed);
+}
 
 test "WORK-C03 explicit trial retries captured inference" {
     try reconstructionContinuity(null, .trial_retry);
@@ -16540,7 +16588,10 @@ fn moveReconstructionModel(
 ) !void {
     const backing = std.testing.allocator;
     const p = native.placement;
-    const subject: p.Subject = .{ .task = task };
+    const subject: p.Subject = .{
+        .task = task,
+        .work = if (fixture.trial) |trial| trial.id else null,
+    };
     _ = try service.placementFreeze(
         a,
         subject,
@@ -16554,11 +16605,18 @@ fn moveReconstructionModel(
     service_open.* = false;
     try fixture.source_namespace.close();
     namespace_open.* = false;
-    var namespace = try native.Namespace.open(
-        backing,
-        fixture.io,
-        try std.fmt.allocPrint(a, "{s}/model-destination", .{root}),
+    const target = try std.fmt.allocPrint(a, "{s}/model-destination", .{root});
+    if (fixture.trial) |trial| return drivePlacedTrial(
+        @TypeOf(service.*),
+        a,
+        fixture,
+        trial,
+        subject,
+        target,
+        offer,
+        path,
     );
+    var namespace = try native.Namespace.open(backing, fixture.io, target);
     defer support.expectCleanup(namespace.close());
     var destination = try @TypeOf(service.*).init(
         backing,
@@ -16571,6 +16629,161 @@ fn moveReconstructionModel(
     );
     defer support.expectCleanup(destination.close(backing));
     try resumeReconstructionModel(&destination, &namespace, a, root, task, offer, path);
+}
+
+fn drivePlacedTrial(
+    comptime Host: type,
+    a: std.mem.Allocator,
+    fixture: anytype,
+    initial: PlacedTrial,
+    subject: native.placement.Subject,
+    target: []const u8,
+    offer: anytype,
+    path: []const u8,
+) !void {
+    const p = native.placement;
+    const backing = std.testing.allocator;
+    const task = subject.task;
+    var decision: p.Signed(p.Decision) = undefined;
+    var command: p.Signed(p.Control) = undefined;
+    var report: p.Signed(p.Report) = undefined;
+    var trial = initial;
+    var cancelled = false;
+    var finished = false;
+    ReconstructionModel.failures = if (trial.held) 2 else 0;
+    defer ReconstructionModel.failures = 0;
+    for (0..18) |turn| {
+        const remote = turn % 2 == 0;
+        const dir = if (remote) target else trial.source;
+        var ns = try native.Namespace.open(backing, fixture.io, dir);
+        defer support.expectCleanup(ns.close());
+        var host = try Host.init(
+            backing,
+            fixture.io,
+            &ns,
+            fixture.assets,
+            fixture.application,
+            fixture.handlers,
+            if (remote) fixture.profile else fixture.source_profile,
+        );
+        defer support.expectCleanup(host.close(backing));
+        if (turn == 0) {
+            decision = try host.placementAccept(a, "move-trial", "source", offer, path);
+            try std.testing.expectEqual(.accepted, decision.value.verdict);
+        } else if (remote) {
+            const bytes = try host.placementExecuteControl(a, "source", command);
+            report = (try contracts.decodeOwned(p.Signed(p.Report), a, bytes)).value;
+            if (command.value.command == .cancel) {
+                try std.testing.expect(!cancelled);
+                try std.testing.expectEqual(.observed, report.value.reply.disposition);
+                cancelled = true;
+            }
+            if (cancelled) finished = try checkPlacedTrial(&host, a, task, trial);
+        } else {
+            if (turn == 1) {
+                try host.placementApplyDecision(a, subject, decision);
+                _ = try host.requestCancel(a, "stop-parent", task, "stop trial");
+            } else try host.placementApplyReport(a, task, p.controlId(command.value), report);
+            command = try nextTrialCleanup(&host, a, task) orelse {
+                try std.testing.expect(cancelled and finished != trial.held);
+                try std.testing.expectEqual(@intFromBool(trial.held), ReconstructionModel.failures);
+                const last = report.value.work_state.?;
+                if (finished) return std.testing.expect(
+                    last.outcome == .cancelled and last.cleanup_complete,
+                );
+                command = try retryPlacedTrial(&host, a, task, trial.id, last);
+                trial.held = false;
+                ReconstructionModel.failures = 0;
+                continue;
+            };
+            if (trial.held) try std.testing.expect(command.value.command != .pump);
+        }
+    }
+    return error.TrialCleanupDidNotStop;
+}
+
+fn retryPlacedTrial(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    id: [32]u8,
+    observed: native.placement.WorkState,
+) !native.placement.Signed(native.placement.Control) {
+    try std.testing.expect(observed.outcome == .requested and !observed.cleanup_complete);
+    const expected: contracts.workspace.Expected = .{
+        .work = try workspaceRef(a, .work, id),
+        .execution_revision = observed.execution_revision,
+        .control_revision = observed.control_revision,
+    };
+    const bytes = try service.placementControl(a, "retry-trial", task, .{
+        .pump = .{ .expected = expected, .base_quantum = 1 },
+    });
+    const Signed = native.placement.Signed(native.placement.Control);
+    return (try contracts.decodeOwned(Signed, a, bytes)).value;
+}
+
+fn nextTrialCleanup(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+) !?native.placement.Signed(native.placement.Control) {
+    for (0..3) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        var query = try service.namespace.store.database.prepare(
+            "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
+                "WHERE r.task=? AND r.kind='placement_control'",
+            &.{.{ .blob = &task }},
+        );
+        defer query.deinit();
+        while (try query.step() == .row) {
+            const bytes = try query.bytes(0);
+            const Record = native.placement.ControlRecord;
+            const saved = (try contracts.decodeOwned(Record, a, bytes)).value;
+            if (saved.report == null) return saved.control;
+        }
+    }
+    return null;
+}
+
+fn checkPlacedTrial(
+    host: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    trial: PlacedTrial,
+) !bool {
+    for (0..16) |_| {
+        var child = try host.workspaceWork(a, task, trial.id);
+        defer child.deinit();
+        if (child.value.schedule != .parked and !child.value.terminal()) {
+            try std.testing.expect(try host.pump(a) != .work);
+            continue;
+        }
+        try std.testing.expect(child.value.cancellation != null);
+        var parent = try host.task(a, task);
+        defer parent.deinit();
+        try std.testing.expectEqual(1, parent.value.inference_attempts);
+        try std.testing.expectEqual(trial.request_bytes, parent.value.inference_request_bytes);
+        const saved = try reconstructionRecord(
+            native.testing.occurrence.Occurrence,
+            .{ .namespace = host.namespace, .task = task },
+            a,
+            "occurrence",
+            trial.capture.occurrence,
+        );
+        const capture = trial.capture;
+        if (trial.held) {
+            try std.testing.expectEqual(.unavailable_environment, child.value.blocker.?);
+            try std.testing.expect(!child.value.cancellation_applied);
+            try std.testing.expectEqualDeep(capture.occurrence, child.value.current_occurrence.?);
+            try std.testing.expectEqualDeep(capture.attempt, saved.state.captured.id);
+            try std.testing.expectEqual(1, ReconstructionModel.failures);
+        } else {
+            try std.testing.expect(child.value.cancellation_applied);
+            try std.testing.expectEqualDeep(capture.attempt, saved.state.admitted.reply.attempt);
+        }
+        return child.value.outcome_kind == .cancelled;
+    }
+    return error.TrialDidNotPark;
 }
 
 fn resumeReconstructionModel(
@@ -17444,12 +17657,13 @@ fn reconstructionAcquisition(
         const response = try reconstructionResponse(fixture, frame, current);
         if (fixture.progress.calls == 0) fixture.progress.first_work = work;
         if (fixture.scenario == .model_mobility) {
+            try materializeModelMoveSource(fixture.service, frame, fixture.task, work);
             try reconstructionModelMove(
                 fixture.service,
                 frame,
                 fixture.path_buffer.*[0..fixture.length],
                 fixture.task,
-                work,
+                null,
                 fixture.destination_identity.?,
                 &fixture.service_open.*,
                 &fixture.namespace_open.*,
@@ -18898,7 +19112,8 @@ fn reconstructionNamespaceOwner(source_owner: anytype) !void {
     const path = if (process) |p| p.path else try std.fmt.allocPrint(scratch, "{s}/state", .{
         path_buffer[0..length],
     });
-    const destination_identity: ?[32]u8 = if (scenario == .model_mobility) identity: {
+    const placed = scenario == .trial_placed or scenario == .trial_placed_held;
+    const destination_identity: ?[32]u8 = if (scenario == .model_mobility or placed) identity: {
         var destination = try native.Namespace.open(
             a,
             io,
@@ -20218,6 +20433,8 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
         a_ref,
         service_owner.source_owner.*.original_source.*,
     );
+    if (service_owner.scenario.* == .trial_placed or service_owner.scenario.* == .trial_placed_held)
+        return placeCapturedTrial(service_owner, task, a_ref);
     const cancel_trial = service_owner.scenario.* == .trial_retry_cancel;
     if (service_owner.scenario.* == .trial_retry or cancel_trial) return retryExplicitTrial(
         &service_owner.service.*,

@@ -643,6 +643,14 @@ incomplete; a stale local work copy cannot certify remote cleanup. A fresh paren
 cancellation after reopening retries an unanswered idempotent control whose
 transport has not recorded a failure. Recorded failures require explicit retry
 or reconciliation.
+
+A cancellation or pump can queue a captured trial reply before the executor
+interprets it. Automatic cleanup asks for a fresh observation once. If the
+capture remains, cleanup stays incomplete. Use a fresh remote `work.inspect`
+to observe later progress, `work.pump` to retry a parked capture, or a fresh
+parent cancellation to resume cleanup after reopening. Retrying interpretation
+uses the retained response and incurs no new inference charge.
+
 Each automatic cleanup request names the controller's durable cancellation
 event. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and
