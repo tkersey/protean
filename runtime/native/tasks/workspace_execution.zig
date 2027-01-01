@@ -1053,6 +1053,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
             defer pending.deinit();
+            // Worker completion and failure parking need not change either revision.
+            // Recheck automatic authority here, after receipt replay and before requeue.
+            if (self.remote_stopped_parent) |remote| {
+                if (remote.automatic and command == .pump) {
+                    if (pending.value.state == .captured) return error.WaitingInput;
+                    if (initial.blocker != null and initial.cancellation_applied and
+                        (pending.value.state == .not_sent or (pending.value.state == .ready and
+                            !try Observations.inheritedTrialBlocker(self, initial))))
+                        return error.WaitingInput;
+                }
+            }
             const after = try queuedTrial(.{
                 .work = initial,
                 .occurrence = pending.value,

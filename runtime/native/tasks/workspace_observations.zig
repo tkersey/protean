@@ -600,7 +600,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (value.trial != null and value.cancellation_applied and value.blocker != null and
                 pending != null and pending.?.value.state == .ready and
                 try inheritedTrialBlocker(self, value)) current.blocker = null;
-            return renderWorkspaceWorkObservationIn(
+            var result = try renderWorkspaceWorkObservationIn(
                 self,
                 a,
                 current,
@@ -608,11 +608,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observed_at,
                 observers,
             );
+            // Reopening and transfer preserve queue intent but do not claim the task.
+            // A continuing owner restores queued cancellation work in pumpOwnedCleanup.
+            if (self.remote_stopped_parent != null and value.trial != null and
+                value.cancellation != null and value.schedule == .queued and
+                pending != null and pending.?.value.state == .ready)
+            {
+                const owned = for (self.owned.items) |task| {
+                    if (std.meta.eql(task, value.task)) break true;
+                } else false;
+                try json.put(a, &result, "trial_runnable", .{ .bool = owned });
+            }
+            return result;
         }
         // Older archives can carry a failed request's diagnostic into cancellation
         // cleanup. Only a live read may discount it. A later failure of the new
         // request can have the very same diagnostic and must still prevent retry.
-        fn inheritedTrialBlocker(self: *Self, work: workspace.Work) !bool {
+        pub fn inheritedTrialBlocker(self: *Self, work: workspace.Work) !bool {
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",

@@ -355,14 +355,39 @@ pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state
 
 pub const RemoteWorkState = struct {
     latest: ?contracts.Decoded(@import("../placement.zig").ControlRecord) = null,
-    inspection: ?struct {
+    inspection: ?Observation = null,
+    admission: ?Observation = null,
+    pending: bool = false,
+    retry_pending: ?state.Digest = null,
+
+    const Observation = struct {
         id: state.Digest,
         observed_at: u64,
         execution_revision: u64,
         control_revision: u64,
-    } = null,
-    pending: bool = false,
-    retry_pending: ?state.Digest = null,
+    };
+
+    pub fn observe(
+        self: *@This(),
+        id: state.Digest,
+        value: @import("../placement.zig").Control,
+        current: @import("../placement.zig").WorkState,
+    ) void {
+        if (value.expansion != null) return;
+        // Only an inspection observes live delivery. A mutation records what it admitted.
+        const slot = switch (value.command) {
+            .inspect => &self.inspection,
+            .cancel, .pump => &self.admission,
+            else => return,
+        };
+        if (slot.*) |prior| if (prior.observed_at > current.observed_at) return;
+        slot.* = .{
+            .id = id,
+            .observed_at = current.observed_at,
+            .execution_revision = current.execution_revision,
+            .control_revision = current.control_revision,
+        };
+    }
     pub fn deinit(self: *@This()) void {
         if (self.latest) |*saved| saved.deinit();
     }

@@ -125,19 +125,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     {
                         return error.InvalidRemoteCommand;
                     }
-                    // Other reports can refresh lifecycle facts without observing delivery.
-                    if (control.command == .inspect and control.expansion == null and
-                        report.value.reply.disposition == .observed and
-                        (result.inspection == null or
-                            observed.observed_at >= result.inspection.?.observed_at))
-                    {
-                        result.inspection = .{
-                            .id = id,
-                            .observed_at = observed.observed_at,
-                            .execution_revision = observed.execution_revision,
-                            .control_revision = observed.control_revision,
-                        };
-                    }
+                    if (report.value.reply.disposition == .observed)
+                        result.observe(id, control, observed);
                     if (result.latest == null or
                         observed.observed_at >=
                             result.latest.?.value.report.?.value.work_state.?.observed_at)
@@ -254,7 +243,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const seen = observed.inspection orelse return inspect;
                 if (seen.execution_revision != current.execution_revision or
                     seen.control_revision != current.control_revision) return inspect;
-                switch (try trialSettlement(self, a, saved.value, seen.id)) {
+                switch (try trialSettlement(self, a, observed, cancellation_revision)) {
                     .inspect => return inspect,
                     .wait => return null,
                     .pump => if (current.explicitly_parked) return null,
@@ -266,10 +255,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn trialSettlement(
             self: *Self,
             a: std.mem.Allocator,
-            latest: @import("../placement.zig").ControlRecord,
-            inspection: state.Digest,
+            facts: RemoteWorkState,
+            cancellation_revision: ?u64,
         ) !enum { inspect, wait, pump } {
             const p = @import("../placement.zig");
+            const latest = facts.latest.?.value;
+            const inspection = facts.inspection.?.id;
             var prior: ?contracts.Decoded(p.ControlRecord) = null;
             if (!std.meta.eql(latest.id, inspection)) prior = try record(
                 self,
@@ -290,14 +281,72 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // A worker can still settle a park without changing either work revision.
             if (std.mem.eql(u8, tag, "dispatching")) return .inspect;
             if (std.mem.eql(u8, tag, "settled_reply")) return .pump;
-            // A recorded failure requires a caller's retry even if no bytes were sent.
-            if (json.get(observed.value, "blocker") != null) return .wait;
-            if (std.mem.eql(u8, tag, "not_sent")) return .pump;
-            // Runnable work can dispatch and park a failed capture without
-            // changing either revision before a proposed pump arrives.
+            const blocked = json.get(observed.value, "blocker") != null;
+            if (std.mem.eql(u8, tag, "not_sent")) return if (blocked) .wait else .pump;
             if (!std.mem.eql(u8, tag, "ready")) return .wait;
             const schedule = json.get(observed.value, "schedule") orelse return .wait;
-            return if (std.mem.eql(u8, try json.text(schedule), "parked")) .pump else .wait;
+            const parked = std.mem.eql(u8, try json.text(schedule), "parked");
+            if (parked and !blocked) return .pump;
+            if (!parked) {
+                if (!std.mem.eql(u8, try json.text(schedule), "queued")) return .wait;
+                if (json.get(observed.value, "trial_runnable")) |active| {
+                    if (active == .bool and active.bool) return .inspect;
+                }
+            }
+            const revision = cancellation_revision orelse return .wait;
+            return if (try activateTrial(self, a, facts, observed.value, revision, blocked))
+                .pump
+            else
+                .wait;
+        }
+        fn activateTrial(
+            self: *Self,
+            a: std.mem.Allocator,
+            facts: RemoteWorkState,
+            live: json.Value,
+            revision: u64,
+            blocked: bool,
+        ) !bool {
+            const seen = facts.inspection.?;
+            const prior = facts.admission orelse return !blocked;
+            if (prior.execution_revision != seen.execution_revision or
+                prior.control_revision != seen.control_revision) return !blocked;
+            var saved = try record(
+                self,
+                @import("../placement.zig").ControlRecord,
+                a,
+                "placement_control",
+                prior.id,
+                facts.latest.?.value.task,
+            );
+            defer saved.deinit();
+            const control = saved.value.control.value;
+            // A pump can itself create the next request. Only count one that
+            // admitted this request under this cancellation and custody.
+            if (!blocked) {
+                if (control.command != .pump or control.cleanup_request != revision) return true;
+                const expected = control.command.pump.expected;
+                return expected.execution_revision != seen.execution_revision or
+                    seen.control_revision == 0 or
+                    expected.control_revision != seen.control_revision - 1;
+            }
+
+            // Older executors carried a diagnostic into a new request. Only
+            // the actual cancellation receipt can show it was there before any pump.
+            if (control.command != .cancel) return false;
+            const before = control.command.cancel.expected;
+            if (seen.execution_revision == 0 or seen.control_revision == 0 or
+                before.execution_revision != seen.execution_revision - 1 or
+                before.control_revision != seen.control_revision - 1) return false;
+            const reply = saved.value.report.?.value.reply.observation_json.bytes;
+            var frozen = try json.parseAsset(a, reply, reply.len);
+            defer frozen.deinit();
+            for ([_][]const u8{ "occurrence", "delivery", "schedule", "blocker" }) |key| {
+                const old = json.get(frozen.value, key) orelse return false;
+                const current = json.get(live, key) orelse return false;
+                if (!std.mem.eql(u8, try json.text(old), try json.text(current))) return false;
+            }
+            return true;
         }
         fn publishRemoteSettlement(
             self: *Self,

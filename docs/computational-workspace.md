@@ -660,6 +660,15 @@ park without changing either work revision. When cancellation consumes a
 blocked request, the next cleanup request gets its own first attempt. A
 failure of that new request still requires an explicit retry.
 
+For a queued, ready trial under parent cancellation, a live remote inspection
+reports whether the executor still owns the task in `trial_runnable`.
+While the owner can run cleanup, the controller keeps inspecting. After a
+restart or transfer the queue alone cannot run. The controller can send one
+automatic pump for that request under the current cancellation and custody.
+If the executor closes again before scheduling it, a fresh command is needed.
+For an older executor reporting a blocker, a matching cancellation receipt
+must show that the new request already carried the diagnostic at creation.
+
 Each automatic cleanup request names the controller's durable cancellation
 event. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and

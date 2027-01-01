@@ -14474,7 +14474,7 @@ const PlacedTrial = struct {
     request_bytes: u64,
     source: []const u8,
     held: bool,
-    unsent: ?enum { answerable, unanswered },
+    unsent: ?enum { answerable, unanswered, queued },
     pumps: u32 = 0,
 
     fn stopped(self: PlacedTrial, finished: bool, last: native.placement.WorkState) !bool {
@@ -14502,10 +14502,13 @@ fn placeCapturedTrial(owner: anytype, task: [16]u8, program: contracts.workspace
     const unsent: @FieldType(PlacedTrial, "unsent") = switch (owner.scenario.*) {
         .trial_placed_unsent => .answerable,
         .trial_placed_unanswered => .unanswered,
+        .trial_placed_queued => .queued,
         else => null,
     };
     const cleanup = unsent != .unanswered;
-    const id = try startLiveTrial(service, a, task, program, .explicit_only, cleanup);
+    const continuation: @FieldType(contracts.workspace.Policy, "continuation") =
+        if (unsent == .queued) .owner_scheduled else .explicit_only;
+    const id = try startLiveTrial(service, a, task, program, continuation, cleanup);
     const capture = if (unsent != null)
         try dispatchExplicitTrial(service, a, task, id, .not_sent)
     else
@@ -14663,11 +14666,12 @@ pub const ReconstructionCase = enum {
     trial_placed_held,
     trial_placed_unsent,
     trial_placed_unanswered,
+    trial_placed_queued,
 
     fn placedTrial(self: ReconstructionCase) bool {
         return switch (self) {
             .trial_placed, .trial_placed_held => true,
-            .trial_placed_unsent, .trial_placed_unanswered => true,
+            .trial_placed_unsent, .trial_placed_unanswered, .trial_placed_queued => true,
             else => false,
         };
     }
@@ -14681,6 +14685,10 @@ test "WORK-C03 placed trial cleanup leaves a failed capture for explicit retry" 
 test "WORK-C03 placed trial cancellation gives a new snapshot one automatic pump" {
     try reconstructionContinuity(null, .trial_placed_unsent);
     try reconstructionContinuity(null, .trial_placed_unanswered);
+}
+
+test "WORK-C03 placed trial reopens before a queued snapshot can run" {
+    try reconstructionContinuity(null, .trial_placed_queued);
 }
 
 test "WORK-C03 explicit trial retries captured inference" {
@@ -16783,6 +16791,8 @@ fn drivePlacedTrial(
             decision = try host.placementAccept(a, "move-trial", "source", offer, path);
             try std.testing.expectEqual(.accepted, decision.value.verdict);
         } else if (remote) {
+            if (trial.unsent == .queued and cancelled and !finished)
+                try std.testing.expectEqual(0, host.runnable.items.len);
             const bytes = try host.placementExecuteControl(a, "source", command);
             report = (try contracts.decodeOwned(p.Signed(p.Report), a, bytes)).value;
             if (command.value.command == .cancel) {
@@ -16918,7 +16928,9 @@ fn checkPlacedTrial(
     for (0..16) |_| {
         var child = try host.workspaceWork(a, task, trial.id);
         defer child.deinit();
-        if (child.value.schedule != .parked and !child.value.terminal()) {
+        if (trial.unsent == .queued and trial.pumps == 0) {
+            try std.testing.expectEqual(.queued, child.value.schedule);
+        } else if (child.value.schedule != .parked and !child.value.terminal()) {
             try std.testing.expect(try host.pump(a) != .work);
             continue;
         }

@@ -146,7 +146,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn workspaceParentStopped(self: *const Self, parent: state.Task) bool {
             return parent.terminal() or parent.cancellation != null or
-                if (self.remote_stopped_parent) |id| std.meta.eql(id, parent.id) else false;
+                if (self.remote_stopped_parent) |r| std.meta.eql(r.task, parent.id) else false;
         }
         pub fn controlAllowed(stopped: bool, command: workspace.Command) bool {
             return !stopped or command == .park or command == .cancel;
@@ -171,7 +171,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             watermark: u64,
         ) !bool {
-            if (self.remote_stopped_parent) |id| if (std.meta.eql(id, task_id)) return true;
+            if (self.remote_stopped_parent) |r| if (std.meta.eql(r.task, task_id)) return true;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? AND e.seq<=? ORDER BY e.seq",

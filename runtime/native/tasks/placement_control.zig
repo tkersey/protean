@@ -356,7 +356,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } } } else .{ .work = value.command };
             const reply = reply: {
                 const previous = self.remote_stopped_parent;
-                self.remote_stopped_parent = if (value.parent_stopped) value.subject.task else null;
+                self.remote_stopped_parent = if (value.parent_stopped) .{
+                    .task = value.subject.task,
+                    .automatic = value.cleanup_request != null,
+                } else null;
                 defer self.remote_stopped_parent = previous;
                 break :reply try self.workspaceCommand(
                     scratch.allocator(),
