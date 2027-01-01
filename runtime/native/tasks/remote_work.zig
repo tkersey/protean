@@ -59,12 +59,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             task_id: state.TaskId,
             work_id: state.Digest,
-            cleanup: ?u64,
+            cleanup: ?RemoteWorkState.Grant,
         ) !RemoteWorkState {
-            var result: RemoteWorkState = .{
-                .cleanup = cleanup,
-                .pumps = std.AutoHashMap(u64, void).init(a),
-            };
+            var result = RemoteWorkState.init(a, cleanup);
             errdefer result.deinit();
             var custody =
                 try @import("../placement_journal.zig").custody(store(self), a, .{
@@ -126,8 +123,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     report.value.custody_epoch == custody.epoch;
                 const current = local and same_executor;
                 if (!current and (result.cleanup == null or
-                    (control.command != .pump and control.command != .cancel and
-                        control.command != .park and control.command != .inspect) or
                     (!local and !try retainsController(self, a, control))))
                 {
                     saved.deinit();
@@ -170,7 +165,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent.id,
                 work_id,
-                cancellation_revision orelse parent.execution_revision,
+                if (cancellation_revision) |r| .{ .cancellation = r } else .{
+                    .completion = parent.execution_revision,
+                },
             );
             defer observed.deinit();
             if (observed.pending) {
@@ -183,6 +180,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var child = try retainedWorkspaceWork(self, a, parent.id, work_id);
             defer child.deinit();
             if (try Tasks.workspaceWorkSettled(self, a, child.value, true, false)) return false;
+            const Observations = @import("workspace_observations.zig").Operations(Types, Self);
+            if (observed.needsLocalHistory(child.value) and
+                try Observations.inheritedTrialBlocker(self, child.value))
+                observed.rememberLocal(child.value);
             const reference = try wp.reference(a, .work, work_id);
             var predecessor: state.Digest = @splat(0);
             const command = try remoteSettlementCommand(
@@ -203,7 +204,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 a,
                 parent,
                 work_id,
-                if (closing_trial) observed.cleanup else cancellation_revision,
+                if (closing_trial) observed.cleanup.?.revision() else cancellation_revision,
                 predecessor,
                 command,
             );
@@ -234,7 +235,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // reconciliation; do not generate an unbounded retry stream.
             if (report.value.reply.disposition == .rejected and
                 (saved.value.control.value.cleanup_request == cancellation_revision or
-                    saved.value.control.value.cleanup_request == observed.cleanup))
+                    saved.value.control.value.cleanup_request == observed.cleanup.?.revision()))
             {
                 const prior = switch (saved.value.control.value.command) {
                     .cancel => |v| v.expected,

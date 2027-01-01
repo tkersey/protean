@@ -1065,7 +1065,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 },
                 // Pending cancellation still needs the captured reply. Only
                 // local interpretation can proceed, never another dispatch.
-                .captured => if (work.schedule != .parked) return null,
+                // A durable queue can outlive the owner that accepted the retry.
+                .captured => if (work.schedule == .active) return null,
                 else => return null,
             }
             after.work.control_revision = try std.math.add(u64, work.control_revision, 1);

@@ -326,7 +326,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: *@This(),
                     start: @FieldType(workspace.PublicationCommand, "start"),
                 ) !void {
-                    if (ctx.prior != null or ctx.actual.instrument) return error.InvalidArchive;
+                    if (ctx.prefix.parent_stopped or ctx.prior != null or ctx.actual.instrument)
+                        return error.InvalidArchive;
                     if (!std.meta.eql(ctx.item.runtime, start.runtime)) return error.InvalidArchive;
                     ctx.expected.policy = start.policy;
                     ctx.expected.schedule = publicationSchedule(ctx.expected);

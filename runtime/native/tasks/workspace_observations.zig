@@ -634,6 +634,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
             );
             defer query.deinit();
+            if (work.blocker == .observation_blocked) {
+                Observers.observerAdvanceAllowed(self, self.allocator, work) catch |err| {
+                    if (err == error.ObservationBlocked) return false;
+                    return err;
+                };
+            }
+            var blocker = work.blocker;
             var schedule = work.schedule;
             var control = work.control_revision;
             const a = self.allocator;
@@ -643,9 +650,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 for (event.value.workspace_publications.items) |item| {
                     if (!std.meta.eql(item.work, work.id)) continue;
                     if (item.execution_revision != work.execution_revision)
-                        return item.control.blocker == work.blocker;
-                    if (item.control.delivery != .ready or item.control.blocker != work.blocker)
-                        return false;
+                        return item.control.blocker == blocker;
+                    if (item.control.delivery != .ready) return false;
+                    // A waiting cancel replaces the previous diagnostic without
+                    // attempting the request. Recover the obscured state first.
+                    if (blocker == .observation_blocked and item.control_revision < control) {
+                        blocker = item.control.blocker;
+                        if (blocker == null) return true;
+                    } else if (item.control.blocker != blocker) return false;
                     if (item.control_revision == control and schedule == .parked and
                         item.control.schedule == .queued) return false;
                     schedule = item.control.schedule;

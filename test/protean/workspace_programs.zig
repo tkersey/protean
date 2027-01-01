@@ -13498,14 +13498,17 @@ fn rejectUnscheduledSettlement(
 }
 
 fn retryExplicitTrial(
-    service: anytype,
-    a: std.mem.Allocator,
+    owner: anytype,
     task: [16]u8,
     program: contracts.workspace.Ref,
     cancel: bool,
 ) !void {
+    const service = owner.service;
+    const a = owner.scratch.*;
     try service.park(a);
-    errdefer if (service.work) |work| support.expectCleanup(service.notSent(a, work));
+    errdefer if (owner.service_open.*) {
+        if (service.work) |work| support.expectCleanup(service.notSent(a, work));
+    };
     const id = try startLiveTrial(service, a, task, program, .explicit_only, cancel);
     const call = try captureExplicitTrial(service, a, task, id);
     const oid = call.occurrence;
@@ -13549,23 +13552,66 @@ fn retryExplicitTrial(
         try std.testing.expectEqualDeep(pending, saved);
         try std.testing.expectEqual(.unavailable_environment, parked.value.blocker.?);
         try retryTrialCommand(service, a, parked.value, step);
-        control += 1;
-        var queued = try service.workspaceWork(a, task, id);
-        defer queued.deinit();
-        try std.testing.expectEqual(.queued, queued.value.schedule);
-        try std.testing.expectEqual(revision, queued.value.execution_revision);
-        try std.testing.expectEqual(control, queued.value.control_revision);
-        try std.testing.expectEqualDeep(captured.value.policy, queued.value.policy);
-        try std.testing.expectEqualDeep(parked.value.cancellation, queued.value.cancellation);
-        const active = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
-        try std.testing.expectEqualDeep(pending, active);
-        try service.validateWorkspace(a, task);
-        if (step == 0 and !cancel) try rejectChangedTrialAttempt(service, a, parked.value, active);
+        control = try checkQueuedTrial(owner, captured.value, parked.value, pending, step);
     }
     var parent = try service.task(a, task);
     defer parent.deinit();
     try std.testing.expectEqual(1, parent.value.inference_attempts);
     try service.validateWorkspace(a, task);
+}
+
+fn checkQueuedTrial(
+    owner: anytype,
+    captured: native.workspace.Work,
+    parked: native.workspace.Work,
+    pending: native.testing.occurrence.Occurrence,
+    step: usize,
+) !u64 {
+    const service = owner.service;
+    const a = owner.scratch.*;
+    const task = captured.task;
+    var queued = try service.workspaceWork(a, task, captured.id);
+    defer queued.deinit();
+    try std.testing.expectEqual(.queued, queued.value.schedule);
+    try std.testing.expectEqual(captured.execution_revision, queued.value.execution_revision);
+    try std.testing.expectEqual(parked.control_revision + 1, queued.value.control_revision);
+    try std.testing.expectEqualDeep(captured.policy, queued.value.policy);
+    try std.testing.expectEqualDeep(parked.cancellation, queued.value.cancellation);
+    try std.testing.expectEqualDeep(parked.current_occurrence, queued.value.current_occurrence);
+    const fixture = .{ .namespace = service.namespace, .task = task };
+    const Occurrence = native.testing.occurrence.Occurrence;
+    const active = try reconstructionRecord(Occurrence, fixture, a, "occurrence", pending.id);
+    try std.testing.expectEqualDeep(pending, active);
+    try service.validateWorkspace(a, task);
+    if (step != 0) return queued.value.control_revision;
+    const cancel = parked.cancellation != null;
+    if (!cancel) try rejectChangedTrialAttempt(service, a, parked, active);
+    try reclaimTrial(owner, queued.value, cancel);
+    return queued.value.control_revision + 1;
+}
+
+fn reclaimTrial(owner: anytype, queued: native.workspace.Work, cancel: bool) !void {
+    const a = owner.a.*;
+    const source_owner = owner.source_owner.*;
+    const scratch = owner.scratch.*;
+    try owner.service.close(a);
+    owner.service_open.* = false;
+    owner.service.* = try native.tasks.Service(Reconstruction.Types).init(
+        a,
+        owner.io.*,
+        owner.namespace_owner.*.namespace,
+        source_owner.assets.*,
+        source_owner.application,
+        owner.registry.*.handlers.*,
+        source_owner.profile.*,
+    );
+    owner.service_open.* = true;
+    try std.testing.expect(try owner.service.pump(scratch) == .idle);
+    var dormant = try owner.service.workspaceWork(scratch, queued.task, queued.id);
+    defer dormant.deinit();
+    try std.testing.expectEqualDeep(queued, dormant.value);
+    try retryTrialCommand(owner.service, scratch, queued, @intFromBool(cancel));
+    try owner.service.validateWorkspace(scratch, queued.task);
 }
 
 fn retryTrialCommand(
@@ -13585,7 +13631,7 @@ fn retryTrialCommand(
             .base_quantum = 1,
         } },
     };
-    const key = if (step == 0) "trial-retry-advance" else "trial-retry-pump";
+    const key = try std.fmt.allocPrint(a, "trial-retry-{d}", .{parked.control_revision});
     const retried = try service.workspaceCommand(a, key, parked.task, command);
     try std.testing.expectEqual(.observed, retried.disposition);
 }
@@ -20740,8 +20786,7 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
         return placeCapturedTrial(service_owner, task, a_ref);
     const cancel_trial = service_owner.scenario.* == .trial_retry_cancel;
     if (service_owner.scenario.* == .trial_retry or cancel_trial) return retryExplicitTrial(
-        &service_owner.service.*,
-        service_owner.scratch.*,
+        service_owner,
         task,
         a_ref,
         cancel_trial,
