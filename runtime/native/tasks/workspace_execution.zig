@@ -724,6 +724,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             a: std.mem.Allocator,
             work: workspace.Work,
             request: data.invocation.Request,
+        ) !union(enum) { reply: []u8, live } {
+            // A dispatch proves there was an answer or a live route. Failure to
+            // read that evidence says nothing about the validity of the archive.
+            return switch (try resolveControllerTrial(self, a, work, request)) {
+                .reply => |reply| .{ .reply = reply },
+                .live => .live,
+                .unavailable => error.InvalidArchive,
+                .rejected => |err| switch (err) {
+                    error.OutOfMemory, error.Capacity, error.StorageUnavailable => err,
+                    else => error.InvalidArchive,
+                },
+            };
+        }
+        fn resolveControllerTrial(
+            self: *Self,
+            a: std.mem.Allocator,
+            work: workspace.Work,
+            request: data.invocation.Request,
         ) !union(enum) { reply: []u8, live, unavailable, rejected: anyerror } {
             const payload = controllerTrialReply(self, a, work, request) catch |err| {
                 if (err != error.ObservationUnavailable) return .{ .rejected = err };
@@ -743,7 +761,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(request_bytes);
             var request = try data.invocation.decode(data.invocation.Request, a, request_bytes);
             defer request.deinit();
-            const payload = switch (try controllerTrialDecision(self, a, work, request.value)) {
+            const payload = switch (try resolveControllerTrial(self, a, work, request.value)) {
                 .live => return dispatch(self, a, parent, pending),
                 .unavailable => return blockedOccurrence(
                     self,

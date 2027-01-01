@@ -354,83 +354,178 @@ pub const SemanticRendering = union(enum) {
 pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state.Reference };
 
 pub const RemoteWorkState = struct {
-    latest: ?contracts.Decoded(@import("../placement.zig").ControlRecord) = null,
+    const p = @import("../placement.zig");
+    latest: ?contracts.Decoded(p.ControlRecord) = null,
     inspection: ?Observation = null,
+    inspected_at: u64 = 0,
     pending: bool = false,
     retry_pending: ?state.Digest = null,
     cleanup: ?u64 = null,
     creation: ?Observation = null,
-    activation: ?u64 = null,
+    activation: ?Observation = null,
     pause: ?Observation = null,
-    before_pause: ?Observation = null,
+    queued: ?Observation = null,
+    pumps: std.AutoHashMap(u64, void),
 
-    pub const Observation = struct {
-        id: state.Digest,
-        observed_at: u64,
+    // The receipt describes the operation. The accompanying lifecycle can be
+    // sampled much later, when an interrupted report is finally published.
+    const Observation = struct {
         execution_revision: u64,
         control_revision: u64,
+        event: u64,
+        schedule: state.Schedule,
+        outcome: state.Outcome,
+        delivery: ?std.meta.Tag(occurrence.State),
+        request: ?state.Digest,
+        blocker: ?state.Blocker,
+        outer: bool,
+        runnable: ?bool,
 
-        pub fn matches(self: @This(), work: @import("../placement.zig").WorkState) bool {
+        fn revision(value: json.Value, key: []const u8) !u64 {
+            const n = json.get(value, key) orelse return error.CorruptState;
+            if (n != .number_string) return error.CorruptState;
+            return json.numberInteger(u64, n.number_string);
+        }
+
+        fn tag(comptime T: type, value: json.Value, key: []const u8) !?T {
+            const item = json.get(value, key) orelse return null;
+            return std.meta.stringToEnum(T, try json.text(item)) orelse return error.CorruptState;
+        }
+
+        fn decode(a: std.mem.Allocator, bytes: []const u8) !Observation {
+            var parsed = try json.parseAsset(a, bytes, bytes.len);
+            defer parsed.deinit();
+            const v = parsed.value;
+            const cut = json.get(v, "available_cut") orelse return error.CorruptState;
+            const runnable = json.get(v, "trial_runnable");
+            if (runnable) |r| if (r != .bool) return error.CorruptState;
+            var request: ?state.Digest = null;
+            if (json.get(v, "occurrence")) |id| {
+                var buf: state.Digest = undefined;
+                if ((try std.fmt.hexToBytes(&buf, try json.text(id))).len != buf.len)
+                    return error.CorruptState;
+                request = buf;
+            }
+            return .{
+                .execution_revision = try revision(v, "execution_revision"),
+                .control_revision = try revision(v, "control_revision"),
+                .event = try revision(v, "event_watermark"),
+                .schedule = try tag(state.Schedule, v, "schedule") orelse return error.CorruptState,
+                .outcome = try tag(state.Outcome, v, "outcome") orelse return error.CorruptState,
+                .delivery = try tag(std.meta.Tag(occurrence.State), v, "delivery"),
+                .request = request,
+                .blocker = try tag(state.Blocker, v, "blocker"),
+                .outer = same(try json.text(cut), "outer_execution"),
+                .runnable = if (runnable) |r| r.bool else null,
+            };
+        }
+
+        pub fn matches(self: Observation, work: p.WorkState) bool {
             return self.execution_revision == work.execution_revision and
                 self.control_revision == work.control_revision;
         }
+
+        fn sameRequest(self: Observation, other: Observation) bool {
+            return self.execution_revision == other.execution_revision and
+                self.request != null and std.meta.eql(self.request, other.request);
+        }
     };
 
-    // Across executor generations compare work revisions, never store-local clocks.
     pub fn observe(
         self: *@This(),
-        id: state.Digest,
-        value: @import("../placement.zig").Control,
-        work: @import("../placement.zig").WorkState,
+        a: std.mem.Allocator,
+        value: p.Control,
+        report: p.Report,
         current: bool,
         same_executor: bool,
-    ) void {
-        if (value.expansion != null) return;
-        const report: Observation = .{
-            .id = id,
-            .observed_at = work.observed_at,
-            .execution_revision = work.execution_revision,
-            .control_revision = work.control_revision,
-        };
-        if (value.command == .inspect and current) {
-            if (self.inspection) |previous| {
-                const older = if (previous.observed_at > work.observed_at) report else previous;
-                if (previous.control_revision != work.control_revision and
-                    (self.before_pause == null or
-                        self.before_pause.?.observed_at < older.observed_at))
-                    self.before_pause = older;
-                if (previous.observed_at > work.observed_at) return;
-            }
-            self.inspection = report;
-        }
+    ) !void {
         const grant = self.cleanup orelse return;
+        if (value.expansion != null) return;
+        const work = report.work_state.?;
         const before = switch (value.command) {
             .cancel => |v| v.expected,
             .pump => |v| v.expected,
             .park => |v| v,
+            .inspect => {
+                const seen = try Observation.decode(a, report.reply.observation_json.bytes);
+                if (current and seen.matches(work) and self.inspected_at <= work.observed_at) {
+                    self.inspection = seen;
+                    self.inspected_at = work.observed_at;
+                }
+                // A previous controller can attest adjacency but cannot grant liveness.
+                if (seen.schedule == .queued and
+                    (self.queued == null or self.queued.?.event < seen.event)) self.queued = seen;
+                return;
+            },
             else => return,
         };
-        if (work.control_revision == 0 or
-            before.control_revision != work.control_revision - 1) return;
-        if (work.execution_revision != 0 and
-            before.execution_revision == work.execution_revision - 1)
-        {
-            if (self.creation == null or
-                self.creation.?.execution_revision < work.execution_revision)
-                self.creation = report;
+        const receipt = try Observation.decode(a, report.reply.observation_json.bytes);
+        const c = receipt.control_revision;
+        if (c == 0 or before.control_revision != c - 1) return;
+        if (value.command == .pump) try self.pumps.put(c, {});
+        const e = receipt.execution_revision;
+        if (e != 0 and before.execution_revision == e - 1) {
+            if (self.creation == null or self.creation.?.execution_revision < e)
+                self.creation = receipt;
             return;
         }
-        if (before.execution_revision != work.execution_revision or
+        if (before.execution_revision != e or
             !value.parent_stopped or value.cleanup_request != grant) return;
-        if (value.command == .park and work.cancellation != null and
-            (self.pause == null or self.pause.?.control_revision < work.control_revision))
-            self.pause = report;
-        if (value.command == .pump and same_executor)
-            self.activation = @max(self.activation orelse 0, work.execution_revision);
+        if (value.command == .park and receipt.schedule == .parked and
+            (self.pause == null or self.pause.?.control_revision < c))
+            self.pause = receipt;
+        if (value.command == .pump and same_executor and !receipt.outer and
+            receipt.schedule == .queued and receipt.delivery == .ready and
+            (self.activation == null or self.activation.?.execution_revision < e))
+            self.activation = receipt;
+    }
+
+    // workspaceExplicitlyParked skips pump commands. Carry the origin of a
+    // pause across exactly those increments, never across an unexplained gap.
+    pub fn internalPause(self: *const @This(), current: p.WorkState) bool {
+        const paused = self.pause orelse return false;
+        var c = current.control_revision;
+        while (c > paused.control_revision) : (c -= 1) {
+            if (!self.pumps.contains(c)) return false;
+        }
+        return c == paused.control_revision;
+    }
+
+    pub fn activated(self: *const @This()) bool {
+        const admission = self.activation orelse return false;
+        return admission.sameRequest(self.inspection.?);
+    }
+
+    pub fn inheritedDiagnostic(self: *const @This()) bool {
+        const created = self.creation orelse return false;
+        const seen = self.inspection.?;
+        if (seen.blocker != created.blocker) return false;
+        var initial = seen;
+        if (created.control_revision != seen.control_revision) {
+            const paused = self.pause orelse return false;
+            const queued = self.queued orelse return false;
+            // A second park with the same diagnostic could hide a worker failure.
+            if (paused.control_revision != seen.control_revision or
+                paused.control_revision == 0 or queued.control_revision !=
+                paused.control_revision - 1 or !paused.sameRequest(seen) or
+                !queued.sameRequest(seen) or paused.event -| queued.event != 1 or
+                queued.blocker != seen.blocker or paused.blocker != seen.blocker or
+                queued.delivery != .ready or paused.delivery != .ready) return false;
+            initial = queued;
+        }
+        if (created.control_revision != initial.control_revision) return false;
+        if (created.sameRequest(initial))
+            return created.delivery == initial.delivery and created.schedule == initial.schedule;
+        // A legacy owner can resume a cancellation yield without a command.
+        // Each guest advance uses one event. Any extra event could be a failure.
+        const advances = initial.execution_revision -| created.execution_revision;
+        return created.outcome == .yielded and created.schedule == .queued and
+            advances > 0 and initial.event -| created.event == advances;
     }
 
     pub fn deinit(self: *@This()) void {
         if (self.latest) |*saved| saved.deinit();
+        self.pumps.deinit();
     }
 };
 

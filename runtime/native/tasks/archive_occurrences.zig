@@ -1109,7 +1109,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     )) {
                         .live => return .live,
                         .reply => |payload| payload,
-                        .unavailable, .rejected => return error.InvalidArchive,
                     };
                     const acquired = switch (evidence.saved.state) {
                         .settled_reply => |reply| reply,

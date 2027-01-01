@@ -3728,6 +3728,45 @@ fn frozenCleanupWitness(owner: *TerminalCleanupOwner) !void {
     try frozenCleanupPlacement(owner, &probe, submitted.receipt.task, terminal.value);
 }
 
+test "legacy automatic close and an explicit retry can have the same operation name" {
+    const p = native.placement;
+    const hex = "0123456789abcdef" ++ "0123456789abcdef" ++
+        "0123456789abcdef" ++ "0123456789abcdef";
+    const site: p.Site = .{ .key = @splat(12), .namespace = @splat(34) };
+    var command: p.Control = .{
+        .subject = .{ .task = @splat(1), .work = @splat(2) },
+        .controller = site,
+        .controller_epoch = 1,
+        .executor = .{ .key = @splat(56), .namespace = @splat(78) },
+        .custody_epoch = 2,
+        .operation = .{ .bytes = "close-" ++ hex },
+        .command = .{ .pump = .{ .expected = .{
+            .work = .{ .kind = .work, .id = .{ .bytes = hex } },
+            .execution_revision = 3,
+            .control_revision = 4,
+        } } },
+        .parent_stopped = true,
+    };
+    const original = p.controlId(command);
+    try std.testing.expect(command.automatic());
+    command.cleanup_request = 0;
+    try std.testing.expect(!command.automatic());
+    try std.testing.expectEqualDeep(original, p.controlId(command));
+    command.cleanup_request = 1;
+    try std.testing.expect(command.automatic());
+    command.cleanup_request = null;
+    command.command.pump.base_quantum -= 1;
+    try std.testing.expect(!command.automatic());
+    command.command.pump.base_quantum += 1;
+    command.parent_stopped = false;
+    try std.testing.expect(!command.automatic());
+    command.parent_stopped = true;
+    command.operation.bytes = "close-" ++ hex[0..63] ++ "A";
+    try std.testing.expect(!command.automatic());
+    command.operation.bytes = "close-" ++ hex[0..63];
+    try std.testing.expect(!command.automatic());
+}
+
 fn frozenCleanupPeer(
     owner: *TerminalCleanupOwner,
     probe: *native.tasks.Service(CleanupTypes),

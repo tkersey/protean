@@ -68,7 +68,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
                 null,
                 false,
-                null,
+                .explicit,
             );
         }
         pub fn placementControlExpanded(
@@ -79,7 +79,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             command: wc.Work,
             expansion: @FieldType(@import("../placement.zig").Control, "expansion"),
             require_transport: bool,
-            cleanup_request: ?u64,
+            origin: union(enum) { explicit, cleanup: ?u64 },
         ) ![]u8 {
             const p = @import("../placement.zig");
             const journal = @import("../placement_journal.zig");
@@ -100,7 +100,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (executor.value.phase != .away or std.meta.eql(executor.value.owner, site))
                 return error.CustodyNotRemote;
             if (operation_name.len == 0 or operation_name.len > 128) return error.InvalidOperation;
-            const value: p.Control = .{
+            var value: p.Control = .{
                 .subject = .{ .task = task_id, .work = work_id },
                 .controller = site,
                 .controller_epoch = controller.value.epoch,
@@ -109,13 +109,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .operation = .{ .bytes = operation_name },
                 .command = command,
                 .expansion = expansion,
-                .cleanup_request = cleanup_request,
+                .cleanup_request = if (origin == .cleanup) origin.cleanup else null,
                 .parent_stopped = parent.value.terminal() or parent.value.cancellation != null,
             };
             const id = p.controlId(value);
             if (try journal.control(store(self), a, task_id, id)) |saved| {
                 return placementReplayControl(self, a, value, saved);
             }
+            // Replays above must retain the exact original command, including
+            // pre-marker controls issued under the same operation name.
+            if (origin == .explicit and value.legacyClosePump()) value.cleanup_request = 0;
             if (require_transport and (try placementPeerAt(
                 self,
                 value.executor,
@@ -358,7 +361,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const previous = self.remote_stopped_parent;
                 self.remote_stopped_parent = if (value.parent_stopped) .{
                     .task = value.subject.task,
-                    .automatic = value.cleanup_request != null,
+                    .automatic = value.automatic(),
                 } else null;
                 defer self.remote_stopped_parent = previous;
                 break :reply try self.workspaceCommand(

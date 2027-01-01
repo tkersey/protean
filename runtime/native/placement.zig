@@ -112,8 +112,29 @@ pub const Control = struct {
     } = null,
     /// Automatic cleanup names the controller's cancellation event revision or,
     /// for closing work after normal termination, its terminal execution revision.
+    /// Both start above zero. Zero marks an explicit pump that would otherwise
+    /// be indistinguishable from an older controller's automatic close.
     cleanup_request: ?u64 = null,
     parent_stopped: bool = false,
+
+    pub fn legacyClosePump(self: *const Control) bool {
+        if (!self.parent_stopped or self.expansion != null or self.command != .pump or
+            self.command.pump.base_quantum != 65536) return false;
+        const bytes = self.operation.bytes;
+        const prefix = "close-";
+        if (bytes.len != prefix.len + 64 or !std.mem.startsWith(u8, bytes, prefix)) return false;
+        for (bytes[prefix.len..]) |c| switch (c) {
+            '0'...'9', 'a'...'f' => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    pub fn automatic(self: *const Control) bool {
+        if (self.cleanup_request) |revision| return revision != 0 or !self.legacyClosePump();
+        // Ambiguous pre-marker controls cannot authorize retrying a held reply.
+        return self.legacyClosePump();
+    }
 };
 /// Signed lifecycle facts from the current executor. These are observations;
 /// they carry no local continuation, value reference, or environmental grant.
