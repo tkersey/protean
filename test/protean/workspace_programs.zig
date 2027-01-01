@@ -12439,6 +12439,29 @@ const Reconstruction = @import("workspace_sources.zig").Reconstruction;
 const ReconstructionModel = struct {
     threadlocal var failures: usize = 0;
 
+    fn prepareCurrent(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
+        if (ctx.trial) |trial| {
+            const a = ctx.allocator;
+            const limit = std.math.cast(usize, trial.view.bytes) orelse return error.Capacity;
+            const bytes = try ctx.object(trial.view, limit);
+            defer a.free(bytes);
+            var view = try contracts.decodeOwned(contracts.controller.OwnerView, a, bytes);
+            defer view.deinit();
+            if (view.value.next_message != ctx.consumer_cut.?.next_message)
+                return error.StaleTrial;
+        }
+        return prepare(ctx, payload);
+    }
+
+    fn rejectStale(
+        ctx: native.registry.ProjectionContext,
+        _: []const u8,
+        err: anyerror,
+    ) !?[]u8 {
+        if (err != error.StaleTrial) return null;
+        return try contracts.encodeOwned(Reconstruction.Response, ctx.allocator, .{ .next = {} });
+    }
+
     fn invoke(_: native.Context, _: Reconstruction.Proposal) !Reconstruction.Response {
         return .{ .next = {} };
     }
@@ -13495,6 +13518,45 @@ fn rejectUnscheduledSettlement(
         native.workspace.ControlObservation.from(observation),
     );
     try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, failed.task));
+}
+
+fn rejectRearmedTrial(owner: anytype, task: [16]u8, program: contracts.workspace.Ref) !void {
+    const service = owner.service;
+    const a = owner.scratch.*;
+    try service.park(a);
+    errdefer if (service.work) |work| support.expectCleanup(service.notSent(a, work));
+    const id = try startLiveTrial(service, a, task, program, .explicit_only, false);
+    const first = try dispatchExplicitTrial(service, a, task, id, .not_sent);
+    var child = try service.workspaceWork(a, task, id);
+    defer child.deinit();
+    _ = try service.message(a, "amend-trial", task, .{ .bytes = "Revise the plan." });
+    try retryTrialCommand(service, a, child.value, 0);
+    const fixture = .{ .namespace = service.namespace, .task = task };
+    for (0..16) |_| {
+        try std.testing.expect(try service.pump(a) != .work);
+        const pending = try reconstructionRecord(
+            native.testing.occurrence.Occurrence,
+            fixture,
+            a,
+            "occurrence",
+            first.occurrence,
+        );
+        if (pending.state == .ready) continue;
+        try std.testing.expectEqual(.settled_reply, std.meta.activeTag(pending.state));
+        try std.testing.expect(!std.meta.eql(first.attempt, pending.state.settled_reply.attempt));
+        const prior = try reconstructionRecord(
+            native.testing.state.Capture,
+            fixture,
+            a,
+            "capture",
+            first.attempt,
+        );
+        try std.testing.expectEqual(.definitely_not_sent, prior.disposition);
+        try std.testing.expectEqualDeep(first.occurrence, prior.occurrence);
+        try service.validateWorkspace(a, task);
+        return;
+    }
+    return error.TrialRejectionMissing;
 }
 
 fn retryExplicitTrial(
@@ -14768,6 +14830,7 @@ pub const ReconstructionCase = enum {
     operator_cancel,
     trial_retry,
     trial_retry_cancel,
+    trial_stale,
     trial_placed,
     trial_placed_held,
     trial_placed_unsent,
@@ -14806,6 +14869,10 @@ test "WORK-C03 placed trial cancelled independently gets one pump after parent c
 test "WORK-C03 explicit trial retries captured inference" {
     try reconstructionContinuity(null, .trial_retry);
     try reconstructionContinuity(null, .trial_retry_cancel);
+}
+
+test "WORK-C03 a local rejection preserves earlier non-transmission on the same occurrence" {
+    try reconstructionContinuity(null, .trial_stale);
 }
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
@@ -17492,8 +17559,13 @@ fn reconstructionRegistry(a: std.mem.Allocator, scenario: ReconstructionCase) !n
             .verify = ReconstructionModel.verifyCleanup,
         },
     };
+    var model = ReconstructionModel.declaration();
+    if (scenario == .trial_stale) {
+        model.capture.?.prepare = ReconstructionModel.prepareCurrent;
+        model.capture.?.reject_preparation = ReconstructionModel.rejectStale;
+    }
     const handlers = try native.Registry.init(a, &.{
-        ReconstructionModel.declaration(),
+        model,
         cleanup_declaration,
         native.inbox.declaration(Reconstruction.Types.Message),
         native.registry.controllerImport(.workspace, .{
@@ -20784,6 +20856,8 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
     );
     if (service_owner.scenario.*.placedTrial())
         return placeCapturedTrial(service_owner, task, a_ref);
+    if (service_owner.scenario.* == .trial_stale)
+        return rejectRearmedTrial(service_owner, task, a_ref);
     const cancel_trial = service_owner.scenario.* == .trial_retry_cancel;
     if (service_owner.scenario.* == .trial_retry or cancel_trial) return retryExplicitTrial(
         service_owner,

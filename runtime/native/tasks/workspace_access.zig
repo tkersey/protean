@@ -165,6 +165,46 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 (child.cancellation == null or child.cancellation_applied) and
                 (!parent_stopped or child.cancellation_applied);
         }
+        pub fn omittedParentStop(
+            self: *Self,
+            a: std.mem.Allocator,
+            parent: state.Task,
+        ) !bool {
+            if (parent.event_floor <= 1 or
+                (!parent.terminal() and parent.cancellation == null)) return false;
+            // Pruning can split a revision. Only a stop missing from the retained
+            // suffix belongs before every publication in that suffix.
+            var terminal = parent.terminal();
+            var cancellation: ?u64 = null;
+            var events = try store(self).database.prepare(
+                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=?",
+                &.{.{ .blob = &parent.id }},
+            );
+            defer events.deinit();
+            while (try events.step() == .row) {
+                var event = try contracts.decodeOwned(state.Event, a, try events.bytes(0));
+                defer event.deinit();
+                const item = event.value;
+                if (!stopsParent(item.kind)) continue;
+                if (item.kind == .cancellation_requested) {
+                    cancellation = @min(cancellation orelse item.revision, item.revision);
+                } else terminal = false;
+            }
+            if (terminal) return true;
+            var operations = try store(self).database.prepare(
+                "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.receipt " ++
+                    "WHERE p.task=?",
+                &.{.{ .blob = &parent.id }},
+            );
+            defer operations.deinit();
+            while (try operations.step() == .row) {
+                var r = try contracts.decodeOwned(state.Receipt, a, try operations.bytes(0));
+                defer r.deinit();
+                if (r.value.method == .cancel and
+                    (cancellation == null or r.value.revision < cancellation.?)) return true;
+            }
+            return false;
+        }
         pub fn workspaceStoppedAt(
             self: *Self,
             a: std.mem.Allocator,
@@ -185,7 +225,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 defer saved.deinit();
                 if (stopsParent(saved.value.kind)) return true;
             }
-            return false;
+            var parent = try self.task(a, task_id);
+            defer parent.deinit();
+            return try omittedParentStop(self, a, parent.value);
         }
         pub fn workspaceInterruptedAt(
             self: *Self,

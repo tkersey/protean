@@ -76,6 +76,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .task = task_id },
             ) orelse return result;
             defer controller_custody.deinit();
+            result.executor_epoch = custody.value.epoch;
+            result.original_controller = controller_custody.value.epoch == 0;
             var query = try store(self).database.prepare(
                 "SELECT id FROM records WHERE task=? AND kind='placement_control' ORDER BY id",
                 &.{.{ .blob = &task_id }},
@@ -95,6 +97,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &result,
                 );
             }
+            result.orderEvents();
             return result;
         }
         fn observeRemoteControl(
@@ -112,12 +115,18 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try record(self, p.ControlRecord, a, "placement_control", id, task_id);
             errdefer saved.deinit();
             const control = saved.value.control.value;
+            const local = std.meta.eql(control.controller, controller_custody.owner) and
+                control.controller_epoch == controller_custody.epoch;
             if (!std.meta.eql(control.subject.work, work_id)) {
+                if (result.cleanup != null) if (saved.value.report) |report| {
+                    if (report.value.work_state != null and
+                        std.meta.eql(report.value.executor, custody.owner) and
+                        (local or try retainsController(self, a, control)))
+                        try result.siblingPublication(a, saved.value);
+                };
                 saved.deinit();
                 return;
             }
-            const local = std.meta.eql(control.controller, controller_custody.owner) and
-                control.controller_epoch == controller_custody.epoch;
             if (saved.value.report) |report| {
                 const same_executor = std.meta.eql(report.value.executor, custody.owner) and
                     report.value.custody_epoch == custody.epoch;
@@ -182,7 +191,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (try Tasks.workspaceWorkSettled(self, a, child.value, true, false)) return false;
             const Observations = @import("workspace_observations.zig").Operations(Types, Self);
             if (observed.localPrefix(child.value)) |prior| {
-                if (prior.beforeRequest() or
+                if (prior.beforeRequest() or prior.blocker == null or
                     try Observations.inheritedTrialBlocker(self, child.value))
                     observed.remember(prior);
             }
@@ -233,23 +242,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = current.execution_revision,
                 .control_revision = current.control_revision,
             };
-            // A signed rejection at unchanged revisions needs operator
-            // reconciliation; do not generate an unbounded retry stream.
-            if (report.value.reply.disposition == .rejected and
-                (saved.value.control.value.cleanup_request == cancellation_revision or
-                    saved.value.control.value.cleanup_request == observed.cleanup.?.revision()))
-            {
-                const prior = switch (saved.value.control.value.command) {
-                    .cancel => |v| v.expected,
-                    .pump => |v| v.expected,
-                    .park, .stop_observing => |v| v,
-                    else => null,
-                };
-                if (prior == null) return null;
-                if (prior) |revision|
-                    if (revision.execution_revision == expected.execution_revision and
-                        revision.control_revision == expected.control_revision)
-                        return null;
+            if (rejectedCleanup(saved.value, observed.cleanup.?, expected)) {
+                // An observer can release the request without a work revision.
+                // Never repeat the rejected operation on the strength of that reply.
+                if (try rejectedWait(a, report.value)) return inspect;
+                return null;
             }
             if (current.observer_active) return .{ .stop_observing = expected };
             const parked = current.explicitly_parked and !observed.internalPause(current);
@@ -280,10 +277,52 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (parked) return inspect;
             return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
         }
+        fn rejectedCleanup(
+            saved: @import("../placement.zig").ControlRecord,
+            grant: RemoteWorkState.Grant,
+            expected: wc.Expected,
+        ) bool {
+            if (saved.report.?.value.reply.disposition != .rejected) return false;
+            const control = saved.control.value;
+            if (!grant.admits(control)) {
+                if (grant != .completion or control.cleanup_request != null or
+                    !control.closeOperation()) return false;
+                switch (control.command) {
+                    .inspect, .park, .stop_observing => {},
+                    else => return false,
+                }
+            }
+            const prior = switch (control.command) {
+                .cancel => |v| v.expected,
+                .pump => |v| v.expected,
+                .park, .stop_observing => |v| v,
+                .inspect => return true,
+                else => return false,
+            };
+            return prior.execution_revision == expected.execution_revision and
+                prior.control_revision == expected.control_revision;
+        }
+
+        fn rejectedWait(a: std.mem.Allocator, report: @import("../placement.zig").Report) !bool {
+            const json = @import("../json.zig");
+            const bytes = report.reply.observation_json.bytes;
+            var parsed = try json.parseAsset(a, bytes, bytes.len);
+            defer parsed.deinit();
+            const name = json.get(parsed.value, "error") orelse return false;
+            return std.mem.eql(u8, try json.text(name), "ObservationBlocked");
+        }
+
         fn trialSettlement(facts: *const RemoteWorkState) enum { inspect, wait, pause, pump } {
             const seen = facts.inspection.?;
             // A worker can still settle a park without changing either work revision.
-            switch (seen.delivery orelse return .wait) {
+            const delivery = seen.delivery orelse return .wait;
+            if (seen.waiting and (delivery == .ready or delivery == .not_sent or
+                delivery == .settled_reply)) return .inspect;
+            switch (delivery) {
+                .captured => return if (seen.schedule == .queued and seen.runnable == true)
+                    .inspect
+                else
+                    .wait,
                 .dispatching => return .inspect,
                 .settled_reply => return .pump,
                 .not_sent => return if (seen.pending_cancel or seen.blocker == null)

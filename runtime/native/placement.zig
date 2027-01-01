@@ -118,8 +118,12 @@ pub const Control = struct {
     parent_stopped: bool = false,
 
     pub fn legacyClosePump(self: *const Control) bool {
-        if (!self.parent_stopped or self.expansion != null or self.command != .pump or
-            self.command.pump.base_quantum != 65536) return false;
+        return self.command == .pump and self.command.pump.base_quantum == 65536 and
+            self.closeOperation();
+    }
+
+    pub fn closeOperation(self: *const Control) bool {
+        if (!self.parent_stopped or self.expansion != null) return false;
         const bytes = self.operation.bytes;
         const prefix = "close-";
         if (bytes.len != prefix.len + 64 or !std.mem.startsWith(u8, bytes, prefix)) return false;

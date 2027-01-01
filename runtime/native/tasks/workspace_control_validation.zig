@@ -27,7 +27,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const validateRuntimeSwitch = Realization.validateRuntimeSwitch;
         const validateWorkspaceGuestWork = GuestValidation.validateWorkspaceGuestWork;
         const workspaceRuntime = Programs.workspaceRuntime;
-        const workspaceStoppedAt = Access.workspaceStoppedAt;
         const Lifecycle = @import("lifecycle.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Execution = @import("workspace_execution.zig").Operations(Types, Self);
@@ -89,6 +88,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guarded_progress: bool,
                 observer_progress: bool,
                 fn run(ctx: *@This()) !void {
+                    if (ctx.prior == null and ctx.prefix.parent_stopped)
+                        return error.InvalidArchive;
                     if (try validateObserverSuccessionPublication(
                         ctx.self,
                         ctx.a,
@@ -326,7 +327,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     ctx: *@This(),
                     start: @FieldType(workspace.PublicationCommand, "start"),
                 ) !void {
-                    if (ctx.prefix.parent_stopped or ctx.prior != null or ctx.actual.instrument)
+                    if (ctx.prior != null or ctx.actual.instrument)
                         return error.InvalidArchive;
                     if (!std.meta.eql(ctx.item.runtime, start.runtime)) return error.InvalidArchive;
                     ctx.expected.policy = start.policy;
@@ -503,12 +504,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                     } else if (ctx.item.control_revision > before.control_revision) {
                         if (ctx.item.execution_revision != before.execution_revision or
-                            !try workspaceStoppedAt(
-                                ctx.self,
-                                ctx.a,
-                                ctx.parent.id,
-                                ctx.event_value.seq - 1,
-                            ) or ctx.actual.delivery !=
+                            !ctx.prefix.parent_stopped or ctx.actual.delivery !=
                             before.control.delivery) return error.InvalidArchive;
                         ctx.expected.schedule = .parked;
                     } else {
@@ -605,11 +601,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 ctx.expected.cancellation = reason;
                             if (advanced) {
                                 ctx.expected.schedule = publicationSchedule(ctx.expected);
-                            } else if (ctx.actual.blocker == .observation_blocked) {
+                            } else if (try observationBlockedAt(before, ctx.prefix)) {
+                                // A stopped observer can leave its diagnostic on pending work.
                                 if (ctx.actual.delivery != before.control.delivery or
                                     !std.meta.eql(ctx.item.outer_operation, before.outer_operation))
-                                    return error.InvalidArchive;
-                                if (!try observationBlockedAt(before, ctx.prefix))
                                     return error.InvalidArchive;
                                 ctx.expected.schedule = .queued;
                                 ctx.expected.blocker = .observation_blocked;
@@ -641,12 +636,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (ctx.actual.delivery == before.control.delivery and
                         ctx.actual.blocker != null)
                     {
-                        // A dispatch/interpretation rejection records an actual
-                        // environmental diagnostic, not an execution result.
-                        if (ctx.actual.delivery != .ready and ctx.actual.delivery != .captured and
-                            ctx.actual.delivery != .unknown)
-                            return error.InvalidArchive;
-                        ctx.expected.blocker = ctx.actual.blocker;
+                        switch (ctx.actual.delivery.?) {
+                            .ready, .captured, .unknown => {
+                                ctx.expected.blocker = ctx.actual.blocker;
+                            },
+                            .not_sent => {
+                                // A waiting cancel can queue unsent cleanup. The local pump
+                                // parks it without rearming or spending another attempt.
+                                if (before.control.schedule != .queued or
+                                    !before.control.cancellation_applied or
+                                    ctx.event_value.kind != .workspace_progress)
+                                    return error.InvalidArchive;
+                                ctx.expected.blocker = .unavailable_environment;
+                            },
+                            else => return error.InvalidArchive,
+                        }
                         ctx.expected.schedule = .parked;
                     } else switch (ctx.actual.delivery.?) {
                         .dispatching => {

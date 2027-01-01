@@ -652,10 +652,12 @@ transport has not recorded a failure. Recorded failures require explicit retry
 or reconciliation.
 
 A cancellation or pump can queue a captured trial reply before the executor
-interprets it. Automatic cleanup asks for a fresh observation once at the
-current work revisions, including after a completed parent parks the trial.
-If a capture remains, cleanup stays incomplete. A page read, rejected command
-or replayed receipt cannot authorize a retry. Use a fresh remote `work.inspect`
+interprets it. Automatic cleanup asks for a fresh observation at the current
+work revisions, including after a completed parent parks the trial. If the
+executor reports a live owner for a queued capture, cleanup keeps inspecting
+while that owner can interpret it. A held capture stays incomplete after the
+first observation. A page read, rejected command or replayed receipt cannot
+authorize a retry. Use a fresh remote `work.inspect`
 to observe later progress, `work.pump` to retry a parked capture, or a fresh
 parent cancellation to resume cleanup after reopening. Retrying interpretation
 uses the retained response and incurs no new inference charge.
@@ -667,14 +669,19 @@ park without changing either work revision. When cancellation consumes a
 blocked request, the next cleanup request gets its own first attempt. A
 failure of that new request still requires an explicit retry.
 
-For a queued, ready trial with cancellation pending, a live remote inspection
-reports whether the executor still owns the task in `trial_runnable`.
+For a queued trial with cancellation pending and a ready request or captured
+reply, a live inspection reports task ownership in `trial_runnable`.
 While the owner can run cleanup, the controller keeps inspecting. After a
 restart or transfer the queue alone cannot run. The controller can activate
-the request once under the current parent stop and executor custody. Finishing
+a ready request once under the current parent stop and executor custody. Finishing
 a suspended operation does not spend that opportunity. An explicit requeue
 does not renew it. If the executor closes again before scheduling the request,
 a fresh command is needed.
+
+Releasing a lossless observer can unblock cancellation without changing
+either trial revision. While the observer blocks progress, the controller
+requests fresh inspections. A rejection due to an observer wait leaves the
+first activation available once an inspection confirms release.
 
 Older executors can omit the ownership signal. Before activating a queued
 request the controller parks it and inspects again, so a failure that raced

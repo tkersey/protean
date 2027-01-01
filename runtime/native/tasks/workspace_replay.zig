@@ -91,6 +91,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(captured_reads);
             var prefix: @import("../workspace_observers.zig").PublicationPrefix = .init(a);
             defer prefix.deinit();
+            prefix.parent_stopped = try Access.omittedParentStop(self, a, parent);
             var successor_ids: std.AutoHashMap(state.Digest, state.Digest) = .init(a);
             defer successor_ids.deinit();
             var admissions: std.AutoHashMap(u64, WorkspaceAdmission) = .init(a);

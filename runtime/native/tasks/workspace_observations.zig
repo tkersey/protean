@@ -596,23 +596,24 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (pending) |*saved| saved.deinit();
             if (value.current_occurrence) |id| pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
-            var current = value;
-            if (value.trial != null and value.cancellation_applied and value.blocker != null and
-                pending != null and pending.?.value.state == .ready and
-                try inheritedTrialBlocker(self, value)) current.blocker = null;
             var result = try renderWorkspaceWorkObservationIn(
                 self,
                 a,
-                current,
+                value,
                 if (pending) |saved| saved.value else null,
                 observed_at,
                 observers,
             );
+            // Discount only the live diagnostic. The control trace names the committed work.
+            if (value.trial != null and value.cancellation_applied and value.blocker != null and
+                pending != null and pending.?.value.state == .ready and
+                try inheritedTrialBlocker(self, value)) _ = result.object.swapRemove("blocker");
             // Reopening and transfer preserve queue intent but do not claim the task.
             // A continuing owner restores queued cancellation work in pumpOwnedCleanup.
             if (self.remote_stopped_parent != null and value.trial != null and
                 value.cancellation != null and value.schedule == .queued and
-                pending != null and pending.?.value.state == .ready)
+                pending != null and
+                (pending.?.value.state == .ready or pending.?.value.state == .captured))
             {
                 const owned = for (self.owned.items) |task| {
                     if (std.meta.eql(task, value.task)) break true;

@@ -710,11 +710,40 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 proof.value.id,
                             );
                             defer saved.deinit();
-                            if (kind[0] == .capture and
-                                proof.preparation_rejections.contains(saved.value.occurrence))
-                                return error.InvalidArchive;
+                            if (kind[0] == .capture) {
+                                const rejected = proof.preparation_rejections.get(
+                                    saved.value.occurrence,
+                                ) orelse return;
+                                try proof.earlierNonTransmission(row.id, saved.value, rejected);
+                            }
                         }
                     }
+                }
+                fn earlierNonTransmission(
+                    proof: *@This(),
+                    id: state.Digest,
+                    capture: state.Capture,
+                    rejection: RejectedPreparation,
+                ) !void {
+                    // Rearming preserves the occurrence, but only the earlier attempt
+                    // can have dispatch evidence and it must establish non-transmission.
+                    const saved = rejection.value.occurrence;
+                    if (!same(&capture.attempt, &id) or !same(&capture.task, &saved.task) or
+                        capture.disposition != .definitely_not_sent or capture.response != null or
+                        capture.projection != null or capture.reconciliation != null)
+                        return error.InvalidArchive;
+                    var attempt = try boundAttempt(
+                        proof.service,
+                        proof.a,
+                        proof.records,
+                        saved,
+                        id,
+                    );
+                    defer attempt.deinit();
+                    const cut = attempt.value.preparation_cut orelse return error.InvalidArchive;
+                    const prepared = attempt.value.prepared orelse return error.InvalidArchive;
+                    if (cut >= rejection.sequence - 1 or !std.meta.eql(prepared, capture.request))
+                        return error.InvalidArchive;
                 }
                 fn residuals(proof: *@This()) !void {
                     for (proof.records) |row| if (row.kind == .controller_residual) {
