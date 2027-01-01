@@ -611,6 +611,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.item.control_revision != before.control_revision or
                         ctx.actual.delivery == null)
                         return error.InvalidArchive;
+                    if (before.control.trial and ctx.actual.delivery == before.control.delivery) {
+                        // A worker completion changes delivery. Only a runnable host
+                        // step can park the same trial reply or record a local failure.
+                        if (before.control.schedule != .queued or
+                            (ctx.actual.delivery != .settled_reply and ctx.actual.blocker == null))
+                            return error.InvalidArchive;
+                    }
                     if (ctx.actual.delivery == .settled_reply and
                         before.control.delivery == .settled_reply and
                         before.control.trial and

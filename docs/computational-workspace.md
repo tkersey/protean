@@ -645,8 +645,10 @@ transport has not recorded a failure. Recorded failures require explicit retry
 or reconciliation.
 
 A cancellation or pump can queue a captured trial reply before the executor
-interprets it. Automatic cleanup asks for a fresh observation once. If the
-capture remains, cleanup stays incomplete. Use a fresh remote `work.inspect`
+interprets it. Automatic cleanup asks for a fresh observation once at the
+current work revisions, including after a completed parent parks the trial.
+If a capture remains, cleanup stays incomplete. A page read, rejected command
+or replayed receipt cannot authorize a retry. Use a fresh remote `work.inspect`
 to observe later progress, `work.pump` to retry a parked capture, or a fresh
 parent cancellation to resume cleanup after reopening. Retrying interpretation
 uses the retained response and incurs no new inference charge.

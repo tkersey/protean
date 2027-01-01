@@ -491,19 +491,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try validation.root_history.observeRead(read);
                     try validation.root_history.finish(validation.parent);
                 }
-                fn trialCapture(validation: *@This(), item: state.WorkPublication, seq: u64) !void {
+                fn trialDelivery(
+                    validation: *@This(),
+                    item: state.WorkPublication,
+                    seq: u64,
+                ) !void {
                     if (!item.control.trial) return;
                     const prior = validation.prefix.latest.get(item.work);
-                    if (item.control.delivery != .captured and
-                        (prior == null or prior.?.publication.control.delivery != .captured))
-                        return;
-                    const last = prior orelse return error.InvalidArchive;
-                    if (last.publication.execution_revision != item.execution_revision)
-                        return error.InvalidArchive;
+                    const advanced = prior == null or
+                        prior.?.publication.execution_revision != item.execution_revision;
+                    if (advanced) {
+                        if (prior) |last| switch (last.publication.control.delivery orelse .ready) {
+                            .dispatching, .unknown, .captured => return error.InvalidArchive,
+                            else => {},
+                        };
+                        if (item.control.delivery != null and item.control.delivery != .ready)
+                            return error.InvalidArchive;
+                    }
+                    if (item.control.delivery == null) return;
                     var arena = std.heap.ArenaAllocator.init(validation.service.allocator);
                     defer arena.deinit();
                     const a = arena.allocator();
                     const task = validation.parent.id;
+                    var observed = try Access.publishedWork(validation.service, a, task, seq, item);
+                    defer observed.deinit();
+                    const after = observed.value.occurrence orelse return error.InvalidArchive;
+                    if (advanced) {
+                        try validateHistoricalOccurrence(validation.service, a, observed.value);
+                        var route = try record(
+                            validation.service,
+                            workspace.ExecutionRoute,
+                            a,
+                            "execution_route",
+                            after.id,
+                            task,
+                        );
+                        defer route.deinit();
+                        if (!std.meta.eql(observed.value.work.current_port, route.value.port))
+                            return error.InvalidArchive;
+                        return;
+                    }
+                    if (item.control.port) return;
+                    const last = prior.?;
                     var initial = try Access.publishedWork(
                         validation.service,
                         a,
@@ -512,45 +541,111 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         last.publication,
                     );
                     defer initial.deinit();
-                    var observed = try Access.publishedWork(validation.service, a, task, seq, item);
-                    defer observed.deinit();
                     const before = initial.value.occurrence orelse return error.InvalidArchive;
-                    const after = observed.value.occurrence orelse return error.InvalidArchive;
                     if (!std.meta.eql(initial.value.work.current_occurrence, before.id) or
                         !std.meta.eql(observed.value.work.current_occurrence, after.id))
                         return error.InvalidArchive;
-                    const binding: occurrence.Binding = .{
-                        .id = after.id,
-                        .task = task,
-                        .work = item.work,
-                        .request = after.request,
-                    };
-                    if (after.state == .settled_reply) {
-                        const reply = after.state.settled_reply;
-                        const saved = occurrence.acquired(
-                            before,
-                            binding,
-                            reply.attempt,
-                            reply.reply,
-                        ) catch return error.InvalidArchive;
-                        if (!std.meta.eql(saved, after)) return error.InvalidArchive;
-                        return validateHistoricalOccurrence(validation.service, a, observed.value);
-                    }
-                    if (after.state != .captured) return error.InvalidArchive;
-                    if (before.state == .captured) {
+                    if (std.meta.activeTag(before.state) == std.meta.activeTag(after.state)) {
                         if (!std.meta.eql(before, after)) return error.InvalidArchive;
                         return;
                     }
-                    // Establish provenance once, at entry to the captured state.
-                    const key = try Snapshots.SnapshotValidation.captureKey(a, after);
-                    if (validation.checked.facts.get(key) != .checked) return error.InvalidArchive;
-                    const id = after.state.captured.id;
-                    const saved = if (before.state == .unknown)
-                        occurrence.recoveredCapture(before, binding, id)
-                    else
-                        occurrence.captured(before, binding, id);
-                    if (!std.meta.eql(saved catch return error.InvalidArchive, after))
+                    try validation.trialTransition(a, initial.value, observed.value);
+                }
+
+                fn trialTransition(
+                    validation: *@This(),
+                    a: std.mem.Allocator,
+                    initial: workspace.WorkObservation,
+                    observed: workspace.WorkObservation,
+                ) !void {
+                    const work = initial.work;
+                    const before = initial.occurrence.?;
+                    const after = observed.occurrence.?;
+                    const binding: occurrence.Binding = .{
+                        .id = after.id,
+                        .task = validation.parent.id,
+                        .work = work.id,
+                        .request = after.request,
+                    };
+                    // A worker may finish after park. Starting a dispatch or interpreting
+                    // its result, however, requires the executor to have runnable work.
+                    if ((before.state == .ready or before.state == .captured) and
+                        work.schedule != .queued) return error.InvalidArchive;
+                    const expected = switch (after.state) {
+                        .ready => occurrence.rearm(before, binding),
+                        .dispatching => |attempt| blk: {
+                            try validation.trialDispatch(a, before, attempt.id);
+                            break :blk occurrence.dispatch(
+                                before,
+                                binding,
+                                attempt.id,
+                                work.cancellation != null,
+                                work.cancellation_applied,
+                            );
+                        },
+                        .not_sent => |attempt| occurrence.notSent(before, binding, attempt.id),
+                        .unknown => |attempt| occurrence.unknown(before, binding, attempt.id),
+                        .captured => |attempt| blk: {
+                            try validation.requireAcquisition(a, after);
+                            break :blk occurrence.captured(before, binding, attempt.id);
+                        },
+                        .settled_reply => |reply| blk: {
+                            try validation.requireAcquisition(a, before);
+                            try validateHistoricalOccurrence(validation.service, a, observed);
+                            const dispatched = if (before.state == .ready)
+                                occurrence.dispatch(
+                                    before,
+                                    binding,
+                                    reply.attempt,
+                                    work.cancellation != null,
+                                    work.cancellation_applied,
+                                ) catch return error.InvalidArchive
+                            else
+                                before;
+                            break :blk occurrence.acquired(
+                                dispatched,
+                                binding,
+                                reply.attempt,
+                                reply.reply,
+                            );
+                        },
+                        else => return error.InvalidArchive,
+                    };
+                    if (!std.meta.eql(expected catch return error.InvalidArchive, after))
                         return error.InvalidArchive;
+                }
+
+                fn requireAcquisition(
+                    validation: *@This(),
+                    a: std.mem.Allocator,
+                    pending: occurrence.Occurrence,
+                ) !void {
+                    const key = try Snapshots.SnapshotValidation.acquisitionKey(a, pending);
+                    if (validation.checked.facts.get(key) != .checked) return error.InvalidArchive;
+                }
+
+                fn trialDispatch(
+                    validation: *@This(),
+                    a: std.mem.Allocator,
+                    pending: occurrence.Occurrence,
+                    id: state.Digest,
+                ) !void {
+                    var saved = try Occurrences.boundAttempt(
+                        validation.service,
+                        a,
+                        validation.records,
+                        pending,
+                        id,
+                    );
+                    defer saved.deinit();
+                    const checked = validation.checked;
+                    const entry = try checked.facts.getOrPut(checked.allocator, .{
+                        .kind = .dispatch,
+                        .task = pending.task,
+                        .identity = id,
+                    });
+                    if (entry.found_existing) return error.InvalidArchive;
+                    entry.value_ptr.* = .checked;
                 }
 
                 fn workEvent(
@@ -562,7 +657,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 ) !void {
                     try requireArchiveRecord(validation.records, .workspace_work, item.work);
                     try validation.prefix.validateOuterCursor(item);
-                    try validation.trialCapture(item, event_value.seq);
+                    try validation.trialDelivery(item, event_value.seq);
                     if (validation.prefix.latest.get(item.work)) |prior| {
                         if (prior.seq >= event_value.seq) return error.InvalidArchive;
                         inline for (.{ "execution_revision", "control_revision" }) |field| {

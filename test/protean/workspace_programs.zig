@@ -13443,6 +13443,40 @@ fn rejectChangedTrialAttempt(
     try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, parked.task));
 }
 
+fn rejectUnscheduledSettlement(
+    service: anytype,
+    a: std.mem.Allocator,
+    settled: native.workspace.Work,
+    capture: native.testing.occurrence.Occurrence,
+) !void {
+    try std.testing.expect(settled.blocker == null);
+    // Keep the final parked reply and all receipts. If interpretation had failed
+    // on the preceding turn, that same reply would have needed another retry.
+    var failed = settled;
+    failed.event_watermark -= 1;
+    failed.blocker = .unavailable_environment;
+    const observation: native.workspace.WorkObservation = .{
+        .work = failed,
+        .occurrence = capture,
+    };
+    const store = &service.namespace.store;
+    try store.begin();
+    defer store.rollback();
+    const snapshot = try store.putObject(
+        try contracts.encodeOwned(native.workspace.WorkObservation, a, observation),
+    );
+    try replaceWorkPublication(
+        store,
+        a,
+        failed.task,
+        failed.id,
+        failed.event_watermark,
+        snapshot,
+        native.workspace.ControlObservation.from(observation),
+    );
+    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, failed.task));
+}
+
 fn retryExplicitTrial(
     service: anytype,
     a: std.mem.Allocator,
@@ -13489,7 +13523,7 @@ fn retryExplicitTrial(
         if (step == 2) {
             try std.testing.expectEqual(.settled_reply, std.meta.activeTag(saved.state));
             try std.testing.expectEqualDeep(call.attempt, saved.state.settled_reply.attempt);
-            try std.testing.expect(parked.value.blocker == null);
+            try rejectUnscheduledSettlement(service, a, parked.value, pending);
             break;
         }
         try std.testing.expectEqualDeep(pending, saved);
@@ -14642,6 +14676,18 @@ fn replaceWorkPublicationEvent(
     watermark: u64,
     snapshot: native.testing.state.Reference,
 ) !void {
+    return replaceWorkPublication(store, a, task, work_id, watermark, snapshot, null);
+}
+
+fn replaceWorkPublication(
+    store: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    work_id: [32]u8,
+    watermark: u64,
+    snapshot: native.testing.state.Reference,
+    control: ?native.workspace.ControlObservation,
+) !void {
     var events = try store.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
             "RE e.task=? AND e.seq=?",
@@ -14659,6 +14705,11 @@ fn replaceWorkPublicationEvent(
         event_value.workspace_publications.items,
     );
     for (publications) |*item| if (std.meta.eql(item.work, work_id)) {
+        if (control) |changed| {
+            try std.testing.expectEqual(.settled_reply, item.control.delivery.?);
+            try std.testing.expectEqual(.queued, item.control.schedule);
+            item.control = changed;
+        }
         item.observation = snapshot.digest;
     };
     event_value.workspace_publications.items = publications;
@@ -16648,11 +16699,12 @@ fn drivePlacedTrial(
     var command: p.Signed(p.Control) = undefined;
     var report: p.Signed(p.Report) = undefined;
     var trial = initial;
+    var held: ?p.WorkState = null;
     var cancelled = false;
     var finished = false;
     ReconstructionModel.failures = if (trial.held) 2 else 0;
     defer ReconstructionModel.failures = 0;
-    for (0..18) |turn| {
+    for (0..22) |turn| {
         const remote = turn % 2 == 0;
         const dir = if (remote) target else trial.source;
         var ns = try native.Namespace.open(backing, fixture.io, dir);
@@ -16691,15 +16743,70 @@ fn drivePlacedTrial(
                 if (finished) return std.testing.expect(
                     last.outcome == .cancelled and last.cleanup_complete,
                 );
-                command = try retryPlacedTrial(&host, a, task, trial.id, last);
-                trial.held = false;
-                ReconstructionModel.failures = 0;
+                command = try challengeTrialHold(&host, a, task, &trial, &held, command, report);
                 continue;
             };
-            if (trial.held) try std.testing.expect(command.value.command != .pump);
+            if (trial.held and command.value.command == .pump) return error.UnexpectedTrialPump;
+            if (trial.held) try std.testing.expect(held == null);
         }
     }
     return error.TrialCleanupDidNotStop;
+}
+
+fn challengeTrialHold(
+    service: anytype,
+    a: std.mem.Allocator,
+    task: [16]u8,
+    trial: *PlacedTrial,
+    held: *?native.placement.WorkState,
+    previous: native.placement.Signed(native.placement.Control),
+    report: native.placement.Signed(native.placement.Report),
+) !native.placement.Signed(native.placement.Control) {
+    const p = native.placement;
+    const work = try workspaceRef(a, .work, trial.id);
+    const current = report.value.work_state.?;
+    if (held.*) |prior| {
+        try std.testing.expect(current.observed_at > prior.observed_at);
+        try std.testing.expectEqual(prior.execution_revision, current.execution_revision);
+        try std.testing.expectEqual(prior.control_revision, current.control_revision);
+    }
+    held.* = current;
+    if (previous.value.expansion != null) {
+        try std.testing.expectEqual(.observed, report.value.reply.disposition);
+        trial.held = false;
+        ReconstructionModel.failures = 0;
+        return retryPlacedTrial(service, a, task, trial.id, current);
+    }
+    if (previous.value.command == .park) {
+        try std.testing.expectEqual(.rejected, report.value.reply.disposition);
+        const saved = try reconstructionRecord(
+            native.workspace.Trial,
+            .{ .namespace = service.namespace, .task = task },
+            a,
+            "workspace_trial",
+            trial.id,
+        );
+        const page = try service.workspaceCommand(a, "trial-page", task, .{
+            .placement = .{ .expand = .{
+                .operation = .{ .bytes = "trial-page" },
+                .work = work,
+                .reference = saved.selection.synthetic.responses.items[0].payload,
+                .page = .{},
+            } },
+        });
+        try std.testing.expectEqual(.observed, page.disposition);
+        return try nextTrialCleanup(service, a, task) orelse error.MissingTrialPage;
+    }
+    try std.testing.expect(previous.value.command == .inspect);
+    try std.testing.expectEqual(.observed, report.value.reply.disposition);
+    const bytes = try service.placementControl(a, "stale-trial-park", task, .{
+        .park = .{
+            .work = work,
+            .execution_revision = current.execution_revision,
+            .control_revision = current.control_revision - 1,
+        },
+    });
+    return (try contracts.decodeOwned(p.Signed(p.Control), a, bytes)).value;
 }
 
 fn retryPlacedTrial(

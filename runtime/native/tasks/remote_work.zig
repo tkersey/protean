@@ -7,7 +7,6 @@ const wp = @import("../workspace_projection.zig");
 const wc = contracts.workspace;
 const task_types = @import("types.zig");
 const RemoteWorkState = task_types.RemoteWorkState;
-const Work = task_types.Work;
 const operation = task_types.operation;
 
 pub fn Operations(comptime Types: type, comptime Self: type) type {
@@ -16,7 +15,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const placementControlExpanded = PlacementControl.placementControlExpanded;
         const placementQueue = Transport.placementQueue;
         const record = Records.record;
-        const retainedWorkspaceDisposed = Tasks.retainedWorkspaceDisposed;
         const retainedWorkspaceWork = Programs.retainedWorkspaceWork;
         const retainsController = Recovery.retainsController;
         const store = Lifecycle.store;
@@ -127,6 +125,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     {
                         return error.InvalidRemoteCommand;
                     }
+                    // Other reports can refresh lifecycle facts without observing delivery.
+                    if (control.command == .inspect and control.expansion == null and
+                        report.value.reply.disposition == .observed and
+                        (result.inspection == null or
+                            observed.observed_at >= result.inspection.?.observed_at))
+                    {
+                        result.inspection = .{
+                            .id = id,
+                            .observed_at = observed.observed_at,
+                            .execution_revision = observed.execution_revision,
+                            .control_revision = observed.control_revision,
+                        };
+                    }
                     if (result.latest == null or
                         observed.observed_at >=
                             result.latest.?.value.report.?.value.work_state.?.observed_at)
@@ -160,14 +171,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }
                 return false;
             }
-            if (try retainedWorkspaceDisposed(self, a, parent.id, work_id)) return false;
+            var child = try retainedWorkspaceWork(self, a, parent.id, work_id);
+            defer child.deinit();
+            if (try Tasks.workspaceWorkSettled(self, a, child.value, true, false)) return false;
             const reference = try wp.reference(a, .work, work_id);
             var predecessor: state.Digest = @splat(0);
             const command = try remoteSettlementCommand(
                 self,
                 a,
                 parent,
-                work_id,
+                child.value,
                 reference,
                 cancellation_revision,
                 observed,
@@ -187,7 +200,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
-            work_id: state.Digest,
+            child: workspace.Work,
             reference: anytype,
             cancellation_revision: ?u64,
             observed: RemoteWorkState,
@@ -225,41 +238,61 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (current.observer_active) return .{ .stop_observing = expected };
             if (cancellation_revision) |revision| {
                 const acknowledged =
-                    try remoteCancellationAcknowledged(self, a, parent.id, work_id, revision);
+                    try remoteCancellationAcknowledged(self, a, parent.id, child.id, revision);
                 if (acknowledged and current.explicitly_parked) return null;
                 if (current.cancellation == null or !acknowledged) return .{ .cancel = .{
                     .expected = expected,
                     .reason = parent.cancellation.?,
                 } };
             } else if (current.explicitly_parked) {
-                return if (current.parkSettled()) null else inspect;
+                if (current.parkSettled()) return null;
             } else if (current.cancellation == null) return .{ .park = expected };
 
-            // Admission can precede interpretation. Refresh once, then leave the
-            // capture to its executor or an explicit retry, even if still queued.
-            if (current.outcome == .requested and try reportsTrialCapture(a, saved.value)) {
-                if (saved.value.control.value.command == .inspect) return null;
-                return inspect;
+            // A mutation receipt may predate the lifecycle it accompanies. Only
+            // an inspection at the current revisions can authorize a trial pump.
+            if (current.outcome == .requested and child.trial != null) {
+                const seen = observed.inspection orelse return inspect;
+                if (seen.execution_revision != current.execution_revision or
+                    seen.control_revision != current.control_revision) return inspect;
+                if (current.explicitly_parked or
+                    !try trialPumpAllowed(self, a, saved.value, seen.id)) return null;
             }
+            if (current.explicitly_parked) return inspect;
             return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
         }
-        fn reportsTrialCapture(
+        fn trialPumpAllowed(
+            self: *Self,
             a: std.mem.Allocator,
-            saved: @import("../placement.zig").ControlRecord,
+            latest: @import("../placement.zig").ControlRecord,
+            inspection: state.Digest,
         ) !bool {
-            const control = saved.control.value;
-            const reply = saved.report.?.value.reply;
-            if (control.expansion != null or reply.disposition != .observed) return false;
-            switch (control.command) {
-                .inspect, .cancel, .pump => {},
-                else => return false,
-            }
-            const bytes = reply.observation_json.bytes;
+            const p = @import("../placement.zig");
+            var prior: ?contracts.Decoded(p.ControlRecord) = null;
+            if (!std.meta.eql(latest.id, inspection)) prior = try record(
+                self,
+                p.ControlRecord,
+                a,
+                "placement_control",
+                inspection,
+                latest.task,
+            );
+            defer if (prior) |*item| item.deinit();
+            const saved = if (prior) |item| item.value else latest;
+            const report = saved.report orelse return error.CorruptState;
+            const bytes = report.value.reply.observation_json.bytes;
             var observed = try json.parseAsset(a, bytes, bytes.len);
             defer observed.deinit();
-            const trial = json.get(observed.value, "trial") orelse return false;
             const delivery = json.get(observed.value, "delivery") orelse return false;
-            return trial != .null and std.mem.eql(u8, try json.text(delivery), "captured");
+            const tag = try json.text(delivery);
+            if (std.mem.eql(u8, tag, "settled_reply")) return true;
+            // A recorded failure requires a caller's retry even if no bytes were sent.
+            if (json.get(observed.value, "blocker") != null) return false;
+            if (std.mem.eql(u8, tag, "not_sent")) return true;
+            // Runnable work can dispatch and park a failed capture without
+            // changing either revision before a proposed pump arrives.
+            if (!std.mem.eql(u8, tag, "ready")) return false;
+            const schedule = json.get(observed.value, "schedule") orelse return false;
+            return std.mem.eql(u8, try json.text(schedule), "parked");
         }
         fn publishRemoteSettlement(
             self: *Self,

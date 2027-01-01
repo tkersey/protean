@@ -59,6 +59,22 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             for (records) |row| if (row.kind == kind and same(&row.id, &id)) return;
             return error.InvalidArchive;
         }
+        pub fn boundAttempt(
+            self: *Self,
+            a: std.mem.Allocator,
+            records: []const state.ArchiveRecord,
+            pending: occurrence.Occurrence,
+            id: state.Digest,
+        ) !contracts.Decoded(state.Attempt) {
+            try requireArchiveRecord(records, .attempt, id);
+            var saved = try Records.record(self, state.Attempt, a, "attempt", id, pending.task);
+            errdefer saved.deinit();
+            if (!same(&saved.value.id, &id) or !same(&saved.value.task, &pending.task) or
+                !same(&saved.value.occurrence, &pending.id) or
+                !std.meta.eql(saved.value.request, pending.request_object))
+                return error.InvalidArchive;
+            return saved;
+        }
         fn validateInboxReply(
             self: *Self,
             a: std.mem.Allocator,
@@ -949,7 +965,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             evidence.saved.state.admitted == .cancelled and
                             evidence.saved.state.admitted.cancelled == null))
                         return;
-                    if (try evidence.trial()) return;
+                    const trial_kind = try evidence.trial();
+                    if (trial_kind == .synthetic) return evidence.acquisition(.ready);
                     if (controllerInternal(evidence.request.binding.semantic_identity))
                         return evidence.internal();
                     const entry = try evidence.proof.service.handlers.resolve(
@@ -968,8 +985,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const reply_value = try evidence.replyValue(entry, acquired);
                     switch (entry.declaration.kind) {
                         .leaf => {
-                            if (!try evidence.preparationRejected(entry, acquired, reply_value))
+                            const rejected =
+                                try evidence.preparationRejected(entry, acquired, reply_value);
+                            const source: ?occurrence.State = if (rejected)
+                                .ready
+                            else
                                 try evidence.leaf(entry, acquired);
+                            if (trial_kind == .live) {
+                                if (source) |state_value| try evidence.acquisition(state_value);
+                            }
                         },
                         .workspace => try evidence.workspaceEvidence(entry, acquired, reply_value),
                         .inbox => try evidence.inbox(acquired, reply_value),
@@ -1072,7 +1096,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         }
                     }
                 }
-                fn trial(evidence: *@This()) !bool {
+                fn trial(evidence: *@This()) !enum { other, synthetic, live } {
                     if (evidence.saved.work) |work_id| {
                         var child = try workspaceWork(
                             evidence.proof.service,
@@ -1113,7 +1137,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                     evidence.saved.request,
                                 ) or !same(reply.value.value, expected))
                                     return error.InvalidArchive;
-                                return true;
+                                return .synthetic;
                             } else |err| {
                                 if (err != error.ObservationUnavailable or
                                     !try controllerTrialAllowsLive(
@@ -1122,10 +1146,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                         child.value,
                                         evidence.request,
                                     )) return error.InvalidArchive;
+                                return .live;
                             }
                         }
                     }
-                    return false;
+                    return .other;
                 }
                 fn internal(evidence: *@This()) !void {
                     if (evidence.saved.residual != null) return error.InvalidArchive;
@@ -1194,7 +1219,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     evidence: *@This(),
                     entry: registry.Entry,
                     acquired: ?occurrence.Acquired,
-                ) !void {
+                ) !?occurrence.State {
                     const attempt_id =
                         if (acquired) |reply|
                             reply.attempt
@@ -1203,21 +1228,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             else => return error.InvalidArchive,
                         };
                     if (acquired) |reply| if (reply.answer != null) return error.InvalidArchive;
-                    try requireArchiveRecord(evidence.proof.records, .attempt, attempt_id);
-                    var attempt = try Records.record(
+                    var attempt = try boundAttempt(
                         evidence.proof.service,
-                        state.Attempt,
                         evidence.temporary,
-                        "attempt",
+                        evidence.proof.records,
+                        evidence.saved,
                         attempt_id,
-                        evidence.proof.value.id,
                     );
                     defer attempt.deinit();
-                    if (!same(&attempt.value.id, &attempt_id) or
-                        !same(&attempt.value.task, &evidence.saved.task) or
-                        !same(&attempt.value.occurrence, &evidence.saved.id) or
-                        !std.meta.eql(attempt.value.request, evidence.saved.request_object))
-                        return error.InvalidArchive;
                     if (evidence.saved.state == .captured and entry.declaration.capture == null)
                         return error.InvalidArchive;
                     if ((acquired != null and entry.declaration.capture != null) or
@@ -1241,18 +1259,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             !std.meta.eql(raw.request, attempt.value.prepared orelse
                                 return error.InvalidArchive))
                             return error.InvalidArchive;
-                        if (evidence.saved.work != null) {
-                            // Synthetic trial replies never enter this live acquisition path.
-                            var captured = evidence.saved;
-                            captured.state = .{ .captured = .{ .id = attempt_id } };
-                            const checked = evidence.proof.checked;
-                            const key = try Snapshots.SnapshotValidation.captureKey(
-                                evidence.temporary,
-                                captured,
-                            );
-                            try checked.facts.put(checked.allocator, key, .checked);
-                        }
+                        return .{ .captured = .{ .id = attempt_id } };
                     }
+                    if (acquired != null) return .{ .dispatching = .{ .id = attempt_id } };
+                    return null;
+                }
+
+                // The evidence owner determines which occurrence could have produced
+                // this reply. A synthetic or preparation reply has no live dispatch.
+                fn acquisition(evidence: *@This(), predecessor: occurrence.State) !void {
+                    var pending = evidence.saved;
+                    pending.state = predecessor;
+                    const checked = evidence.proof.checked;
+                    const key = try Snapshots.SnapshotValidation.acquisitionKey(
+                        evidence.temporary,
+                        pending,
+                    );
+                    try checked.facts.put(checked.allocator, key, .checked);
                 }
                 fn workspaceEvidence(
                     evidence: *@This(),

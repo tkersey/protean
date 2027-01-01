@@ -355,6 +355,12 @@ pub const SemanticReadSubject = struct { runtime: ?state.Reference, guest: state
 
 pub const RemoteWorkState = struct {
     latest: ?contracts.Decoded(@import("../placement.zig").ControlRecord) = null,
+    inspection: ?struct {
+        id: state.Digest,
+        observed_at: u64,
+        execution_revision: u64,
+        control_revision: u64,
+    } = null,
     pending: bool = false,
     retry_pending: ?state.Digest = null,
     pub fn deinit(self: *@This()) void {
