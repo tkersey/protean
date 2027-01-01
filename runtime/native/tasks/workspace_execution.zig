@@ -1409,6 +1409,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (consumed != null) {
                 value.current_occurrence = null;
                 value.current_port = null;
+                // A failed trial request cannot block a different request made by cleanup.
+                if (value.trial != null) value.blocker = null;
             }
             value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);

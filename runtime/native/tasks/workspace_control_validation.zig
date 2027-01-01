@@ -224,8 +224,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ctx.expected.policy = before.control.policy;
                         ctx.expected.cancellation = before.control.cancellation;
                         ctx.expected.blocker = before.control.blocker;
-                        if (ctx.execution_changed and ctx.expected.blocker == .observation_blocked)
-                            ctx.expected.blocker = null;
+                        if (ctx.execution_changed) {
+                            // Older writers carried the exact prior diagnostic across
+                            // consumption. Retain that history without granting a new one.
+                            if (ctx.expected.blocker == .observation_blocked or
+                                (before.control.trial and before.control.delivery != null and
+                                    ctx.actual.blocker == null)) ctx.expected.blocker = null;
+                        }
                         ctx.expected.schedule = before.control.schedule;
                         if (ctx.actual.instrument != before.control.instrument or
                             ctx.actual.trial != before.control.trial)

@@ -254,18 +254,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const seen = observed.inspection orelse return inspect;
                 if (seen.execution_revision != current.execution_revision or
                     seen.control_revision != current.control_revision) return inspect;
-                if (current.explicitly_parked or
-                    !try trialPumpAllowed(self, a, saved.value, seen.id)) return null;
+                switch (try trialSettlement(self, a, saved.value, seen.id)) {
+                    .inspect => return inspect,
+                    .wait => return null,
+                    .pump => if (current.explicitly_parked) return null,
+                }
             }
             if (current.explicitly_parked) return inspect;
             return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
         }
-        fn trialPumpAllowed(
+        fn trialSettlement(
             self: *Self,
             a: std.mem.Allocator,
             latest: @import("../placement.zig").ControlRecord,
             inspection: state.Digest,
-        ) !bool {
+        ) !enum { inspect, wait, pump } {
             const p = @import("../placement.zig");
             var prior: ?contracts.Decoded(p.ControlRecord) = null;
             if (!std.meta.eql(latest.id, inspection)) prior = try record(
@@ -282,17 +285,19 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const bytes = report.value.reply.observation_json.bytes;
             var observed = try json.parseAsset(a, bytes, bytes.len);
             defer observed.deinit();
-            const delivery = json.get(observed.value, "delivery") orelse return false;
+            const delivery = json.get(observed.value, "delivery") orelse return .wait;
             const tag = try json.text(delivery);
-            if (std.mem.eql(u8, tag, "settled_reply")) return true;
+            // A worker can still settle a park without changing either work revision.
+            if (std.mem.eql(u8, tag, "dispatching")) return .inspect;
+            if (std.mem.eql(u8, tag, "settled_reply")) return .pump;
             // A recorded failure requires a caller's retry even if no bytes were sent.
-            if (json.get(observed.value, "blocker") != null) return false;
-            if (std.mem.eql(u8, tag, "not_sent")) return true;
+            if (json.get(observed.value, "blocker") != null) return .wait;
+            if (std.mem.eql(u8, tag, "not_sent")) return .pump;
             // Runnable work can dispatch and park a failed capture without
             // changing either revision before a proposed pump arrives.
-            if (!std.mem.eql(u8, tag, "ready")) return false;
-            const schedule = json.get(observed.value, "schedule") orelse return false;
-            return std.mem.eql(u8, try json.text(schedule), "parked");
+            if (!std.mem.eql(u8, tag, "ready")) return .wait;
+            const schedule = json.get(observed.value, "schedule") orelse return .wait;
+            return if (std.mem.eql(u8, try json.text(schedule), "parked")) .pump else .wait;
         }
         fn publishRemoteSettlement(
             self: *Self,

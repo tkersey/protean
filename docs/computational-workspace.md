@@ -653,6 +653,13 @@ to observe later progress, `work.pump` to retry a parked capture, or a fresh
 parent cancellation to resume cleanup after reopening. Retrying interpretation
 uses the retained response and incurs no new inference charge.
 
+Parking does not stop a worker that already started. While an inspection shows
+that dispatch is still in flight, the controller keeps inspecting without
+pumping the parked trial. A late report that nothing was sent can settle the
+park without changing either work revision. When cancellation consumes a
+blocked request, the next cleanup request gets its own first attempt. A
+failure of that new request still requires an explicit retry.
+
 Each automatic cleanup request names the controller's durable cancellation
 event. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and
