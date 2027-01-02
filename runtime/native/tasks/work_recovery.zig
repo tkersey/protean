@@ -368,23 +368,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return false;
         }
-        pub fn settleWorkspaceOne(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-            controller: bool,
-        ) !bool {
-            const ids = try workspaceIds(self, a, parent.id);
-            defer a.free(ids);
-            if (controller and (parent.cancellation != null or parent.terminal()) and
-                try stopWorkspaceObserverOne(self, a, parent.id, parent.observer_heads.items))
-                return true;
-            for (ids) |id| {
-                if (try settleWorkspaceChild(self, a, parent, controller, id)) return true;
-            }
-            return false;
-        }
-        fn settleWorkspaceChild(
+        pub fn settleWorkspaceChild(
             self: *Self,
             a: std.mem.Allocator,
             parent: state.Task,
@@ -444,7 +428,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             );
             return true;
         }
-        fn stopWorkspaceObserverOne(
+        pub fn stopWorkspaceObserverOne(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,

@@ -596,10 +596,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try hasLocalCustody(self, a, parent.id, admitted.work)) return false;
             var target = try self.workspaceWork(a, parent.id, admitted.work);
             defer target.deinit();
-            return target.value.cancellation == null and
-                !target.value.terminal() and
-                target.value.control_revision == admitted.control_revision and
-                std.meta.eql(target.value.current_port, admitted.port);
+            return delegationTargetCurrent(admitted, target.value);
+        }
+        pub fn delegationTargetCurrent(
+            admitted: workspace.Delegation,
+            target: workspace.Work,
+        ) bool {
+            return target.cancellation == null and !target.terminal() and
+                target.control_revision == admitted.control_revision and
+                std.meta.eql(target.current_port, admitted.port);
         }
         fn controllerTrialResponse(
             self: *Self,
@@ -871,10 +876,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
             defer pending.deinit();
-            if (value.cancellation != null and !value.cancellation_applied and
-                (pending.value.state == .ready or pending.value.state == .awaiting or
-                    pending.value.state == .not_sent))
-            {
+            const control = workspace.ControlObservation.from(.{
+                .work = value,
+                .occurrence = pending.value,
+            });
+            if (Access.cancelBeforeDelivery(control)) {
                 _ = try workspaceAdvance(
                     self,
                     a,
@@ -895,10 +901,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.value,
             )) |step| return step;
             if (pending.value.state != .settled_reply) return .idle;
-            if (trialReplyNeedsCommand(workspace.ControlObservation.from(.{
-                .work = value,
-                .occurrence = pending.value,
-            }))) return parkControllerTrialReply(self, a, parent, value);
+            if (trialReplyNeedsCommand(control))
+                return parkControllerTrialReply(self, a, parent, value);
             const reply =
                 try store(self).acquiredObject(a, pending.value.state.settled_reply.reply, null);
             defer a.free(reply);

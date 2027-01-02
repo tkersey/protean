@@ -58,14 +58,7 @@ pub fn putCustody(store: *storage.Store, a: std.mem.Allocator, value: p.Custody)
             }
         }
     }
-    if (value.decision) |signed| if (signed.value.verdict == .accepted) {
-        const offer = value.offer orelse return error.InvalidTransfer;
-        const succession: p.Succession = .{
-            .id = signed.value.transfer,
-            .task = value.task,
-            .offer = offer,
-            .decision = signed,
-        };
+    if (try acceptedMove(value)) |succession| {
         if (try store.recordBytes(
             a,
             "placement_succession",
@@ -83,10 +76,21 @@ pub fn putCustody(store: *storage.Store, a: std.mem.Allocator, value: p.Custody)
             succession.task,
             succession,
         );
-    };
+    }
     if (prior != null) {
         try store.putRecord(p.Custody, "placement_custody", value.id, value.task, value);
     } else try store.createRecord(p.Custody, "placement_custody", value.id, value.task, value);
+}
+
+fn acceptedMove(value: p.Custody) !?p.Succession {
+    const signed = value.decision orelse return null;
+    if (signed.value.verdict != .accepted) return null;
+    return .{
+        .id = signed.value.transfer,
+        .task = value.task,
+        .offer = value.offer orelse return error.InvalidTransfer,
+        .decision = signed,
+    };
 }
 
 fn retainCustodyDecision(store: *storage.Store, a: std.mem.Allocator, value: p.Custody) !void {
@@ -172,6 +176,49 @@ pub fn control(
     if (!std.meta.eql(result.value.id, id) or !std.meta.eql(result.value.task, task) or
         !std.meta.eql(p.controlId(result.value.control.value), id)) return error.CorruptState;
     return result;
+}
+
+pub fn workOrigin(
+    store: *storage.Store,
+    a: std.mem.Allocator,
+    value: p.Custody,
+) !?p.Site {
+    const subject: p.Subject = .{ .task = value.task, .work = value.work };
+    var head: p.Executor = .{ .site = value.owner, .epoch = value.epoch };
+    if (head.epoch == 0) return head.site;
+    if (try acceptedMove(value)) |move| {
+        const intent = move.offer.value.intent;
+        const prior: p.Executor = .{ .site = intent.source, .epoch = intent.epoch };
+        if (!std.meta.eql(try p.routeNext(a, subject, prior, move), head)) return null;
+        head = prior;
+        if (head.epoch == 0) return head.site;
+    }
+    var parents = std.AutoHashMap(p.Executor, ?p.Site).init(a);
+    defer parents.deinit();
+    var rows = try store.database.prepare(
+        "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body WHERE r.kind=" ++
+            "'placement_succession' AND r.task=?",
+        &.{.{ .blob = &value.task }},
+    );
+    defer rows.deinit();
+    while (try rows.step() == .row) {
+        var saved = try contracts.decodeOwned(p.Succession, a, try rows.bytes(0));
+        defer saved.deinit();
+        const intent = saved.value.offer.value.intent;
+        if (!std.meta.eql(intent.subject, subject) or intent.epoch >= head.epoch) continue;
+        const next = try p.routeNext(a, subject, .{
+            .site = intent.source,
+            .epoch = intent.epoch,
+        }, saved.value);
+        const entry = try parents.getOrPut(next);
+        entry.value_ptr.* = if (entry.found_existing) null else intent.source;
+    }
+    while (head.epoch != 0) {
+        const prior = parents.get(head) orelse return null;
+        head.site = prior orelse return null;
+        head.epoch -= 1;
+    }
+    return head.site;
 }
 
 pub fn nextExecutor(

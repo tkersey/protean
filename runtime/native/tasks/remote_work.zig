@@ -63,19 +63,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !RemoteWorkState {
             var result = RemoteWorkState.init(a, cleanup);
             errdefer result.deinit();
-            var custody =
-                try @import("../placement_journal.zig").custody(store(self), a, .{
-                    .task = task_id,
-                    .work = work_id,
-                }) orelse return result;
+            const journal = @import("../placement_journal.zig");
+            var custody = try journal.custody(store(self), a, .{
+                .task = task_id,
+                .work = work_id,
+            }) orelse return result;
             defer custody.deinit();
             if (custody.value.phase != .away) return result;
-            if (custody.value.epoch == 0) {
-                result.origin = custody.value.owner;
-            } else if (custody.value.epoch == 1) {
-                if (custody.value.intent) |intent| result.origin = intent.source;
-            }
-            var controller_custody = try @import("../placement_journal.zig").custody(
+            if (cleanup != null)
+                result.origin = try journal.workOrigin(store(self), a, custody.value);
+            var controller_custody = try journal.custody(
                 store(self),
                 a,
                 .{ .task = task_id },
@@ -416,11 +413,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (seen.waiting) return .inspect;
             if (!trial and (delivery == .ready or delivery == .not_sent))
                 return if (seen.pending_cancel or seen.outer) .pump else .wait;
+            const queued = seen.schedule == .queued;
+            const reclaimed = facts.sibling_claim_at > facts.inspected_at;
             switch (delivery) {
                 .captured => {
-                    if (seen.schedule == .queued and
-                        (seen.runnable != false or facts.sibling_claim_at > facts.inspected_at))
-                        return .inspect;
+                    if (queued and (seen.runnable != false or reclaimed)) return .inspect;
                     // An internal pause can strand a reply before interpretation.
                     // Reasserting the existing cancellation queues it on both peers.
                     return if (trial and facts.pausedDispatch()) .resume_capture else .wait;
@@ -435,8 +432,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 else => return .wait,
             }
             if (seen.schedule == .active) return .wait;
-            const queued = seen.schedule == .queued;
-            if (queued and seen.runnable == true) return .inspect;
+            if (queued and (seen.runnable == true or
+                (seen.runnable == false and reclaimed))) return .inspect;
             if (seen.outer) return .pump;
             if (facts.activated())
                 return if (queued and seen.runnable == null) .inspect else .wait;
@@ -821,4 +818,68 @@ test "only distinct sibling events on this executor can exclude a hidden trial f
     facts.cuts.items[0].command = .pump;
     facts.cuts.items[0].automatic = true;
     try std.testing.expectEqual(.inspect, Operations(void, void).requestSettlement(&facts, true));
+}
+
+test "cleanup evidence survives a preserving park but not another waiting cancellation" {
+    const settle = Operations(void, void).requestSettlement;
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    try facts.cuts.append(facts.allocator, .{ .command = .inspect, .receipt = seen.* });
+    seen.blocker = .observation_blocked;
+    seen.control_revision += 1;
+    seen.event += 1;
+    seen.waiting = true;
+    try facts.cuts.append(facts.allocator, .{ .command = .cancel, .receipt = seen.* });
+    try std.testing.expectEqual(.inspect, settle(&facts, true));
+    seen.waiting = false;
+    seen.event += 1;
+    try facts.cuts.append(facts.allocator, .{ .command = .inspect, .receipt = seen.* });
+    try std.testing.expectEqual(.pause, settle(&facts, true));
+    seen.control_revision += 1;
+    seen.event += 2;
+    try facts.cuts.append(facts.allocator, .{ .command = .cancel, .receipt = seen.* });
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+    seen.schedule = .parked;
+    const step = &facts.cuts.items[3];
+    step.* = .{ .command = .park, .receipt = seen.*, .automatic = true };
+    try std.testing.expectEqual(.pump, settle(&facts, true));
+    seen.blocker = .unavailable_environment;
+    step.receipt = seen.*;
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+}
+
+test "cleanup evidence of idle ownership expires on a later claim without granting a retry" {
+    const settle = Operations(void, void).requestSettlement;
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    seen.runnable = false;
+    facts.inspected_at = 20;
+    try facts.cuts.append(facts.allocator, .{
+        .command = .pump,
+        .receipt = seen.*,
+        .automatic = true,
+    });
+    for ([_]u64{ 19, 20, 21 }) |claim| {
+        facts.sibling_claim_at = claim;
+        for ([_]bool{ false, true }) |captured| {
+            seen.delivery = if (captured) .captured else .ready;
+            const action = settle(&facts, true);
+            try std.testing.expectEqual(claim > 20, action == .inspect);
+            try std.testing.expectEqual(claim <= 20, action == .wait);
+        }
+    }
+    seen.delivery = .ready;
+    facts.inspected_at = 22;
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+    seen.runnable = true;
+    try std.testing.expectEqual(.inspect, settle(&facts, true));
+
+    facts.cuts.clearRetainingCapacity();
+    facts.sibling_claim_at = 23;
+    seen.runnable = false;
+    try std.testing.expectEqual(.inspect, settle(&facts, true));
+    seen.runnable = null;
+    try std.testing.expectEqual(.pause, settle(&facts, true));
 }

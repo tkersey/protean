@@ -154,6 +154,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         pub fn pumpAllowed(stopped: bool, cancelling: bool) bool {
             return !stopped or cancelling;
         }
+        pub fn cancelBeforeDelivery(child: workspace.ControlObservation) bool {
+            return child.cancellation != null and !child.cancellation_applied and
+                (child.delivery == .ready or child.delivery == .awaiting or
+                    child.delivery == .not_sent);
+        }
         pub fn stopsParent(kind: state.EventType) bool {
             return switch (kind) {
                 .cancellation_requested, .completed, .failed, .cancelled => true,
@@ -161,9 +166,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
         pub fn workspaceInteractionAllowed(parent_stopped: bool, child: workspace.Work) bool {
-            return !child.terminal() and
-                (child.cancellation == null or child.cancellation_applied) and
-                (!parent_stopped or child.cancellation_applied);
+            return !child.terminal() and interactionAllowed(
+                parent_stopped,
+                child.cancellation != null,
+                child.cancellation_applied,
+            );
+        }
+        pub fn interactionAllowed(stopped: bool, cancelling: bool, applied: bool) bool {
+            return applied or (!stopped and !cancelling);
         }
         pub fn omittedParentStop(
             self: *Self,
@@ -402,14 +412,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (!has_outer and before.delivery == .not_sent and (before.instrument or
                 before.trial)) after.delivery = .ready;
-            const cancel_ready = before.cancellation != null and !before.cancellation_applied and
-                (after.delivery == .ready or after.delivery == .awaiting or
-                    after.delivery == .not_sent);
             const runnable = has_outer or
                 after.delivery == null or
                 after.delivery == .settled_reply or
                 after.delivery == .captured or
-                (after.delivery == .ready and (before.instrument or before.trial)) or cancel_ready;
+                (after.delivery == .ready and (before.instrument or before.trial)) or
+                cancelBeforeDelivery(after);
             after.schedule =
                 if (policy.continuation == .explicit_only) .parked else if (after.delivery ==
                 .dispatching) .active else if (runnable) .queued else .parked;

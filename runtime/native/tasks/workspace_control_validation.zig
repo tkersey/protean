@@ -88,8 +88,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 guarded_progress: bool,
                 observer_progress: bool,
                 fn run(ctx: *@This()) !void {
-                    if (ctx.prior == null and ctx.prefix.parent_stopped)
-                        return error.InvalidArchive;
+                    if (ctx.prefix.parent_stopped) {
+                        if (ctx.prior == null) return error.InvalidArchive;
+                        if (ctx.command) |selected| switch (selected) {
+                            .start, .delegate, .guard, .realize, .request_cut => {
+                                return error.InvalidArchive;
+                            },
+                            else => {},
+                        };
+                    }
                     if (try validateObserverSuccessionPublication(
                         ctx.self,
                         ctx.a,
@@ -147,6 +154,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     if (!ctx.execution_changed and ctx.item.guest_work != ctx.prior.?.guest_work)
                         return error.InvalidArchive;
                     if (ctx.execution_changed) {
+                        if (ctx.actual.delivery != null and ctx.actual.delivery != .ready)
+                            return error.InvalidArchive;
                         var required = false;
                         if (ctx.item.runtime) |runtime| {
                             var selected = try workspaceRuntime(
@@ -262,7 +271,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     const target = try wp.identity(selection.expected.work, .work);
                     if (std.meta.eql(ctx.item.work, target)) {
                         const before = ctx.prior orelse return error.InvalidArchive;
-                        if (selection.expected.execution_revision != before.execution_revision or
+                        if (!before.control.port or before.control.delivery != .ready or
+                            before.control.cancellation != null or
+                            selection.expected.execution_revision != before.execution_revision or
                             selection.expected.control_revision != before.control_revision or
                             ctx.item.execution_revision != before.execution_revision or
                             ctx.item.control_revision -| before.control_revision != 1 or
@@ -289,6 +300,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     interaction: @FieldType(workspace.PublicationCommand, "interact"),
                 ) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
+                    if (!before.control.port or before.control.delivery != .ready or
+                        !Access.interactionAllowed(
+                            ctx.prefix.parent_stopped,
+                            before.control.cancellation != null,
+                            before.control.cancellation_applied,
+                        )) return error.InvalidArchive;
                     if (!std.meta.eql(
                         try wp.identity(interaction.expected.work, .work),
                         ctx.item.work,
@@ -310,9 +327,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         control.execution != before.execution_revision or
                         control.control != before.control_revision)
                         return error.InvalidArchive;
-                    if (before.control.outcome == .completed or before.control.outcome == .failed or
-                        before.control.outcome == .cancelled)
-                        return error.InvalidArchive;
+                    if (terminal(before.control)) return error.InvalidArchive;
                     const advanced = ctx.item.execution_revision > before.execution_revision;
                     if (control.command == .advance) {
                         try ctx.advanceControl(before, advanced);
@@ -392,7 +407,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     selection: @FieldType(workspace.PublicationCommand, "pump"),
                 ) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    if (!Access.pumpAllowed(
+                    if (terminal(before.control) or before.control.delivery == .dispatching or
+                        before.control.delivery == .unknown or !Access.pumpAllowed(
                         ctx.prefix.parent_stopped,
                         before.control.cancellation != null,
                     ) or selection.expected.execution_revision != before.execution_revision or
@@ -452,27 +468,38 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                 }
 
+                fn terminal(child: workspace.ControlObservation) bool {
+                    return child.outcome == .completed or child.outcome == .failed or
+                        child.outcome == .cancelled;
+                }
+
                 fn commandGuard(ctx: *@This(), decoded: workspace.PublicationCommand) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
+                    if (decoded == .guard and (terminal(before.control) or
+                        before.control.cancellation != null or before.outer_operation != null))
+                        return error.InvalidArchive;
                     try validateGuardSelection(ctx.item, before, decoded);
                 }
 
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    // A parent close can park a child or race a worker completion.
-                    // Neither transition schedules a new step.
-                    const trial_step = before.control.trial and
+                    // A worker may finish after a park or stop. Interpreting its
+                    // capture is a separate pump turn at the later publication.
+                    const delivery_step = (before.control.trial or before.control.instrument) and
                         ctx.item.control_revision == before.control_revision and
                         before.control.delivery != .dispatching;
                     const outer_step = ctx.item.outer_operation != null and
                         before.outer_operation != null and
                         ctx.item.control_revision == before.control_revision;
-                    if (trial_step or ctx.execution_changed or ctx.guarded_progress or outer_step) {
-                        if (before.control.schedule != .queued or !Access.pumpAllowed(
-                            ctx.prefix.parent_stopped,
-                            before.control.cancellation != null,
-                        )) return error.InvalidArchive;
-                        if (trial_step and before.outer_operation == null and
+                    if (delivery_step or ctx.execution_changed or ctx.guarded_progress or
+                        outer_step)
+                    {
+                        if (terminal(before.control) or before.control.schedule != .queued or
+                            !Access.pumpAllowed(
+                                ctx.prefix.parent_stopped,
+                                before.control.cancellation != null,
+                            )) return error.InvalidArchive;
+                        if (delivery_step and before.outer_operation == null and
                             Execution.trialReplyNeedsCommand(before.control))
                         {
                             if (ctx.execution_changed or ctx.guarded_progress or
@@ -500,7 +527,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         else
                             .parked;
                     } else if (ctx.observer_progress) {
-                        if (ctx.item.control_revision != before.control_revision or
+                        if (ctx.prefix.parent_stopped or
+                            ctx.item.control_revision != before.control_revision or
                             ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
                     } else if (ctx.item.control_revision > before.control_revision) {
@@ -626,17 +654,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         .advance => unreachable,
                     }
                 }
+                fn deliveryAllowed(ctx: *@This(), before: workspace.ControlObservation) bool {
+                    if (before.port or (!before.instrument and !before.trial) or
+                        Access.cancelBeforeDelivery(before)) return false;
+                    const next = ctx.actual.delivery orelse return false;
+                    if (before.delivery == next) return ctx.actual.blocker != null;
+                    return switch (before.delivery orelse return false) {
+                        // A stopped parent invalidates a delegation even if the child
+                        // is cancelling. Trials can dispatch their own cleanup.
+                        .ready => if (before.trial)
+                            next == .dispatching or next == .settled_reply
+                        else
+                            !ctx.prefix.parent_stopped and next == .dispatching,
+                        .captured => next == .settled_reply,
+                        .dispatching => switch (next) {
+                            .captured, .settled_reply, .unknown, .not_sent => true,
+                            else => false,
+                        },
+                        else => false,
+                    };
+                }
                 fn deliveryProgress(ctx: *@This(), before: state.WorkPublication) !void {
                     if (ctx.item.execution_revision != before.execution_revision or
                         ctx.item.control_revision != before.control_revision or
-                        ctx.actual.delivery == null)
+                        !ctx.deliveryAllowed(before.control))
                         return error.InvalidArchive;
-                    if (before.control.trial and ctx.actual.delivery == before.control.delivery and
-                        ctx.actual.delivery != .settled_reply and ctx.actual.blocker == null)
-                        return error.InvalidArchive;
-                    if (ctx.actual.delivery == before.control.delivery and
-                        ctx.actual.blocker != null)
-                    {
+                    if (ctx.actual.delivery == before.control.delivery) {
                         switch (ctx.actual.delivery.?) {
                             .ready, .captured, .unknown => {
                                 ctx.expected.blocker = ctx.actual.blocker;
@@ -695,10 +738,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
     };
 }
 
-test "replay checks a commandless guest step at its own scheduling cut" {
-    const Prefix = @import("../workspace_observers.zig").PublicationPrefix;
-    var prefix = Prefix.init(std.testing.allocator);
-    defer prefix.deinit();
+const TestPrefix = @import("../workspace_observers.zig").PublicationPrefix;
+const TestControl = Operations(void, void).WorkspaceControlValidation;
+
+fn testControl(prefix: *TestPrefix) TestControl {
     const before: state.WorkPublication = .{
         .work = @splat(1),
         .observation = @splat(2),
@@ -716,16 +759,26 @@ test "replay checks a commandless guest step at its own scheduling cut" {
             .delivery = null,
         },
     };
-    var ctx: Operations(void, void).WorkspaceControlValidation = undefined;
-    ctx.prefix = &prefix;
+    var ctx: TestControl = undefined;
+    ctx.a = std.testing.allocator;
+    ctx.prefix = prefix;
     ctx.prior = before;
     ctx.item = before;
-    ctx.item.execution_revision += 1;
-    ctx.execution_changed = true;
+    ctx.command = null;
+    ctx.execution_changed = false;
     ctx.guarded_progress = false;
     ctx.observer_progress = false;
     ctx.actual = before.control;
     ctx.expected = before.control;
+    return ctx;
+}
+
+test "replay checks a commandless guest step at its own scheduling cut" {
+    var prefix = TestPrefix.init(std.testing.allocator);
+    defer prefix.deinit();
+    var ctx = testControl(&prefix);
+    ctx.item.execution_revision += 1;
+    ctx.execution_changed = true;
     try ctx.spontaneous();
     ctx.prior.?.control.schedule = .parked;
     try std.testing.expectError(error.InvalidArchive, ctx.spontaneous());
@@ -737,4 +790,100 @@ test "replay checks a commandless guest step at its own scheduling cut" {
     try ctx.spontaneous();
     ctx.prior.?.control.schedule = .parked;
     try std.testing.expectError(error.InvalidArchive, ctx.spontaneous());
+}
+
+fn testDelivery(
+    ctx: *TestControl,
+    delivery: @FieldType(workspace.ControlObservation, "delivery"),
+    schedule: state.Schedule,
+    blocker: ?state.Blocker,
+) !void {
+    ctx.item = ctx.prior.?;
+    ctx.item.control.delivery = delivery;
+    ctx.item.control.schedule = schedule;
+    ctx.item.control.blocker = blocker;
+    ctx.actual = ctx.item.control;
+    ctx.expected = ctx.actual;
+    try ctx.expectedInitial();
+    try ctx.spontaneous();
+    try ctx.equalObservation();
+}
+
+test "replay checks dispatch and interpretation separately from late worker returns" {
+    var prefix = TestPrefix.init(std.testing.allocator);
+    defer prefix.deinit();
+    var ctx = testControl(&prefix);
+    const before = &ctx.prior.?.control;
+    before.outcome = .requested;
+    before.instrument = true;
+    before.delivery = .ready;
+    const reject = std.testing.expectError;
+    try testDelivery(&ctx, .dispatching, .active, null);
+    before.schedule = .parked;
+    try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    before.schedule = .queued;
+    before.cancellation = .{ .bytes = "pending" };
+    try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    before.cancellation = null;
+    prefix.parent_stopped = true;
+    try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    before.delivery = .dispatching;
+    before.schedule = .parked;
+    try testDelivery(&ctx, .captured, .parked, null);
+    try testDelivery(&ctx, .settled_reply, .parked, null);
+    try testDelivery(&ctx, .unknown, .parked, .unavailable_environment);
+    try testDelivery(&ctx, .not_sent, .parked, .unavailable_environment);
+    try reject(error.InvalidArchive, testDelivery(&ctx, .captured, .queued, null));
+    before.delivery = .captured;
+    before.schedule = .queued;
+    try reject(error.InvalidArchive, testDelivery(&ctx, .settled_reply, .queued, null));
+    before.cancellation = .{ .bytes = "closing" };
+    try testDelivery(&ctx, .settled_reply, .queued, null);
+    before.schedule = .parked;
+    try reject(error.InvalidArchive, testDelivery(&ctx, .settled_reply, .parked, null));
+    before.schedule = .queued;
+    before.cancellation_applied = true;
+    before.delivery = .ready;
+    try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    before.instrument = false;
+    before.trial = true;
+    try testDelivery(&ctx, .dispatching, .active, null);
+}
+
+test "replay checks a fresh port response even on an explicitly parked child" {
+    var prefix = TestPrefix.init(std.testing.allocator);
+    defer prefix.deinit();
+    var ctx = testControl(&prefix);
+    const before = &ctx.prior.?.control;
+    before.outcome = .requested;
+    before.port = true;
+    before.delivery = .ready;
+    before.schedule = .parked;
+    ctx.expected.schedule = before.schedule;
+    ctx.item.control_revision += 1;
+    ctx.actual.delivery = .settled_reply;
+    const id = std.fmt.bytesToHex(ctx.item.work, .lower);
+    const command: @FieldType(workspace.PublicationCommand, "interact") = .{
+        .expected = .{
+            .work = .{ .kind = .work, .id = .{ .bytes = &id } },
+            .execution_revision = 1,
+            .control_revision = 1,
+        },
+        .port = .{ .kind = .port, .id = .{ .bytes = &id } },
+        .generation = 1,
+        .command = .{ .finish = .{} },
+    };
+    try ctx.commandInteract(command);
+    try std.testing.expectEqual(.queued, ctx.expected.schedule);
+    prefix.parent_stopped = true;
+    try std.testing.expectError(error.InvalidArchive, ctx.commandInteract(command));
+    before.cancellation = .{ .bytes = "closing" };
+    try std.testing.expectError(error.InvalidArchive, ctx.commandInteract(command));
+    prefix.parent_stopped = false;
+    try std.testing.expectError(error.InvalidArchive, ctx.commandInteract(command));
+    prefix.parent_stopped = true;
+    before.cancellation_applied = true;
+    try ctx.commandInteract(command);
+    before.delivery = .settled_reply;
+    try std.testing.expectError(error.InvalidArchive, ctx.commandInteract(command));
 }

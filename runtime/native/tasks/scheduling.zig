@@ -32,7 +32,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const resident = Lifecycle.resident;
         const retire = Lifecycle.retire;
         const rootOperation = Controller.rootOperation;
-        const settleWorkspaceOne = Recovery.settleWorkspaceOne;
+        const turns_max = 8;
         const store = Lifecycle.store;
         const Residuals = @import("controller_residuals.zig").Operations(Types, Self);
         const Controller = @import("controller_state.zig").Operations(Types, Self);
@@ -108,11 +108,17 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // transition. The caller services its control channel between calls.
             try allowed(self);
             if (try pumpPlacement(self, a)) return .progressed;
-            const cleanup_count = self.owned.items.len;
-            if (try pumpOwnedCleanup(self, a, @min(cleanup_count, 1))) return .progressed;
-            const step = try pumpRunnable(self, a);
-            if (step != .idle or cleanup_count <= 1) return step;
-            if (try pumpOwnedCleanup(self, a, cleanup_count - 1)) return .progressed;
+            for (0..self.owned.items.len) |index| {
+                // Check one owner before runnable work. Sweep the rest only
+                // if nothing ran, then try any newly discovered subjects.
+                if (index == 1) {
+                    const step = try pumpRunnable(self, a);
+                    if (step != .idle) return step;
+                }
+                if (self.owned.items.len == 0) break;
+                const step = try pumpOwnedCleanup(self, a, index == 0);
+                if (step != .idle) return step;
+            }
             return pumpRunnable(self, a);
         }
         fn pumpRunnable(self: *Self, a: std.mem.Allocator) !Step {
@@ -148,7 +154,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (step != .progressed or subject.work != null or subject.residual != null or
                 active.subject != .root or !same(&active.task, &subject.task) or
-                active.root_control == null or active.root_cut_ready or self.resident_turns == 7)
+                active.root_control == null or active.root_cut_ready or
+                self.resident_turns == turns_max - 1)
             {
                 self.resident_turns = 0;
                 return;
@@ -161,24 +168,54 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             self.resident_turns = 0;
         }
-        fn pumpOwnedCleanup(self: *Self, a: std.mem.Allocator, count: usize) !bool {
-            // Cancellation is a retained obligation, independent of root runnable
-            // membership. Custody changes need no producer-specific wake-up.
-            for (0..count) |_| {
-                if (self.owned.items.len == 0) break;
-                const id = self.owned.items[self.cleanup_cursor];
-                self.cleanup_cursor = (self.cleanup_cursor + 1) % self.owned.items.len;
-                const controller = try hasLocalCustody(self, a, id, null);
-                var parent = try self.task(a, id);
-                defer parent.deinit();
-                compatible(self, parent.value) catch continue;
-                if (try settleWorkspaceOne(self, a, parent.value, controller)) return true;
-                if (!controller) continue;
-                if (try settleControllerResiduals(self, a, parent.value)) return true;
-                if (try rootCleanupRunnable(self, a, parent.value)) try runnableAdd(self, id);
-                if (parent.value.terminal() and
-                    try self.taskCleanupComplete(a, parent.value)) unclaim(self, id);
+        fn pumpOwnedCleanup(self: *Self, a: std.mem.Allocator, first_owner: bool) !Step {
+            const round = self.cleanup_round;
+            const task = self.owned.items[self.cleanup_cursor];
+            self.cleanup_cursor = (self.cleanup_cursor + 1) % self.owned.items.len;
+            // Advance once per sweep so the number of parents cannot
+            // alias the number of children and skip a sibling forever.
+            if (self.cleanup_cursor == 0) self.cleanup_round +%= 1;
+            const controller = try hasLocalCustody(self, a, task, null);
+            var saved = try self.task(a, task);
+            defer saved.deinit();
+            const parent = saved.value;
+            compatible(self, parent) catch return .idle;
+            const ids = try Recovery.workspaceIds(self, a, parent.id);
+            defer a.free(ids);
+            const stopping = controller and (parent.cancellation != null or parent.terminal());
+            if (stopping and try Recovery.stopWorkspaceObserverOne(
+                self,
+                a,
+                parent.id,
+                parent.observer_heads.items,
+            )) return .progressed;
+
+            // Even a dormant legacy queue can answer an inspection every turn.
+            // Bound consecutive first choices just as for a resident root.
+            const rotate = stopping and ids.len != 0;
+            const first = if (rotate) round / turns_max % ids.len else 0;
+            const local_first = rotate and round % turns_max == turns_max - 1;
+            if (local_first) {
+                if (try settleLocal(self, a, parent)) return .progressed;
+                if (first_owner) {
+                    const step = try pumpRunnable(self, a);
+                    if (step != .idle) return step;
+                }
             }
+            for (0..ids.len) |offset| {
+                const id = ids[(first + offset) % ids.len];
+                if (try Recovery.settleWorkspaceChild(self, a, parent, controller, id))
+                    return .progressed;
+            }
+            if (controller and !local_first and try settleLocal(self, a, parent))
+                return .progressed;
+            if (controller and parent.terminal() and try self.taskCleanupComplete(a, parent))
+                unclaim(self, task);
+            return .idle;
+        }
+        fn settleLocal(self: *Self, a: std.mem.Allocator, parent: state.Task) !bool {
+            if (try settleControllerResiduals(self, a, parent)) return true;
+            if (try rootCleanupRunnable(self, a, parent)) try runnableAdd(self, parent.id);
             return false;
         }
         fn settleControllerResiduals(self: *Self, a: std.mem.Allocator, parent: state.Task) !bool {

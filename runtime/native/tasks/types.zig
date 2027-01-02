@@ -694,6 +694,9 @@ pub const RemoteWorkState = struct {
             if (!prior.sameRequest(next))
                 return prior.advancesTo(next, masks, step.destination, log);
             if (prior.delivery != .ready or prior.outer) return false;
+            // A failure replaces the wait marker. Only another waiting cancel
+            // could restore it, and the one control in this gap is accounted for.
+            if (!waiting and next.blocker == .observation_blocked) return true;
             if (prior.schedule == .parked or (!masks and prior.schedule == next.schedule))
                 return true;
             return next.adjacent(prior, 1, log, step.destination);
