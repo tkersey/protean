@@ -70,6 +70,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 }) orelse return result;
             defer custody.deinit();
             if (custody.value.phase != .away) return result;
+            if (custody.value.epoch == 0) {
+                result.origin = custody.value.owner;
+            } else if (custody.value.epoch == 1) {
+                if (custody.value.intent) |intent| result.origin = intent.source;
+            }
             var controller_custody = try @import("../placement_journal.zig").custody(
                 store(self),
                 a,
@@ -95,7 +100,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     &result,
                 );
             }
-            result.orderEvents();
             return result;
         }
         fn observeRemoteControl(
@@ -119,7 +123,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (result.cleanup != null) if (saved.value.report) |report| {
                     if (report.value.work_state != null and
                         (local or try retainsController(self, a, control)))
-                        try result.siblingPublication(a, saved.value);
+                        try result.siblingPublication(a, saved.value, custody.owner);
                 };
                 saved.deinit();
                 return;
@@ -196,6 +200,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     observed.remember(prior);
                 }
             }
+            if (child.value.trial != null) try observed.orderEvents();
             const reference = try wp.reference(a, .work, work_id);
             var predecessor: state.Digest = @splat(0);
             const command = try remoteSettlementCommand(
@@ -228,7 +233,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             observed: *const RemoteWorkState,
             prior: anytype,
         ) !void {
-            if (prior.frozen) return;
             const journal = @import("../placement_journal.zig");
             const lineage = try journal.controllerLineage(store(self), a, task_id);
             defer a.free(lineage);
@@ -237,6 +241,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 const end = try exportEvent(self, a, task_id, transition.move);
                 if (end < prior.event) continue;
                 const intent = transition.move.offer.value.intent;
+                if (std.meta.eql(prior.executor, intent.source))
+                    prior.move = .{ .through = end, .controller = intent.epoch };
                 if (observed.exported_by) |epoch| prior.frozen = epoch <= intent.epoch;
                 if (observed.original_executor) |source| {
                     if (source.controller > intent.epoch and
@@ -408,19 +414,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // A worker can still settle a park without changing either work revision.
             const delivery = seen.delivery orelse return .wait;
             if (seen.waiting) return .inspect;
-            if (!trial) return switch (delivery) {
-                .dispatching => .inspect,
-                .captured => if (seen.schedule == .queued) .inspect else .wait,
-                .settled_reply => .pump,
-                .ready, .not_sent => if (seen.pending_cancel or seen.outer) .pump else .wait,
-                else => .wait,
-            };
+            if (!trial and (delivery == .ready or delivery == .not_sent))
+                return if (seen.pending_cancel or seen.outer) .pump else .wait;
             switch (delivery) {
                 .captured => {
-                    if (seen.schedule == .queued and seen.runnable != false) return .inspect;
+                    if (seen.schedule == .queued and
+                        (seen.runnable != false or facts.sibling_claim_at > facts.inspected_at))
+                        return .inspect;
                     // An internal pause can strand a reply before interpretation.
                     // Reasserting the existing cancellation queues it on both peers.
-                    return if (facts.pausedDispatch()) .resume_capture else .wait;
+                    return if (trial and facts.pausedDispatch()) .resume_capture else .wait;
                 },
                 .dispatching => return .inspect,
                 .settled_reply => return .pump,
@@ -602,6 +605,14 @@ test "observe delegated delivery through cancellation without retrying a held re
     seen.schedule = .queued;
     seen.delivery = .captured;
     try std.testing.expectEqual(.inspect, settle(&facts, false));
+    seen.runnable = true;
+    try std.testing.expectEqual(.inspect, settle(&facts, false));
+    seen.runnable = false;
+    try std.testing.expectEqual(.wait, settle(&facts, false));
+    facts.sibling_claim_at = 8;
+    try std.testing.expectEqual(.inspect, settle(&facts, false));
+    facts.inspected_at = 8;
+    try std.testing.expectEqual(.wait, settle(&facts, false));
     seen.delivery = .settled_reply;
     try std.testing.expectEqual(.pump, settle(&facts, false));
     seen.delivery = .not_sent;
@@ -632,6 +643,100 @@ fn readyTrialFacts() RemoteWorkState {
         .executor = .{ .key = @splat(2), .namespace = @splat(3) },
     };
     return facts;
+}
+
+test "independent moves leave no attempt only when both event histories exclude one" {
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    seen.blocker = .unavailable_environment;
+    var prefix = seen.*;
+    prefix.event = 14;
+    prefix.move = .{ .through = 15, .controller = 0 };
+    facts.remember(prefix);
+    seen.epoch = 1;
+    seen.executor.?.key = @splat(9);
+    seen.event = 17;
+    seen.control_revision += 1;
+    seen.schedule = .parked;
+    try facts.cuts.append(facts.allocator, .{
+        .command = .delegate,
+        .receipt = seen.*,
+        .destination = .{ .generation = 3, .controller = 1 },
+    });
+    const step = &facts.cuts.items[0];
+    try std.testing.expect(facts.inheritedDiagnostic());
+    step.destination.?.generation = 4;
+    try std.testing.expect(facts.inheritedDiagnostic());
+    step.destination.?.generation = 5;
+    try std.testing.expect(!facts.inheritedDiagnostic());
+    step.destination.?.generation = 4;
+    step.destination.?.controller = 0;
+    try std.testing.expect(!facts.inheritedDiagnostic());
+    step.destination.?.controller = 1;
+    seen.event += 1;
+    step.receipt = seen.*;
+    try std.testing.expect(!facts.inheritedDiagnostic());
+}
+
+test "a sibling cannot reuse the event that produced a new trial request" {
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    seen.blocker = .unavailable_environment;
+    var prefix = seen.*;
+    prefix.event = 15;
+    prefix.execution_revision -= 1;
+    prefix.request = null;
+    prefix.outcome = .yielded;
+    facts.remember(prefix);
+    try facts.cuts.append(facts.allocator, .{ .command = .inspect, .receipt = seen.* });
+    for ([_]u64{ 15, 17 }) |event| {
+        try facts.siblings.append(facts.allocator, .{
+            .work = @splat(4),
+            .site = seen.executor.?,
+            .epoch = 0,
+            .event = event,
+            .execution = 1,
+            .control = if (event == 15) 1 else 2,
+        });
+    }
+    seen.event = 18;
+    seen.control_revision += 1;
+    seen.schedule = .parked;
+    try facts.cuts.append(facts.allocator, .{
+        .command = .park,
+        .receipt = seen.*,
+        .before = .{ .execution = 4, .control = 2 },
+    });
+    try facts.orderEvents();
+    try std.testing.expect(facts.inheritedDiagnostic());
+    facts.prefix.?.event = 14;
+    try facts.orderEvents();
+    try std.testing.expect(!facts.inheritedDiagnostic());
+    facts.prefix.?.event = 15;
+    facts.cuts.items[1].receipt.event = 19;
+    seen.event = 19;
+    try facts.orderEvents();
+    try std.testing.expect(!facts.inheritedDiagnostic());
+
+    // A second sibling needs one of the same slots. Its read can even
+    // follow the park, whose own event is already spoken for.
+    for ([_]u64{ 15, 19 }) |event| {
+        try facts.siblings.append(facts.allocator, .{
+            .work = @splat(5),
+            .site = seen.executor.?,
+            .epoch = 0,
+            .event = event,
+            .execution = 1,
+            .control = if (event == 15) 1 else 2,
+        });
+    }
+    try facts.orderEvents();
+    try std.testing.expect(facts.inheritedDiagnostic());
+    facts.siblings.items[3].event = 20;
+    try facts.orderEvents();
+    try std.testing.expect(!facts.inheritedDiagnostic());
 }
 
 test "legacy automatic pause retains queued evidence through dispatch and capture reads" {
@@ -683,7 +788,6 @@ test "only distinct sibling events on this executor can exclude a hidden trial f
                 .event = event,
                 .execution = 1,
                 .control = if (event == 16) 1 else 2,
-                .effect = .read,
             });
         }
     }
@@ -691,13 +795,15 @@ test "only distinct sibling events on this executor can exclude a hidden trial f
     seen.control_revision += 1;
     seen.blocker = .observation_blocked;
     try facts.cuts.append(facts.allocator, .{ .command = .cancel, .receipt = seen.* });
-    facts.orderEvents();
+    try facts.orderEvents();
     try std.testing.expect(facts.inheritedDiagnostic());
     facts.siblings.items[0].site.key = @splat(8);
+    try facts.orderEvents();
     try std.testing.expect(!facts.inheritedDiagnostic());
     facts.siblings.items[0].site = site;
     seen.event = 20;
     facts.cuts.items[1].receipt = seen.*;
+    try facts.orderEvents();
     try std.testing.expect(!facts.inheritedDiagnostic());
     try facts.siblings.append(facts.allocator, .{
         .work = @splat(6),
@@ -706,9 +812,9 @@ test "only distinct sibling events on this executor can exclude a hidden trial f
         .event = 18,
         .execution = 1,
         .control = 1,
-        .effect = .suspension,
+        .before = .{ .execution = 1, .control = 1 },
     });
-    facts.orderEvents();
+    try facts.orderEvents();
     try std.testing.expect(facts.inheritedDiagnostic());
     facts.cuts.items[0].command = .advance;
     try std.testing.expect(facts.inheritedDiagnostic());

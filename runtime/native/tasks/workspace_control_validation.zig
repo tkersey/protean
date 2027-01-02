@@ -459,16 +459,20 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
 
                 fn spontaneous(ctx: *@This()) !void {
                     const before = ctx.prior orelse return error.InvalidArchive;
-                    // Closing the parent can park a child or race an in-flight worker.
-                    // Only a host step needs permission to run the trial at this cut.
-                    if (before.control.trial and ctx.item.control_revision ==
-                        before.control_revision and before.control.delivery != .dispatching)
-                    {
+                    // A parent close can park a child or race a worker completion.
+                    // Neither transition schedules a new step.
+                    const trial_step = before.control.trial and
+                        ctx.item.control_revision == before.control_revision and
+                        before.control.delivery != .dispatching;
+                    const outer_step = ctx.item.outer_operation != null and
+                        before.outer_operation != null and
+                        ctx.item.control_revision == before.control_revision;
+                    if (trial_step or ctx.execution_changed or ctx.guarded_progress or outer_step) {
                         if (before.control.schedule != .queued or !Access.pumpAllowed(
                             ctx.prefix.parent_stopped,
                             before.control.cancellation != null,
                         )) return error.InvalidArchive;
-                        if (before.outer_operation == null and
+                        if (trial_step and before.outer_operation == null and
                             Execution.trialReplyNeedsCommand(before.control))
                         {
                             if (ctx.execution_changed or ctx.guarded_progress or
@@ -487,10 +491,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                         ctx.expected.schedule =
                             guardSchedule(ctx.item.guard.?, ctx.expected.policy);
-                    } else if (ctx.item.outer_operation != null and
-                        before.outer_operation != null and
-                        ctx.item.control_revision == before.control_revision)
-                    {
+                    } else if (outer_step) {
                         if (ctx.actual.delivery != before.control.delivery)
                             return error.InvalidArchive;
                         ctx.expected.schedule = if (ctx.expected.cancellation != null or
@@ -692,4 +693,48 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
         }
     };
+}
+
+test "replay checks a commandless guest step at its own scheduling cut" {
+    const Prefix = @import("../workspace_observers.zig").PublicationPrefix;
+    var prefix = Prefix.init(std.testing.allocator);
+    defer prefix.deinit();
+    const before: state.WorkPublication = .{
+        .work = @splat(1),
+        .observation = @splat(2),
+        .execution_revision = 1,
+        .control_revision = 1,
+        .control = .{
+            .policy = .{ .stop = .terminal, .continuation = .owner_scheduled },
+            .schedule = .queued,
+            .blocker = null,
+            .cancellation = null,
+            .cancellation_applied = false,
+            .outcome = .yielded,
+            .instrument = false,
+            .port = false,
+            .delivery = null,
+        },
+    };
+    var ctx: Operations(void, void).WorkspaceControlValidation = undefined;
+    ctx.prefix = &prefix;
+    ctx.prior = before;
+    ctx.item = before;
+    ctx.item.execution_revision += 1;
+    ctx.execution_changed = true;
+    ctx.guarded_progress = false;
+    ctx.observer_progress = false;
+    ctx.actual = before.control;
+    ctx.expected = before.control;
+    try ctx.spontaneous();
+    ctx.prior.?.control.schedule = .parked;
+    try std.testing.expectError(error.InvalidArchive, ctx.spontaneous());
+    ctx.prior.?.control.schedule = .queued;
+    prefix.parent_stopped = true;
+    try std.testing.expectError(error.InvalidArchive, ctx.spontaneous());
+    ctx.prior.?.control.cancellation = .{ .bytes = "closing" };
+    ctx.expected.cancellation = ctx.prior.?.control.cancellation;
+    try ctx.spontaneous();
+    ctx.prior.?.control.schedule = .parked;
+    try std.testing.expectError(error.InvalidArchive, ctx.spontaneous());
 }

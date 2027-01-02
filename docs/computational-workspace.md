@@ -678,6 +678,12 @@ a suspended operation does not spend that opportunity. An explicit requeue
 does not renew it. If the executor closes again before scheduling the request,
 a fresh command is needed.
 
+For a delegated model instrument with a queued capture during cancellation,
+a live inspection reports ownership in `capture_runnable`. An idle queue
+leaves other children free to progress. A later command on the same executor
+can reclaim the task, so the controller checks ownership again. An executor
+that omits this field may still be interpreting the capture.
+
 Releasing a lossless observer can unblock cancellation without changing
 either trial revision. While the observer blocks progress, the controller
 requests fresh inspections. A rejection due to an observer wait leaves the
@@ -687,9 +693,11 @@ Older executors can omit the ownership signal. Before activating a queued
 request the controller parks it and inspects again, so a failure that raced
 the park stays visible. It continues inspecting after activation. A signed
 cancellation or pump receipt can show that a new request inherited an earlier
-diagnostic, including across a handoff. If intervening events make it impossible
-to distinguish the inherited diagnostic from another failure, cleanup stays
-incomplete until an explicit retry or reconciliation.
+diagnostic, including across a handoff. Overlapping observations share a
+single task event history on each executor. After separate controller and
+work transfers, every possible order must exclude an intervening failure.
+If an intervening failure remains possible, cleanup stays incomplete until
+an explicit retry or reconciliation.
 
 Automatic cancellation commands name the controller's durable cancellation
 event. If the child was cancelled independently and the parent finished

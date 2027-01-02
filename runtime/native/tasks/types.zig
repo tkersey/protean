@@ -358,6 +358,7 @@ pub const RemoteWorkState = struct {
     latest: ?contracts.Decoded(p.ControlRecord) = null,
     inspection: ?Observation = null,
     inspected_at: u64 = 0,
+    sibling_claim_at: u64 = 0,
     pending: bool = false,
     retry_pending: ?state.Digest = null,
     cleanup: ?Grant = null,
@@ -365,8 +366,12 @@ pub const RemoteWorkState = struct {
     prefix: ?Observation = null,
     cuts: std.ArrayList(Cut) = .empty,
     siblings: std.ArrayList(Publication) = .empty,
+    demands: std.ArrayList(Demand) = .empty,
     exported_by: ?u64 = null,
+    origin: ?p.Site = null,
     original_executor: ?struct { site: p.Site, controller: u64 } = null,
+
+    const Destination = struct { generation: u64, controller: u64 };
 
     // The receipt describes the operation. The accompanying lifecycle can be
     // sampled much later, when an interrupted report is finally published.
@@ -388,6 +393,7 @@ pub const RemoteWorkState = struct {
         executor: ?p.Site = null,
         discounted: bool = false,
         frozen: bool = false,
+        move: ?struct { through: u64, controller: u64 } = null,
 
         fn flag(value: json.Value, key: []const u8) !?bool {
             const field = json.get(value, key) orelse return null;
@@ -450,7 +456,7 @@ pub const RemoteWorkState = struct {
                 .discounted = blocker != null and live == null,
                 .executor = report.executor,
                 .outer = same(try json.text(cut), "outer_execution"),
-                .runnable = try flag(v, "trial_runnable"),
+                .runnable = try flag(v, "trial_runnable") orelse try flag(v, "capture_runnable"),
                 .waiting = try flag(v, "observation_blocked") orelse false,
                 .pending_cancel = report.work_state.?.cancellation != null and applied == false,
                 .explicit_only = mode == .explicit_only and applied == true,
@@ -472,7 +478,7 @@ pub const RemoteWorkState = struct {
             prior: Observation,
             steps: u64,
             log: *const RemoteWorkState,
-            minimum_import: bool,
+            destination: ?Destination,
         ) bool {
             if (self.epoch < prior.epoch or self.event <= prior.event) return false;
             const events = self.event - prior.event;
@@ -480,13 +486,24 @@ pub const RemoteWorkState = struct {
             if (imports > events or steps > events - imports) return false;
             const extra = events - imports - steps;
             if (extra == 0) return true;
-            // With a minimal destination generation all intervening work
-            // preceded import. Never count source events on the new branch.
-            if (imports != 0 and !(imports == 1 and minimum_import)) return false;
-            if (imports == 1 and prior.frozen and steps == 1) return true;
+            if (imports != 0) {
+                const at = destination orelse return false;
+                if (imports != 1) return false;
+                // Work exported first was frozen here and had to follow the
+                // controller there. In the other order import cannot precede
+                // the shared cut. Both orders must exclude another attempt.
+                if (prior.move) |move| {
+                    if (steps == 1 and at.controller > move.controller and
+                        (prior.frozen or self.event - 2 <= move.through) and
+                        (at.generation == 3 or at.generation == 4)) return true;
+                }
+                // Import, receipt and publication occupy three generations.
+                if (at.generation != 3) return false;
+                if (prior.frozen and steps == 1) return true;
+            }
             const site = prior.executor orelse if (imports == 0) self.executor.? else return false;
             const high = if (imports == 0) self.event else self.event - imports - 1;
-            return extra == log.siblingEvents(site, prior.event, high);
+            return log.filled(site, prior.event, high, if (imports == 0) 0 else steps - 1);
         }
 
         pub fn beforeRequest(self: Observation) bool {
@@ -498,7 +515,7 @@ pub const RemoteWorkState = struct {
             self: Observation,
             next: Observation,
             masks_schedule: bool,
-            minimum_import: bool,
+            destination: ?Destination,
             log: *const RemoteWorkState,
         ) bool {
             if (!self.beforeRequest() or next.execution_revision <= self.execution_revision)
@@ -508,7 +525,7 @@ pub const RemoteWorkState = struct {
             if (self.explicit_only or (!masks_schedule and next.schedule == .queued)) return true;
             const controls = next.control_revision - self.control_revision;
             const advances = next.execution_revision - self.execution_revision;
-            return next.adjacent(self, advances +| controls, log, minimum_import);
+            return next.adjacent(self, advances +| controls, log, destination);
         }
 
         fn continuesTo(self: Observation, next: Observation, log: *const RemoteWorkState) bool {
@@ -516,7 +533,7 @@ pub const RemoteWorkState = struct {
             if (self.sameRequest(next))
                 return !self.outer and self.delivery == next.delivery and
                     self.schedule == next.schedule;
-            return self.advancesTo(next, false, false, log);
+            return self.advancesTo(next, false, null, log);
         }
     };
 
@@ -547,38 +564,99 @@ pub const RemoteWorkState = struct {
         event: u64,
         execution: u64,
         control: u64,
-        effect: enum { read, change, suspension },
+        before: ?Revisions = null,
 
         fn less(_: void, left: Publication, right: Publication) bool {
             const work = std.mem.order(u8, &left.work, &right.work);
             if (work != .eq) return work == .lt;
             if (left.epoch != right.epoch) return left.epoch < right.epoch;
             if (left.event != right.event) return left.event < right.event;
-            return left.effect != .read and right.effect == .read;
+            return left.before != null and right.before == null;
         }
 
-        fn required(next: Publication, previous: ?Publication, low: u64, high: u64) u64 {
-            if (next.event <= low) return 0;
-            const exact = @intFromBool(next.effect != .read and next.event <= high);
-            const prior = previous orelse return exact;
-            if (prior.epoch != next.epoch or !std.meta.eql(prior.work, next.work)) return exact;
-            if (prior.event == next.event or prior.event >= high) return 0;
-            const changes = @max(next.execution -| prior.execution, next.control -| prior.control);
-            const outside = (low -| prior.event) + (next.event -| high);
-            const total = changes +| @intFromBool(next.effect == .suspension);
-            return @max(exact, total -| outside);
+        fn revisions(item: Publication) Revisions {
+            return .{ .execution = item.execution, .control = item.control };
         }
     };
 
-    fn siblingEvents(self: *const @This(), site: p.Site, low: u64, high: u64) u64 {
-        var previous: ?Publication = null;
-        var count: u64 = 0;
-        for (self.siblings.items) |item| {
-            if (!std.meta.eql(item.site, site)) continue;
-            count +|= item.required(previous, low, high);
-            previous = item;
+    const Revisions = struct { execution: u64, control: u64 };
+
+    // Publications use distinct task events. A read costs nothing, but two
+    // reads can require changes anywhere in (after, by] on this executor.
+    const Demand = struct {
+        site: p.Site,
+        after: u64,
+        by: u64,
+        count: u64,
+        through: ?u64 = null,
+
+        fn less(_: void, left: Demand, right: Demand) bool {
+            return left.by < right.by;
         }
-        return count;
+    };
+
+    fn requireEvents(self: *@This(), item: Publication, previous: ?Publication) !void {
+        const prior = if (previous) |last| valid: {
+            if (last.epoch != item.epoch or !std.meta.eql(last.site, item.site) or
+                !std.meta.eql(last.work, item.work)) break :valid null;
+            if (last.event >= item.event) return;
+            break :valid last;
+        } else null;
+        var end = item.event;
+        if (item.before != null) {
+            if (end == 0) return error.CorruptState;
+            end -= 1;
+            try self.demands.append(self.allocator, .{
+                .site = item.site,
+                .after = end,
+                .by = item.event,
+                .count = 1,
+            });
+        }
+        const start = prior orelse return;
+        const until = item.before orelse item.revisions();
+        // One operation can change both revisions. Its signed precondition
+        // prevents counting that operation again as an intervening change.
+        const count = @max(until.execution -| start.execution, until.control -| start.control);
+        if (count != 0) try self.demands.append(self.allocator, .{
+            .site = item.site,
+            .after = start.event,
+            .by = end,
+            .count = count,
+        });
+    }
+
+    // If every event is needed, there is no slot for an unreported failure.
+    // A full interval can start only at a release and end at a deadline.
+    // Check wider intervals too, since overlapping reads share the same slots.
+    fn filled(self: *const @This(), site: p.Site, low: u64, high: u64, imported: u64) bool {
+        if (imported != 0 and self.fullThrough(site, low, high, imported) >= high) return true;
+        for (self.demands.items) |*first| {
+            if (first.after > low or !std.meta.eql(first.site, site)) continue;
+            // Only the minimal import fixes additional steps on the old branch.
+            // All other gaps share the same sweep result for each start.
+            if (imported != 0) {
+                if (self.fullThrough(site, first.after, high, imported) >= high) return true;
+            } else {
+                if (first.through == null)
+                    first.through = self.fullThrough(site, first.after, 0, 0);
+                if (first.through.? >= high) return true;
+            }
+        }
+        return false;
+    }
+
+    fn fullThrough(self: *const @This(), site: p.Site, start: u64, high: u64, extra: u64) u64 {
+        var required = extra;
+        var through = start;
+        for (self.demands.items) |item| {
+            if (item.after < start or !std.meta.eql(item.site, site)) continue;
+            const end = @max(item.by, high);
+            required = std.math.add(u64, required, item.count) catch return start;
+            if (required > end - start) return start;
+            if (required == end - start) through = end;
+        }
+        return through;
     }
 
     const Cut = struct {
@@ -586,7 +664,8 @@ pub const RemoteWorkState = struct {
         receipt: Observation,
         created: bool = false,
         automatic: bool = false,
-        minimum_import: bool = false,
+        destination: ?Destination = null,
+        before: ?Revisions = null,
 
         fn less(_: void, left: Cut, right: Cut) bool {
             const x = left.receipt;
@@ -613,11 +692,11 @@ pub const RemoteWorkState = struct {
                 else => return false,
             };
             if (!prior.sameRequest(next))
-                return prior.advancesTo(next, masks, step.minimum_import, log);
+                return prior.advancesTo(next, masks, step.destination, log);
             if (prior.delivery != .ready or prior.outer) return false;
             if (prior.schedule == .parked or (!masks and prior.schedule == next.schedule))
                 return true;
-            return next.adjacent(prior, 1, log, step.minimum_import);
+            return next.adjacent(prior, 1, log, step.destination);
         }
     };
 
@@ -641,16 +720,28 @@ pub const RemoteWorkState = struct {
         };
     }
 
-    pub fn siblingPublication(self: *@This(), a: std.mem.Allocator, saved: p.ControlRecord) !void {
+    pub fn siblingPublication(
+        self: *@This(),
+        a: std.mem.Allocator,
+        saved: p.ControlRecord,
+        owner: p.Site,
+    ) !void {
         const control = saved.control.value;
         const report = saved.report orelse return;
         if (control.expansion != null or report.value.reply.disposition != .observed) return;
+        try p.matchReport(a, control, saved.route.items, report);
+        // A mutation on this executor can reclaim the entire task. Inspections
+        // must not wake one another when several children are dormant.
+        if (control.command != .inspect and std.meta.eql(report.value.executor, owner))
+            self.sibling_claim_at = @max(
+                self.sibling_claim_at,
+                report.value.work_state.?.observed_at,
+            );
         // A delegated instrument can publish two subjects in one event.
         if (control.command == .delegate and
             control.command.delegate.interpretation != .none) return;
         const expected = expectedCut(control.command);
         if (expected == null and control.command != .inspect) return;
-        try p.matchReport(a, control, saved.route.items, report);
         const bytes = report.value.reply.observation_json.bytes;
         var parsed = try json.parseAsset(a, bytes, bytes.len);
         defer parsed.deinit();
@@ -658,8 +749,6 @@ pub const RemoteWorkState = struct {
         if (json.get(v, "event_watermark") == null) return;
         const c = try Observation.revision(v, "control_revision");
         const e = try Observation.revision(v, "execution_revision");
-        const retained = if (expected) |before| control.command == .advance and
-            c == before.control_revision and e == before.execution_revision else false;
         try self.siblings.append(self.allocator, .{
             .site = report.value.executor,
             .work = control.subject.work orelse return,
@@ -667,7 +756,10 @@ pub const RemoteWorkState = struct {
             .event = try Observation.revision(v, "event_watermark"),
             .execution = e,
             .control = c,
-            .effect = if (retained) .suspension else if (expected != null) .change else .read,
+            .before = if (expected) |prior| .{
+                .execution = prior.execution_revision,
+                .control = prior.control_revision,
+            } else null,
         });
     }
 
@@ -677,8 +769,40 @@ pub const RemoteWorkState = struct {
         return cuts;
     }
 
-    pub fn orderEvents(self: *@This()) void {
+    fn publication(seen: Observation, before: ?Revisions) Publication {
+        return .{
+            .work = @splat(0),
+            .site = seen.executor.?,
+            .epoch = seen.epoch,
+            .event = seen.event,
+            .execution = seen.execution_revision,
+            .control = seen.control_revision,
+            .before = before,
+        };
+    }
+
+    pub fn orderEvents(self: *@This()) !void {
+        self.demands.clearRetainingCapacity();
+        if (self.siblings.items.len == 0) return;
         std.mem.sort(Publication, self.siblings.items, {}, Publication.less);
+        var previous: ?Publication = null;
+        for (self.siblings.items) |item| {
+            try self.requireEvents(item, previous);
+            previous = item;
+        }
+        if (self.demands.items.len == 0) return;
+        previous = null;
+        if (self.prefix) |start| {
+            if (start.executor != null) previous = publication(start, null);
+        }
+        for (self.orderedCuts()) |step| {
+            const seen = step.receipt;
+            if (self.prefix) |start| if (seen.event <= start.event) continue;
+            const item = publication(seen, step.before);
+            try self.requireEvents(item, previous);
+            previous = item;
+        }
+        std.mem.sort(Demand, self.demands.items, {}, Demand.less);
     }
 
     pub fn observe(
@@ -722,15 +846,20 @@ pub const RemoteWorkState = struct {
         if (!control and (value.command != .advance or before.control_revision != c)) return;
         const created = e > 0 and before.execution_revision == e - 1;
         if (!created and before.execution_revision != e) return;
-        // Import, command and publication each need a commit at the new site.
-        // Generation three proves that nothing else happened there.
         try self.cuts.append(self.allocator, .{
             .command = std.meta.activeTag(value.command),
             .receipt = receipt,
             .created = created or receipt.outer,
+            .before = .{
+                .execution = before.execution_revision,
+                .control = before.control_revision,
+            },
             .automatic = control and !created and grant.admits(value) and
                 (value.command != .pump or same_executor),
-            .minimum_import = receipt.epoch != 0 and report.work_state.?.observed_at == 3,
+            .destination = .{
+                .generation = report.work_state.?.observed_at,
+                .controller = value.controller_epoch,
+            },
         });
     }
 
@@ -760,6 +889,7 @@ pub const RemoteWorkState = struct {
             .explicit_only = child.cancellation_applied and
                 child.policy.continuation == .explicit_only,
             .frozen = self.exported_by == 0,
+            .executor = self.origin,
         };
         if (prior.beforeRequest() and prior.execution_revision < seen.execution_revision)
             return prior;
@@ -857,6 +987,7 @@ pub const RemoteWorkState = struct {
 
     pub fn deinit(self: *@This()) void {
         if (self.latest) |*saved| saved.deinit();
+        self.demands.deinit(self.allocator);
         self.siblings.deinit(self.allocator);
         self.cuts.deinit(self.allocator);
     }

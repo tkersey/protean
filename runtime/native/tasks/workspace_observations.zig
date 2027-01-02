@@ -610,15 +610,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 try inheritedTrialBlocker(self, value)) _ = result.object.swapRemove("blocker");
             // Reopening and transfer preserve queue intent but do not claim the task.
             // A continuing owner restores queued cancellation work in pumpOwnedCleanup.
-            if (self.remote_stopped_parent != null and value.trial != null and
-                value.cancellation != null and value.schedule == .queued and
-                pending != null and
-                (pending.?.value.state == .ready or pending.?.value.state == .captured))
+            const trial = value.trial != null;
+            if (self.remote_stopped_parent != null and (trial or value.delegation != null) and
+                value.cancellation != null and value.schedule == .queued and pending != null and
+                ((trial and pending.?.value.state == .ready) or pending.?.value.state == .captured))
             {
                 const owned = for (self.owned.items) |task| {
                     if (std.meta.eql(task, value.task)) break true;
                 } else false;
-                try json.put(a, &result, "trial_runnable", .{ .bool = owned });
+                const key = if (trial) "trial_runnable" else "capture_runnable";
+                try json.put(a, &result, key, .{ .bool = owned });
             }
             return result;
         }
