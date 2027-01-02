@@ -477,8 +477,11 @@ occurrence with the work observation, including before the next evaluator step.
 An explicit trial parks after that host reply; a fresh `advance` or bounded `pump`
 consumes it. Host settlement does not grant an additional evaluator quantum.
 
-Replay checks the permission to start or interpret a trial at the point it
-ran. A worker already dispatched can finish after the parent stops. Each
+Replay checks permission to start or interpret work at the point it ran.
+A delegated instrument needs the original target and port even for a local
+preparation rejection. That rejection must immediately precede the matching
+settlement without a dispatch. A direct invocation needs its own dispatch
+and reply. A worker already dispatched can finish after the parent stops. Each
 prepared dispatch follows its own preparation, and rearming a prepared
 attempt requires the retained evidence that it was never sent. When the guest
 advances, the retired occurrence must record the reply or cancellation it
@@ -696,8 +699,9 @@ cancellation or pump receipt can show that a new request inherited an earlier
 diagnostic, including across a handoff. Overlapping observations share a
 single task event history on each executor. After separate controller and
 work transfers, every possible order must exclude an intervening failure.
-If an intervening failure remains possible, cleanup stays incomplete until
-an explicit retry or reconciliation.
+If an intervening failure remains possible, the controller cannot activate
+the request. An older executor can still run an explicitly requeued request
+while retaining the diagnostic. The controller keeps inspecting that queue.
 
 Automatic cancellation commands name the controller's durable cancellation
 event. If the child was cancelled independently and the parent finished
@@ -705,7 +709,8 @@ normally, automatic trial activation uses the parent's terminal execution
 revision. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and
 resumes when an abort or refusal restores local custody. Cancel-mode shutdown
-drains active placement transport within its existing deadline and reports
+drains active placement transport within its existing deadline. It acts on
+fresh observations but stops polling when only waiting remains, reporting
 unresolved cleanup as incomplete.
 
 Destination admission currently requires an empty task namespace. Placement

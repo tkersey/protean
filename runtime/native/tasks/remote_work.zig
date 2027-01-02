@@ -310,10 +310,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control_revision = current.control_revision,
             };
             const dispatchable = child.trial != null or child.delegation != null;
+            const poll = passiveInspection(self, &observed, inspect);
             if (rejectedCleanup(saved.value, observed.cleanup.?, expected)) {
                 // An observer can release the request without a work revision.
                 // Never repeat the rejected operation on the strength of that reply.
-                if (try rejectedWait(a, saved.value, dispatchable)) return inspect;
+                if (try rejectedWait(a, saved.value, dispatchable)) return poll;
                 return null;
             }
             if (current.observer_active) return .{ .stop_observing = expected };
@@ -328,7 +329,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             } else if (parked) {
                 if (current.parkSettled()) return null;
             } else if (current.cancellation == null) return .{ .park = expected };
-
             // A park cannot finish cancellation. Only a dispatch already
             // in flight can still change what that park permits us to do.
             if (parked and current.cancellation != null and observed.parkedAfterStop(current))
@@ -338,14 +338,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (parked or (current.outcome == .requested and dispatchable)) {
                 const seen = observed.inspection orelse return inspect;
                 if (!seen.matches(current)) return inspect;
-                if (parked) return if (seen.delivery == .dispatching) inspect else null;
+                if (parked) return if (seen.delivery == .dispatching) poll else null;
                 // A later page or rejection cannot undo an explicit hold.
                 // It cannot authorize another mutation from an old read either.
                 const action = requestSettlement(&observed, child.trial != null);
                 if (action != .wait and observed.inspected_at != current.observed_at)
                     return inspect;
                 switch (action) {
-                    .inspect => return inspect,
+                    .inspect => return poll,
                     .wait => return null,
                     .pause => return .{ .park = expected },
                     .resume_capture => return .{ .cancel = .{
@@ -354,8 +354,23 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     } },
                     .pump => {},
                 }
-            } else if (observed.observationBlocked(current)) return inspect;
+            } else if (observed.observationBlocked(current)) return poll;
             return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
+        }
+        fn passiveInspection(
+            self: *Self,
+            observed: *const RemoteWorkState,
+            inspect: wc.Work,
+        ) ?wc.Work {
+            // A shutdown drain must reach idle to disclose unfinished work. Still
+            // refresh after a mutation, including a sibling reclaiming the executor.
+            const saved = observed.latest.?.value;
+            const control = saved.control.value;
+            if (self.shutdown_cancel_requested and control.parent_stopped and
+                control.command == .inspect and
+                observed.sibling_claim_at <= saved.report.?.value.work_state.?.observed_at)
+                return null;
+            return inspect;
         }
         fn rejectedCleanup(
             saved: @import("../placement.zig").ControlRecord,
@@ -435,11 +450,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (queued and (seen.runnable == true or
                 (seen.runnable == false and reclaimed))) return .inspect;
             if (seen.outer) return .pump;
-            if (facts.activated())
+            // Explicit delegation can requeue a failed request with the old
+            // diagnostic. A legacy owner may run it even when we cannot retry it.
+            const held = seen.blocker != null and !seen.discounted and !seen.pending_cancel and
+                !facts.inheritedDiagnostic();
+            if (facts.activated() or held)
                 return if (queued and seen.runnable == null) .inspect else .wait;
-            if (seen.blocker != null and !seen.discounted and !seen.pending_cancel and
-                !facts.inheritedDiagnostic())
-                return .wait;
             // Legacy executors cannot condition the pump on delivery. Pause a
             // running queue first so a racing failure remains observable.
             return if (queued and seen.runnable == null) .pause else .pump;
@@ -839,13 +855,33 @@ test "cleanup evidence survives a preserving park but not another waiting cancel
     seen.control_revision += 1;
     seen.event += 2;
     try facts.cuts.append(facts.allocator, .{ .command = .cancel, .receipt = seen.* });
+    try std.testing.expect(!facts.inheritedDiagnostic());
+    try std.testing.expectEqual(.inspect, settle(&facts, true));
+    seen.runnable = false;
     try std.testing.expectEqual(.wait, settle(&facts, true));
+    seen.runnable = null;
     seen.schedule = .parked;
     const step = &facts.cuts.items[3];
     step.* = .{ .command = .park, .receipt = seen.*, .automatic = true };
     try std.testing.expectEqual(.pump, settle(&facts, true));
     seen.blocker = .unavailable_environment;
     step.receipt = seen.*;
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+}
+
+test "a legacy owner can run a requeued trial that cleanup cannot retry" {
+    const settle = Operations(void, void).requestSettlement;
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    seen.blocker = .unavailable_environment;
+    try std.testing.expectEqual(.inspect, settle(&facts, true));
+    try facts.cuts.append(facts.allocator, .{ .command = .delegate, .receipt = seen.* });
+    try std.testing.expectEqual(.inspect, settle(&facts, true));
+    seen.runnable = false;
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+    seen.runnable = null;
+    seen.schedule = .parked;
     try std.testing.expectEqual(.wait, settle(&facts, true));
 }
 

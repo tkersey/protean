@@ -662,10 +662,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     return switch (before.delivery orelse return false) {
                         // A stopped parent invalidates a delegation even if the child
                         // is cancelling. Trials can dispatch their own cleanup.
-                        .ready => if (before.trial)
-                            next == .dispatching or next == .settled_reply
-                        else
-                            !ctx.prefix.parent_stopped and next == .dispatching,
+                        .ready => (before.trial or !ctx.prefix.parent_stopped) and
+                            (next == .dispatching or next == .settled_reply),
                         .captured => next == .settled_reply,
                         .dispatching => switch (next) {
                             .captured, .settled_reply, .unknown, .not_sent => true,
@@ -819,14 +817,18 @@ test "replay checks dispatch and interpretation separately from late worker retu
     before.delivery = .ready;
     const reject = std.testing.expectError;
     try testDelivery(&ctx, .dispatching, .active, null);
+    try testDelivery(&ctx, .settled_reply, .queued, null);
     before.schedule = .parked;
     try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    try reject(error.InvalidArchive, testDelivery(&ctx, .settled_reply, .queued, null));
     before.schedule = .queued;
     before.cancellation = .{ .bytes = "pending" };
     try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    try reject(error.InvalidArchive, testDelivery(&ctx, .settled_reply, .queued, null));
     before.cancellation = null;
     prefix.parent_stopped = true;
     try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    try reject(error.InvalidArchive, testDelivery(&ctx, .settled_reply, .queued, null));
     before.delivery = .dispatching;
     before.schedule = .parked;
     try testDelivery(&ctx, .captured, .parked, null);
@@ -845,6 +847,7 @@ test "replay checks dispatch and interpretation separately from late worker retu
     before.cancellation_applied = true;
     before.delivery = .ready;
     try reject(error.InvalidArchive, testDelivery(&ctx, .dispatching, .active, null));
+    try reject(error.InvalidArchive, testDelivery(&ctx, .settled_reply, .queued, null));
     before.instrument = false;
     before.trial = true;
     try testDelivery(&ctx, .dispatching, .active, null);

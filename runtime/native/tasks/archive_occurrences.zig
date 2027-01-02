@@ -1015,7 +1015,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             if (try evidence.preparationRejected(entry, acquired, reply_value))
                                 return;
                             const source = try evidence.leaf(entry, acquired);
-                            if (trial_kind == .live) {
+                            if (trial_kind == .live or evidence.route.delegation != null) {
                                 if (source) |state_value| try evidence.acquisition(state_value);
                             }
                         },
