@@ -35,11 +35,41 @@ const Storage = struct {
     allocator: std.mem.Allocator,
     handle: ?*c.sqlite3,
     released: bool = false,
+    status: Status = .idle,
+
+    fn check(self: *Storage, code: c_int) Error!void {
+        result(code) catch |err| {
+            if (self.status == .observing and err != error.Constraint)
+                self.status = .{ .failed = err };
+            return err;
+        };
+    }
+};
+
+const Status = union(enum) { idle, observing, failed: Error };
+
+const Observation = struct {
+    storage: *Storage,
+    previous: Status,
+
+    pub fn end(self: Observation) void {
+        if (self.previous != .observing) self.storage.status = self.previous;
+    }
 };
 
 pub const Database = opaque {
     fn owner(self: *Database) *Storage {
         return @ptrCast(@alignCast(self));
+    }
+    pub fn observeFailures(self: *Database) Observation {
+        const storage = self.owner();
+        const previous = storage.status;
+        storage.status = .observing;
+        return .{ .storage = storage, .previous = previous };
+    }
+    pub fn failure(self: *Database) ?Error {
+        const status = self.owner().status;
+        return if (status == .failed) status.failed else null;
     }
     fn handle(self: *Database) Error!*c.sqlite3 {
         return self.owner().handle orelse error.Closed;
@@ -121,7 +151,7 @@ pub const Database = opaque {
         writable: bool,
     ) Error!Blob {
         var blob: ?*c.sqlite3_blob = null;
-        try result(
+        try self.owner().check(
             c.sqlite3_blob_open(
                 try self.handle(),
                 "main",
@@ -132,12 +162,12 @@ pub const Database = opaque {
                 &blob,
             ),
         );
-        return .{ .handle = blob orelse return error.StorageUnavailable };
+        return .{ .handle = blob orelse return error.StorageUnavailable, .storage = self.owner() };
     }
 
     /// Only static owner SQL enters sqlite3_exec. Values use bound parameters.
     pub fn exec(self: *Database, comptime sql: [:0]const u8) Error!void {
-        try result(c.sqlite3_exec(try self.handle(), sql.ptr, null, null, null));
+        try self.owner().check(c.sqlite3_exec(try self.handle(), sql.ptr, null, null, null));
     }
     pub fn prepare(
         self: *Database,
@@ -145,7 +175,7 @@ pub const Database = opaque {
         params: []const Param,
     ) Error!Statement {
         var statement: ?*c.sqlite3_stmt = null;
-        try result(
+        try self.owner().check(
             c.sqlite3_prepare_v3(
                 try self.handle(),
                 sql.ptr,
@@ -161,7 +191,7 @@ pub const Database = opaque {
             return error.StorageUnavailable;
         for (params, 1..) |param, i| {
             const index: c_int = @intCast(i);
-            try result(switch (param) {
+            try self.owner().check(switch (param) {
                 .text => |bytes| c.sqlite3_bind_text64(
                     stmt,
                     index,
@@ -185,7 +215,7 @@ pub const Database = opaque {
                 .null => c.sqlite3_bind_null(stmt, index),
             });
         }
-        return .{ .handle = stmt };
+        return .{ .handle = stmt, .storage = self.owner() };
     }
     pub fn run(self: *Database, comptime sql: [:0]const u8, params: []const Param) Error!void {
         var statement = try self.prepare(sql, params);
@@ -197,24 +227,24 @@ pub const Database = opaque {
 /// Incremental I/O avoids materializing a second complete payload in SQLite.
 pub const Blob = struct {
     handle: *c.sqlite3_blob,
+    storage: *Storage,
 
     pub fn close(self: *Blob) Error!void {
-        const code = c.sqlite3_blob_close(self.handle);
-        self.* = undefined;
-        try result(code);
+        defer self.* = undefined;
+        try self.storage.check(c.sqlite3_blob_close(self.handle));
     }
     pub fn length(self: Blob) usize {
         return @intCast(c.sqlite3_blob_bytes(self.handle));
     }
     pub fn read(self: Blob, bytes: []u8, offset: usize) Error!void {
         if (offset > self.length() or bytes.len > self.length() - offset) return error.CorruptState;
-        if (bytes.len != 0) try result(
+        if (bytes.len != 0) try self.storage.check(
             c.sqlite3_blob_read(self.handle, bytes.ptr, @intCast(bytes.len), @intCast(offset)),
         );
     }
     pub fn write(self: Blob, bytes: []const u8, offset: usize) Error!void {
         if (offset > self.length() or bytes.len > self.length() - offset) return error.CorruptState;
-        if (bytes.len != 0) try result(
+        if (bytes.len != 0) try self.storage.check(
             c.sqlite3_blob_write(self.handle, bytes.ptr, @intCast(bytes.len), @intCast(offset)),
         );
     }
@@ -224,6 +254,7 @@ pub const Blob = struct {
 /// next step. The Store consumes/copies them synchronously under its owner.
 pub const Statement = struct {
     handle: *c.sqlite3_stmt,
+    storage: *Storage,
     pub fn deinit(self: *Statement) void {
         _ = c.sqlite3_finalize(self.handle);
         self.* = undefined;
@@ -234,7 +265,7 @@ pub const Statement = struct {
             c.SQLITE_ROW => return .row,
             c.SQLITE_DONE => return .done,
             else => {
-                try result(code);
+                try self.storage.check(code);
                 return error.StorageUnavailable;
             },
         }

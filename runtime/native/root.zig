@@ -59,6 +59,7 @@ test {
     _ = @import("protected_roots.zig");
     _ = @import("placement_stage.zig");
     _ = @import("occurrence.zig");
+    _ = @import("tasks/remote_work.zig");
     _ = @import("store.zig");
     _ = @import("namespace.zig");
     _ = @import("transport.zig");

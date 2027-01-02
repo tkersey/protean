@@ -68,6 +68,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
+        const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Contexts = @import("workspace_contexts.zig").Operations(Types, Self);
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
@@ -727,13 +728,16 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         ) !union(enum) { reply: []u8, live } {
             // A dispatch proves there was an answer or a live route. Failure to
             // read that evidence says nothing about the validity of the archive.
+            const faults = store(self).database.observeFailures();
+            defer faults.end();
             return switch (try resolveControllerTrial(self, a, work, request)) {
                 .reply => |reply| .{ .reply = reply },
                 .live => .live,
                 .unavailable => error.InvalidArchive,
-                .rejected => |err| switch (err) {
-                    error.OutOfMemory, error.Capacity, error.StorageUnavailable => err,
-                    else => error.InvalidArchive,
+                .rejected => |err| {
+                    try Replay.checkRejectionCause(self, err);
+                    if (err == error.Capacity) return err;
+                    return error.InvalidArchive;
                 },
             };
         }

@@ -626,6 +626,15 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         // cleanup. Only a live read may discount it. A later failure of the new
         // request can have the very same diagnostic and must still prevent retry.
         pub fn inheritedTrialBlocker(self: *Self, work: workspace.Work) !bool {
+            if (work.blocker == .observation_blocked) {
+                Observers.observerAdvanceAllowed(self, self.allocator, work) catch |err| {
+                    if (err == error.ObservationBlocked) return false;
+                    return err;
+                };
+            }
+            return publishedTrialBlocker(self, work);
+        }
+        pub fn publishedTrialBlocker(self: *Self, work: workspace.Work) !bool {
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
@@ -635,12 +644,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } },
             );
             defer query.deinit();
-            if (work.blocker == .observation_blocked) {
-                Observers.observerAdvanceAllowed(self, self.allocator, work) catch |err| {
-                    if (err == error.ObservationBlocked) return false;
-                    return err;
-                };
-            }
             var blocker = work.blocker;
             var schedule = work.schedule;
             var control = work.control_revision;

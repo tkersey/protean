@@ -3677,6 +3677,7 @@ const ContextApplication = struct {
         return c.builder.module(entry, try author.schemaId(c.author, try c.schema(void)));
     }
     fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
+        try ProjectionCapacity.read(ctx, ctx.resources[0]);
         var command = try contracts.decodeOwned(ContextTypes.Input, ctx.allocator, bytes);
         defer command.deinit();
         // This fixture's compiled application accepts the command as its root
@@ -5049,6 +5050,7 @@ fn snapshotContextMutation(fixture: anytype, reject: anytype) !void {
         return;
     }
     try std.testing.expect(evidence.evidence == .admitted);
+    try ProjectionCapacity.check(fixture.service, fixture.scratch, mutation_parent.receipt.task);
     try snapshotContextMutationSubstitution(fixture, mutation_parent, &evidence, settled);
 }
 fn snapshotContextMutationSubstitution(
@@ -12436,9 +12438,40 @@ test "delegated model interpretation preserves transient allocation failure" {
 }
 
 const Reconstruction = @import("workspace_sources.zig").Reconstruction;
+const ProjectionCapacity = struct {
+    extern "c" fn sqlite3_limit(?*anyopaque, c_int, c_int) c_int;
+    threadlocal var database: ?*anyopaque = null;
+    threadlocal var failed = false;
+
+    fn read(ctx: native.registry.ProjectionContext, ref: native.testing.state.Reference) !void {
+        const db = database orelse return;
+        const previous = sqlite3_limit(db, 1, 1);
+        defer _ = sqlite3_limit(db, 1, previous);
+        const bytes = ctx.object(ref, @intCast(ref.bytes)) catch |err| {
+            failed = err == error.Capacity;
+            return err;
+        };
+        ctx.allocator.free(bytes);
+        return error.ExpectedStorageFailure;
+    }
+
+    fn check(service: anytype, a: std.mem.Allocator, task: [16]u8) !void {
+        var statement = try service.namespace.store.database.prepare("SELECT 1", &.{});
+        database = ControllerOverlayTrace.sqlite3_db_handle(statement.handle);
+        statement.deinit();
+        defer database = null;
+        failed = false;
+        try std.testing.expectError(error.Capacity, service.validateWorkspace(a, task));
+        try std.testing.expect(failed and !service.namespace.store.fenced);
+        database = null;
+        try service.validateWorkspace(a, task);
+    }
+};
+
 const ReconstructionModel = struct {
     threadlocal var failures: usize = 0;
     threadlocal var stale_failure: anyerror = error.StaleTrial;
+    threadlocal var map_capacity = false;
 
     fn prepareCurrent(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         if (ctx.trial) |trial| {
@@ -12448,8 +12481,11 @@ const ReconstructionModel = struct {
             defer a.free(bytes);
             var view = try contracts.decodeOwned(contracts.controller.OwnerView, a, bytes);
             defer view.deinit();
-            if (view.value.next_message != ctx.consumer_cut.?.next_message)
+            if (view.value.next_message != ctx.consumer_cut.?.next_message) {
+                try ProjectionCapacity.read(ctx, trial.view);
+                if (map_capacity) return ctx.object(trial.view, 0);
                 return stale_failure;
+            }
         }
         return prepare(ctx, payload);
     }
@@ -12459,7 +12495,7 @@ const ReconstructionModel = struct {
         _: []const u8,
         err: anyerror,
     ) !?[]u8 {
-        if (err != error.StaleTrial) return null;
+        if (err != error.StaleTrial and !(map_capacity and err == error.Capacity)) return null;
         return try contracts.encodeOwned(Reconstruction.Response, ctx.allocator, .{ .next = {} });
     }
 
@@ -13561,6 +13597,10 @@ fn rejectRearmedTrial(owner: anytype, task: [16]u8, program: contracts.workspace
             try std.testing.expectError(err, service.validateWorkspace(a, task));
         }
         try service.validateWorkspace(a, task);
+        ReconstructionModel.map_capacity = true;
+        defer ReconstructionModel.map_capacity = false;
+        try service.validateWorkspace(a, task);
+        try ProjectionCapacity.check(service, a, task);
         return;
     }
     return error.TrialRejectionMissing;

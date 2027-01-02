@@ -365,7 +365,7 @@ pub const RemoteWorkState = struct {
     prefix: ?Observation = null,
     cuts: std.ArrayList(Cut) = .empty,
     siblings: std.ArrayList(Publication) = .empty,
-    original_controller: bool = false,
+    exported_by: ?u64 = null,
     original_executor: ?struct { site: p.Site, controller: u64 } = null,
 
     // The receipt describes the operation. The accompanying lifecycle can be
@@ -485,10 +485,8 @@ pub const RemoteWorkState = struct {
             if (imports != 0 and !(imports == 1 and minimum_import)) return false;
             if (imports == 1 and prior.frozen and steps == 1) return true;
             const site = prior.executor orelse if (imports == 0) self.executor.? else return false;
-            const events_here = log.siblings.items;
-            const start = Publication.after(events_here, site, prior.event);
-            const end = Publication.after(events_here, site, self.event - imports - 1);
-            return extra == end - start;
+            const high = if (imports == 0) self.event else self.event - imports - 1;
+            return extra == log.siblingEvents(site, prior.event, high);
         }
 
         pub fn beforeRequest(self: Observation) bool {
@@ -544,25 +542,44 @@ pub const RemoteWorkState = struct {
 
     const Publication = struct {
         site: p.Site,
+        work: state.Digest,
+        epoch: u64,
         event: u64,
-
-        fn compare(left: Publication, right: Publication) std.math.Order {
-            const site = std.mem.order(u8, &left.site.namespace, &right.site.namespace);
-            if (site != .eq) return site;
-            const key = std.mem.order(u8, &left.site.key, &right.site.key);
-            if (key != .eq) return key;
-            return std.math.order(left.event, right.event);
-        }
+        execution: u64,
+        control: u64,
+        effect: enum { read, change, suspension },
 
         fn less(_: void, left: Publication, right: Publication) bool {
-            return compare(left, right) == .lt;
+            const work = std.mem.order(u8, &left.work, &right.work);
+            if (work != .eq) return work == .lt;
+            if (left.epoch != right.epoch) return left.epoch < right.epoch;
+            if (left.event != right.event) return left.event < right.event;
+            return left.effect != .read and right.effect == .read;
         }
 
-        fn after(items: []const Publication, site: p.Site, event: u64) usize {
-            const end: Publication = .{ .site = site, .event = event };
-            return std.sort.upperBound(Publication, items, end, compare);
+        fn required(next: Publication, previous: ?Publication, low: u64, high: u64) u64 {
+            if (next.event <= low) return 0;
+            const exact = @intFromBool(next.effect != .read and next.event <= high);
+            const prior = previous orelse return exact;
+            if (prior.epoch != next.epoch or !std.meta.eql(prior.work, next.work)) return exact;
+            if (prior.event == next.event or prior.event >= high) return 0;
+            const changes = @max(next.execution -| prior.execution, next.control -| prior.control);
+            const outside = (low -| prior.event) + (next.event -| high);
+            const total = changes +| @intFromBool(next.effect == .suspension);
+            return @max(exact, total -| outside);
         }
     };
+
+    fn siblingEvents(self: *const @This(), site: p.Site, low: u64, high: u64) u64 {
+        var previous: ?Publication = null;
+        var count: u64 = 0;
+        for (self.siblings.items) |item| {
+            if (!std.meta.eql(item.site, site)) continue;
+            count +|= item.required(previous, low, high);
+            previous = item;
+        }
+        return count;
+    }
 
     const Cut = struct {
         command: std.meta.Tag(wc.Work),
@@ -631,7 +648,8 @@ pub const RemoteWorkState = struct {
         // A delegated instrument can publish two subjects in one event.
         if (control.command == .delegate and
             control.command.delegate.interpretation != .none) return;
-        const expected = expectedCut(control.command) orelse return;
+        const expected = expectedCut(control.command);
+        if (expected == null and control.command != .inspect) return;
         try p.matchReport(a, control, saved.route.items, report);
         const bytes = report.value.reply.observation_json.bytes;
         var parsed = try json.parseAsset(a, bytes, bytes.len);
@@ -640,11 +658,17 @@ pub const RemoteWorkState = struct {
         if (json.get(v, "event_watermark") == null) return;
         const c = try Observation.revision(v, "control_revision");
         const e = try Observation.revision(v, "execution_revision");
-        if (c -| expected.control_revision == 1 or e -| expected.execution_revision == 1)
-            try self.siblings.append(self.allocator, .{
-                .site = report.value.executor,
-                .event = try Observation.revision(v, "event_watermark"),
-            });
+        const retained = if (expected) |before| control.command == .advance and
+            c == before.control_revision and e == before.execution_revision else false;
+        try self.siblings.append(self.allocator, .{
+            .site = report.value.executor,
+            .work = control.subject.work orelse return,
+            .epoch = report.value.custody_epoch,
+            .event = try Observation.revision(v, "event_watermark"),
+            .execution = e,
+            .control = c,
+            .effect = if (retained) .suspension else if (expected != null) .change else .read,
+        });
     }
 
     fn orderedCuts(self: *const @This()) []const Cut {
@@ -654,15 +678,7 @@ pub const RemoteWorkState = struct {
     }
 
     pub fn orderEvents(self: *@This()) void {
-        const events = self.siblings.items;
-        std.mem.sort(Publication, events, {}, Publication.less);
-        var count: usize = 0;
-        for (events) |event| {
-            if (count != 0 and Publication.compare(events[count - 1], event) == .eq) continue;
-            events[count] = event;
-            count += 1;
-        }
-        self.siblings.items.len = count;
+        std.mem.sort(Publication, self.siblings.items, {}, Publication.less);
     }
 
     pub fn observe(
@@ -674,6 +690,11 @@ pub const RemoteWorkState = struct {
         same_executor: bool,
     ) !void {
         const grant = self.cleanup orelse return;
+        if (report.custody_epoch != 0)
+            self.exported_by = @min(
+                self.exported_by orelse value.controller_epoch,
+                value.controller_epoch,
+            );
         if (report.custody_epoch == 0 and (self.original_executor == null or
             self.original_executor.?.controller < value.controller_epoch))
             self.original_executor = .{
@@ -738,7 +759,7 @@ pub const RemoteWorkState = struct {
             .pending_cancel = !child.cancellation_applied,
             .explicit_only = child.cancellation_applied and
                 child.policy.continuation == .explicit_only,
-            .frozen = self.original_controller,
+            .frozen = self.exported_by == 0,
         };
         if (prior.beforeRequest() and prior.execution_revision < seen.execution_revision)
             return prior;
@@ -807,8 +828,8 @@ pub const RemoteWorkState = struct {
                 step.command == .park and step.automatic and receipt.schedule == .parked)
                 return receipt.delivery == .dispatching or
                     (queued and receipt.delivery == .captured and receipt.blocker == null);
-            queued = receipt.control_revision +| 1 == seen.control_revision and
-                receipt.schedule == .queued and receipt.delivery == .ready;
+            if (receipt.control_revision +| 1 == seen.control_revision and
+                receipt.schedule == .queued and receipt.delivery == .ready) queued = true;
         }
         return false;
     }
@@ -822,8 +843,8 @@ pub const RemoteWorkState = struct {
             const next = step.receipt;
             if (next.epoch > seen.epoch or next.event > seen.event) break;
             if (self.prefix) |start| if (next.event <= start.event) continue;
-            if (step.created or next.beforeRequest() or (step.command == .inspect and
-                next.delivery == .ready and (next.blocker == null or next.discounted)))
+            if (step.created or next.beforeRequest() or
+                (next.delivery == .ready and (next.blocker == null or next.discounted)))
             {
                 prior = next;
             } else if (prior) |from| {

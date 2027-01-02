@@ -1074,6 +1074,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                     );
                     const adapter = entry.declaration.capture orelse return error.InvalidArchive;
                     const payload = try entry.payload(a, evidence.request.binding.payload);
+                    const faults = store(self).database.observeFailures();
+                    defer faults.end();
                     const prepared = store(self).project([]u8, a, self.handlers, binding, struct {
                         adapter: registry.CaptureAdapter,
                         payload: []const u8,
@@ -1081,6 +1083,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return this.adapter.prepare(context, this.payload);
                         }
                     }{ .adapter = adapter, .payload = payload }) catch |err| {
+                        try Replay.checkRejectionCause(self, err);
                         return try Worker.projectionRejection(
                             self,
                             a,
@@ -1091,7 +1094,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         ) orelse {
                             // The adapter may map Capacity to an oversized request.
                             // Only an unmapped failure interrupted reconstruction.
-                            try Replay.checkRejectionCause(self, err);
                             if (err == error.Capacity) return err;
                             return error.InvalidArchive;
                         };

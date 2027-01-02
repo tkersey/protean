@@ -998,6 +998,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         // A resource failure cannot witness a domain rejection, live or on replay.
         pub fn checkRejectionCause(self: *Self, err: anyerror) !void {
+            if (store(self).database.failure()) |failure| return failure;
             if (store(self).fenced or err == error.OutOfMemory or err == error.StorageUnavailable)
                 return err;
         }
@@ -1393,14 +1394,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             checked: *Snapshots.SnapshotValidation,
         ) anyerror!void {
             try validateWorkspaceReplyIdentity(parent, pending, saved);
-            const authorized_bytes = authorizeWorkspaceOccurrence(
-                self,
-                a,
-                parent,
-                pending,
-                entry,
-                request.binding.payload,
-            ) catch |err| {
+            const faults = store(self).database.observeFailures();
+            defer faults.end();
+            const payload = request.binding.payload;
+            const authorization =
+                authorizeWorkspaceOccurrence(self, a, parent, pending, entry, payload);
+            const authorized_bytes = authorization catch |err| {
                 try checkRejectionCause(self, err);
                 return validateWorkspaceAuthorizationFailure(a, saved, reply, err);
             };

@@ -76,7 +76,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .task = task_id },
             ) orelse return result;
             defer controller_custody.deinit();
-            result.original_controller = controller_custody.value.epoch == 0;
             var query = try store(self).database.prepare(
                 "SELECT id FROM records WHERE task=? AND kind='placement_control' ORDER BY id",
                 &.{.{ .blob = &task_id }},
@@ -190,13 +189,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const Observations = @import("workspace_observations.zig").Operations(Types, Self);
             if (observed.localPrefix(child.value)) |published| {
                 var prior = published;
-                if (observed.original_executor) |source| {
-                    if (source.controller != 0)
-                        prior.event = try sharedThrough(self, a, parent.id, source, prior.event);
-                }
                 if (prior.beforeRequest() or prior.blocker == null or
-                    try Observations.inheritedTrialBlocker(self, child.value))
+                    try Observations.publishedTrialBlocker(self, child.value))
+                {
+                    try sharedThrough(self, a, parent.id, &observed, &prior);
                     observed.remember(prior);
+                }
             }
             const reference = try wp.reference(a, .work, work_id);
             var predecessor: state.Digest = @splat(0);
@@ -223,53 +221,68 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 command,
             );
         }
-        // A response from the original executor to a successor controller
-        // proves that both still shared the task through the first export.
-        // No event on the controller branch after that point can close a gap.
         fn sharedThrough(
             self: *Self,
             a: std.mem.Allocator,
             task_id: state.TaskId,
-            source: anytype,
-            published: u64,
-        ) !u64 {
+            observed: *const RemoteWorkState,
+            prior: anytype,
+        ) !void {
+            if (prior.frozen) return;
             const journal = @import("../placement_journal.zig");
             const lineage = try journal.controllerLineage(store(self), a, task_id);
             defer a.free(lineage);
             for (lineage) |transition| {
                 if (transition != .move) continue;
-                const offer = transition.move.offer.value;
-                const intent = offer.intent;
-                if (source.controller <= intent.epoch or !std.meta.eql(source.site, intent.source))
-                    return published;
-                const p = @import("../placement.zig");
-                try p.matchDecision(a, offer, transition.move.decision);
-                if (transition.move.decision.value.verdict != .accepted) return error.CorruptState;
-                const archive = offer.archive_digest;
-                var origin = try record(self, state.Origin, a, "origin", archive, task_id);
-                defer origin.deinit();
-                if (!std.meta.eql(origin.value.transfer, intent.transfer))
-                    return error.CorruptState;
-                const previous = std.math.cast(i64, origin.value.source_revision) orelse
-                    return error.CorruptState;
-                var rows = try store(self).database.prepare(
-                    "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
-                        "WHERE e.task=? AND e.revision=?",
-                    &.{ .{ .blob = &task_id }, .{
-                        .integer = try std.math.add(i64, previous, 1),
-                    } },
-                );
-                defer rows.deinit();
-                while (try rows.step() == .row) {
-                    var event = try contracts.decodeOwned(state.Event, a, try rows.bytes(0));
-                    defer event.deinit();
-                    if (event.value.kind != .imported) continue;
-                    if (event.value.seq <= published) return published;
-                    return event.value.seq - 1;
+                const end = try exportEvent(self, a, task_id, transition.move);
+                if (end < prior.event) continue;
+                const intent = transition.move.offer.value.intent;
+                if (observed.exported_by) |epoch| prior.frozen = epoch <= intent.epoch;
+                if (observed.original_executor) |source| {
+                    if (source.controller > intent.epoch and
+                        std.meta.eql(source.site, intent.source))
+                    {
+                        prior.event = end;
+                    }
                 }
-                return error.CorruptState;
+                return;
             }
-            return published;
+            prior.frozen = observed.exported_by != null;
+        }
+
+        fn exportEvent(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            move: @import("../placement.zig").Succession,
+        ) !u64 {
+            const offer = move.offer.value;
+            const intent = offer.intent;
+            const p = @import("../placement.zig");
+            try p.matchDecision(a, offer, move.decision);
+            if (move.decision.value.verdict != .accepted) return error.CorruptState;
+            const archive = offer.archive_digest;
+            var origin = try record(self, state.Origin, a, "origin", archive, task_id);
+            defer origin.deinit();
+            if (!std.meta.eql(origin.value.transfer, intent.transfer))
+                return error.CorruptState;
+            const previous = std.math.cast(i64, origin.value.source_revision) orelse
+                return error.CorruptState;
+            var rows = try store(self).database.prepare(
+                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                    "WHERE e.task=? AND e.revision=?",
+                &.{ .{ .blob = &task_id }, .{
+                    .integer = try std.math.add(i64, previous, 1),
+                } },
+            );
+            defer rows.deinit();
+            while (try rows.step() == .row) {
+                var event = try contracts.decodeOwned(state.Event, a, try rows.bytes(0));
+                defer event.deinit();
+                if (event.value.kind != .imported) continue;
+                return event.value.seq - 1;
+            }
+            return error.CorruptState;
         }
         fn remoteSettlementCommand(
             self: *Self,
@@ -293,10 +306,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .execution_revision = current.execution_revision,
                 .control_revision = current.control_revision,
             };
+            const dispatchable = child.trial != null or child.delegation != null;
             if (rejectedCleanup(saved.value, observed.cleanup.?, expected)) {
                 // An observer can release the request without a work revision.
                 // Never repeat the rejected operation on the strength of that reply.
-                if (try rejectedWait(a, saved.value, child.trial != null)) return inspect;
+                if (try rejectedWait(a, saved.value, dispatchable)) return inspect;
                 return null;
             }
             if (current.observer_active) return .{ .stop_observing = expected };
@@ -318,13 +332,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 return null;
             // Delivery can change at fixed revisions. A plain guest yield,
             // however, already authorizes the next quantum unless blocked.
-            if (parked or (current.outcome == .requested and child.trial != null)) {
+            if (parked or (current.outcome == .requested and dispatchable)) {
                 const seen = observed.inspection orelse return inspect;
                 if (!seen.matches(current)) return inspect;
                 if (parked) return if (seen.delivery == .dispatching) inspect else null;
                 // A later page or rejection cannot undo an explicit hold.
                 // It cannot authorize another mutation from an old read either.
-                const action = trialSettlement(&observed);
+                const action = requestSettlement(&observed, child.trial != null);
                 if (action != .wait and observed.inspected_at != current.observed_at)
                     return inspect;
                 switch (action) {
@@ -369,7 +383,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn rejectedWait(
             a: std.mem.Allocator,
             saved: @import("../placement.zig").ControlRecord,
-            trial: bool,
+            dispatchable: bool,
         ) !bool {
             const json = @import("../json.zig");
             const bytes = saved.report.?.value.reply.observation_json.bytes;
@@ -378,12 +392,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             const name = json.get(parsed.value, "error") orelse return false;
             const reason = try json.text(name);
             if (std.mem.eql(u8, reason, "ObservationBlocked")) return true;
-            return trial and saved.control.value.command == .pump and
+            return dispatchable and saved.control.value.command == .pump and
                 (std.mem.eql(u8, reason, "UnresolvedDelivery") or
                     std.mem.eql(u8, reason, "WaitingInput"));
         }
 
-        fn trialSettlement(facts: *const RemoteWorkState) enum {
+        fn requestSettlement(facts: *const RemoteWorkState, trial: bool) enum {
             inspect,
             wait,
             pause,
@@ -394,6 +408,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             // A worker can still settle a park without changing either work revision.
             const delivery = seen.delivery orelse return .wait;
             if (seen.waiting) return .inspect;
+            if (!trial) return switch (delivery) {
+                .dispatching => .inspect,
+                .captured => if (seen.schedule == .queued) .inspect else .wait,
+                .settled_reply => .pump,
+                .ready, .not_sent => if (seen.pending_cancel or seen.outer) .pump else .wait,
+                else => .wait,
+            };
             switch (delivery) {
                 .captured => {
                     if (seen.schedule == .queued and seen.runnable != false) return .inspect;
@@ -556,4 +577,142 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return false;
         }
     };
+}
+
+test "observe delegated delivery through cancellation without retrying a held reply" {
+    const settle = Operations(void, void).requestSettlement;
+    var facts = RemoteWorkState.init(std.testing.allocator, .{ .cancellation = 3 });
+    defer facts.deinit();
+    facts.inspection = .{
+        .execution_revision = 1,
+        .control_revision = 2,
+        .event = 10,
+        .epoch = 0,
+        .schedule = .active,
+        .outcome = .requested,
+        .delivery = .dispatching,
+        .request = @splat(1),
+        .blocker = null,
+        .outer = false,
+        .runnable = null,
+        .pending_cancel = true,
+    };
+    try std.testing.expectEqual(.inspect, settle(&facts, false));
+    const seen = &facts.inspection.?;
+    seen.schedule = .queued;
+    seen.delivery = .captured;
+    try std.testing.expectEqual(.inspect, settle(&facts, false));
+    seen.delivery = .settled_reply;
+    try std.testing.expectEqual(.pump, settle(&facts, false));
+    seen.delivery = .not_sent;
+    try std.testing.expectEqual(.pump, settle(&facts, false));
+    seen.schedule = .parked;
+    seen.blocker = .unavailable_environment;
+    seen.delivery = .captured;
+    try std.testing.expectEqual(.wait, settle(&facts, false));
+    seen.delivery = .unknown;
+    try std.testing.expectEqual(.wait, settle(&facts, false));
+}
+
+fn readyTrialFacts() RemoteWorkState {
+    var facts = RemoteWorkState.init(std.testing.allocator, .{ .completion = 3 });
+    facts.inspection = .{
+        .execution_revision = 4,
+        .control_revision = 2,
+        .event = 16,
+        .epoch = 0,
+        .schedule = .queued,
+        .outcome = .requested,
+        .delivery = .ready,
+        .request = @splat(1),
+        .blocker = null,
+        .outer = false,
+        .runnable = null,
+        .pending_cancel = false,
+        .executor = .{ .key = @splat(2), .namespace = @splat(3) },
+    };
+    return facts;
+}
+
+test "legacy automatic pause retains queued evidence through dispatch and capture reads" {
+    const settle = Operations(void, void).requestSettlement;
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    try facts.cuts.append(facts.allocator, .{ .command = .inspect, .receipt = seen.* });
+    try std.testing.expectEqual(.pause, settle(&facts, true));
+    seen.event += 1;
+    seen.delivery = .dispatching;
+    seen.schedule = .active;
+    try facts.cuts.append(facts.allocator, .{ .command = .inspect, .receipt = seen.* });
+    seen.event += 1;
+    seen.delivery = .captured;
+    seen.schedule = .queued;
+    try facts.cuts.append(facts.allocator, .{ .command = .inspect, .receipt = seen.* });
+    seen.event += 1;
+    seen.control_revision += 1;
+    seen.schedule = .parked;
+    try facts.cuts.append(facts.allocator, .{
+        .command = .park,
+        .receipt = seen.*,
+        .automatic = true,
+    });
+    try std.testing.expectEqual(.resume_capture, settle(&facts, true));
+    seen.blocker = .unavailable_environment;
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+    seen.blocker = null;
+    facts.cuts.items[3].automatic = false;
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+    facts.cuts.items[3].automatic = true;
+    facts.cuts.items[0].receipt.request = @splat(9);
+    try std.testing.expectEqual(.wait, settle(&facts, true));
+}
+
+test "only distinct sibling events on this executor can exclude a hidden trial failure" {
+    var facts = readyTrialFacts();
+    defer facts.deinit();
+    const seen = &facts.inspection.?;
+    const site = seen.executor.?;
+    try facts.cuts.append(facts.allocator, .{ .command = .pump, .receipt = seen.* });
+    for ([_]u8{ 4, 5 }) |id| {
+        for ([_]u64{ 19, 16, 19 }) |event| {
+            try facts.siblings.append(facts.allocator, .{
+                .work = @splat(id),
+                .site = site,
+                .epoch = 0,
+                .event = event,
+                .execution = 1,
+                .control = if (event == 16) 1 else 2,
+                .effect = .read,
+            });
+        }
+    }
+    seen.event = 19;
+    seen.control_revision += 1;
+    seen.blocker = .observation_blocked;
+    try facts.cuts.append(facts.allocator, .{ .command = .cancel, .receipt = seen.* });
+    facts.orderEvents();
+    try std.testing.expect(facts.inheritedDiagnostic());
+    facts.siblings.items[0].site.key = @splat(8);
+    try std.testing.expect(!facts.inheritedDiagnostic());
+    facts.siblings.items[0].site = site;
+    seen.event = 20;
+    facts.cuts.items[1].receipt = seen.*;
+    try std.testing.expect(!facts.inheritedDiagnostic());
+    try facts.siblings.append(facts.allocator, .{
+        .work = @splat(6),
+        .site = site,
+        .epoch = 0,
+        .event = 18,
+        .execution = 1,
+        .control = 1,
+        .effect = .suspension,
+    });
+    facts.orderEvents();
+    try std.testing.expect(facts.inheritedDiagnostic());
+    facts.cuts.items[0].command = .advance;
+    try std.testing.expect(facts.inheritedDiagnostic());
+    facts.cuts.items[0].command = .pump;
+    facts.cuts.items[0].automatic = true;
+    try std.testing.expectEqual(.inspect, Operations(void, void).requestSettlement(&facts, true));
 }

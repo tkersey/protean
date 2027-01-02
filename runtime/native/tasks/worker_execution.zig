@@ -339,6 +339,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             )) return .progressed;
             var preparation = std.heap.ArenaAllocator.init(a);
             defer preparation.deinit();
+            const faults = store(self).database.observeFailures();
+            defer faults.end();
             const prepared =
                 if (entry.declaration.capture) |adapter|
                     prepareProjection(
@@ -385,6 +387,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const temporary = arena.allocator();
+            if (store(self).fenced) return failure;
+            if (store(self).database.failure()) |cause|
+                return blockPreparation(self, a, initial, pending, cause);
             const adapter = entry.declaration.capture orelse return failure;
             if (!entry.declaration.inference or adapter.reject_preparation == null)
                 return blockPreparation(self, a, initial, pending, failure);

@@ -142,6 +142,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var parent = try self.task(a, task_id);
             defer parent.deinit();
             try compatible(self, parent.value);
+            const faults = store(self).database.observeFailures();
+            defer faults.end();
             if (command == .placement) return placementModel(
                 self,
                 a,
@@ -149,9 +151,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 task_id,
                 command.placement,
             ) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable)
-                    return err;
+                try Replay.checkRejectionCause(self, err);
                 return workspaceRejection(a, err);
             };
             const executed = workspaceExecute(
@@ -163,9 +163,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 basis,
                 observers,
             ) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory or
-                    err == error.StorageUnavailable)
-                    return err;
+                try Replay.checkRejectionCause(self, err);
                 return workspaceRejection(a, err);
             };
             // Admission is durable. Projection failures must never rewrite it
@@ -436,7 +434,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 request.role,
                 &diagnostic,
             ) catch |err| {
-                if (store(self).fenced or err == error.OutOfMemory) return err;
+                try Replay.checkRejectionCause(self, err);
                 return workspaceBuildFailure(a, err, diagnostic);
             };
             return .{ .admitted = admitted };

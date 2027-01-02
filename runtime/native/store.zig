@@ -361,6 +361,7 @@ pub const Store = struct {
         // Check and release even when the pure adapter failed. A malformed
         // proposed descendant does not invalidate intact committed ancestors.
         try scope.finish();
+        if (self.database.failure()) |err| return err;
         return result;
     }
 

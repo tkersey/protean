@@ -89,6 +89,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             entry: registry.Entry,
             payload: []const u8,
         ) !Step {
+            const faults = store(self).database.observeFailures();
+            defer faults.end();
             const authorized = authorizeWorkspaceOccurrence(
                 self,
                 a,
