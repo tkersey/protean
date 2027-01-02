@@ -1088,7 +1088,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             adapter,
                             payload,
                             err,
-                        ) orelse error.InvalidArchive;
+                        ) orelse {
+                            // The adapter may map Capacity to an oversized request.
+                            // Only an unmapped failure interrupted reconstruction.
+                            try Replay.checkRejectionCause(self, err);
+                            if (err == error.Capacity) return err;
+                            return error.InvalidArchive;
+                        };
                     };
                     a.free(prepared);
                     return error.InvalidArchive;

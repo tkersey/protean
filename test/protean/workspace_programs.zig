@@ -12438,6 +12438,7 @@ test "delegated model interpretation preserves transient allocation failure" {
 const Reconstruction = @import("workspace_sources.zig").Reconstruction;
 const ReconstructionModel = struct {
     threadlocal var failures: usize = 0;
+    threadlocal var stale_failure: anyerror = error.StaleTrial;
 
     fn prepareCurrent(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
         if (ctx.trial) |trial| {
@@ -12448,7 +12449,7 @@ const ReconstructionModel = struct {
             var view = try contracts.decodeOwned(contracts.controller.OwnerView, a, bytes);
             defer view.deinit();
             if (view.value.next_message != ctx.consumer_cut.?.next_message)
-                return error.StaleTrial;
+                return stale_failure;
         }
         return prepare(ctx, payload);
     }
@@ -13553,6 +13554,12 @@ fn rejectRearmedTrial(owner: anytype, task: [16]u8, program: contracts.workspace
         );
         try std.testing.expectEqual(.definitely_not_sent, prior.disposition);
         try std.testing.expectEqualDeep(first.occurrence, prior.occurrence);
+        try service.validateWorkspace(a, task);
+        for ([_]anyerror{ error.OutOfMemory, error.StorageUnavailable, error.Capacity }) |err| {
+            ReconstructionModel.stale_failure = err;
+            defer ReconstructionModel.stale_failure = error.StaleTrial;
+            try std.testing.expectError(err, service.validateWorkspace(a, task));
+        }
         try service.validateWorkspace(a, task);
         return;
     }

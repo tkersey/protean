@@ -76,7 +76,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .task = task_id },
             ) orelse return result;
             defer controller_custody.deinit();
-            result.executor_epoch = custody.value.epoch;
             result.original_controller = controller_custody.value.epoch == 0;
             var query = try store(self).database.prepare(
                 "SELECT id FROM records WHERE task=? AND kind='placement_control' ORDER BY id",
@@ -120,7 +119,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!std.meta.eql(control.subject.work, work_id)) {
                 if (result.cleanup != null) if (saved.value.report) |report| {
                     if (report.value.work_state != null and
-                        std.meta.eql(report.value.executor, custody.owner) and
                         (local or try retainsController(self, a, control)))
                         try result.siblingPublication(a, saved.value);
                 };
@@ -190,7 +188,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer child.deinit();
             if (try Tasks.workspaceWorkSettled(self, a, child.value, true, false)) return false;
             const Observations = @import("workspace_observations.zig").Operations(Types, Self);
-            if (observed.localPrefix(child.value)) |prior| {
+            if (observed.localPrefix(child.value)) |published| {
+                var prior = published;
+                if (observed.original_executor) |source| {
+                    if (source.controller != 0)
+                        prior.event = try sharedThrough(self, a, parent.id, source, prior.event);
+                }
                 if (prior.beforeRequest() or prior.blocker == null or
                     try Observations.inheritedTrialBlocker(self, child.value))
                     observed.remember(prior);
@@ -208,7 +211,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 &predecessor,
             ) orelse return false;
             const closing_trial = child.value.trial != null and
-                (command == .pump or command == .park) and
+                (command == .pump or command == .park or command == .cancel) and
                 observed.latest.?.value.report.?.value.work_state.?.cancellation != null;
             return publishRemoteSettlement(
                 self,
@@ -219,6 +222,54 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 predecessor,
                 command,
             );
+        }
+        // A response from the original executor to a successor controller
+        // proves that both still shared the task through the first export.
+        // No event on the controller branch after that point can close a gap.
+        fn sharedThrough(
+            self: *Self,
+            a: std.mem.Allocator,
+            task_id: state.TaskId,
+            source: anytype,
+            published: u64,
+        ) !u64 {
+            const journal = @import("../placement_journal.zig");
+            const lineage = try journal.controllerLineage(store(self), a, task_id);
+            defer a.free(lineage);
+            for (lineage) |transition| {
+                if (transition != .move) continue;
+                const offer = transition.move.offer.value;
+                const intent = offer.intent;
+                if (source.controller <= intent.epoch or !std.meta.eql(source.site, intent.source))
+                    return published;
+                const p = @import("../placement.zig");
+                try p.matchDecision(a, offer, transition.move.decision);
+                if (transition.move.decision.value.verdict != .accepted) return error.CorruptState;
+                const archive = offer.archive_digest;
+                var origin = try record(self, state.Origin, a, "origin", archive, task_id);
+                defer origin.deinit();
+                if (!std.meta.eql(origin.value.transfer, intent.transfer))
+                    return error.CorruptState;
+                const previous = std.math.cast(i64, origin.value.source_revision) orelse
+                    return error.CorruptState;
+                var rows = try store(self).database.prepare(
+                    "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body " ++
+                        "WHERE e.task=? AND e.revision=?",
+                    &.{ .{ .blob = &task_id }, .{
+                        .integer = try std.math.add(i64, previous, 1),
+                    } },
+                );
+                defer rows.deinit();
+                while (try rows.step() == .row) {
+                    var event = try contracts.decodeOwned(state.Event, a, try rows.bytes(0));
+                    defer event.deinit();
+                    if (event.value.kind != .imported) continue;
+                    if (event.value.seq <= published) return published;
+                    return event.value.seq - 1;
+                }
+                return error.CorruptState;
+            }
+            return published;
         }
         fn remoteSettlementCommand(
             self: *Self,
@@ -245,7 +296,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (rejectedCleanup(saved.value, observed.cleanup.?, expected)) {
                 // An observer can release the request without a work revision.
                 // Never repeat the rejected operation on the strength of that reply.
-                if (try rejectedWait(a, report.value)) return inspect;
+                if (try rejectedWait(a, saved.value, child.trial != null)) return inspect;
                 return null;
             }
             if (current.observer_active) return .{ .stop_observing = expected };
@@ -253,7 +304,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (cancellation_revision) |revision| {
                 const acknowledged =
                     try remoteCancellationAcknowledged(self, a, parent.id, child.id, revision);
-                if (acknowledged and parked) return null;
                 if (current.cancellation == null or !acknowledged) return .{ .cancel = .{
                     .expected = expected,
                     .reason = parent.cancellation.?,
@@ -262,19 +312,32 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 if (current.parkSettled()) return null;
             } else if (current.cancellation == null) return .{ .park = expected };
 
-            // A mutation receipt may predate the lifecycle it accompanies. Only
-            // an inspection at the current revisions can authorize a trial pump.
-            if (current.outcome == .requested and child.trial != null) {
+            // A park cannot finish cancellation. Only a dispatch already
+            // in flight can still change what that park permits us to do.
+            if (parked and current.cancellation != null and observed.parkedAfterStop(current))
+                return null;
+            // Delivery can change at fixed revisions. A plain guest yield,
+            // however, already authorizes the next quantum unless blocked.
+            if (parked or (current.outcome == .requested and child.trial != null)) {
                 const seen = observed.inspection orelse return inspect;
                 if (!seen.matches(current)) return inspect;
-                switch (trialSettlement(&observed)) {
+                if (parked) return if (seen.delivery == .dispatching) inspect else null;
+                // A later page or rejection cannot undo an explicit hold.
+                // It cannot authorize another mutation from an old read either.
+                const action = trialSettlement(&observed);
+                if (action != .wait and observed.inspected_at != current.observed_at)
+                    return inspect;
+                switch (action) {
                     .inspect => return inspect,
                     .wait => return null,
                     .pause => return .{ .park = expected },
-                    .pump => if (parked) return null,
+                    .resume_capture => return .{ .cancel = .{
+                        .expected = expected,
+                        .reason = current.cancellation orelse return null,
+                    } },
+                    .pump => {},
                 }
-            }
-            if (parked) return inspect;
+            } else if (observed.observationBlocked(current)) return inspect;
             return .{ .pump = .{ .expected = expected, .base_quantum = 65536 } };
         }
         fn rejectedCleanup(
@@ -303,26 +366,41 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 prior.control_revision == expected.control_revision;
         }
 
-        fn rejectedWait(a: std.mem.Allocator, report: @import("../placement.zig").Report) !bool {
+        fn rejectedWait(
+            a: std.mem.Allocator,
+            saved: @import("../placement.zig").ControlRecord,
+            trial: bool,
+        ) !bool {
             const json = @import("../json.zig");
-            const bytes = report.reply.observation_json.bytes;
+            const bytes = saved.report.?.value.reply.observation_json.bytes;
             var parsed = try json.parseAsset(a, bytes, bytes.len);
             defer parsed.deinit();
             const name = json.get(parsed.value, "error") orelse return false;
-            return std.mem.eql(u8, try json.text(name), "ObservationBlocked");
+            const reason = try json.text(name);
+            if (std.mem.eql(u8, reason, "ObservationBlocked")) return true;
+            return trial and saved.control.value.command == .pump and
+                (std.mem.eql(u8, reason, "UnresolvedDelivery") or
+                    std.mem.eql(u8, reason, "WaitingInput"));
         }
 
-        fn trialSettlement(facts: *const RemoteWorkState) enum { inspect, wait, pause, pump } {
+        fn trialSettlement(facts: *const RemoteWorkState) enum {
+            inspect,
+            wait,
+            pause,
+            pump,
+            resume_capture,
+        } {
             const seen = facts.inspection.?;
             // A worker can still settle a park without changing either work revision.
             const delivery = seen.delivery orelse return .wait;
-            if (seen.waiting and (delivery == .ready or delivery == .not_sent or
-                delivery == .settled_reply)) return .inspect;
+            if (seen.waiting) return .inspect;
             switch (delivery) {
-                .captured => return if (seen.schedule == .queued and seen.runnable == true)
-                    .inspect
-                else
-                    .wait,
+                .captured => {
+                    if (seen.schedule == .queued and seen.runnable != false) return .inspect;
+                    // An internal pause can strand a reply before interpretation.
+                    // Reasserting the existing cancellation queues it on both peers.
+                    return if (facts.pausedDispatch()) .resume_capture else .wait;
+                },
                 .dispatching => return .inspect,
                 .settled_reply => return .pump,
                 .not_sent => return if (seen.pending_cancel or seen.blocker == null)
@@ -338,7 +416,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (seen.outer) return .pump;
             if (facts.activated())
                 return if (queued and seen.runnable == null) .inspect else .wait;
-            if (seen.blocker != null and !seen.pending_cancel and !facts.inheritedDiagnostic())
+            if (seen.blocker != null and !seen.discounted and !seen.pending_cancel and
+                !facts.inheritedDiagnostic())
                 return .wait;
             // Legacy executors cannot condition the pump on delivery. Pause a
             // running queue first so a racing failure remains observable.

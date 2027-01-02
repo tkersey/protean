@@ -996,6 +996,11 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 } };
             }
         }
+        // A resource failure cannot witness a domain rejection, live or on replay.
+        pub fn checkRejectionCause(self: *Self, err: anyerror) !void {
+            if (store(self).fenced or err == error.OutOfMemory or err == error.StorageUnavailable)
+                return err;
+        }
         pub fn rejectWorkspace(
             self: *Self,
             a: std.mem.Allocator,
@@ -1004,8 +1009,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             stage: @FieldType(@FieldType(workspace.ReplyEvidence, "rejected"), "stage"),
             err: anyerror,
         ) !Step {
-            if (store(self).fenced or err == error.OutOfMemory or err == error.StorageUnavailable)
-                return err;
+            try checkRejectionCause(self, err);
             return settleWorkspaceReply(
                 self,
                 a,
@@ -1397,8 +1401,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 entry,
                 request.binding.payload,
             ) catch |err| {
-                try validateWorkspaceAuthorizationFailure(a, saved, reply, err);
-                return;
+                try checkRejectionCause(self, err);
+                return validateWorkspaceAuthorizationFailure(a, saved, reply, err);
             };
             var authorized = try contracts.decodeOwned(workspace.Authorized, a, authorized_bytes);
             defer authorized.deinit();
