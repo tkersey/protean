@@ -70,6 +70,102 @@ pub fn exceeds(length: usize, maximum: anytype) bool {
     return if (maximum) |limit| length > limit else false;
 }
 
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    return Equality(@TypeOf(a)).compare(a, b);
+}
+
+fn Equality(comptime T: type) type {
+    return struct {
+        const compare = switch (@typeInfo(T)) {
+            inline .@"struct", .@"union" => |info| blk: {
+                @setEvalBranchQuota(fieldQuota(info.field_types.len));
+                for (info.field_types) |Field| _ = Equality(Field).compare;
+                break :blk if (@typeInfo(T) == .@"struct") product else variant;
+            },
+            inline .array, .pointer => |info| blk: {
+                if (@typeInfo(T) == .pointer and info.size != .slice) rejectIdentity();
+                _ = Equality(info.child).compare;
+                break :blk elements;
+            },
+            .optional => |info| blk: {
+                _ = Equality(info.child).compare;
+                break :blk optional;
+            },
+            .error_union => |info| blk: {
+                _ = Equality(info.payload).compare;
+                break :blk result;
+            },
+            .vector => |info| blk: {
+                _ = Equality(info.child).compare;
+                break :blk std.meta.eql;
+            },
+            .type, .@"opaque", .@"fn", .frame, .@"anyframe", .spirv => rejectIdentity(),
+            .undefined => @compileError("contracts.eql cannot compare undefined values"),
+            .void,
+            .bool,
+            .noreturn,
+            .int,
+            .float,
+            .comptime_float,
+            .comptime_int,
+            .null,
+            .error_set,
+            .@"enum",
+            .enum_literal,
+            => std.meta.eql,
+        };
+
+        fn rejectIdentity() noreturn {
+            @compileError("contracts.eql cannot compare identity of " ++
+                @typeName(T) ++ "; compare identity with ==");
+        }
+
+        fn fieldQuota(count: usize) u32 {
+            return @intCast(@min(std.math.maxInt(u32), count *| 4 +| 8));
+        }
+
+        fn product(a: T, b: T) bool {
+            const fields = @typeInfo(T).@"struct";
+            @setEvalBranchQuota(comptime fieldQuota(fields.field_types.len));
+            inline for (fields.field_names, fields.field_types) |name, Field| {
+                if (!Equality(Field).compare(@field(a, name), @field(b, name))) return false;
+            }
+            return true;
+        }
+
+        fn variant(a: T, b: T) bool {
+            @setEvalBranchQuota(comptime fieldQuota(@typeInfo(T).@"union".field_types.len));
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                inline else => |value, tag| Equality(@TypeOf(value)).compare(
+                    value,
+                    @field(b, @tagName(tag)),
+                ),
+            };
+        }
+
+        fn elements(a: T, b: T) bool {
+            if (a.len != b.len) return false;
+            const Child = std.meta.Elem(T);
+            if (!@inComptime() and @sizeOf(Child) == 0) return true;
+            for (a, b) |left, right| if (!Equality(Child).compare(left, right)) return false;
+            return true;
+        }
+
+        fn optional(a: T, b: T) bool {
+            const left = a orelse return b == null;
+            return Equality(@TypeOf(left)).compare(left, b orelse return false);
+        }
+
+        fn result(a: T, b: T) bool {
+            const left = a catch |err| {
+                if (b) |_| return false else |other| return err == other;
+            };
+            return Equality(@TypeOf(left)).compare(left, b catch return false);
+        }
+    };
+}
+
 pub const Error = wire.Error || std.mem.Allocator.Error || error{InvalidValue};
 pub const Descriptor = data.schema.Descriptor;
 

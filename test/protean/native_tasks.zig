@@ -1873,7 +1873,44 @@ const OwnerRecoveryFixture = struct {
                 cursor = next;
             }
             try std.testing.expectEqual(40, seen);
+            try self.checkClosureRetry(paged);
         }
+    }
+
+    fn checkClosureRetry(self: *OwnerRecoveryFixture, task: native.testing.state.Task) !void {
+        var client: native.client.Client(T) = .{ .service = &self.service };
+        const id: [16]u8 = @splat(9);
+        client.subscriptions[0] = .{ .id = id, .task = task.id, .after = 0 };
+
+        var retained = task;
+        retained.event_floor = 2;
+        retained.revision += 1;
+        try self.namespace.store.begin();
+        defer self.namespace.store.rollback();
+        try self.namespace.store.putTask(retained, task.revision);
+
+        const closed = try checkNotificationRetry(self.frame, &client);
+        try std.testing.expectEqualStrings(
+            "subscription.closed",
+            closed.object.get("method").?.string,
+        );
+        const params = closed.object.get("params").?.object;
+        try std.testing.expectEqualStrings("CursorExpired", params.get("reason").?.string);
+        try std.testing.expectEqualStrings(
+            &std.fmt.bytesToHex(id, .lower),
+            params.get("subscription_id").?.string,
+        );
+        try std.testing.expectEqualStrings(
+            &std.fmt.bytesToHex(task.id, .lower),
+            params.get("task_id").?.string,
+        );
+        try std.testing.expectEqualStrings("2", params.get("earliest_available_seq").?.string);
+        try std.testing.expectEqual(
+            task.event_high,
+            try native.json.decimal(u64, params.get("high_water_seq").?),
+        );
+        try std.testing.expect(client.subscriptions[0] == null);
+        try std.testing.expect((try client.notification(self.frame)) == null);
     }
 
     fn closeOwner(self: *OwnerRecoveryFixture) !void {
@@ -2012,6 +2049,29 @@ fn presentReferenceQuestion(a: std.mem.Allocator, service: *native.tasks.Service
     try std.testing.expectEqual(1, calls);
 }
 
+fn checkNotificationRetry(
+    a: std.mem.Allocator,
+    client: *native.client.Client(T),
+) !native.json.Value {
+    const before = client.subscriptions[0];
+    var count = std.testing.FailingAllocator.init(a, .{});
+    const expected = (try client.notification(count.allocator())).?;
+    const after = client.subscriptions[0];
+    try std.testing.expect(count.allocations > 0);
+
+    client.subscriptions[0] = before;
+    var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = count.allocations - 1 });
+    try std.testing.expectError(error.OutOfMemory, client.notification(fail.allocator()));
+    try std.testing.expectEqualDeep(before, client.subscriptions[0]);
+    const retried = (try client.notification(a)).?;
+    try std.testing.expectEqualStrings(
+        try native.json.canonical(a, expected),
+        try native.json.canonical(a, retried),
+    );
+    try std.testing.expectEqualDeep(after, client.subscriptions[0]);
+    return retried;
+}
+
 fn checkQuestionReferenceChannels(
     a: std.mem.Allocator,
     service: *native.tasks.Service(T),
@@ -2036,6 +2096,14 @@ fn checkQuestionReferenceChannels(
     try std.testing.expect(!page.object.get("has_more").?.bool);
     var subscribed: native.client.Client(T) = .{ .service = service };
     subscribed.subscriptions[0] = .{ .id = @splat(9), .task = task_id, .after = 0 };
+    var retry = subscribed;
+    const first = try checkNotificationRetry(a, &retry);
+    try std.testing.expectEqualStrings("task.event", first.object.get("method").?.string);
+    try std.testing.expectEqualStrings(
+        try native.json.canonical(a, page.object.get("events").?.array.items[0]),
+        try native.json.canonical(a, first.object.get("params").?.object.get("event").?),
+    );
+    try std.testing.expectEqual(1, retry.subscriptions[0].?.after);
     var notified = false;
     while (try subscribed.notification(a)) |notification| {
         _ = try native.json.parse(a, try native.json.frame(a, notification), .{});

@@ -58,8 +58,9 @@ const Read = struct {
 const Message = struct {
     pub fn declare(c: protean.Context) !protean.interaction.Definition {
         const unit = try horos_authoring.interop.schemaId(c.author, try c.schema(void));
-        return protean.interaction.define(c.builder, .{
-            .name = "message",
+        const a = c.builder.allocator();
+        var message = try protean.interaction.define(c.builder, .{
+            .name = try a.dupe(u8, "message"),
             .channel = unit,
             .purpose = unit,
             .presentation = unit,
@@ -69,6 +70,10 @@ const Message = struct {
             ),
             .input = unit,
         });
+        const original = message.contract.name;
+        message.contract.name = try a.dupe(u8, original);
+        try std.testing.expect(message.contract.name.ptr != original.ptr);
+        return message;
     }
 };
 
@@ -149,6 +154,49 @@ const Empty = struct {
         return c.builder.module(entry, unit);
     }
 };
+
+const ReusedName = struct {
+    threadlocal var bytes: [7]u8 = undefined;
+
+    fn interaction(comptime name: *const [7]u8) type {
+        return struct {
+            pub fn declare(c: protean.Context) !protean.interaction.Definition {
+                const unit = try horos_authoring.interop.schemaId(c.author, try c.schema(void));
+                var entry = try protean.interaction.define(c.builder, .{
+                    .name = name,
+                    .channel = unit,
+                    .purpose = unit,
+                    .presentation = unit,
+                    .outgoing = unit,
+                    .input = unit,
+                });
+                @memcpy(&bytes, name);
+                entry.contract.name = &bytes;
+                return entry;
+            }
+        };
+    }
+
+    pub fn emit(c: protean.Context) !horos.source.Module {
+        @memset(&bytes, 0);
+        const first = try c.catalogs.interaction("message");
+        const second = try c.catalogs.interaction("another");
+        try std.testing.expect(first.effect != second.effect);
+        return Empty.emit(c);
+    }
+};
+
+test "interaction names survive reuse by the next declaration and the application" {
+    const System = protean.system(.{
+        .InitialArgs = void,
+        .Result = void,
+        .Failure = void,
+        .interactions = .{ ReusedName.interaction("message"), ReusedName.interaction("another") },
+        .application = ReusedName,
+    });
+    var compiled = try protean.compile(allocator, System);
+    defer compiled.deinit();
+}
 
 test "omitted and explicitly empty catalogs preserve ordinary emitter compatibility" {
     const System = protean.system(.{

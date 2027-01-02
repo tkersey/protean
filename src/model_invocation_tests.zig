@@ -123,6 +123,66 @@ test "normalized Answer uses sum ordinal while enum payload keeps explicit tags"
     try std.testing.expectEqual(1, call.tool_ordinal_claim);
 }
 
+test "question answer equality follows the active tag and borrowed text" {
+    const Question = invocation.Question(contracts.Text(8), "answer", "Answer briefly.", limits);
+    const Answers = [2]?Question.DecodedAnswer;
+    const copy = try std.testing.allocator.dupe(u8, "yes");
+    defer std.testing.allocator.free(copy);
+    const original: Question.AnswerType = .{ .answer = .{ .value = .{ .bytes = "yes" } } };
+    const left: Answers = .{ null, .{ .decoded = original } };
+    for (0..copy.len + 1) |length| {
+        const text: contracts.Text(8) = .{ .bytes = copy[0..length] };
+        const other: Question.AnswerType = .{ .answer = .{ .value = text } };
+        const right: Answers = .{ null, .{ .decoded = other } };
+        try std.testing.expectEqual(length == copy.len, contracts.eql(left, right));
+        try std.testing.expectEqual(length == copy.len, contracts.eql(right, left));
+        for (copy[0..length]) |*byte| {
+            byte.* ^= 1;
+            try std.testing.expect(!contracts.eql(right, left));
+            byte.* ^= 1;
+        }
+    }
+    try std.testing.expect(!contracts.eql(left, .{ null, null }));
+    try std.testing.expect(!contracts.eql(left, .{ null, .{ .invalid = .malformed } }));
+}
+
+test "contract equality compares wide answer variants" {
+    const Answer = comptime blk: {
+        const types: [1024]type = @splat(u8);
+        const Row = @Tuple(&types);
+        const names = @typeInfo(Row).@"struct".field_names;
+        @setEvalBranchQuota(2 * types.len);
+        break :blk @Union(.auto, std.meta.FieldEnum(Row), names, &types, &@splat(.{}));
+    };
+    const last: Answer = .{ .@"1023" = 7 };
+    try std.testing.expect(contracts.eql(last, last));
+    try std.testing.expect(!contracts.eql(last, .{ .@"1023" = 8 }));
+    try std.testing.expect(!contracts.eql(last, .{ .@"0" = 7 }));
+}
+
+test "contract equality distinguishes errors at each result layer" {
+    const Payload = struct {
+        pub const Element = u8;
+        bytes: []const Element,
+    };
+    const Inner = error{ Closed, Malformed }!Payload;
+    const Outer = error{Closed}!Inner;
+    const copy = try std.testing.allocator.dupe(u8, "ok");
+    defer std.testing.allocator.free(copy);
+    const values = [_]Outer{
+        error.Closed,
+        @as(Inner, error.Closed),
+        @as(Inner, error.Malformed),
+        @as(Inner, Payload{ .bytes = "ok" }),
+        @as(Inner, Payload{ .bytes = copy }),
+    };
+    for (values, 0..) |a, i| for (values, 0..) |b, j| {
+        try std.testing.expectEqual(i == j or (i >= 3 and j >= 3), contracts.eql(a, b));
+    };
+    const closed: error{Closed}!noreturn = error.Closed;
+    try std.testing.expect(contracts.eql(closed, closed));
+}
+
 test "model effect is ordinary and a typed question requires no executable tool" {
     const Question = invocation.Question(i64, "answer", "Answer the integer question.", limits);
     var builder = horos.source.Builder.init(std.testing.allocator);

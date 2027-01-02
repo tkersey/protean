@@ -163,6 +163,8 @@ src/workspace_contracts.zig
 test/authoring_tests.zig
 test/consumers/adaptive/build.zig
 test/consumers/adaptive/entry.zig
+test/consumers/adaptive/ordinary.zig
+test/consumers/adaptive/ordinary_types.zig
 test/consumers/adaptive/package_surface.zig
 test/protean/adaptive_controls.zig
 test/protean/adaptive_recovery.zig
@@ -176,6 +178,8 @@ test/protean/callable_runtime.zig
 test/protean/catalogs.zig
 test/protean/compiled_tool.zig
 test/protean/composed_owners.zig
+test/protean/contract_identity_equality.zig
+test/protean/contract_type_equality.zig
 test/protean/dialogue_probe.zig
 test/protean/https_probe.zig
 test/protean/model_admission.zig

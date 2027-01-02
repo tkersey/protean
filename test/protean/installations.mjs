@@ -94,7 +94,7 @@ async function verify() {
   git('--git-dir', objects, '-c', 'tar.umask=0002', 'archive', '--format=tar', '--prefix=source/', '--output=' + archive, commit);
 
   const consumer = scratch;
-  for (const file of ['build.zig', 'entry.zig', 'package_surface.zig', 'build.zig.zon']) {
+  for (const file of ['build.zig', 'entry.zig', 'ordinary.zig', 'ordinary_types.zig', 'package_surface.zig', 'build.zig.zon']) {
     let bytes = git('--git-dir', objects, 'cat-file', 'blob', commit + ':test/consumers/adaptive/' + file);
     if (file === 'build.zig.zon') {
       const template = bytes.toString('utf8');
@@ -134,6 +134,26 @@ async function verify() {
   const prefixDir = join(scratch, 'installed');
   const buildArgs = ['build', '--fork', packageAlias, '-Doptimize=safe', `-Dkosmos-source=${join(inputs, 'kosmos')}`, `-Dsqlite-source=${join(inputs, 'sqlite')}`, '--prefix', prefixDir, '--prefix-exe-dir', 'executables', '--summary', 'all'];
   run(zig, buildArgs, consumer, {timeout: 480_000});
+  const assets = (choice, step = 'assets') => {
+    const dest = join(scratch, step ? choice : choice + '-default');
+    const args = buildArgs.map(arg => arg === prefixDir ? dest : arg);
+    const rejected = choice.startsWith('bad_');
+    if (step) args.push(step);
+    run(zig, [...args, `-Dchoice=${choice}`], consumer,
+      rejected ? {failure: true, diagnostic: 'UnsupportedCompilationOption'} : {});
+    return ['program.bpi3', 'application.json'].map(file => {
+      const path = join(dest, file);
+      if (rejected) return assert(!existsSync(path), path);
+      return readFileSync(path);
+    });
+  };
+  assert.deepEqual(assets('omitted'), assets('defaults'));
+  const [program, application] = assets('ordinary');
+  assert.deepEqual(assets('ordinary', null), [program, application]);
+  assert(program.length > 0);
+  assert.equal(JSON.parse(application).application_id, 'ordinary');
+  assets('bad_contract');
+  assets('bad_objective');
   // The actual exported module graph must stop on either a changed package or
   // a changed native source override, before compiling/claiming new assets.
   for (const path of [join(consumer, 'zig-pkg', lock.boundary.package.zigHash, 'src/root.zig'), join(inputs, 'kosmos/src/root.zig')]) {
