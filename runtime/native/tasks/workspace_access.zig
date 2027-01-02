@@ -146,74 +146,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         }
         pub fn workspaceParentStopped(self: *const Self, parent: state.Task) bool {
             return parent.terminal() or parent.cancellation != null or
-                if (self.remote_stopped_parent) |r| std.meta.eql(r.task, parent.id) else false;
-        }
-        pub fn controlAllowed(stopped: bool, command: workspace.Command) bool {
-            return !stopped or command == .park or command == .cancel;
-        }
-        pub fn pumpAllowed(stopped: bool, cancelling: bool) bool {
-            return !stopped or cancelling;
-        }
-        pub fn cancelBeforeDelivery(child: workspace.ControlObservation) bool {
-            return child.cancellation != null and !child.cancellation_applied and
-                (child.delivery == .ready or child.delivery == .awaiting or
-                    child.delivery == .not_sent);
-        }
-        pub fn stopsParent(kind: state.EventType) bool {
-            return switch (kind) {
-                .cancellation_requested, .completed, .failed, .cancelled => true,
-                else => false,
-            };
+                if (self.remote_stopped_parent) |id| std.meta.eql(id, parent.id) else false;
         }
         pub fn workspaceInteractionAllowed(parent_stopped: bool, child: workspace.Work) bool {
-            return !child.terminal() and interactionAllowed(
-                parent_stopped,
-                child.cancellation != null,
-                child.cancellation_applied,
-            );
-        }
-        pub fn interactionAllowed(stopped: bool, cancelling: bool, applied: bool) bool {
-            return applied or (!stopped and !cancelling);
-        }
-        pub fn omittedParentStop(
-            self: *Self,
-            a: std.mem.Allocator,
-            parent: state.Task,
-        ) !bool {
-            if (parent.event_floor <= 1 or
-                (!parent.terminal() and parent.cancellation == null)) return false;
-            // Pruning can split a revision. Only a stop missing from the retained
-            // suffix belongs before every publication in that suffix.
-            var terminal = parent.terminal();
-            var cancellation: ?u64 = null;
-            var events = try store(self).database.prepare(
-                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHERE e.task=?",
-                &.{.{ .blob = &parent.id }},
-            );
-            defer events.deinit();
-            while (try events.step() == .row) {
-                var event = try contracts.decodeOwned(state.Event, a, try events.bytes(0));
-                defer event.deinit();
-                const item = event.value;
-                if (!stopsParent(item.kind)) continue;
-                if (item.kind == .cancellation_requested) {
-                    cancellation = @min(cancellation orelse item.revision, item.revision);
-                } else terminal = false;
-            }
-            if (terminal) return true;
-            var operations = try store(self).database.prepare(
-                "SELECT o.body FROM operations p JOIN objects o ON o.digest=p.receipt " ++
-                    "WHERE p.task=?",
-                &.{.{ .blob = &parent.id }},
-            );
-            defer operations.deinit();
-            while (try operations.step() == .row) {
-                var r = try contracts.decodeOwned(state.Receipt, a, try operations.bytes(0));
-                defer r.deinit();
-                if (r.value.method == .cancel and
-                    (cancellation == null or r.value.revision < cancellation.?)) return true;
-            }
-            return false;
+            return !child.terminal() and
+                (child.cancellation == null or child.cancellation_applied) and
+                (!parent_stopped or child.cancellation_applied);
         }
         pub fn workspaceStoppedAt(
             self: *Self,
@@ -221,7 +159,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             task_id: state.TaskId,
             watermark: u64,
         ) !bool {
-            if (self.remote_stopped_parent) |r| if (std.meta.eql(r.task, task_id)) return true;
+            if (self.remote_stopped_parent) |id| if (std.meta.eql(id, task_id)) return true;
             var query = try store(self).database.prepare(
                 "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
                     "ERE e.task=? AND e.seq<=? ORDER BY e.seq",
@@ -233,11 +171,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             while (try query.step() == .row) {
                 var saved = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
                 defer saved.deinit();
-                if (stopsParent(saved.value.kind)) return true;
+                switch (saved.value.kind) {
+                    .cancellation_requested, .completed, .failed, .cancelled => return true,
+                    else => {},
+                }
             }
-            var parent = try self.task(a, task_id);
-            defer parent.deinit();
-            return try omittedParentStop(self, a, parent.value);
+            return false;
         }
         pub fn workspaceInterruptedAt(
             self: *Self,
@@ -356,23 +295,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .control = workspace.ControlObservation.from(observed),
             };
         }
-        pub fn publishedWork(
-            self: *Self,
-            a: std.mem.Allocator,
-            task: state.TaskId,
-            seq: u64,
-            item: state.WorkPublication,
-        ) !contracts.Decoded(workspace.WorkObservation) {
-            const bytes = try store(self).acquiredObject(a, item.observation, null);
-            defer a.free(bytes);
-            var observed = try contracts.decodeOwned(workspace.WorkObservation, a, bytes);
-            errdefer observed.deinit();
-            if (observed.value.work.event_watermark != seq or
-                !std.meta.eql(observed.value.work.task, task) or
-                !try samePublication(a, item, try workPublication(a, observed.value)))
-                return error.InvalidArchive;
-            return observed;
-        }
         pub fn samePublication(
             a: std.mem.Allocator,
             declared: state.WorkPublication,
@@ -412,12 +334,14 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             };
             if (!has_outer and before.delivery == .not_sent and (before.instrument or
                 before.trial)) after.delivery = .ready;
+            const cancel_ready = before.cancellation != null and !before.cancellation_applied and
+                (after.delivery == .ready or after.delivery == .awaiting or
+                    after.delivery == .not_sent);
             const runnable = has_outer or
                 after.delivery == null or
                 after.delivery == .settled_reply or
                 after.delivery == .captured or
-                (after.delivery == .ready and (before.instrument or before.trial)) or
-                cancelBeforeDelivery(after);
+                (after.delivery == .ready and (before.instrument or before.trial)) or cancel_ready;
             after.schedule =
                 if (policy.continuation == .explicit_only) .parked else if (after.delivery ==
                 .dispatching) .active else if (runnable) .queued else .parked;

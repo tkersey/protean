@@ -81,7 +81,6 @@ pub const PublicationPrefix = struct {
     };
 
     latest: std.AutoHashMap(state.Digest, Position),
-    parent_stopped: bool = false,
     successors: Set = .empty,
     outer_history: OuterHistory = .{},
     sources: std.AutoHashMapUnmanaged(state.Digest, Source) = .empty,

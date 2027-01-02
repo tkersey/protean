@@ -68,7 +68,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Scheduling = @import("scheduling.zig").Operations(Types, Self);
         const Tasks = @import("task_queries.zig").Operations(Types, Self);
         const Worker = @import("worker_execution.zig").Operations(Types, Self);
-        const Replay = @import("workspace_replay.zig").Operations(Types, Self);
         const Access = @import("workspace_access.zig").Operations(Types, Self);
         const Contexts = @import("workspace_contexts.zig").Operations(Types, Self);
         const control_ops = @import("workspace_control.zig").Operations(Types, Self);
@@ -596,15 +595,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (!try hasLocalCustody(self, a, parent.id, admitted.work)) return false;
             var target = try self.workspaceWork(a, parent.id, admitted.work);
             defer target.deinit();
-            return delegationTargetCurrent(admitted, target.value);
-        }
-        pub fn delegationTargetCurrent(
-            admitted: workspace.Delegation,
-            target: workspace.Work,
-        ) bool {
-            return target.cancellation == null and !target.terminal() and
-                target.control_revision == admitted.control_revision and
-                std.meta.eql(target.current_port, admitted.port);
+            return target.value.cancellation == null and
+                !target.value.terminal() and
+                target.value.control_revision == admitted.control_revision and
+                std.meta.eql(target.value.current_port, admitted.port);
         }
         fn controllerTrialResponse(
             self: *Self,
@@ -641,7 +635,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return error.ObservationUnavailable;
         }
-        fn controllerTrialReply(
+        pub fn controllerTrialReply(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
@@ -699,7 +693,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             return controllerTrialResponse(self, a, trial.value, request);
         }
-        fn controllerTrialAllowsLive(
+        pub fn controllerTrialAllowsLive(
             self: *Self,
             a: std.mem.Allocator,
             work: workspace.Work,
@@ -725,40 +719,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             return trial.value.selection == .synthetic and
                 trial.value.selection.synthetic.live_inference;
         }
-        pub fn controllerTrialDecision(
-            self: *Self,
-            a: std.mem.Allocator,
-            work: workspace.Work,
-            request: data.invocation.Request,
-        ) !union(enum) { reply: []u8, live } {
-            // A dispatch proves there was an answer or a live route. Failure to
-            // read that evidence says nothing about the validity of the archive.
-            const faults = store(self).database.observeFailures();
-            defer faults.end();
-            return switch (try resolveControllerTrial(self, a, work, request)) {
-                .reply => |reply| .{ .reply = reply },
-                .live => .live,
-                .unavailable => error.InvalidArchive,
-                .rejected => |err| {
-                    try Replay.checkRejectionCause(self, err);
-                    if (err == error.Capacity) return err;
-                    return error.InvalidArchive;
-                },
-            };
-        }
-        fn resolveControllerTrial(
-            self: *Self,
-            a: std.mem.Allocator,
-            work: workspace.Work,
-            request: data.invocation.Request,
-        ) !union(enum) { reply: []u8, live, unavailable, rejected: anyerror } {
-            const payload = controllerTrialReply(self, a, work, request) catch |err| {
-                if (err != error.ObservationUnavailable) return .{ .rejected = err };
-                if (try controllerTrialAllowsLive(self, a, work, request)) return .live;
-                return .unavailable;
-            };
-            return .{ .reply = payload };
-        }
         fn settleControllerTrial(
             self: *Self,
             a: std.mem.Allocator,
@@ -770,17 +730,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer a.free(request_bytes);
             var request = try data.invocation.decode(data.invocation.Request, a, request_bytes);
             defer request.deinit();
-            const payload = switch (try resolveControllerTrial(self, a, work, request.value)) {
-                .live => return dispatch(self, a, parent, pending),
-                .unavailable => return blockedOccurrence(
-                    self,
-                    a,
-                    parent,
-                    pending,
-                    .unavailable_environment,
-                ),
-                .rejected => |err| return blockControllerRequest(self, a, parent, pending, err),
-                .reply => |reply| reply,
+            const payload = controllerTrialReply(self, a, work, request.value) catch |err| {
+                if (err == error.ObservationUnavailable) {
+                    if (try controllerTrialAllowsLive(self, a, work, request.value))
+                        return dispatch(self, a, parent, pending);
+                    return blockedOccurrence(self, a, parent, pending, .unavailable_environment);
+                }
+                return blockControllerRequest(self, a, parent, pending, err);
             };
             defer a.free(payload);
             var schema = try data.schema.decode(a, request.value.binding.resume_schema);
@@ -816,10 +772,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             try effectSchedule(self, a, &value, acquired, .queued, null);
             try persist(self, a, value, parent.revision, "controller.trial-reply", .preserve);
             return .progressed;
-        }
-        pub fn trialReplyNeedsCommand(control: workspace.ControlObservation) bool {
-            return control.trial and control.delivery == .settled_reply and
-                control.policy.continuation == .explicit_only and control.cancellation == null;
         }
         fn parkControllerTrialReply(
             self: *Self,
@@ -876,11 +828,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
             defer pending.deinit();
-            const control = workspace.ControlObservation.from(.{
-                .work = value,
-                .occurrence = pending.value,
-            });
-            if (Access.cancelBeforeDelivery(control)) {
+            if (value.cancellation != null and !value.cancellation_applied and
+                (pending.value.state == .ready or pending.value.state == .awaiting or
+                    pending.value.state == .not_sent))
+            {
                 _ = try workspaceAdvance(
                     self,
                     a,
@@ -901,7 +852,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 pending.value,
             )) |step| return step;
             if (pending.value.state != .settled_reply) return .idle;
-            if (trialReplyNeedsCommand(control))
+            if (value.trial != null and
+                value.policy.continuation == .explicit_only and value.cancellation == null)
                 return parkControllerTrialReply(self, a, parent, value);
             const reply =
                 try store(self).acquiredObject(a, pending.value.state.settled_reply.reply, null);
@@ -948,10 +900,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             }
             var parent = try self.task(a, task_id);
             defer parent.deinit();
-            if (!Access.pumpAllowed(
-                workspaceParentStopped(self, parent.value),
-                saved.value.cancellation != null,
-            )) {
+            if ((parent.value.cancellation != null or parent.value.terminal()) and
+                saved.value.cancellation == null)
+            {
                 try parkWorkspaceOnClose(self, a, task_id, work_id);
                 subjectRemove(self, subject);
                 return .progressed;
@@ -1027,10 +978,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var work = try runtimeWork(self, a, task_id, command.expected);
             defer work.deinit();
             if (work.value.terminal()) return error.InvalidState;
-            if (!Access.pumpAllowed(
-                workspaceParentStopped(self, parent.value),
-                work.value.cancellation != null,
-            )) return error.InvalidState;
+            if (workspaceParentStopped(self, parent.value) and
+                work.value.cancellation == null) return error.InvalidState;
             if (try queueControllerTrial(
                 self,
                 a,
@@ -1054,41 +1003,12 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 .{ .pump = command },
             );
         }
-        pub fn queuedTrial(
-            before: workspace.WorkObservation,
-            seq: u64,
-        ) !?workspace.WorkObservation {
-            const work = before.work;
-            if (work.trial == null or work.current_port != null or work.outer_operation != null)
-                return null;
-            const pending = before.occurrence orelse return null;
-            var after = before;
-            switch (pending.state) {
-                .ready, .not_sent => {
-                    if (work.cancellation != null and !work.cancellation_applied) return null;
-                    if (pending.state == .not_sent) after.occurrence = try occurrence.rearm(
-                        pending,
-                        .{
-                            .id = work.current_occurrence orelse return error.InvalidState,
-                            .task = work.task,
-                            .work = work.id,
-                            .request = pending.request,
-                        },
-                    );
-                },
-                // Pending cancellation still needs the captured reply. Only
-                // local interpretation can proceed, never another dispatch.
-                // A durable queue can outlive the owner that accepted the retry.
-                .captured => if (work.schedule == .active) return null,
-                else => return null,
-            }
-            after.work.control_revision = try std.math.add(u64, work.control_revision, 1);
-            after.work.event_watermark = seq;
-            after.work.schedule = .queued;
-            after.work.blocker = null;
-            return after;
+        pub fn trialControlReady(value: workspace.ControlObservation) bool {
+            return value.trial and
+                !value.port and
+                (value.cancellation == null or value.cancellation_applied) and
+                (value.delivery == .ready or value.delivery == .not_sent);
         }
-
         pub fn queueControllerTrial(
             self: *Self,
             a: std.mem.Allocator,
@@ -1103,32 +1023,30 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             var pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, parent.id);
             defer pending.deinit();
-            // Worker completion and failure parking need not change either revision.
-            // Recheck automatic authority here, after receipt replay and before requeue.
-            if (self.remote_stopped_parent) |remote| {
-                if (remote.automatic and command == .pump) {
-                    if (pending.value.state == .captured) return error.WaitingInput;
-                    if (initial.blocker != null and initial.cancellation_applied and
-                        (pending.value.state == .not_sent or (pending.value.state == .ready and
-                            !try Observations.inheritedTrialBlocker(self, initial))))
-                        return error.WaitingInput;
-                }
-            }
-            const after = try queuedTrial(.{
+            if (!trialControlReady(workspace.ControlObservation.from(.{
                 .work = initial,
                 .occurrence = pending.value,
-            }, try std.math.add(u64, parent.event_high, 1)) orelse return null;
+            }))) return null;
             try requireCustody(self, a, parent.id, initial.id);
             try self.runnable.ensureUnusedCapacity(self.allocator, 1);
-            var value = after.work;
+            var value = initial;
+            value.control_revision = try std.math.add(u64, value.control_revision, 1);
+            value.event_watermark = try std.math.add(u64, parent.event_high, 1);
+            value.schedule = .queued;
+            value.blocker = null;
             try store(self).begin();
             defer store(self).rollback();
-            if (!std.meta.eql(pending.value, after.occurrence.?)) try store(self).putRecord(
+            if (pending.value.state == .not_sent) try store(self).putRecord(
                 occurrence.Occurrence,
                 "occurrence",
                 id,
                 parent.id,
-                after.occurrence.?,
+                try occurrence.rearm(pending.value, .{
+                    .id = id,
+                    .task = parent.id,
+                    .work = value.id,
+                    .request = pending.value.request,
+                }),
             );
             try writeWorkspaceWork(self, &value, .replace);
             const admitted = try workspaceCommit(
@@ -1364,30 +1282,21 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 var pending =
                     try record(self, occurrence.Occurrence, a, "occurrence", id, work.task);
                 defer pending.deinit();
-                return try consumeWorkspaceOccurrence(work, pending.value, control);
+                return try occurrence.consumed(
+                    pending.value,
+                    .{
+                        .id = id,
+                        .task = work.task,
+                        .work = work.id,
+                        .request = pending.value.request,
+                    },
+                    if (control == .cancel) .cancel else .{
+                        .reply = storage.digest(control.reply),
+                    },
+                    work.cancellation != null,
+                );
             };
             return null;
-        }
-        pub fn consumeWorkspaceOccurrence(
-            work: workspace.Work,
-            pending: occurrence.Occurrence,
-            control: data.invocation.Control,
-        ) occurrence.Error!occurrence.Occurrence {
-            return occurrence.consumed(
-                pending,
-                .{
-                    .id = work.current_occurrence orelse return error.StaleOccurrence,
-                    .task = work.task,
-                    .work = work.id,
-                    .request = pending.request,
-                },
-                switch (control) {
-                    .cancel => .cancel,
-                    .reply => |reply| .{ .reply = storage.digest(reply) },
-                    else => return error.InvalidControl,
-                },
-                work.cancellation != null,
-            );
         }
         pub fn workspaceAdvance(
             self: *Self,
@@ -1479,8 +1388,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             if (consumed != null) {
                 value.current_occurrence = null;
                 value.current_port = null;
-                // A failed trial request cannot block a different request made by cleanup.
-                if (value.trial != null) value.blocker = null;
             }
             value.execution_revision = try std.math.add(u64, value.execution_revision, 1);
             value.event_watermark = try std.math.add(u64, parent.event_high, 1);

@@ -204,19 +204,6 @@ pub fn captured(value: Occurrence, binding: Binding, attempt: Digest) Error!Occu
     return next;
 }
 
-pub fn retainsCapture(value: State, attempt: Digest) bool {
-    const reply = switch (value) {
-        .captured => |capture| return equal(capture.id, attempt),
-        .settled_reply => |saved| saved,
-        .admitted => |decision| switch (decision) {
-            .reply => |saved| saved,
-            .cancelled => return false,
-        },
-        else => return false,
-    };
-    return reply.answer == null and equal(reply.attempt, attempt);
-}
-
 /// The Service calls this only after compiled recovery has supplied evidence.
 /// Ordinary capture, dispatch, cancel, and rearm cannot use this transition.
 pub fn recoveredCapture(value: Occurrence, binding: Binding, attempt: Digest) Error!Occurrence {
@@ -427,14 +414,9 @@ test "durable raw capture advances through interpretation, never redispatch or c
         acquired(raw, binding, @splat(5), @splat(6)),
     );
     const reply = try acquired(raw, binding, @splat(4), @splat(6));
-    const done = try consumed(reply, binding, .{ .reply = @splat(6) }, true);
-    try std.testing.expect(done.state == .admitted);
-    for ([_]State{ raw.state, reply.state, done.state }) |state| {
-        try std.testing.expect(retainsCapture(state, @splat(4)));
-        try std.testing.expect(!retainsCapture(state, @splat(5)));
-    }
-    try std.testing.expect(!retainsCapture(sent.state, @splat(4)));
-    try std.testing.expect(!retainsCapture(.ready, @splat(4)));
+    try std.testing.expect(
+        (try consumed(reply, binding, .{ .reply = @splat(6) }, true)).state == .admitted,
+    );
 }
 
 test "recovery capture admission binds the original unknown attempt" {

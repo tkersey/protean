@@ -3677,7 +3677,6 @@ const ContextApplication = struct {
         return c.builder.module(entry, try author.schemaId(c.author, try c.schema(void)));
     }
     fn authorize(ctx: native.registry.ProjectionContext, bytes: []const u8) ![]u8 {
-        try ProjectionCapacity.read(ctx, ctx.resources[0]);
         var command = try contracts.decodeOwned(ContextTypes.Input, ctx.allocator, bytes);
         defer command.deinit();
         // This fixture's compiled application accepts the command as its root
@@ -5050,7 +5049,6 @@ fn snapshotContextMutation(fixture: anytype, reject: anytype) !void {
         return;
     }
     try std.testing.expect(evidence.evidence == .admitted);
-    try ProjectionCapacity.check(fixture.service, fixture.scratch, mutation_parent.receipt.task);
     try snapshotContextMutationSubstitution(fixture, mutation_parent, &evidence, settled);
 }
 fn snapshotContextMutationSubstitution(
@@ -12438,67 +12436,7 @@ test "delegated model interpretation preserves transient allocation failure" {
 }
 
 const Reconstruction = @import("workspace_sources.zig").Reconstruction;
-const ProjectionCapacity = struct {
-    extern "c" fn sqlite3_limit(?*anyopaque, c_int, c_int) c_int;
-    threadlocal var database: ?*anyopaque = null;
-    threadlocal var failed = false;
-
-    fn read(ctx: native.registry.ProjectionContext, ref: native.testing.state.Reference) !void {
-        const db = database orelse return;
-        const previous = sqlite3_limit(db, 1, 1);
-        defer _ = sqlite3_limit(db, 1, previous);
-        const bytes = ctx.object(ref, @intCast(ref.bytes)) catch |err| {
-            failed = err == error.Capacity;
-            return err;
-        };
-        ctx.allocator.free(bytes);
-        return error.ExpectedStorageFailure;
-    }
-
-    fn check(service: anytype, a: std.mem.Allocator, task: [16]u8) !void {
-        var statement = try service.namespace.store.database.prepare("SELECT 1", &.{});
-        database = ControllerOverlayTrace.sqlite3_db_handle(statement.handle);
-        statement.deinit();
-        defer database = null;
-        failed = false;
-        try std.testing.expectError(error.Capacity, service.validateWorkspace(a, task));
-        try std.testing.expect(failed and !service.namespace.store.fenced);
-        database = null;
-        try service.validateWorkspace(a, task);
-    }
-};
-
 const ReconstructionModel = struct {
-    threadlocal var failures: usize = 0;
-    threadlocal var stale_failure: anyerror = error.StaleTrial;
-    threadlocal var map_capacity = false;
-
-    fn prepareCurrent(ctx: native.registry.ProjectionContext, payload: []const u8) ![]u8 {
-        if (ctx.trial) |trial| {
-            const a = ctx.allocator;
-            const limit = std.math.cast(usize, trial.view.bytes) orelse return error.Capacity;
-            const bytes = try ctx.object(trial.view, limit);
-            defer a.free(bytes);
-            var view = try contracts.decodeOwned(contracts.controller.OwnerView, a, bytes);
-            defer view.deinit();
-            if (view.value.next_message != ctx.consumer_cut.?.next_message) {
-                try ProjectionCapacity.read(ctx, trial.view);
-                if (map_capacity) return ctx.object(trial.view, 0);
-                return stale_failure;
-            }
-        }
-        return prepare(ctx, payload);
-    }
-
-    fn rejectStale(
-        ctx: native.registry.ProjectionContext,
-        _: []const u8,
-        err: anyerror,
-    ) !?[]u8 {
-        if (err != error.StaleTrial and !(map_capacity and err == error.Capacity)) return null;
-        return try contracts.encodeOwned(Reconstruction.Response, ctx.allocator, .{ .next = {} });
-    }
-
     fn invoke(_: native.Context, _: Reconstruction.Proposal) !Reconstruction.Response {
         return .{ .next = {} };
     }
@@ -12587,10 +12525,6 @@ const ReconstructionModel = struct {
         const expected = try prepare(ctx, payload);
         defer ctx.allocator.free(expected);
         if (!std.mem.eql(u8, prepared, expected)) return error.InvalidProjection;
-        if (ctx.trial != null and failures != 0) {
-            failures -= 1;
-            return error.OutOfMemory;
-        }
         return .{ .reply = try ctx.allocator.dupe(u8, response) };
     }
     fn declaration() native.Declaration {
@@ -13317,17 +13251,6 @@ fn startCapturedCleanupTrial(service: anytype, a: std.mem.Allocator, task: [16]u
         built.observation_json.bytes,
     });
     try std.testing.expectEqual(.observed, built.disposition);
-    return startLiveTrial(service, a, task, built.program.?, .owner_scheduled, false);
-}
-
-fn startLiveTrial(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    program: contracts.workspace.Ref,
-    continuation: @FieldType(contracts.workspace.Policy, "continuation"),
-    cleanup: bool,
-) ![32]u8 {
     const input = try reconstructionValue(
         Reconstruction.Types.ControllerInput,
         service,
@@ -13338,17 +13261,10 @@ fn startLiveTrial(
     );
     const started = try service.workspaceCommand(a, "captured-cleanup-start", task, .{
         .work = .{ .start = .{
-            .program = program,
+            .program = built.program.?,
             .input = .{ .reference = input },
-            .policy = .{ .continuation = continuation, .stop = .terminal },
-            .trial = .{ .synthetic = .{
-                .responses = .{ .items = if (cleanup) &.{.{
-                    .identity = .{ .bytes = contracts.controller.effect_prefix ++ "snapshot" },
-                    .payload = try reconstructionValue(u64, service, a, task, "cleanup-value", 7),
-                    .response = try reconstructionValue(void, service, a, task, "cleanup-unit", {}),
-                }} else &.{} },
-                .live_inference = true,
-            } },
+            .policy = .{ .continuation = .owner_scheduled, .stop = .terminal },
+            .trial = .{ .synthetic = .{ .responses = .{ .items = &.{} }, .live_inference = true } },
         } },
     });
     try std.testing.expectEqual(.observed, started.disposition);
@@ -13359,390 +13275,6 @@ fn startLiveTrial(
         a,
         observed.value.object.get("work").?,
     ));
-}
-
-const TrialCapture = struct { attempt: [32]u8, occurrence: [32]u8 };
-
-fn captureExplicitTrial(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    id: [32]u8,
-) !TrialCapture {
-    return dispatchExplicitTrial(service, a, task, id, .capture);
-}
-
-fn dispatchExplicitTrial(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    id: [32]u8,
-    delivery: enum { capture, not_sent },
-) !TrialCapture {
-    for (0..128) |step| {
-        var work = try service.workspaceWork(a, task, id);
-        defer work.deinit();
-        if (work.value.schedule == .parked) {
-            _ = try service.workspaceControl(
-                a,
-                try std.fmt.allocPrint(a, "trial-dispatch-{d}", .{step}),
-                task,
-                id,
-                work.value.execution_revision,
-                work.value.control_revision,
-                .advance,
-            );
-            continue;
-        }
-        const next = try service.pump(a);
-        if (next != .work) continue;
-        try std.testing.expectEqualDeep(id, next.work.subject_work.?);
-        try std.testing.expect(next.work.entry.declaration.inference);
-        if (delivery == .not_sent) {
-            try service.notSent(a, next.work);
-            var blocked = try service.workspaceWork(a, task, id);
-            defer blocked.deinit();
-            try std.testing.expectEqual(.parked, blocked.value.schedule);
-            try std.testing.expectEqual(.unavailable_environment, blocked.value.blocker.?);
-            const current = blocked.value.current_occurrence.?;
-            try std.testing.expectEqualDeep(next.work.occurrence, current);
-            return .{ .attempt = next.work.attempt, .occurrence = next.work.occurrence };
-        }
-        try service.acquire(a, next.work, try contracts.encodeOwned(
-            Reconstruction.Response,
-            a,
-            .{ .next = {} },
-        ));
-        return .{ .attempt = next.work.attempt, .occurrence = next.work.occurrence };
-    }
-    return error.TrialDidNotDispatch;
-}
-
-fn finishCancelledTrial(
-    service: anytype,
-    a: std.mem.Allocator,
-    captured: native.workspace.Work,
-    control_revision: u64,
-    attempt: [32]u8,
-) !void {
-    const fixture = .{ .namespace = service.namespace, .task = captured.task };
-    const oid = captured.current_occurrence.?;
-    var reply: ?native.testing.occurrence.Acquired = null;
-    var consumed = false;
-    var cleanup = false;
-    for (0..16) |_| {
-        try std.testing.expect(try service.pump(a) != .work);
-        var child = try service.workspaceWork(a, captured.task, captured.id);
-        defer child.deinit();
-        const value = child.value;
-        const control = control_revision + @as(u64, @intFromBool(cleanup));
-        try std.testing.expectEqual(control, value.control_revision);
-        try std.testing.expectEqualDeep(captured.policy, value.policy);
-        try std.testing.expectEqualStrings("stop trial", value.cancellation.?.bytes);
-        const saved = try reconstructionRecord(
-            native.testing.occurrence.Occurrence,
-            fixture,
-            a,
-            "occurrence",
-            oid,
-        );
-        if (value.execution_revision == captured.execution_revision) {
-            try std.testing.expect(!value.cancellation_applied);
-            try std.testing.expectEqualDeep(oid, value.current_occurrence.?);
-            if (saved.state == .captured) continue;
-            try std.testing.expectEqual(.settled_reply, std.meta.activeTag(saved.state));
-            try std.testing.expectEqualDeep(attempt, saved.state.settled_reply.attempt);
-            try std.testing.expectEqual(.queued, value.schedule);
-            try std.testing.expect(value.blocker == null);
-            reply = saved.state.settled_reply;
-            continue;
-        }
-        try std.testing.expectEqual(.admitted, std.meta.activeTag(saved.state));
-        try std.testing.expectEqualDeep(reply.?, saved.state.admitted.reply);
-        if (!value.cancellation_applied) {
-            try std.testing.expectEqual(captured.execution_revision + 1, value.execution_revision);
-            try std.testing.expectEqual(0, value.guest_work);
-            try std.testing.expect(value.current_occurrence == null);
-            consumed = true;
-        } else if (value.schedule == .parked and !value.terminal()) {
-            try std.testing.expect(consumed and !cleanup);
-            try std.testing.expect(!std.meta.eql(value.current_occurrence.?, oid));
-            _ = try service.workspaceControl(
-                a,
-                "trial-cleanup",
-                value.task,
-                value.id,
-                value.execution_revision,
-                control,
-                .advance,
-            );
-            cleanup = true;
-        } else if (value.terminal()) {
-            try std.testing.expect(consumed and cleanup);
-            try std.testing.expectEqual(.cancelled, value.outcome_kind);
-            return;
-        }
-    }
-    return error.TrialDidNotCancel;
-}
-
-fn pumpUntilTrialParks(service: anytype, a: std.mem.Allocator, task: [16]u8, id: [32]u8) !void {
-    for (0..16) |_| {
-        try std.testing.expect(try service.pump(a) != .work);
-        var current = try service.workspaceWork(a, task, id);
-        defer current.deinit();
-        if (current.value.schedule == .parked) return;
-    }
-    return error.TrialDidNotPark;
-}
-
-fn rejectChangedTrialAttempt(
-    service: anytype,
-    a: std.mem.Allocator,
-    parked: native.workspace.Work,
-    pending: native.testing.occurrence.Occurrence,
-) !void {
-    const store = &service.namespace.store;
-    var changed = pending;
-    changed.state.captured.id[0] ^= 1;
-    try store.begin();
-    defer store.rollback();
-    const snapshot = try store.putObject(try contracts.encodeOwned(
-        native.workspace.WorkObservation,
-        a,
-        .{ .work = parked, .occurrence = changed },
-    ));
-    try replaceWorkPublicationEvent(
-        store,
-        a,
-        parked.task,
-        parked.id,
-        parked.event_watermark,
-        snapshot,
-    );
-    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, parked.task));
-}
-
-fn rejectUnscheduledSettlement(
-    service: anytype,
-    a: std.mem.Allocator,
-    settled: native.workspace.Work,
-    capture: native.testing.occurrence.Occurrence,
-) !void {
-    try std.testing.expect(settled.blocker == null);
-    // Keep the final parked reply and all receipts. If interpretation had failed
-    // on the preceding turn, that same reply would have needed another retry.
-    var failed = settled;
-    failed.event_watermark -= 1;
-    failed.blocker = .unavailable_environment;
-    const observation: native.workspace.WorkObservation = .{
-        .work = failed,
-        .occurrence = capture,
-    };
-    const store = &service.namespace.store;
-    try store.begin();
-    defer store.rollback();
-    const snapshot = try store.putObject(
-        try contracts.encodeOwned(native.workspace.WorkObservation, a, observation),
-    );
-    try replaceWorkPublication(
-        store,
-        a,
-        failed.task,
-        failed.id,
-        failed.event_watermark,
-        snapshot,
-        native.workspace.ControlObservation.from(observation),
-    );
-    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, failed.task));
-}
-
-fn rejectRearmedTrial(owner: anytype, task: [16]u8, program: contracts.workspace.Ref) !void {
-    const service = owner.service;
-    const a = owner.scratch.*;
-    try service.park(a);
-    errdefer if (service.work) |work| support.expectCleanup(service.notSent(a, work));
-    const id = try startLiveTrial(service, a, task, program, .explicit_only, false);
-    const first = try dispatchExplicitTrial(service, a, task, id, .not_sent);
-    var child = try service.workspaceWork(a, task, id);
-    defer child.deinit();
-    _ = try service.message(a, "amend-trial", task, .{ .bytes = "Revise the plan." });
-    try retryTrialCommand(service, a, child.value, 0);
-    const fixture = .{ .namespace = service.namespace, .task = task };
-    for (0..16) |_| {
-        try std.testing.expect(try service.pump(a) != .work);
-        const pending = try reconstructionRecord(
-            native.testing.occurrence.Occurrence,
-            fixture,
-            a,
-            "occurrence",
-            first.occurrence,
-        );
-        if (pending.state == .ready) continue;
-        try std.testing.expectEqual(.settled_reply, std.meta.activeTag(pending.state));
-        try std.testing.expect(!std.meta.eql(first.attempt, pending.state.settled_reply.attempt));
-        const prior = try reconstructionRecord(
-            native.testing.state.Capture,
-            fixture,
-            a,
-            "capture",
-            first.attempt,
-        );
-        try std.testing.expectEqual(.definitely_not_sent, prior.disposition);
-        try std.testing.expectEqualDeep(first.occurrence, prior.occurrence);
-        try service.validateWorkspace(a, task);
-        for ([_]anyerror{ error.OutOfMemory, error.StorageUnavailable, error.Capacity }) |err| {
-            ReconstructionModel.stale_failure = err;
-            defer ReconstructionModel.stale_failure = error.StaleTrial;
-            try std.testing.expectError(err, service.validateWorkspace(a, task));
-        }
-        try service.validateWorkspace(a, task);
-        ReconstructionModel.map_capacity = true;
-        defer ReconstructionModel.map_capacity = false;
-        try service.validateWorkspace(a, task);
-        try ProjectionCapacity.check(service, a, task);
-        return;
-    }
-    return error.TrialRejectionMissing;
-}
-
-fn retryExplicitTrial(
-    owner: anytype,
-    task: [16]u8,
-    program: contracts.workspace.Ref,
-    cancel: bool,
-) !void {
-    const service = owner.service;
-    const a = owner.scratch.*;
-    try service.park(a);
-    errdefer if (owner.service_open.*) {
-        if (service.work) |work| support.expectCleanup(service.notSent(a, work));
-    };
-    const id = try startLiveTrial(service, a, task, program, .explicit_only, cancel);
-    const call = try captureExplicitTrial(service, a, task, id);
-    const oid = call.occurrence;
-    const fixture = .{ .namespace = service.namespace, .task = task };
-    const Occurrence = native.testing.occurrence.Occurrence;
-    const pending = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
-    try std.testing.expectEqualDeep(call.attempt, pending.state.captured.id);
-    var captured = try service.workspaceWork(a, task, id);
-    defer captured.deinit();
-    const revision = captured.value.execution_revision;
-    var control = captured.value.control_revision;
-    if (cancel) {
-        _ = try service.workspaceControl(a, "trial-cancel", task, id, revision, control, .{
-            .cancel = .{ .bytes = "stop trial" },
-        });
-        control += 1;
-    }
-    ReconstructionModel.failures = 2;
-    defer ReconstructionModel.failures = 0;
-    for (0..3) |step| {
-        if (step == 2 and cancel) {
-            try finishCancelledTrial(service, a, captured.value, control, call.attempt);
-            break;
-        }
-        try pumpUntilTrialParks(service, a, task, id);
-        var parked = try service.workspaceWork(a, task, id);
-        defer parked.deinit();
-        try std.testing.expectEqualDeep(oid, parked.value.current_occurrence.?);
-        try std.testing.expectEqual(revision, parked.value.execution_revision);
-        try std.testing.expectEqual(control, parked.value.control_revision);
-        try std.testing.expectEqual(cancel, parked.value.cancellation != null);
-        try std.testing.expect(!parked.value.cancellation_applied);
-        try std.testing.expectEqual(.explicit_only, parked.value.policy.continuation);
-        const saved = try reconstructionRecord(Occurrence, fixture, a, "occurrence", oid);
-        if (step == 2) {
-            try std.testing.expectEqual(.settled_reply, std.meta.activeTag(saved.state));
-            try std.testing.expectEqualDeep(call.attempt, saved.state.settled_reply.attempt);
-            try rejectUnscheduledSettlement(service, a, parked.value, pending);
-            break;
-        }
-        try std.testing.expectEqualDeep(pending, saved);
-        try std.testing.expectEqual(.unavailable_environment, parked.value.blocker.?);
-        try retryTrialCommand(service, a, parked.value, step);
-        control = try checkQueuedTrial(owner, captured.value, parked.value, pending, step);
-    }
-    var parent = try service.task(a, task);
-    defer parent.deinit();
-    try std.testing.expectEqual(1, parent.value.inference_attempts);
-    try service.validateWorkspace(a, task);
-}
-
-fn checkQueuedTrial(
-    owner: anytype,
-    captured: native.workspace.Work,
-    parked: native.workspace.Work,
-    pending: native.testing.occurrence.Occurrence,
-    step: usize,
-) !u64 {
-    const service = owner.service;
-    const a = owner.scratch.*;
-    const task = captured.task;
-    var queued = try service.workspaceWork(a, task, captured.id);
-    defer queued.deinit();
-    try std.testing.expectEqual(.queued, queued.value.schedule);
-    try std.testing.expectEqual(captured.execution_revision, queued.value.execution_revision);
-    try std.testing.expectEqual(parked.control_revision + 1, queued.value.control_revision);
-    try std.testing.expectEqualDeep(captured.policy, queued.value.policy);
-    try std.testing.expectEqualDeep(parked.cancellation, queued.value.cancellation);
-    try std.testing.expectEqualDeep(parked.current_occurrence, queued.value.current_occurrence);
-    const fixture = .{ .namespace = service.namespace, .task = task };
-    const Occurrence = native.testing.occurrence.Occurrence;
-    const active = try reconstructionRecord(Occurrence, fixture, a, "occurrence", pending.id);
-    try std.testing.expectEqualDeep(pending, active);
-    try service.validateWorkspace(a, task);
-    if (step != 0) return queued.value.control_revision;
-    const cancel = parked.cancellation != null;
-    if (!cancel) try rejectChangedTrialAttempt(service, a, parked, active);
-    try reclaimTrial(owner, queued.value, cancel);
-    return queued.value.control_revision + 1;
-}
-
-fn reclaimTrial(owner: anytype, queued: native.workspace.Work, cancel: bool) !void {
-    const a = owner.a.*;
-    const source_owner = owner.source_owner.*;
-    const scratch = owner.scratch.*;
-    try owner.service.close(a);
-    owner.service_open.* = false;
-    owner.service.* = try native.tasks.Service(Reconstruction.Types).init(
-        a,
-        owner.io.*,
-        owner.namespace_owner.*.namespace,
-        source_owner.assets.*,
-        source_owner.application,
-        owner.registry.*.handlers.*,
-        source_owner.profile.*,
-    );
-    owner.service_open.* = true;
-    try std.testing.expect(try owner.service.pump(scratch) == .idle);
-    var dormant = try owner.service.workspaceWork(scratch, queued.task, queued.id);
-    defer dormant.deinit();
-    try std.testing.expectEqualDeep(queued, dormant.value);
-    try retryTrialCommand(owner.service, scratch, queued, @intFromBool(cancel));
-    try owner.service.validateWorkspace(scratch, queued.task);
-}
-
-fn retryTrialCommand(
-    service: anytype,
-    a: std.mem.Allocator,
-    parked: native.workspace.Work,
-    step: usize,
-) !void {
-    const expected: contracts.workspace.Expected = .{
-        .work = try workspaceRef(a, .work, parked.id),
-        .execution_revision = parked.execution_revision,
-        .control_revision = parked.control_revision,
-    };
-    const command: contracts.workspace.Command = .{
-        .work = if (step == 0) .{ .advance = expected } else .{ .pump = .{
-            .expected = expected,
-            .base_quantum = 1,
-        } },
-    };
-    const key = try std.fmt.allocPrint(a, "trial-retry-{d}", .{parked.control_revision});
-    const retried = try service.workspaceCommand(a, key, parked.task, command);
-    try std.testing.expectEqual(.observed, retried.disposition);
 }
 
 fn parkCapturedCleanupTrial(
@@ -14623,148 +14155,27 @@ fn expectControllerValueBound(
     try service.validateWorkspaceRecordsPrepared(a, task, index.records.items, &facts);
 }
 
-const PlacedTrial = struct {
-    id: [32]u8,
-    capture: TrialCapture,
-    request_bytes: u64,
-    source: []const u8,
-    held: bool,
-    unsent: ?enum { answerable, unanswered, queued },
-    independent: bool,
-    pumps: u32 = 0,
-
-    fn startCleanup(self: PlacedTrial, host: anytype, a: std.mem.Allocator, task: [16]u8) !void {
-        if (!self.independent) {
-            _ = try host.requestCancel(a, "stop-parent", task, "stop trial");
-            return;
-        }
-        var child = try host.workspaceWork(a, task, self.id);
-        defer child.deinit();
-        _ = try host.placementControl(a, "stop-trial", task, .{ .cancel = .{
-            .expected = .{
-                .work = try workspaceRef(a, .work, self.id),
-                .execution_revision = child.value.execution_revision,
-                .control_revision = child.value.control_revision,
-            },
-            .reason = .{ .bytes = "stop trial" },
-        } });
-    }
-
-    fn applyReport(
-        self: PlacedTrial,
-        host: anytype,
-        a: std.mem.Allocator,
-        command: native.placement.Control,
-        report: native.placement.Signed(native.placement.Report),
-    ) !void {
-        const task = command.subject.task;
-        try host.placementApplyReport(a, task, native.placement.controlId(command), report);
-        if (!self.independent) return;
-        if (command.command == .pump) {
-            var parent = try host.task(a, task);
-            defer parent.deinit();
-            const revision: ?u64 = parent.value.execution_revision;
-            try std.testing.expectEqual(revision, command.cleanup_request);
-        } else try std.testing.expect(command.cleanup_request == null);
-        try std.testing.expectEqual(command.command != .cancel, command.parent_stopped);
-        if (command.command == .cancel) try finishTrialParent(host, a, task);
-        if (report.value.work_state.?.outcome == .cancelled)
-            try std.testing.expect(!try host.shutdownIncomplete(a));
-    }
-
-    fn stopped(self: PlacedTrial, finished: bool, last: native.placement.WorkState) !bool {
-        if (self.unsent != null) try std.testing.expectEqual(1, self.pumps);
-        if (self.unsent == .unanswered) {
-            try std.testing.expect(!finished and last.outcome == .requested);
-            try std.testing.expect(!last.cleanup_complete);
-            return true;
-        }
-        try std.testing.expect(finished != self.held);
-        try std.testing.expectEqual(@intFromBool(self.held), ReconstructionModel.failures);
-        if (finished) try std.testing.expect(last.outcome == .cancelled and last.cleanup_complete);
-        return finished;
-    }
-};
-
-fn placeCapturedTrial(owner: anytype, task: [16]u8, program: contracts.workspace.Ref) !void {
-    const service = owner.service;
-    const a = owner.scratch.*;
-    const ns = owner.namespace_owner.*;
-    try service.park(a);
-    errdefer if (owner.service_open.*) {
-        if (service.work) |work| support.expectCleanup(service.notSent(a, work));
-    };
-    const unsent: @FieldType(PlacedTrial, "unsent") = switch (owner.scenario.*) {
-        .trial_placed_unsent => .answerable,
-        .trial_placed_unanswered => .unanswered,
-        .trial_placed_queued, .trial_placed_independent => .queued,
-        else => null,
-    };
-    const cleanup = unsent != .unanswered;
-    const continuation: @FieldType(contracts.workspace.Policy, "continuation") =
-        if (unsent == .queued) .owner_scheduled else .explicit_only;
-    const id = try startLiveTrial(service, a, task, program, continuation, cleanup);
-    const capture = if (unsent != null)
-        try dispatchExplicitTrial(service, a, task, id, .not_sent)
-    else
-        try captureExplicitTrial(service, a, task, id);
-    if (unsent == .answerable)
-        try rejectMissingNonTransmission(service, a, task, capture.attempt);
-    var parent = try service.task(a, task);
-    defer parent.deinit();
-    try std.testing.expectEqual(1, parent.value.inference_attempts);
-    try reconstructionModelMove(
-        service,
-        a,
-        ns.path_buffer.*[0..ns.length.*],
-        task,
-        .{
-            .id = id,
-            .capture = capture,
-            .request_bytes = parent.value.inference_request_bytes,
-            .source = ns.path.*,
-            .held = owner.scenario.* == .trial_placed_held,
-            .unsent = unsent,
-            .independent = owner.scenario.* == .trial_placed_independent,
-        },
-        ns.destination_identity.*.?,
-        owner.service_open,
-        ns.namespace_open,
-    );
-}
-
-fn rejectMissingNonTransmission(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    attempt: [32]u8,
-) !void {
-    try service.validateWorkspace(a, task);
-    const store = &service.namespace.store;
-    try store.begin();
-    defer store.rollback();
-    try store.database.run("DELETE FROM records WHERE kind='capture' AND id=? AND task=?", &.{
-        .{ .blob = &attempt },
-        .{ .blob = &task },
-    });
-    try std.testing.expectError(error.InvalidArchive, service.validateWorkspace(a, task));
-}
-
 fn reconstructionModelMove(
     service: anytype,
     a: std.mem.Allocator,
     root: []const u8,
     task: [16]u8,
-    trial: ?PlacedTrial,
+    work: native.tasks.Work,
     destination_identity: [32]u8,
     service_open: *bool,
     namespace_open: *bool,
 ) !void {
+    try materializeModelMoveSource(service, a, task, work);
+    const io = service.io;
+    const assets = service.assets;
+    const application = service.application;
+    const handlers = service.handlers;
+    const source_namespace = service.namespace;
     const p = native.placement;
     const source_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(81));
     const destination_key = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(82));
     var disclosure: u8 = 0;
-    var destination_peer = try reconstructionDestinationPeer(
+    const destination_peer = try reconstructionDestinationPeer(
         service,
         a,
         task,
@@ -14777,10 +14188,6 @@ fn reconstructionModelMove(
     source_peer.site = .{
         .key = source_key.public_key.toBytes(),
         .namespace = service.namespace.identity,
-    };
-    if (trial != null) destination_peer.channel = .{
-        .argv = &.{"/usr/bin/false"},
-        .remote_name = "source",
     };
     const source_config: p.Configuration = .{ .signing_key = source_key, .peers = &.{
         destination_peer,
@@ -14803,14 +14210,12 @@ fn reconstructionModelMove(
         service_open,
         namespace_open,
         .{
-            .io = service.io,
-            .assets = service.assets,
-            .application = service.application,
-            .handlers = service.handlers,
-            .source_namespace = service.namespace,
-            .source_profile = service.profile,
+            .io = io,
+            .assets = assets,
+            .application = application,
+            .handlers = handlers,
+            .source_namespace = source_namespace,
             .profile = profile,
-            .trial = trial,
         },
     );
 }
@@ -14875,52 +14280,7 @@ pub const ReconstructionCase = enum {
     operator_failure,
     operator_failure_plain,
     operator_cancel,
-    trial_retry,
-    trial_retry_cancel,
-    trial_stale,
-    trial_placed,
-    trial_placed_held,
-    trial_placed_unsent,
-    trial_placed_unanswered,
-    trial_placed_queued,
-    trial_placed_independent,
-
-    fn placedTrial(self: ReconstructionCase) bool {
-        return switch (self) {
-            .trial_placed, .trial_placed_held => true,
-            .trial_placed_unsent, .trial_placed_unanswered => true,
-            .trial_placed_queued, .trial_placed_independent => true,
-            else => false,
-        };
-    }
 };
-
-test "WORK-C03 placed trial cleanup leaves a failed capture for explicit retry" {
-    try reconstructionContinuity(null, .trial_placed_held);
-    try reconstructionContinuity(null, .trial_placed);
-}
-
-test "WORK-C03 placed trial cancellation gives a new snapshot one automatic pump" {
-    try reconstructionContinuity(null, .trial_placed_unsent);
-    try reconstructionContinuity(null, .trial_placed_unanswered);
-}
-
-test "WORK-C03 placed trial reopens before a queued snapshot can run" {
-    try reconstructionContinuity(null, .trial_placed_queued);
-}
-
-test "WORK-C03 placed trial cancelled independently gets one pump after parent completion" {
-    try reconstructionContinuity(null, .trial_placed_independent);
-}
-
-test "WORK-C03 explicit trial retries captured inference" {
-    try reconstructionContinuity(null, .trial_retry);
-    try reconstructionContinuity(null, .trial_retry_cancel);
-}
-
-test "WORK-C03 a local rejection preserves earlier non-transmission on the same occurrence" {
-    try reconstructionContinuity(null, .trial_stale);
-}
 
 test "WORK-C03 reconstruction indexes records and returns through current facts" {
     try reconstructionContinuity(null, .round_trip);
@@ -14970,18 +14330,6 @@ fn replaceWorkPublicationEvent(
     watermark: u64,
     snapshot: native.testing.state.Reference,
 ) !void {
-    return replaceWorkPublication(store, a, task, work_id, watermark, snapshot, null);
-}
-
-fn replaceWorkPublication(
-    store: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    work_id: [32]u8,
-    watermark: u64,
-    snapshot: native.testing.state.Reference,
-    control: ?native.workspace.ControlObservation,
-) !void {
     var events = try store.database.prepare(
         "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WHE" ++
             "RE e.task=? AND e.seq=?",
@@ -14999,11 +14347,6 @@ fn replaceWorkPublication(
         event_value.workspace_publications.items,
     );
     for (publications) |*item| if (std.meta.eql(item.work, work_id)) {
-        if (control) |changed| {
-            try std.testing.expectEqual(.settled_reply, item.control.delivery.?);
-            try std.testing.expectEqual(.queued, item.control.schedule);
-            item.control = changed;
-        }
         item.observation = snapshot.digest;
     };
     event_value.workspace_publications.items = publications;
@@ -16933,10 +16276,7 @@ fn moveReconstructionModel(
 ) !void {
     const backing = std.testing.allocator;
     const p = native.placement;
-    const subject: p.Subject = .{
-        .task = task,
-        .work = if (fixture.trial) |trial| trial.id else null,
-    };
+    const subject: p.Subject = .{ .task = task };
     _ = try service.placementFreeze(
         a,
         subject,
@@ -16950,18 +16290,11 @@ fn moveReconstructionModel(
     service_open.* = false;
     try fixture.source_namespace.close();
     namespace_open.* = false;
-    const target = try std.fmt.allocPrint(a, "{s}/model-destination", .{root});
-    if (fixture.trial) |trial| return drivePlacedTrial(
-        @TypeOf(service.*),
-        a,
-        fixture,
-        trial,
-        subject,
-        target,
-        offer,
-        path,
+    var namespace = try native.Namespace.open(
+        backing,
+        fixture.io,
+        try std.fmt.allocPrint(a, "{s}/model-destination", .{root}),
     );
-    var namespace = try native.Namespace.open(backing, fixture.io, target);
     defer support.expectCleanup(namespace.close());
     var destination = try @TypeOf(service.*).init(
         backing,
@@ -16974,279 +16307,6 @@ fn moveReconstructionModel(
     );
     defer support.expectCleanup(destination.close(backing));
     try resumeReconstructionModel(&destination, &namespace, a, root, task, offer, path);
-}
-
-fn drivePlacedTrial(
-    comptime Host: type,
-    a: std.mem.Allocator,
-    fixture: anytype,
-    initial: PlacedTrial,
-    subject: native.placement.Subject,
-    target: []const u8,
-    offer: anytype,
-    path: []const u8,
-) !void {
-    const p = native.placement;
-    const backing = std.testing.allocator;
-    const task = subject.task;
-    var decision: p.Signed(p.Decision) = undefined;
-    var command: p.Signed(p.Control) = undefined;
-    var report: p.Signed(p.Report) = undefined;
-    var trial = initial;
-    var held: ?p.WorkState = null;
-    var cancelled = false;
-    var finished = false;
-    ReconstructionModel.failures = if (trial.held) 2 else 0;
-    defer ReconstructionModel.failures = 0;
-    for (0..22) |turn| {
-        const remote = turn % 2 == 0;
-        const dir = if (remote) target else trial.source;
-        var ns = try native.Namespace.open(backing, fixture.io, dir);
-        defer support.expectCleanup(ns.close());
-        var host = try Host.init(
-            backing,
-            fixture.io,
-            &ns,
-            fixture.assets,
-            fixture.application,
-            fixture.handlers,
-            if (remote) fixture.profile else fixture.source_profile,
-        );
-        defer support.expectCleanup(host.close(backing));
-        if (turn == 0) {
-            decision = try host.placementAccept(a, "move-trial", "source", offer, path);
-            try std.testing.expectEqual(.accepted, decision.value.verdict);
-        } else if (remote) {
-            if (trial.unsent == .queued and cancelled and !finished)
-                try std.testing.expectEqual(0, host.runnable.items.len);
-            const bytes = try host.placementExecuteControl(a, "source", command);
-            report = (try contracts.decodeOwned(p.Signed(p.Report), a, bytes)).value;
-            if (command.value.command == .cancel) {
-                try std.testing.expect(!cancelled);
-                try std.testing.expectEqual(.observed, report.value.reply.disposition);
-                cancelled = true;
-            }
-            if (cancelled) finished = try checkPlacedTrial(&host, a, task, trial);
-        } else {
-            if (turn == 1) {
-                try host.placementApplyDecision(a, subject, decision);
-                try trial.startCleanup(&host, a, task);
-            } else try trial.applyReport(&host, a, command.value, report);
-            command = try nextTrialCleanup(&host, a, task) orelse {
-                try std.testing.expect(cancelled);
-                if (try trial.stopped(finished, report.value.work_state.?)) return;
-                command = try challengeTrialHold(&host, a, task, &trial, &held, command, report);
-                continue;
-            };
-            if (command.value.command == .pump) trial.pumps += 1;
-            if (trial.held and command.value.command == .pump) return error.UnexpectedTrialPump;
-            if (trial.held) try std.testing.expect(held == null);
-        }
-    }
-    return error.TrialCleanupDidNotStop;
-}
-
-fn finishTrialParent(host: anytype, a: std.mem.Allocator, task: [16]u8) !void {
-    var paused = try host.task(a, task);
-    defer paused.deinit();
-    _ = try host.resumeTask(a, "finish-parent", task, paused.value.revision);
-    errdefer if (host.work) |work| support.expectCleanup(host.notSent(a, work));
-    const reply = try contracts.encodeOwned(Reconstruction.Response, a, .{ .next = {} });
-    for (0..128) |_| {
-        var parent = try host.task(a, task);
-        defer parent.deinit();
-        if (parent.value.terminal()) {
-            try std.testing.expectEqual(.completed, parent.value.outcome_kind);
-            try std.testing.expect(parent.value.cancellation == null);
-            try std.testing.expect(try host.shutdownIncomplete(a));
-            return;
-        }
-        const next = try host.pump(a);
-        if (next != .work) continue;
-        try std.testing.expect(next.work.subject_work == null);
-        try std.testing.expect(next.work.subject_residual == null);
-        try host.acquire(a, next.work, if (next.work.entry.declaration.inference) reply else &.{});
-    }
-    return error.TrialParentDidNotComplete;
-}
-
-fn challengeTrialHold(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    trial: *PlacedTrial,
-    held: *?native.placement.WorkState,
-    previous: native.placement.Signed(native.placement.Control),
-    report: native.placement.Signed(native.placement.Report),
-) !native.placement.Signed(native.placement.Control) {
-    const p = native.placement;
-    const work = try workspaceRef(a, .work, trial.id);
-    const current = report.value.work_state.?;
-    if (held.*) |prior| {
-        try std.testing.expect(current.observed_at > prior.observed_at);
-        try std.testing.expectEqual(prior.execution_revision, current.execution_revision);
-        try std.testing.expectEqual(prior.control_revision, current.control_revision);
-    }
-    held.* = current;
-    if (previous.value.expansion != null) {
-        try std.testing.expectEqual(.observed, report.value.reply.disposition);
-        trial.held = false;
-        ReconstructionModel.failures = 0;
-        return retryPlacedTrial(service, a, task, trial.id, current);
-    }
-    if (previous.value.command == .park) {
-        try std.testing.expectEqual(.rejected, report.value.reply.disposition);
-        const saved = try reconstructionRecord(
-            native.workspace.Trial,
-            .{ .namespace = service.namespace, .task = task },
-            a,
-            "workspace_trial",
-            trial.id,
-        );
-        const page = try service.workspaceCommand(a, "trial-page", task, .{
-            .placement = .{ .expand = .{
-                .operation = .{ .bytes = "trial-page" },
-                .work = work,
-                .reference = saved.selection.synthetic.responses.items[0].payload,
-                .page = .{},
-            } },
-        });
-        try std.testing.expectEqual(.observed, page.disposition);
-        return try nextTrialCleanup(service, a, task) orelse error.MissingTrialPage;
-    }
-    try std.testing.expect(previous.value.command == .inspect);
-    try std.testing.expectEqual(.observed, report.value.reply.disposition);
-    const bytes = try service.placementControl(a, "stale-trial-park", task, .{
-        .park = .{
-            .work = work,
-            .execution_revision = current.execution_revision,
-            .control_revision = current.control_revision - 1,
-        },
-    });
-    return (try contracts.decodeOwned(p.Signed(p.Control), a, bytes)).value;
-}
-
-fn retryPlacedTrial(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    id: [32]u8,
-    observed: native.placement.WorkState,
-) !native.placement.Signed(native.placement.Control) {
-    try std.testing.expect(observed.outcome == .requested and !observed.cleanup_complete);
-    const expected: contracts.workspace.Expected = .{
-        .work = try workspaceRef(a, .work, id),
-        .execution_revision = observed.execution_revision,
-        .control_revision = observed.control_revision,
-    };
-    const bytes = try service.placementControl(a, "retry-trial", task, .{
-        .pump = .{ .expected = expected, .base_quantum = 1 },
-    });
-    const Signed = native.placement.Signed(native.placement.Control);
-    return (try contracts.decodeOwned(Signed, a, bytes)).value;
-}
-
-fn nextTrialCleanup(
-    service: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-) !?native.placement.Signed(native.placement.Control) {
-    for (0..3) |_| {
-        try std.testing.expect(try service.pump(a) != .work);
-        var query = try service.namespace.store.database.prepare(
-            "SELECT o.body FROM records r JOIN objects o ON o.digest=r.body " ++
-                "WHERE r.task=? AND r.kind='placement_control'",
-            &.{.{ .blob = &task }},
-        );
-        defer query.deinit();
-        while (try query.step() == .row) {
-            const bytes = try query.bytes(0);
-            const Record = native.placement.ControlRecord;
-            const saved = (try contracts.decodeOwned(Record, a, bytes)).value;
-            if (saved.report == null) return saved.control;
-        }
-    }
-    return null;
-}
-
-fn checkPlacedTrial(
-    host: anytype,
-    a: std.mem.Allocator,
-    task: [16]u8,
-    trial: PlacedTrial,
-) !bool {
-    for (0..16) |_| {
-        var child = try host.workspaceWork(a, task, trial.id);
-        defer child.deinit();
-        if (trial.unsent == .queued and trial.pumps == 0) {
-            try std.testing.expectEqual(.queued, child.value.schedule);
-        } else if (child.value.schedule != .parked and !child.value.terminal()) {
-            try std.testing.expect(try host.pump(a) != .work);
-            continue;
-        }
-        try std.testing.expect(child.value.cancellation != null);
-        var parent = try host.task(a, task);
-        defer parent.deinit();
-        try std.testing.expectEqual(1, parent.value.inference_attempts);
-        try std.testing.expectEqual(trial.request_bytes, parent.value.inference_request_bytes);
-        const saved = try reconstructionRecord(
-            native.testing.occurrence.Occurrence,
-            .{ .namespace = host.namespace, .task = task },
-            a,
-            "occurrence",
-            trial.capture.occurrence,
-        );
-        const capture = trial.capture;
-        if (trial.unsent != null) {
-            try std.testing.expect(child.value.cancellation_applied);
-            try std.testing.expect(saved.state.admitted == .cancelled);
-            if (!child.value.terminal()) try checkTrialSnapshot(host, a, trial, child.value);
-        } else if (trial.held) {
-            try std.testing.expectEqual(.unavailable_environment, child.value.blocker.?);
-            try std.testing.expect(!child.value.cancellation_applied);
-            try std.testing.expectEqualDeep(capture.occurrence, child.value.current_occurrence.?);
-            try std.testing.expectEqualDeep(capture.attempt, saved.state.captured.id);
-            try std.testing.expectEqual(1, ReconstructionModel.failures);
-        } else {
-            try std.testing.expect(child.value.cancellation_applied);
-            try std.testing.expectEqualDeep(capture.attempt, saved.state.admitted.reply.attempt);
-        }
-        return child.value.outcome_kind == .cancelled;
-    }
-    return error.TrialDidNotPark;
-}
-
-fn checkTrialSnapshot(
-    host: anytype,
-    a: std.mem.Allocator,
-    trial: PlacedTrial,
-    child: native.workspace.Work,
-) !void {
-    const id = child.current_occurrence.?;
-    try std.testing.expect(!std.meta.eql(id, trial.capture.occurrence));
-    const pending = try reconstructionRecord(
-        native.testing.occurrence.Occurrence,
-        .{ .namespace = host.namespace, .task = child.task },
-        a,
-        "occurrence",
-        id,
-    );
-    try std.testing.expect(pending.state == .ready);
-    var request = try data.invocation.decode(
-        data.invocation.Request,
-        a,
-        try host.namespace.store.object(a, pending.request_object, null),
-    );
-    defer request.deinit();
-    try std.testing.expectEqualStrings(
-        contracts.controller.effect_prefix ++ "snapshot",
-        request.value.binding.semantic_identity,
-    );
-    if (trial.pumps == 0) {
-        try std.testing.expect(child.blocker == null);
-    } else {
-        try std.testing.expectEqual(.unavailable_environment, child.blocker.?);
-    }
 }
 
 fn resumeReconstructionModel(
@@ -17606,13 +16666,8 @@ fn reconstructionRegistry(a: std.mem.Allocator, scenario: ReconstructionCase) !n
             .verify = ReconstructionModel.verifyCleanup,
         },
     };
-    var model = ReconstructionModel.declaration();
-    if (scenario == .trial_stale) {
-        model.capture.?.prepare = ReconstructionModel.prepareCurrent;
-        model.capture.?.reject_preparation = ReconstructionModel.rejectStale;
-    }
     const handlers = try native.Registry.init(a, &.{
-        model,
+        ReconstructionModel.declaration(),
         cleanup_declaration,
         native.inbox.declaration(Reconstruction.Types.Message),
         native.registry.controllerImport(.workspace, .{
@@ -18125,13 +17180,12 @@ fn reconstructionAcquisition(
         const response = try reconstructionResponse(fixture, frame, current);
         if (fixture.progress.calls == 0) fixture.progress.first_work = work;
         if (fixture.scenario == .model_mobility) {
-            try materializeModelMoveSource(fixture.service, frame, fixture.task, work);
             try reconstructionModelMove(
                 fixture.service,
                 frame,
                 fixture.path_buffer.*[0..fixture.length],
                 fixture.task,
-                null,
+                work,
                 fixture.destination_identity.?,
                 &fixture.service_open.*,
                 &fixture.namespace_open.*,
@@ -19580,8 +18634,7 @@ fn reconstructionNamespaceOwner(source_owner: anytype) !void {
     const path = if (process) |p| p.path else try std.fmt.allocPrint(scratch, "{s}/state", .{
         path_buffer[0..length],
     });
-    const placed = scenario.placedTrial();
-    const destination_identity: ?[32]u8 = if (scenario == .model_mobility or placed) identity: {
+    const destination_identity: ?[32]u8 = if (scenario == .model_mobility) identity: {
         var destination = try native.Namespace.open(
             a,
             io,
@@ -20900,17 +19953,6 @@ fn reconstructionTaskOwner(service_owner: anytype) !void {
         0,
         a_ref,
         service_owner.source_owner.*.original_source.*,
-    );
-    if (service_owner.scenario.*.placedTrial())
-        return placeCapturedTrial(service_owner, task, a_ref);
-    if (service_owner.scenario.* == .trial_stale)
-        return rejectRearmedTrial(service_owner, task, a_ref);
-    const cancel_trial = service_owner.scenario.* == .trial_retry_cancel;
-    if (service_owner.scenario.* == .trial_retry or cancel_trial) return retryExplicitTrial(
-        service_owner,
-        task,
-        a_ref,
-        cancel_trial,
     );
     try reconstructionProgramsOwner(.{
         .task = &task,

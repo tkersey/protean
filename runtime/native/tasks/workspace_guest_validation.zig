@@ -32,8 +32,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         const Inspection = @import("workspace_inspection.zig").Operations(Types, Self);
         const Programs = @import("workspace_programs.zig").Operations(Types, Self);
         const Replay = @import("workspace_replay.zig").Operations(Types, Self);
-        const Execution = @import("workspace_execution.zig").Operations(Types, Self);
-        const Records = @import("records.zig").Operations(Types, Self);
         pub fn validateWorkspaceGuestWork(
             self: *Self,
             task_id: state.TaskId,
@@ -120,7 +118,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                             return error.InvalidArchive;
                     };
                     if (!advanced) return;
-                    try ctx.validateExecution(encoded_control, observed.value.occurrence);
+                    try ctx.validateExecution(encoded_control);
                 }
 
                 fn identity(ctx: *@This()) !void {
@@ -203,60 +201,9 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                                 ctx.control = ctx.frozen_control.?.value;
                                 ctx.quantum = guard.guest_quantum;
                             };
-                    if (before.execution_revision != ctx.item.execution_revision and
-                        before.control.trial and before.control.delivery != null)
-                        try ctx.trialRetirement(initial.value);
                 }
 
-                fn trialRetirement(ctx: *@This(), initial: workspace.WorkObservation) !void {
-                    const pending = initial.occurrence orelse return error.InvalidArchive;
-                    var work = initial.work;
-                    work.cancellation = ctx.item.control.cancellation;
-                    const consumed = Execution.consumeWorkspaceOccurrence(
-                        work,
-                        pending,
-                        ctx.control,
-                    ) catch return error.InvalidArchive;
-                    var retired = try Records.record(
-                        ctx.self,
-                        occurrence.Occurrence,
-                        ctx.a,
-                        "occurrence",
-                        pending.id,
-                        ctx.task_id,
-                    );
-                    defer retired.deinit();
-                    if (!std.meta.eql(consumed, retired.value)) return error.InvalidArchive;
-                }
-
-                // An occurrence id is assigned after execution. Even a proven guest
-                // segment cannot establish which request the host attached to it.
-                fn trialPublication(
-                    ctx: *@This(),
-                    issued: ?occurrence.Occurrence,
-                    outcome: data.invocation.Outcome,
-                ) !void {
-                    if (!same(@tagName(outcome), @tagName(ctx.work.outcome_kind)))
-                        return error.InvalidArchive;
-                    if (outcome != .requested) {
-                        if (issued != null or ctx.work.current_occurrence != null)
-                            return error.InvalidArchive;
-                        return;
-                    }
-                    const pending = issued orelse return error.InvalidArchive;
-                    const request = outcome.requested.request;
-                    if (!std.meta.eql(ctx.work.current_occurrence, pending.id) or
-                        pending.request_object.bytes != request.len or
-                        !std.meta.eql(pending.request_object.digest, storage.digest(request)))
-                        return error.InvalidArchive;
-                }
-
-                fn replay(
-                    ctx: *@This(),
-                    prepared: *kosmos.Prepared,
-                    fact_key: state.Digest,
-                    issued: ?occurrence.Occurrence,
-                ) !void {
+                fn replay(ctx: *@This(), prepared: *kosmos.Prepared, fact_key: state.Digest) !void {
                     var execution = if (ctx.initial_checkpoint) |checkpoint|
                         try kosmos.Session.restore(ctx.self.allocator, prepared, checkpoint)
                     else
@@ -287,16 +234,10 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         !std.meta.eql(storage.digest(outcome), ctx.work.outcome.digest) or
                         outcome.len != ctx.work.outcome.bytes)
                         return error.InvalidArchive;
-                    if (ctx.work.trial != null)
-                        try ctx.trialPublication(issued, finished.outcome.record);
                     retainGuestSegmentProof(fact_key);
                 }
 
-                fn validateExecution(
-                    ctx: *@This(),
-                    encoded_control: []const u8,
-                    issued: ?occurrence.Occurrence,
-                ) !void {
+                fn validateExecution(ctx: *@This(), encoded_control: []const u8) !void {
                     var program =
                         try workspaceProgram(ctx.self, ctx.a, ctx.task_id, ctx.work.program);
                     defer program.deinit();
@@ -327,17 +268,13 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                         try inspectionRuntime(ctx.self, ctx.self.allocator, ctx.work);
                     defer prepared.deinit();
                     const fact_key = guestSegmentKey(segment_fact);
-                    if (!try validatedGuestSegment(
+                    if (try validatedGuestSegment(
                         ctx.self,
                         fact_key,
                         segment_fact,
                         ctx.work.outcome,
-                    )) return ctx.replay(&prepared, fact_key, issued);
-                    if (ctx.work.trial == null) return;
-                    const bytes = try store(ctx.self).object(ctx.a, ctx.work.outcome, null);
-                    var saved = try data.invocation.decode(data.invocation.Outcome, ctx.a, bytes);
-                    defer saved.deinit();
-                    try ctx.trialPublication(issued, saved.value);
+                    )) return;
+                    try ctx.replay(&prepared, fact_key);
                 }
             };
         }

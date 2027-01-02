@@ -66,9 +66,8 @@ pub fn Service(comptime Types: type) type {
         /// Unsettled cleanup retains ownership, but never runnable work.
         owned: std.ArrayList(state.TaskId) = .empty,
         cleanup_cursor: usize = 0,
-        cleanup_round: usize = 0,
         shutdown_cancel_requested: bool = false,
-        remote_stopped_parent: ?struct { task: state.TaskId, automatic: bool } = null,
+        remote_stopped_parent: ?state.TaskId = null,
         owner_epoch: state.Digest = undefined,
         work: ?Work = null,
         session_attached: bool = false,

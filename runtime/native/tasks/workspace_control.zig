@@ -428,8 +428,8 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 value.control_revision != expected_control)
                 return error.StaleRevision;
             if (value.terminal()) return error.InvalidState;
-            if (!Access.controlAllowed(workspaceParentStopped(self, parent.value), command))
-                return error.InvalidState;
+            if (command != .park and command != .cancel and
+                workspaceParentStopped(self, parent.value)) return error.InvalidState;
             return workspaceControlAdmitted(
                 self,
                 a,

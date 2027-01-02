@@ -596,7 +596,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
             defer if (pending) |*saved| saved.deinit();
             if (value.current_occurrence) |id| pending =
                 try record(self, occurrence.Occurrence, a, "occurrence", id, value.task);
-            var result = try renderWorkspaceWorkObservationIn(
+            return renderWorkspaceWorkObservationIn(
                 self,
                 a,
                 value,
@@ -604,72 +604,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 observed_at,
                 observers,
             );
-            // Discount only the live diagnostic. The control trace names the committed work.
-            if (value.trial != null and value.cancellation_applied and value.blocker != null and
-                pending != null and pending.?.value.state == .ready and
-                try inheritedTrialBlocker(self, value)) _ = result.object.swapRemove("blocker");
-            // Reopening and transfer preserve queue intent but do not claim the task.
-            // A continuing owner restores queued cancellation work in pumpOwnedCleanup.
-            const trial = value.trial != null;
-            if (self.remote_stopped_parent != null and (trial or value.delegation != null) and
-                value.cancellation != null and value.schedule == .queued and pending != null and
-                ((trial and pending.?.value.state == .ready) or pending.?.value.state == .captured))
-            {
-                const owned = for (self.owned.items) |task| {
-                    if (std.meta.eql(task, value.task)) break true;
-                } else false;
-                const key = if (trial) "trial_runnable" else "capture_runnable";
-                try json.put(a, &result, key, .{ .bool = owned });
-            }
-            return result;
-        }
-        // Older archives can carry a failed request's diagnostic into cancellation
-        // cleanup. Only a live read may discount it. A later failure of the new
-        // request can have the very same diagnostic and must still prevent retry.
-        pub fn inheritedTrialBlocker(self: *Self, work: workspace.Work) !bool {
-            if (work.blocker == .observation_blocked) {
-                Observers.observerAdvanceAllowed(self, self.allocator, work) catch |err| {
-                    if (err == error.ObservationBlocked) return false;
-                    return err;
-                };
-            }
-            return publishedTrialBlocker(self, work);
-        }
-        pub fn publishedTrialBlocker(self: *Self, work: workspace.Work) !bool {
-            var query = try store(self).database.prepare(
-                "SELECT o.body FROM events e JOIN objects o ON o.digest=e.body WH" ++
-                    "ERE e.task=? AND e.seq<=? ORDER BY e.seq DESC",
-                &.{ .{ .blob = &work.task }, .{
-                    .integer = std.math.cast(i64, work.event_watermark) orelse
-                        return error.CorruptState,
-                } },
-            );
-            defer query.deinit();
-            var blocker = work.blocker;
-            var schedule = work.schedule;
-            var control = work.control_revision;
-            const a = self.allocator;
-            while (try query.step() == .row) {
-                var event = try contracts.decodeOwned(state.Event, a, try query.bytes(0));
-                defer event.deinit();
-                for (event.value.workspace_publications.items) |item| {
-                    if (!std.meta.eql(item.work, work.id)) continue;
-                    if (item.execution_revision != work.execution_revision)
-                        return item.control.blocker == blocker;
-                    if (item.control.delivery != .ready) return false;
-                    // A waiting cancel replaces the previous diagnostic without
-                    // attempting the request. Recover the obscured state first.
-                    if (blocker == .observation_blocked and item.control_revision < control) {
-                        blocker = item.control.blocker;
-                        if (blocker == null) return true;
-                    } else if (item.control.blocker != blocker) return false;
-                    if (item.control_revision == control and schedule == .parked and
-                        item.control.schedule == .queued) return false;
-                    schedule = item.control.schedule;
-                    control = item.control_revision;
-                }
-            }
-            return false;
         }
         pub fn renderWorkspaceWorkObservation(
             self: *Self,

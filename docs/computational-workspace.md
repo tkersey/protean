@@ -477,16 +477,6 @@ occurrence with the work observation, including before the next evaluator step.
 An explicit trial parks after that host reply; a fresh `advance` or bounded `pump`
 consumes it. Host settlement does not grant an additional evaluator quantum.
 
-Replay checks permission to start or interpret work at the point it ran.
-A delegated instrument needs the original target and port even for a local
-preparation rejection. That rejection must immediately precede the matching
-settlement without a dispatch. A direct invocation needs its own dispatch
-and reply. A worker already dispatched can finish after the parent stops. Each
-prepared dispatch follows its own preparation, and rearming a prepared
-attempt requires the retained evidence that it was never sent. When the guest
-advances, the retired occurrence must record the reply or cancellation it
-actually consumed.
-
 Behavioral succession and controller movement advance one authority lineage.
 Frozen movement excludes activation; preparation excludes a controller move.
 Signed behavioral transitions precede later remote commands through the existing
@@ -653,64 +643,11 @@ incomplete; a stale local work copy cannot certify remote cleanup. A fresh paren
 cancellation after reopening retries an unanswered idempotent control whose
 transport has not recorded a failure. Recorded failures require explicit retry
 or reconciliation.
-
-A cancellation or pump can queue a captured trial reply before the executor
-interprets it. Automatic cleanup asks for a fresh observation at the current
-work revisions, including after a completed parent parks the trial. If the
-executor reports a live owner for a queued capture, cleanup keeps inspecting
-while that owner can interpret it. A held capture stays incomplete after the
-first observation. A page read, rejected command or replayed receipt cannot
-authorize a retry. Use a fresh remote `work.inspect`
-to observe later progress, `work.pump` to retry a parked capture, or a fresh
-parent cancellation to resume cleanup after reopening. Retrying interpretation
-uses the retained response and incurs no new inference charge.
-
-Parking does not stop a worker that already started. While an inspection shows
-that dispatch is still in flight, the controller keeps inspecting without
-pumping the parked trial. A late report that nothing was sent can settle the
-park without changing either work revision. When cancellation consumes a
-blocked request, the next cleanup request gets its own first attempt. A
-failure of that new request still requires an explicit retry.
-
-For a queued trial with cancellation pending and a ready request or captured
-reply, a live inspection reports task ownership in `trial_runnable`.
-While the owner can run cleanup, the controller keeps inspecting. After a
-restart or transfer the queue alone cannot run. The controller can activate
-a ready request once under the current parent stop and executor custody. Finishing
-a suspended operation does not spend that opportunity. An explicit requeue
-does not renew it. If the executor closes again before scheduling the request,
-a fresh command is needed.
-
-For a delegated model instrument with a queued capture during cancellation,
-a live inspection reports ownership in `capture_runnable`. An idle queue
-leaves other children free to progress. A later command on the same executor
-can reclaim the task, so the controller checks ownership again. An executor
-that omits this field may still be interpreting the capture.
-
-Releasing a lossless observer can unblock cancellation without changing
-either trial revision. While the observer blocks progress, the controller
-requests fresh inspections. A rejection due to an observer wait leaves the
-first activation available once an inspection confirms release.
-
-Older executors can omit the ownership signal. Before activating a queued
-request the controller parks it and inspects again, so a failure that raced
-the park stays visible. It continues inspecting after activation. A signed
-cancellation or pump receipt can show that a new request inherited an earlier
-diagnostic, including across a handoff. Overlapping observations share a
-single task event history on each executor. After separate controller and
-work transfers, every possible order must exclude an intervening failure.
-If an intervening failure remains possible, the controller cannot activate
-the request. An older executor can still run an explicitly requeued request
-while retaining the diagnostic. The controller keeps inspecting that queue.
-
-Automatic cancellation commands name the controller's durable cancellation
-event. If the child was cancelled independently and the parent finished
-normally, automatic trial activation uses the parent's terminal execution
-revision. A later explicit executor park remains parked until a fresh cancellation
+Each automatic cleanup request names the controller's durable cancellation
+event. A later explicit executor park remains parked until a fresh cancellation
 request. Cancellation remains an owned obligation while custody is frozen and
 resumes when an abort or refusal restores local custody. Cancel-mode shutdown
-drains active placement transport within its existing deadline. It acts on
-fresh observations but stops polling when only waiting remains, reporting
+drains active placement transport within its existing deadline and reports
 unresolved cleanup as incomplete.
 
 Destination admission currently requires an empty task namespace. Placement

@@ -840,28 +840,14 @@ pub fn Adapter(comptime P: type) type {
                 input.selected.transport.contract,
                 raw,
             ) catch |err| return unsupported(ctx, switch (err) {
-                error.OutOfMemory, error.IncompatibleResponsesContract => return err,
+                error.OutOfMemory => return err,
                 error.Capacity => .normalization_limit,
                 error.UnsupportedResponseEncoding,
                 error.InvalidResponseFormat,
                 error.InvalidResponseMediaType,
                 error.UnsupportedResponse,
                 => .unsupported_output_item,
-                error.InvalidJson,
-                error.DuplicateKey,
-                error.InvalidParams,
-                error.InvalidResponse,
-                error.ConflictingEventType,
-                error.InvalidEventOrder,
-                error.InvalidTerminalStatus,
-                error.DuplicateOutputIndex,
-                error.DuplicateOutputIdentity,
-                error.UnfinalizedOutput,
-                error.OutputMismatch,
-                error.ResponseIdentityMismatch,
-                error.TrailingStreamBytes,
-                error.MissingTerminalResponse,
-                => .malformed_json,
+                else => .malformed_json,
             }, null);
             if (decoded.failure) |failure| return encode(ctx, .{
                 .result = .{ .provider_failure = failure },
@@ -897,23 +883,7 @@ pub fn Adapter(comptime P: type) type {
                 switch (err) {
                     error.Capacity => .normalization_limit,
                     error.MixedRefusal => .mixed_refusal,
-                    error.UnsupportedResponse,
-                    error.InvalidParams,
-                    error.InvalidValue,
-                    error.InvalidUtf8,
-                    error.InvalidLength,
-                    => .unsupported_output_item,
-                    error.OutOfMemory,
-                    error.Truncated,
-                    error.InvalidFamily,
-                    error.UnsupportedFamily,
-                    error.UnsupportedVersion,
-                    error.InvalidFlags,
-                    error.NonCanonical,
-                    error.InvalidTag,
-                    error.InvalidBuffers,
-                    error.RelationLimit,
-                    => return err,
+                    else => .unsupported_output_item,
                 },
                 observed.value,
             );
@@ -946,15 +916,7 @@ pub fn Adapter(comptime P: type) type {
             var pending = Context.pending(
                 ctx.allocator,
                 projected.history,
-            ) catch |err| switch (err) {
-                error.InvalidContext,
-                error.InvalidParams,
-                error.CallPairMismatch,
-                error.MissingCallResult,
-                error.UnsupportedResponse,
-                => return unsupported(ctx, .unsupported_output_item, observed),
-                error.OutOfMemory => return err,
-            };
+            ) catch return unsupported(ctx, .unsupported_output_item, observed);
             pending.deinit();
             var response_id: ?contracts.Utf8 = null;
             if (json.get(body, "id")) |id| {

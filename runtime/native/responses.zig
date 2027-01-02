@@ -51,8 +51,8 @@ pub fn decode(
     std.debug.assert(raw.version == 2 and raw.format == route.format(contract.route));
     if (raw.status < 200 or raw.status >= 300) {
         const body = parseBody(a, raw.body.bytes) catch |err| switch (err) {
-            error.InvalidJson, error.DuplicateKey, error.Capacity => .null,
             error.OutOfMemory => return err,
+            else => .null,
         };
         return .{ .body = body, .failure = .{
             .kind = .http_status,
@@ -90,12 +90,8 @@ pub fn decode(
     const output = json.get(body, "output") orelse
         return .{ .body = body, .unsupported = .status };
     if (output != .array) return .{ .body = body, .unsupported = .output };
-    for (output.array.items) |item| _ = replayItem(a, item) catch |err| switch (err) {
-        error.InvalidParams, error.UnsupportedResponse => return .{
-            .body = body,
-            .unsupported = .output,
-        },
-    };
+    for (output.array.items) |item| _ = replayItem(a, item) catch
+        return .{ .body = body, .unsupported = .output };
     std.debug.assert(is(body, "status", "completed") and output == .array);
     return .{ .body = body };
 }
@@ -300,17 +296,9 @@ test "nullable model arguments preserve nested absence" {
 /// Provider output grammar shared by the sole v13 adapter and pure recovery.
 pub fn OutputNormalizer(comptime P: type) type {
     return struct {
-        const ScanError = std.json.Scanner.NextError || std.json.Scanner.AllocError;
-
-        fn malformed(err: ScanError) error{OutOfMemory}!P.DecodedAnswer {
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.SyntaxError,
-                error.UnexpectedEndOfInput,
-                error.BufferUnderrun,
-                error.ValueTooLong,
-                => .{ .invalid = .malformed },
-            };
+        fn malformed(err: anyerror) error{OutOfMemory}!P.DecodedAnswer {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return .{ .invalid = .malformed };
         }
 
         fn inspectArguments(a: std.mem.Allocator, arguments: []const u8) !?P.DecodedAnswer {
@@ -323,9 +311,9 @@ pub fn OutputNormalizer(comptime P: type) type {
             )) != .object_begin) return .{ .invalid = .malformed };
             var fields: usize = 0;
             const limits = P.normalizationLimits();
-            while ((scanner.peekNextTokenType() catch |err| return try malformed(
-                err,
-            )) != .object_end) : (fields += 1) {
+            while ((scanner.peekNextTokenType() catch return .{
+                .invalid = .malformed,
+            }) != .object_end) : (fields += 1) {
                 if (fields == limits.maximum_argument_fields) return .{ .invalid = .capacity };
                 const token = scanner.nextAllocMax(
                     a,
@@ -361,7 +349,7 @@ pub fn OutputNormalizer(comptime P: type) type {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.DuplicateKey => .duplicate_field,
                 error.Capacity => .capacity,
-                error.InvalidJson => .malformed,
+                else => .malformed,
             } };
             inline for (@typeInfo(P.AnswerType).@"union".field_names, @typeInfo(
                 P.AnswerType,
@@ -658,10 +646,8 @@ fn captureHttp(
     };
 }
 
-pub fn replayItem(
-    _: std.mem.Allocator,
-    item: json.Value,
-) error{ UnsupportedResponse, InvalidParams }!json.Value {
+pub fn replayItem(a: std.mem.Allocator, item: json.Value) !json.Value {
+    _ = a;
     if (is(item, "type", "function_call")) {
         try replayCall(item);
     } else if (is(item, "type", "reasoning")) {

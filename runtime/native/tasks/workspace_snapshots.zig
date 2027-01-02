@@ -379,7 +379,7 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
         fn snapshotValidationType() type {
             return struct {
                 pub const Key = struct {
-                    kind: enum { snapshot, semantic_source, acquisition, dispatch },
+                    kind: enum { snapshot, semantic_source },
                     task: state.TaskId,
                     identity: state.Digest,
                 };
@@ -389,19 +389,6 @@ pub fn Operations(comptime Types: type, comptime Self: type) type {
                 semantic_sources: bool = false,
                 controller_values: std.AutoHashMapUnmanaged(state.Digest, state.ControllerReadCut) =
                     .empty,
-
-                pub fn acquisitionKey(
-                    a: std.mem.Allocator,
-                    pending: occurrence.Occurrence,
-                ) !Key {
-                    const bytes = try contracts.encodeOwned(occurrence.Occurrence, a, pending);
-                    defer a.free(bytes);
-                    return .{
-                        .kind = .acquisition,
-                        .task = pending.task,
-                        .identity = storage.digest(bytes),
-                    };
-                }
 
                 pub fn deinit(self: *SnapshotValidation) void {
                     self.facts.deinit(self.allocator);
